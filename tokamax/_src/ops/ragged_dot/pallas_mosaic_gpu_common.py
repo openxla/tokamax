@@ -87,6 +87,10 @@ class GroupInfo:
   start_within_block: jax.Array
   actual_size: jax.Array
 
+  @property
+  def num_non_empty_blocks(self) -> jax.Array:
+    return (self.actual_size > 0).sum().astype(jnp.int32)
+
   @classmethod
   def create_aligned(
       cls,

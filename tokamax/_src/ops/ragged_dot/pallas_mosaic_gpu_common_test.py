@@ -40,6 +40,7 @@ class GroupInfoTest(parameterized.TestCase):
         actual_size=jnp.array([17, 31, 24] + [0] * (tid_size - 3)),
     )
     chex.assert_trees_all_equal(dataclasses.asdict(actual), expected)
+    chex.assert_trees_all_equal(actual.num_non_empty_blocks, jnp.int32(3))
 
   def test_create_aligned_empty_groups(self):
     actual = common.GroupInfo.create_aligned(
@@ -54,6 +55,7 @@ class GroupInfoTest(parameterized.TestCase):
         actual_size=jnp.array([17, 31, 0, 0, 0]),
     )
     chex.assert_trees_all_equal(dataclasses.asdict(actual), expected)
+    chex.assert_trees_all_equal(actual.num_non_empty_blocks, jnp.int32(2))
 
   def test_create_aligned_multiple_blocks_per_group(self):
     actual = common.GroupInfo.create_aligned(
@@ -68,6 +70,7 @@ class GroupInfoTest(parameterized.TestCase):
         actual_size=jnp.array([32, 9, 31, 1, 31, 2]),
     )
     chex.assert_trees_all_equal(dataclasses.asdict(actual), expected)
+    chex.assert_trees_all_equal(actual.num_non_empty_blocks, jnp.int32(6))
 
   def test_create_aligned_multiple_blocks_per_group_aligned(self):
     actual = common.GroupInfo.create_aligned(
@@ -82,6 +85,7 @@ class GroupInfoTest(parameterized.TestCase):
         actual_size=jnp.array([32, 8, 32, 32, 1, 0]),
     )
     chex.assert_trees_all_equal(dataclasses.asdict(actual), expected)
+    chex.assert_trees_all_equal(actual.num_non_empty_blocks, jnp.int32(5))
 
 
 if __name__ == "__main__":
