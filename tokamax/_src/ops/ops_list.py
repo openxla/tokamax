@@ -24,6 +24,9 @@ class Platform(enum.StrEnum):
   TPU = "tpu"
 
 
+_ACCELERATORS = frozenset({Platform.GPU, Platform.TPU})
+
+
 def _check_name(owner: object, name: object) -> None:
   if not isinstance(name, str) or not name:
     raise ValueError(
@@ -50,6 +53,8 @@ CUDNN = Backend("cudnn", frozenset({Platform.GPU}))
 
 @dataclasses.dataclass(frozen=True)
 class Impl:
+  """Kernel implementation metadata."""
+
   name: str
   backend: Backend
   module: str
@@ -60,6 +65,13 @@ class Impl:
   def __post_init__(self) -> None:
     _check_name(self, self.name)
 
+  @property
+  def kernel_platforms(self) -> frozenset[Platform]:
+    """GPU/TPU platforms for non-XLA kernel implementations, else empty."""
+    if self.backend == XLA:
+      return frozenset()
+    return self.backend.platforms & _ACCELERATORS
+
 
 @dataclasses.dataclass(frozen=True)
 class Op:
@@ -68,9 +80,15 @@ class Op:
   name: str
   apis: tuple[str, ...]
   impls: tuple[Impl, ...]
+  # Extra accelerator platforms of ops that depend on this op's api or base.
+  dependent_platforms: frozenset[Platform] = frozenset()
 
   def __post_init__(self) -> None:
     _check_name(self, self.name)
+    if invalid := self.dependent_platforms - _ACCELERATORS:
+      raise ValueError(
+          f"Op '{self.name}' has invalid dependent_platforms: {sorted(invalid)}"
+      )
 
   @property
   def op_dir(self) -> str:
@@ -724,6 +742,8 @@ OPS: tuple[Op, ...] = (
                 module="_src/ops/gated_linear_unit/cutedsl.py",
             ),
         ),
+        # Used by triangle_multiplication.
+        dependent_platforms=frozenset({Platform.TPU}),
     ),
     Op(
         name="normalization",
@@ -745,6 +765,8 @@ OPS: tuple[Op, ...] = (
                 module="_src/ops/normalization/triton.py",
             ),
         ),
+        # Used by triangle_multiplication.
+        dependent_platforms=frozenset({Platform.TPU}),
     ),
     Op(
         name="triangle_multiplication",
