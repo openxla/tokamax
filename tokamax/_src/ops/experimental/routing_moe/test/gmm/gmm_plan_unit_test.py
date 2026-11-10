@@ -592,16 +592,83 @@ class FusedK2SlicingTest(parameterized.TestCase):
 class MatmulDtypeTest(parameterized.TestCase):
   """Checks the matmul dtype the planner picks."""
 
-  def test_fp8_weights_without_supported_fp8_activation_raises(self):
-    # TPU v6e has no matmul for float8_e4m3fn, and float8_e4m3b11fnuz cannot
-    # hold every float8_e4m3fn value.
+  @parameterized.product(
+      chip=[
+          pltpu.ChipVersion.TPU_7X,
+          pltpu.ChipVersion.TPU_8I,
+          pltpu.ChipVersion.TPU_8T,
+      ],
+      w_dtype=[jnp.float4_e2m1fn, jnp.int4, jnp.uint4],
+  )
+  def test_4bit_weights_resolve_to_fp8_activation(
+      self, chip: pltpu.ChipVersion, w_dtype: jax.typing.DTypeLike
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    resolved = _resolve(
+        8, tpu_info=tpu_info, with_down=True, w_dtype=jnp.dtype(w_dtype)
+    )
+    self.assertEqual(resolved.matmul_dtype, jnp.dtype(jnp.float8_e4m3fn))
+    self.assertEqual(resolved.x_quant_block_size, 512)
+    self.assertTrue(resolved.fuse_up_and_down)
+
+  @parameterized.product(
+      chip=[
+          pltpu.ChipVersion.TPU_V5E,
+          pltpu.ChipVersion.TPU_V5P,
+          pltpu.ChipVersion.TPU_V6E,
+      ],
+      w_dtype=[jnp.int4, jnp.uint4],
+  )
+  def test_pre_v7_4bit_int_weights_resolve_to_int8_activation(
+      self, chip: pltpu.ChipVersion, w_dtype: jax.typing.DTypeLike
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    resolved = _resolve(
+        8, tpu_info=tpu_info, with_down=True, w_dtype=jnp.dtype(w_dtype)
+    )
+    self.assertEqual(resolved.matmul_dtype, jnp.dtype(jnp.int8))
+    self.assertEqual(resolved.x_quant_block_size, 512)
+    self.assertTrue(resolved.fuse_up_and_down)
+
+  @parameterized.product(
+      chip=[
+          pltpu.ChipVersion.TPU_V4,
+          pltpu.ChipVersion.TPU_7X,
+          pltpu.ChipVersion.TPU_8I,
+          pltpu.ChipVersion.TPU_8T,
+      ],
+      w_dtype=[jnp.int8, jnp.uint8],
+  )
+  def test_int8_weights_without_native_int8_mxu_fall_back_to_unquantized_x(
+      self, chip: pltpu.ChipVersion, w_dtype: jax.typing.DTypeLike
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    resolved = _resolve(
+        8, tpu_info=tpu_info, with_down=True, w_dtype=jnp.dtype(w_dtype)
+    )
+    self.assertEqual(resolved.matmul_dtype, jnp.dtype(jnp.bfloat16))
+    self.assertIsNone(resolved.x_quant_block_size)
+
+  @parameterized.named_parameters(
+      ("v6e_fp8_e4m3fn", pltpu.ChipVersion.TPU_V6E, jnp.float8_e4m3fn),
+      ("tpu_8i_fp8_fnuz", pltpu.ChipVersion.TPU_8I, jnp.float8_e4m3b11fnuz),
+  )
+  def test_fp8_weights_without_supported_fp8_activation_fall_back_to_unquantized_x(
+      self, chip: pltpu.ChipVersion, w_dtype: jax.typing.DTypeLike
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    resolved = _resolve(8, tpu_info=tpu_info, w_dtype=jnp.dtype(w_dtype))
+    self.assertEqual(resolved.matmul_dtype, jnp.dtype(jnp.bfloat16))
+    self.assertIsNone(resolved.x_quant_block_size)
+
+  def test_unsupported_weight_dtype_raises(self):
     tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
         pltpu.ChipVersion.TPU_V6E
     )
     with self.assertRaisesRegex(
-        NotImplementedError, "No supported fp8 activation dtype"
+        NotImplementedError, "weights are not supported"
     ):
-      _resolve(8, tpu_info=tpu_info, w_dtype=jnp.dtype(jnp.float8_e4m3fn))
+      _resolve(8, tpu_info=tpu_info, w_dtype=jnp.dtype(jnp.float4_e2m1fn))
 
   def test_explicit_matmul_dtype_bypasses_fp8_activation_lookup(self):
     tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
@@ -710,8 +777,13 @@ class W2MatmulDtypeTest(parameterized.TestCase):
     self.assertIsNone(_resolve(8, with_down=False).w2_matmul_dtype)
 
   def test_falls_back_to_quantized_lhs_without_mixed_matmul_support(self):
-    # TPU 7x has no native bf16 x int8 matmul.
-    resolved = _resolve(8, with_down=True, w_dtype=jnp.dtype(jnp.int8))
+    # TPU v6e has native int8 x int8, but no native bf16 x int8 matmul.
+    tpu_v6e = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V6E
+    )
+    resolved = _resolve(
+        8, tpu_info=tpu_v6e, with_down=True, w_dtype=jnp.dtype(jnp.int8)
+    )
     self.assertEqual(resolved.w2_matmul_dtype, jnp.dtype(jnp.int8))
 
   def test_small_w2_quant_block_uses_quantized_lhs(self):
@@ -2003,8 +2075,96 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
           expected=jnp.float8_e4m3fn,
       ),
       dict(
-          testcase_name="int8",
+          testcase_name="int8_falls_back_to_x_dtype",
           w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="int8_falls_back_to_fp32_x_dtype",
+          x_dtype=jnp.float32,
+          w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float32,
+      ),
+      dict(
+          testcase_name="uint8_falls_back_to_x_dtype",
+          w_dtype=jnp.uint8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="int4_on_8i",
+          w_dtype=jnp.int4,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="uint4_on_8i",
+          w_dtype=jnp.uint4,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="v2_fp8_falls_back_to_x_dtype",
+          chip=pltpu.ChipVersion.TPU_V2,
+          w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="v3_int4_falls_back_to_x_dtype",
+          chip=pltpu.ChipVersion.TPU_V3,
+          w_dtype=jnp.int4,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="v4i_int8_falls_back_to_x_dtype",
+          chip=pltpu.ChipVersion.TPU_V4I,
+          w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="v4_int4_falls_back_to_x_dtype",
+          chip=pltpu.ChipVersion.TPU_V4,
+          w_dtype=jnp.int4,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="tpu_7_int4",
+          chip=pltpu.ChipVersion.TPU_7,
+          w_dtype=jnp.int4,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="v6e_int8",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.int8,
+      ),
+      dict(
+          testcase_name="v6e_uint8",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.uint8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.int8,
+      ),
+      dict(
+          testcase_name="v6e_int4",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.int4,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.int8,
+      ),
+      dict(
+          testcase_name="v6e_uint4",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.uint4,
           w_quant=_SUBCHANNEL_512,
           expected=jnp.int8,
       ),
@@ -2016,15 +2176,59 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
           expected=jnp.float8_e4m3b11fnuz,
       ),
       dict(
-          testcase_name="v6e_fp8_e4m3fn_unsupported",
+          testcase_name="v6e_fp8_e5m2",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.float8_e5m2,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3b11fnuz,
+      ),
+      dict(
+          testcase_name="v6e_fp8_e4m3fn_falls_back_to_x_dtype",
           chip=pltpu.ChipVersion.TPU_V6E,
           w_dtype=jnp.float8_e4m3fn,
           w_quant=_SUBCHANNEL_512,
-          expected=None,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="tpu_8i_fp8_fnuz_falls_back_to_x_dtype",
+          w_dtype=jnp.float8_e4m3b11fnuz,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="unsupported_fp8_e4m3fnuz_falls_back_to_x_dtype",
+          w_dtype=jnp.float8_e4m3fnuz,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="unsupported_fp8_e5m2fnuz_falls_back_to_x_dtype",
+          w_dtype=jnp.float8_e5m2fnuz,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="wider_int16_falls_back_to_x_dtype",
+          w_dtype=jnp.int16,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
       ),
       dict(
           testcase_name="unquantized",
           w_dtype=jnp.bfloat16,
+          w_quant=None,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="unquantized_fp32",
+          x_dtype=jnp.float32,
+          w_dtype=jnp.float32,
+          w_quant=None,
+          expected=jnp.float32,
+      ),
+      dict(
+          testcase_name="unquantized_fp16",
+          w_dtype=jnp.float16,
           w_quant=None,
           expected=jnp.bfloat16,
       ),
@@ -2065,7 +2269,7 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
       w_quant: spec.WeightQuantSpec | None,
       chip: pltpu.ChipVersion = pltpu.ChipVersion.TPU_8I,
       matmul_dtype: jax.typing.DTypeLike | None = None,
-      expected: jax.typing.DTypeLike | None,
+      expected: jax.typing.DTypeLike,
   ):
     tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
     plan = (
@@ -2080,8 +2284,41 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
         w=self._make_w(w_dtype, w_quant),
         tpu_info=tpu_info,
     )
-    expected_dtype = None if expected is None else jnp.dtype(expected)
-    self.assertEqual(actual, expected_dtype)
+    self.assertEqual(actual, jnp.dtype(expected))
+
+  @parameterized.product(
+      chip=[
+          pltpu.ChipVersion.TPU_V2,
+          pltpu.ChipVersion.TPU_V3,
+          pltpu.ChipVersion.TPU_V4I,
+          pltpu.ChipVersion.TPU_V4,
+          pltpu.ChipVersion.TPU_V5E,
+          pltpu.ChipVersion.TPU_V5P,
+          pltpu.ChipVersion.TPU_V6E,
+      ],
+      matmul_dtype=[None, jnp.bfloat16],
+  )
+  def test_preferred_matmul_x_dtype_unsupported_weight_raises(
+      self,
+      *,
+      chip: pltpu.ChipVersion,
+      matmul_dtype: jax.typing.DTypeLike | None,
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    plan = (
+        None
+        if matmul_dtype is None
+        else gmm_plan.RoutingGmmPlan(matmul_dtype=matmul_dtype)
+    )
+    with self.assertRaisesRegex(
+        NotImplementedError, "weights are not supported"
+    ):
+      gmm_plan.preferred_matmul_x_dtype(
+          plan,
+          x_dtype=jnp.bfloat16,
+          w=self._make_w(jnp.float4_e2m1fn, _SUBCHANNEL_512),
+          tpu_info=tpu_info,
+      )
 
   @parameterized.named_parameters(
       dict(
@@ -2103,8 +2340,41 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
           expected=jnp.float8_e4m3fn,
       ),
       dict(
-          testcase_name="int8",
+          testcase_name="int4_kind_mismatch_on_8i",
+          w_dtype=jnp.int4,
+          w_quant=_SUBCHANNEL_512,
+          expected=None,
+      ),
+      dict(
+          testcase_name="uint4_kind_mismatch_on_8i",
+          w_dtype=jnp.uint4,
+          w_quant=_SUBCHANNEL_512,
+          expected=None,
+      ),
+      dict(
+          testcase_name="int8_unsupported_on_8i",
           w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=None,
+      ),
+      dict(
+          testcase_name="v6e_int8",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.int8,
+      ),
+      dict(
+          testcase_name="v6e_int4",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.int4,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.int8,
+      ),
+      dict(
+          testcase_name="v6e_uint4",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.uint4,
           w_quant=_SUBCHANNEL_512,
           expected=jnp.int8,
       ),
@@ -2119,6 +2389,13 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
           testcase_name="v6e_fp8_e4m3fn",
           chip=pltpu.ChipVersion.TPU_V6E,
           w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_512,
+          expected=None,
+      ),
+      dict(
+          testcase_name="v6e_fp4",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.float4_e2m1fn,
           w_quant=_SUBCHANNEL_512,
           expected=None,
       ),
