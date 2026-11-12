@@ -402,20 +402,56 @@ class PallasTpuLightningIndexer(base.LightningIndexer[Config]):
         )
       return configs
 
-    kv_pages = [1, 2]
-    queries = [8, 16, 32]
-    decode_batch_sizes = [1, 4]
-    configs = set()
-    for bkv_p, bq, decode_bs in itertools.product(
-        kv_pages,
-        queries,
-        decode_batch_sizes,
+    num_tokens, max_num_seqs, pages_per_seq, page_size = _tc_topk_shape_params(
+        ba
+    )
+    h = self._get_heuristics_config(ba)
+    if isinstance(h.num_kv_pages_per_block, int):
+      h_bkv_dec = h_bkv_pre = h.num_kv_pages_per_block
+    else:
+      h_bkv_dec, h_bkv_pre, _ = h.num_kv_pages_per_block
+
+    configs: set[Config] = set()
+    if num_tokens <= max_num_seqs:
+      # Pure decode: bq and chunk_tokens are unused; sweep bkv_p and decode_bs.
+      kv_pages = sorted({
+          _tc_kv_pages(p, pages_per_seq, page_size)
+          for p in (min(2, h_bkv_dec), max(1, h_bkv_dec // 2), h_bkv_dec)
+      })
+      decode_batch_sizes = sorted(
+          {d for d in (4, h.decode_req_batch_size) if d <= max_num_seqs} or {1}
+      )
+      for bkv_p, decode_bs in itertools.product(kv_pages, decode_batch_sizes):
+        configs.add(
+            Config(
+                num_kv_pages_per_block=(bkv_p, bkv_p, bkv_p),
+                num_queries_per_block=h.num_queries_per_block,
+                vmem_limit_bytes=h.vmem_limit_bytes,
+                decode_req_batch_size=decode_bs,
+            )
+        )
+      return configs
+
+    # Prefill / mixed: sweep bkv_p around heuristic, bq, and chunk_tokens,
+    # keeping the decode KV block slot at the VMEM-safe `h_bkv_dec`.
+    kv_pages = sorted({
+        _tc_kv_pages(p, pages_per_seq, page_size)
+        for p in (min(2, h_bkv_pre), max(1, h_bkv_pre // 2), h_bkv_pre)
+    })
+    queries = (32, 64) if num_tokens >= 64 else (16, 32)
+    chunk_candidates: tuple[int | None, ...] = (
+        (None, 256) if h.chunk_tokens is not None else (None,)
+    )
+    for bkv_p, bq, chunk_tokens in itertools.product(
+        kv_pages, queries, chunk_candidates
     ):
       configs.add(
           Config(
-              num_kv_pages_per_block=(bkv_p, bkv_p, bkv_p),
+              num_kv_pages_per_block=(h_bkv_dec, bkv_p, bkv_p),
               num_queries_per_block=(1, bq, bq),
-              decode_req_batch_size=decode_bs,
+              vmem_limit_bytes=h.vmem_limit_bytes,
+              decode_req_batch_size=h.decode_req_batch_size,
+              chunk_tokens=chunk_tokens,
           )
       )
     return configs
