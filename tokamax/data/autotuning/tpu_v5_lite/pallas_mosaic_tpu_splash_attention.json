@@ -1483,5 +1483,65 @@
       "metadata": {},
       "peak_memory_mb": 5671.241216
     }
+  },
+  "{\"q\":\"bf16[2,16,8192,512]\",\"k\":\"bf16[2,2,8192,512]\",\"v\":\"bf16[2,2,8192,512]\",\"mask\":{\"bool_mask\":null,\"is_causal\":true,\"offset\":0,\"q_seq_axis\":null},\"segment_ids\":{\"q\":\"i32[2,8192]\",\"kv\":\"i32[2,8192]\"},\"sinks\":null,\"is_mqa\":false,\"mask_value\":-2.381976426469702e+38,\"attn_logits_soft_cap\":null,\"dropout_rate\":0.0,\"prng_key\":null,\"return_residuals\":false}": {
+    "{\"block_q\":1024,\"block_kv\":1024,\"block_kv_compute\":512,\"dropout_block_q\":null,\"dropout_block_kv\":null,\"q_layout\":1,\"k_layout\":1,\"v_layout\":1,\"use_experimental_scheduler\":false,\"use_base2_exp\":true,\"qk_diag_skip\":true,\"qk_diag_grid\":2,\"sv_diag_skip\":false,\"diag_band_skip\":false}": {
+      "compile_time_ms": 4755.861656041816,
+      "lower_time_ms": 6797.021137084812,
+      "evaluation_times_ms": [
+        11.842,
+        11.842,
+        11.841,
+        11.842,
+        11.842
+      ],
+      "metadata": {},
+      "peak_memory_mb": 872.582144
+    }
+  },
+  "{\"q\":\"bf16[2,16,8192,512]\",\"k\":\"bf16[2,2,8192,512]\",\"v\":\"bf16[2,2,8192,512]\",\"mask\":{\"bool_mask\":null,\"is_causal\":true,\"offset\":0,\"q_seq_axis\":null},\"segment_ids\":{\"q\":\"i32[2,8192]\",\"kv\":\"i32[2,8192]\"},\"sinks\":null,\"is_mqa\":false,\"mask_value\":-2.381976426469702e+38,\"attn_logits_soft_cap\":null,\"dropout_rate\":0.0,\"prng_key\":null,\"return_residuals\":true}": {
+    "{\"block_q\":1024,\"block_kv\":1024,\"block_kv_compute\":256,\"dropout_block_q\":null,\"dropout_block_kv\":null,\"q_layout\":1,\"k_layout\":1,\"v_layout\":2,\"use_experimental_scheduler\":false,\"use_base2_exp\":true,\"qk_diag_skip\":true,\"qk_diag_grid\":2,\"sv_diag_skip\":false,\"diag_band_skip\":false}": {
+      "compile_time_ms": 12501.533388858661,
+      "lower_time_ms": 21624.022802105173,
+      "evaluation_times_ms": [
+        11.783,
+        11.783,
+        11.783,
+        11.782,
+        11.783
+      ],
+      "metadata": {},
+      "peak_memory_mb": 874.68032
+    }
+  },
+  "{\"q\":\"bf16[2,16,8192,256]\",\"k\":\"bf16[2,8,8192,256]\",\"v\":\"bf16[2,8,8192,256]\",\"mask\":{\"bool_mask\":null,\"is_causal\":true,\"offset\":0,\"q_seq_axis\":null},\"segment_ids\":{\"q\":\"i32[2,8192]\",\"kv\":\"i32[2,8192]\"},\"sinks\":null,\"is_mqa\":false,\"mask_value\":-2.381976426469702e+38,\"attn_logits_soft_cap\":null,\"dropout_rate\":0.0,\"prng_key\":null,\"return_residuals\":false}": {
+    "{\"block_q\":1024,\"block_kv\":1024,\"block_kv_compute\":256,\"dropout_block_q\":null,\"dropout_block_kv\":null,\"q_layout\":1,\"k_layout\":1,\"v_layout\":1,\"use_experimental_scheduler\":false,\"use_base2_exp\":true,\"qk_diag_skip\":true,\"qk_diag_grid\":2,\"sv_diag_skip\":false,\"diag_band_skip\":false}": {
+      "compile_time_ms": 21081.99085108936,
+      "lower_time_ms": 13917.823021067306,
+      "evaluation_times_ms": [
+        6.104,
+        6.103,
+        6.104,
+        6.104,
+        6.103
+      ],
+      "metadata": {},
+      "peak_memory_mb": 537.037824
+    }
+  },
+  "{\"q\":\"bf16[2,16,8192,256]\",\"k\":\"bf16[2,8,8192,256]\",\"v\":\"bf16[2,8,8192,256]\",\"mask\":{\"bool_mask\":null,\"is_causal\":true,\"offset\":0,\"q_seq_axis\":null},\"segment_ids\":{\"q\":\"i32[2,8192]\",\"kv\":\"i32[2,8192]\"},\"sinks\":null,\"is_mqa\":false,\"mask_value\":-2.381976426469702e+38,\"attn_logits_soft_cap\":null,\"dropout_rate\":0.0,\"prng_key\":null,\"return_residuals\":true}": {
+    "{\"block_q\":1024,\"block_kv\":1024,\"block_kv_compute\":256,\"dropout_block_q\":null,\"dropout_block_kv\":null,\"q_layout\":1,\"k_layout\":1,\"v_layout\":1,\"use_experimental_scheduler\":false,\"use_base2_exp\":true,\"qk_diag_skip\":true,\"qk_diag_grid\":2,\"sv_diag_skip\":false,\"diag_band_skip\":false}": {
+      "compile_time_ms": 13651.124200085178,
+      "lower_time_ms": 31355.83805688657,
+      "evaluation_times_ms": [
+        6.139,
+        6.138,
+        6.138,
+        6.139,
+        6.139
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.136
+    }
   }
 }

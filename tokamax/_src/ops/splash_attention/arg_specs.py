@@ -14,14 +14,42 @@
 # ==============================================================================
 """Splash Attention argument specifications."""
 
-from typing import Any, Final
+from typing import Any, Final, cast
 import jax
 import jax.numpy as jnp
+import numpy as np
+from tokamax._src import numerics
 from tokamax._src.autotuning import arg_spec
 from tokamax._src.ops.splash_attention import base
 
 ShapeDtype = jax.ShapeDtypeStruct
 Mask = base.Mask
+
+
+class PackedDocumentSegmentIds(jax.ShapeDtypeStruct, numerics.ArrayInitializer):
+  """Segment ids of documents packed back to back, shape `(*batch, seq_len)`.
+
+  Document lengths are drawn from an exponential distribution with mean
+  `mean_doc_len` (at least 16 tokens); document `i` of each row gets id `i`.
+  The ids depend only on `seed`, not on the initializer's `rng`, so the same
+  object can be used for both `SegmentIds.q` and `SegmentIds.kv`.
+  """
+
+  def __init__(self, shape, mean_doc_len: float, seed: int = 0):
+    jax.ShapeDtypeStruct.__init__(self, shape, jnp.int32)
+    self.mean_doc_len = mean_doc_len
+    self.seed = seed
+
+  def __call__(self, rng: np.random.Generator) -> np.ndarray:
+    del rng  # Unused: q and kv must get the same ids.
+    *batch_shape, seq_len = self.shape
+    rows = np.random.default_rng(self.seed).spawn(int(np.prod(batch_shape)))
+    ids = []
+    for row in rows:
+      lengths = np.clip(row.exponential(self.mean_doc_len, seq_len), 16, None)
+      ends = np.cumsum(lengths.astype(np.int64))
+      ids.append(np.searchsorted(ends, np.arange(seq_len), side="right"))
+    return np.asarray(ids, np.int32).reshape(self.shape)
 
 
 def _create_spec(
@@ -33,23 +61,26 @@ def _create_spec(
     kv_seq_len: int,
     head_dim_qk: int,
     head_dim_v: int,
+    batch_shape: tuple[int, ...] = (),
     dtype: jax.typing.DTypeLike = jnp.bfloat16,
     is_causal: bool = True,
     is_mqa: bool = False,
     attn_logits_soft_cap: float | None = None,
     dropout_rate: float = 0.0,
     prng_key: jax.Array | ShapeDtype | None = None,
+    mean_doc_len: float | None = None,
     project: str = "",
     tags: tuple[arg_spec.Tag, ...] = (),
 ) -> arg_spec.ArgSpec:
   """Helper to construct an ArgSpec for Splash Attention."""
-  q = ShapeDtype((num_q_heads, q_seq_len, head_dim_qk), dtype)
+  b = batch_shape
+  q = ShapeDtype((*b, num_q_heads, q_seq_len, head_dim_qk), dtype)
   if is_mqa:
-    k = ShapeDtype((kv_seq_len, head_dim_qk), dtype)
-    v = ShapeDtype((kv_seq_len, head_dim_v), dtype)
+    k = ShapeDtype((*b, kv_seq_len, head_dim_qk), dtype)
+    v = ShapeDtype((*b, kv_seq_len, head_dim_v), dtype)
   else:
-    k = ShapeDtype((num_kv_heads, kv_seq_len, head_dim_qk), dtype)
-    v = ShapeDtype((num_kv_heads, kv_seq_len, head_dim_v), dtype)
+    k = ShapeDtype((*b, num_kv_heads, kv_seq_len, head_dim_qk), dtype)
+    v = ShapeDtype((*b, num_kv_heads, kv_seq_len, head_dim_v), dtype)
 
   mask = base.CAUSAL_MASK if is_causal else base.FULL_MASK
 
@@ -65,6 +96,14 @@ def _create_spec(
 
   if attn_logits_soft_cap is not None:
     args["attn_logits_soft_cap"] = attn_logits_soft_cap
+
+  if mean_doc_len is not None:
+    if q_seq_len != kv_seq_len:
+      raise ValueError("Packed documents require q_seq_len == kv_seq_len.")
+    ids = cast(
+        jax.Array, PackedDocumentSegmentIds((*b, q_seq_len), mean_doc_len)
+    )
+    args["segment_ids"] = base.SegmentIds(q=ids, kv=ids)
 
   if dropout_rate > 0.0 and prng_key is None:
     args["prng_key"] = ShapeDtype((2,), jnp.uint32)
@@ -206,4 +245,35 @@ ARG_SPECS: Final[tuple[arg_spec.ArgSpec, ...]] = (
     )
     + _additional_arg_specs()
     + _splash_attention_arg_specs()
+    + (
+        # Gemma 4 26B training at its per-device shapes: batch 2, 8192 tokens
+        # of packed documents (mean length 2000), 16 q heads. The global layers
+        # are causal. The local layers are causal with a 1024-token sliding
+        # window, which `base.Mask` cannot express, so the local spec has the
+        # local layers' head config with a plain causal mask.
+        _create_spec(
+            name="gemma4_26b_global_b2_q16_kv2_s8192_dqk512_dv512",
+            num_q_heads=16,
+            num_kv_heads=2,
+            q_seq_len=8192,
+            kv_seq_len=8192,
+            head_dim_qk=512,
+            head_dim_v=512,
+            batch_shape=(2,),
+            mean_doc_len=2000,
+            tags=("primary",),
+        ),
+        _create_spec(
+            name="gemma4_26b_local_b2_q16_kv8_s8192_dqk256_dv256_nowindow",
+            num_q_heads=16,
+            num_kv_heads=8,
+            q_seq_len=8192,
+            kv_seq_len=8192,
+            head_dim_qk=256,
+            head_dim_v=256,
+            batch_shape=(2,),
+            mean_doc_len=2000,
+            tags=("primary",),
+        ),
+    )
 )
