@@ -1154,6 +1154,69 @@ class ReferenceRoutingGmmTest(parameterized.TestCase):
           ),
       )
 
+  @parameterized.product(
+      with_w2=[False, True],
+      carrier_dtype=[jnp.float4_e2m1fn, jnp.int8],
+  )
+  def test_carrier_weight_bitcast_matches_native(
+      self, with_w2: bool, carrier_dtype: jax.typing.DTypeLike
+  ):
+    def _pack_carrier(w: jax.Array) -> jax.Array:
+      packing = jax.dtypes.itemsize_bits(carrier_dtype) // (
+          jax.dtypes.itemsize_bits(w.dtype)
+      )
+      if packing > 1:
+        w = w.reshape(w.shape[0], w.shape[1] // packing, packing, w.shape[2])
+        w = w.swapaxes(-1, -2)
+      return jax.lax.bitcast_convert_type(w, carrier_dtype)
+
+    shape = helper_shapes.MoEShape(
+        "ref_gmm_int4",
+        num_experts=4,
+        top_k=2,
+        hidden_size=512,
+        intermediate_size=512,
+        w_dtype=jnp.dtype(jnp.int4),
+        w_quant_block_size=128,
+    )
+    inputs = helper_inputs.MoEInputs.generate(shape, 8).quantize(
+        jnp.dtype(jnp.int4), 128
+    )
+    _, topk_indices = helper_inputs.top_k(inputs.gating_output, 2)
+    routing = helper_inputs.Routing.make_routing(topk_indices, 4)
+    x_packed = helper_reference.reference_input_pack(inputs.hidden_states)
+
+    w1_native = arg.SingleWeightWrapper.create(
+        inputs.w1, inputs.w1_scale, fused_gate_up=with_w2
+    )
+    w1_carrier = arg.SingleWeightWrapper.create(
+        _pack_carrier(inputs.w1),
+        inputs.w1_scale,
+        fused_gate_up=with_w2,
+        logical_weight_dtype=jnp.int4,
+    )
+    w2_native = None
+    w2_carrier = None
+    if with_w2:
+      w2_native = arg.SingleWeightWrapper.create(inputs.w2, inputs.w2_scale)
+      w2_carrier = arg.SingleWeightWrapper.create(
+          _pack_carrier(inputs.w2),
+          inputs.w2_scale,
+          logical_weight_dtype=jnp.int4,
+      )
+    kwargs = dict(
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu" if with_w2 else None,
+    )
+    expected = helper_reference.reference_routing_gmm(
+        x_packed, w1_native, routing.group_sizes, w2=w2_native, **kwargs
+    )
+    actual = helper_reference.reference_routing_gmm(
+        x_packed, w1_carrier, routing.group_sizes, w2=w2_carrier, **kwargs
+    )
+    np.testing.assert_array_equal(actual.data, expected.data)
+
 
 if __name__ == "__main__":
   jax.config.update("jax_num_cpu_devices", 4)
