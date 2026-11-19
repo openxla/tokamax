@@ -99,10 +99,11 @@ MAX_PTW_WAVES = 15
 # sort is a deterministic permutation): sorts after every staged token.
 NOT_STAGED = 1 << 30
 _BIG = 1 << 30
-# Prefix counts: one t x t triangle up to this t, else 512-blocked triangles
-# (a full triangle is t^2 bf16 = 32 MiB at t = 4096).
-FULL_TRI_MAX = 1024
-TRI_BLOCK = 512
+# Prefix counts: one t x t triangle up to this t, else 256-blocked triangles
+# (one 256 x 256 MXU tile = 128 KiB bf16, cutting FLOPs 2x at t=512 and 4x at
+# t=1024 compared to a full 1024 x 1024 triangle).
+FULL_TRI_MAX = 256
+TRI_BLOCK = 256
 
 
 @dataclasses.dataclass(frozen=True)
@@ -228,6 +229,8 @@ def exclusive_prefix(x: jax.Array) -> jax.Array:
     [..., n] int32, out[..., i] = sum(x[..., :i]).
   """
   *lead, n = x.shape
+  if n <= 1:
+    return jnp.zeros((*lead, n), dtype=jnp.int32)
   rows = int(np.prod(lead)) if lead else 1
   xb = x.reshape(rows, n).astype(jnp.bfloat16)
   if n <= FULL_TRI_MAX:
@@ -344,7 +347,8 @@ def _stage_select(
   stage = (pop >= max(1, min_fanout)) & stage_ok[:, None]
   w_stage = jnp.where(stage, jnp.min(fw_b, axis=1), num_waves)
   if (
-      schedule is not None
+      min_fanout > 0
+      and schedule is not None
       and schedule.max_runs < board_size * fw_b.shape[2]
       and (schedule.per_target_wave or schedule.max_runs < MAX_FWD_RUNS)
   ):
@@ -366,6 +370,154 @@ def _stage_select(
     stage = stage & keep_runs
     w_stage = jnp.where(stage, jnp.min(fw_b, axis=1), num_waves)
   return _StageSelect(mask8=mask8, stage=stage, w_stage=w_stage)
+
+
+def _stage_select_and_order(
+    fw_b,
+    need_b,
+    stage_ok,
+    *,
+    num_waves,
+    min_fanout,
+    schedule: FwdSchedule | None = None,
+    compute_fprefix: bool = True,
+    compact_plan: bool = False,
+) -> tuple[_StageSelect, "_StageOrder"]:
+  """Builds `_StageSelect` and `_StageOrder` in a single sort when un-demoted.
+
+  Args:
+    fw_b: [B, bs, t] first waves of the board's bs devices per token.
+    need_b: [B, bs, t] bool, fw_b < W.
+    stage_ok: [B] bool, the pair's board is remote.
+    num_waves: W.
+    min_fanout: As `_stage_select`; 0 selects `_board_gather_stage_order`.
+    schedule: As `_stage_select`.
+    compute_fprefix: Whether to compute the order's `fprefix` (`compact_plan`
+      or min_fanout == 0 only; always computed otherwise).
+    compact_plan: Sort once and re-sort only if a slot overflows
+      `schedule.max_runs` (same result).
+
+  Returns:
+    (stage selection, stage order).
+  """
+  if compact_plan or min_fanout == 0:
+    return _stage_select_and_order_compact(
+        fw_b,
+        need_b,
+        stage_ok,
+        num_waves=num_waves,
+        min_fanout=min_fanout,
+        schedule=schedule,
+        compute_fprefix=compute_fprefix,
+    )
+  board_size = fw_b.shape[1]
+  bit = (1 << jnp.arange(board_size, dtype=jnp.int32))[None, :, None]
+  need_i = need_b.astype(jnp.int32)
+  mask8 = jnp.sum(need_i * bit, axis=1)
+  pop = jnp.sum(need_i, axis=1)
+  stage = (pop >= max(1, min_fanout)) & stage_ok[:, None]
+  w_stage = jnp.where(stage, jnp.min(fw_b, axis=1), num_waves)
+  sel = _StageSelect(mask8=mask8, stage=stage, w_stage=w_stage)
+  ptw = schedule is not None and schedule.per_target_wave
+  if (
+      schedule is not None
+      and schedule.max_runs < board_size * fw_b.shape[2]
+      and (schedule.per_target_wave or schedule.max_runs < MAX_FWD_RUNS)
+  ):
+    cand_order = _stage_order(
+        sel,
+        num_waves=num_waves,
+        board_size=board_size,
+        fw_b=fw_b if ptw else None,
+        compute_fprefix=False,
+    )
+    max_fwd_cnt = jnp.max(
+        _fwd_cnt_from_order(cand_order, num_waves=num_waves, schedule=schedule),
+        axis=1,
+    )
+    safe_rows = schedule.max_runs // board_size
+    keep_runs = (max_fwd_cnt <= schedule.max_runs)[:, None] | (
+        exclusive_prefix(stage) < safe_rows
+    )
+    stage_d = stage & keep_runs
+    w_stage_d = jnp.where(stage_d, jnp.min(fw_b, axis=1), num_waves)
+    sel = _StageSelect(mask8=mask8, stage=stage_d, w_stage=w_stage_d)
+  order = _stage_order(
+      sel,
+      num_waves=num_waves,
+      board_size=board_size,
+      fw_b=fw_b if ptw else None,
+      compute_fprefix=True,
+  )
+  return sel, order
+
+
+def _stage_select_and_order_compact(
+    fw_b,
+    need_b,
+    stage_ok,
+    *,
+    num_waves,
+    min_fanout,
+    schedule: FwdSchedule | None = None,
+    compute_fprefix: bool = True,
+) -> tuple[_StageSelect, "_StageOrder"]:
+  """`_stage_select_and_order` with one sort unless a slot overflows."""
+  board_size = fw_b.shape[1]
+  bit = (1 << jnp.arange(board_size, dtype=jnp.int32))[None, :, None]
+  need_i = need_b.astype(jnp.int32)
+  mask8 = jnp.sum(need_i * bit, axis=1)
+  pop = jnp.sum(need_i, axis=1)
+  eff_fanout = 1 if min_fanout <= 0 else min_fanout
+  stage = (pop >= eff_fanout) & stage_ok[:, None]
+  w_stage = jnp.where(stage, jnp.min(fw_b, axis=1), num_waves)
+  sel = _StageSelect(mask8=mask8, stage=stage, w_stage=w_stage)
+  ptw = schedule is not None and schedule.per_target_wave
+  if min_fanout == 0:
+    order = _board_gather_stage_order(
+        sel,
+        num_waves=num_waves,
+        board_size=board_size,
+        fw_b=fw_b if ptw else None,
+        compute_fprefix=compute_fprefix,
+    )
+    return sel, order
+  order = _stage_order(
+      sel,
+      num_waves=num_waves,
+      board_size=board_size,
+      fw_b=fw_b if ptw else None,
+      compute_fprefix=compute_fprefix,
+  )
+  if (
+      schedule is not None
+      and schedule.max_runs < board_size * fw_b.shape[2]
+      and (schedule.per_target_wave or schedule.max_runs < MAX_FWD_RUNS)
+  ):
+    max_fwd_cnt = jnp.max(
+        _fwd_cnt_from_order(order, num_waves=num_waves, schedule=schedule),
+        axis=1,
+    )
+    safe_rows = schedule.max_runs // board_size
+    fits = max_fwd_cnt <= schedule.max_runs
+    keep_runs = fits[:, None] | (exclusive_prefix(stage) < safe_rows)
+    stage_dem = stage & keep_runs
+    w_stage_dem = jnp.where(stage_dem, jnp.min(fw_b, axis=1), num_waves)
+    sel_dem = _StageSelect(mask8=mask8, stage=stage_dem, w_stage=w_stage_dem)
+    # Re-sort only if a board slot overflowed `schedule.max_runs`.
+    order = lax.cond(
+        jnp.all(fits),
+        lambda: order,
+        lambda: _stage_order(
+            sel_dem,
+            num_waves=num_waves,
+            board_size=board_size,
+            fw_b=fw_b if ptw else None,
+            compute_fprefix=compute_fprefix,
+        ),
+    )
+    sel = sel_dem
+  return sel, order
 
 
 class _StageOrder(NamedTuple):
@@ -410,20 +562,58 @@ def _stage_order(
       (sel.w_stage << wave_sh) | (inverse_gray(sel.mask8) << gray_sh) | tok,
       NOT_STAGED | tok,
   )
-  operands = [key, jnp.where(sel.stage, sel.mask8, 0), tok]
+  # `key` is strictly unique along axis 1 (low `gray_sh` bits carry `tok`, and
+  # bits `[gray_sh, gray_sh + 8)` carry `inverse_gray(mask8)`), so neither
+  # `mask8`, `tok`, nor a stability iota needs to ride the sort.
   fw_shift = 4 * jnp.arange(board_size, dtype=jnp.int32)[None, :, None]
-  if fw_b is not None:
-    operands.append(
-        jnp.sum(
-            jnp.minimum(fw_b.astype(jnp.int32), MAX_PTW_WAVES) << fw_shift,
-            axis=1,
-        )
+  if fw_b is None:
+    fw_packed = None
+  else:
+    fw_packed = jnp.sum(
+        jnp.minimum(fw_b.astype(jnp.int32), MAX_PTW_WAVES) << fw_shift,
+        axis=1,
     )
-  out = lax.sort(tuple(operands), dimension=1, num_keys=1)
-  key_sorted, mask_sorted, stage_perm = out[:3]
-  w_sorted = jnp.where(
-      key_sorted < NOT_STAGED, key_sorted >> wave_sh, num_waves
-  )
+  # When `b <= 4`, `t <= 4096`, `num_waves <= 8`, pack batch index `bi` into
+  # bits `[28..29]` (and `not_staged` into bit `27`) so the sort runs as one
+  # flat 1D `T(1024)` vector (full 8-sublane VPU utilization instead of `T(4,
+  # 128)`).
+  if b > 1 and b <= 4 and t <= 4096 and num_waves <= 8:
+    bi = lax.broadcasted_iota(jnp.int32, (b, t), 0)
+    not_staged_bit = jnp.int32(1 << 27)
+    sort_key = (bi << 28) | jnp.where(
+        sel.stage,
+        (sel.w_stage << wave_sh) | (inverse_gray(sel.mask8) << gray_sh) | tok,
+        not_staged_bit | tok,
+    )
+    operands = [sort_key.reshape(b * t)]
+    if fw_packed is not None:
+      operands.append(fw_packed.reshape(b * t))
+    out = lax.sort(tuple(operands), dimension=0, num_keys=1, is_stable=False)
+    key_sorted = out[0].reshape(b, t)
+    staged_sorted = (key_sorted & not_staged_bit) == 0
+    stage_perm = key_sorted & jnp.int32((1 << gray_sh) - 1)
+    rank_sorted = (key_sorted >> gray_sh) & jnp.int32(0xFF)
+    mask_sorted = jnp.where(
+        staged_sorted, rank_sorted ^ (rank_sorted >> 1), jnp.int32(0)
+    )
+    w_sorted = jnp.where(
+        staged_sorted, (key_sorted >> wave_sh) & jnp.int32(0x7), num_waves
+    )
+    fw_sorted_packed = None if fw_packed is None else out[1].reshape(b, t)
+  else:
+    operands = [key]
+    if fw_packed is not None:
+      operands.append(fw_packed)
+    out = lax.sort(tuple(operands), dimension=1, num_keys=1, is_stable=False)
+    key_sorted = out[0]
+    staged_sorted = key_sorted < NOT_STAGED
+    stage_perm = key_sorted & jnp.int32((1 << gray_sh) - 1)
+    rank_sorted = (key_sorted >> gray_sh) & jnp.int32(0xFF)
+    mask_sorted = jnp.where(
+        staged_sorted, rank_sorted ^ (rank_sorted >> 1), jnp.int32(0)
+    )
+    w_sorted = jnp.where(staged_sorted, key_sorted >> wave_sh, num_waves)
+    fw_sorted_packed = None if fw_packed is None else out[1]
   bits = (
       mask_sorted[:, None, :]
       >> jnp.arange(board_size, dtype=jnp.int32)[None, :, None]
@@ -438,8 +628,76 @@ def _stage_order(
       fprefix=exclusive_prefix(bits) if compute_fprefix else None,
       fw_sorted=(
           None
+          if fw_sorted_packed is None
+          else (fw_sorted_packed[:, None, :] >> fw_shift) & MAX_PTW_WAVES
+      ),
+  )
+
+
+def _board_gather_stage_order(
+    sel: _StageSelect,
+    *,
+    num_waves: int,
+    board_size: int,
+    fw_b=None,
+    compute_fprefix: bool = True,
+) -> _StageOrder:
+  """Stage order for `min_fanout == 0`: waves contiguous, tokens ascending (no Gray sort)."""
+  b, t = sel.mask8.shape
+  tok = lax.broadcasted_iota(jnp.int32, (b, t), 1)
+  w_iota = jnp.arange(num_waves, dtype=jnp.int32)
+  oh_w = sel.stage[:, None, :] & (
+      sel.w_stage[:, None, :] == w_iota[None, :, None]
+  )
+  cnt_stage = jnp.sum(oh_w.astype(jnp.int32), axis=2)  # [B, W]
+  wave_off = _exclusive_cumsum(cnt_stage, axis=1)  # [B, W]
+  rank_w = exclusive_prefix(oh_w)  # [B, W, t]
+  stage_pos_live = jnp.sum(
+      jnp.where(oh_w, wave_off[:, :, None] + rank_w, 0), axis=1
+  )  # [B, t]
+  n_stage = jnp.sum(cnt_stage, axis=1)  # [B]
+  un_rank = exclusive_prefix(~sel.stage)  # [B, t]
+  stage_pos = jnp.where(sel.stage, stage_pos_live, n_stage[:, None] + un_rank)
+  if not compute_fprefix and fw_b is None:
+    empty = jnp.zeros((b, t), jnp.int32)
+    empty_b = jnp.zeros((b, board_size, t), jnp.int32)
+    return _StageOrder(
+        stage_key=stage_pos,
+        stage_perm=empty,
+        mask_sorted=empty,
+        w_sorted=empty,
+        cnt_stage=cnt_stage,
+        bits=empty_b,
+        fprefix=None,
+        fw_sorted=None,
+    )
+  operands = [stage_pos, jnp.where(sel.stage, sel.mask8, 0), tok, sel.w_stage]
+  fw_shift = 4 * jnp.arange(board_size, dtype=jnp.int32)[None, :, None]
+  if fw_b is not None:
+    operands.append(
+        jnp.sum(
+            jnp.minimum(fw_b.astype(jnp.int32), MAX_PTW_WAVES) << fw_shift,
+            axis=1,
+        )
+    )
+  out = lax.sort(tuple(operands), dimension=1, num_keys=1, is_stable=False)
+  _, mask_sorted, stage_perm, w_sorted = out[:4]
+  bits = (
+      mask_sorted[:, None, :]
+      >> jnp.arange(board_size, dtype=jnp.int32)[None, :, None]
+  ) & 1
+  return _StageOrder(
+      stage_key=stage_pos,
+      stage_perm=stage_perm,
+      mask_sorted=mask_sorted,
+      w_sorted=w_sorted,
+      cnt_stage=cnt_stage,
+      bits=bits,
+      fprefix=exclusive_prefix(bits) if compute_fprefix else None,
+      fw_sorted=(
+          None
           if fw_b is None
-          else (out[3][:, None, :] >> fw_shift) & MAX_PTW_WAVES
+          else (out[4][:, None, :] >> fw_shift) & MAX_PTW_WAVES
       ),
   )
 
@@ -477,6 +735,8 @@ def _forward_runs(
     *,
     num_waves,
     schedule: FwdSchedule = FwdSchedule(),
+    packed: bool = False,
+    ep: int | None = None,
 ):
   """Forward runs per (b, issue wave): (stage_row, rows, dst, dst_row).
 
@@ -501,6 +761,11 @@ def _forward_runs(
     board: [B] board of each batch row.
     num_waves: W.
     schedule: The forward schedule.
+    packed: Sort only the run starts, with the four fields packed into two
+      payloads, and slice each issue wave's runs out of the sorted order. Same
+      table wherever fwd_cnt <= max_runs.
+    ep: Expert-parallel width, or None; enables the flat packed sort when its
+      bounds hold.
 
   Returns:
     (fwd_runs [B, W, max_runs, 4] int32: slot-relative stage rows, rows,
@@ -557,13 +822,36 @@ def _forward_runs(
   fwd_cnt = jnp.sum(fwd_slot_cnt, axis=2)
   dst = (board[:, None, None] * board_size + j) | ((tw - iw) << FWD_DST_SHIFT)
   dst_row = src[:, None, None] * t + n_dir_b[:, :, None] + order.fprefix
+  pad_shape = (b, w, max_runs)
+  pad_i = lax.broadcasted_iota(jnp.int32, pad_shape, 2)
+  if packed:
+    return (
+        _forward_runs_packed(
+            is_start,
+            iw,
+            slot,
+            r,
+            j,
+            board,
+            stage_r,
+            run_len,
+            dst,
+            dst_row,
+            fwd_cnt,
+            pad_i,
+            slot_sh=slot_sh,
+            wave_sh=wave_sh,
+            max_runs=max_runs,
+            ep=ep,
+        ),
+        fwd_cnt,
+        fwd_slot_cnt,
+    )
   real_key = jnp.where(
       is_start,
       (iw << wave_sh) | (slot << slot_sh) | (r * MAX_BOARD_SIZE + j),
       _BIG,
   ).reshape(b, board_size * t)
-  pad_shape = (b, w, max_runs)
-  pad_i = lax.broadcasted_iota(jnp.int32, pad_shape, 2)
   pad_w = lax.broadcasted_iota(jnp.int32, pad_shape, 1)
   pad_key = jnp.where(
       pad_i >= fwd_cnt[:, :, None],
@@ -586,6 +874,7 @@ def _forward_runs(
       ),
       dimension=1,
       num_keys=1,
+      is_stable=False,
   )
   fields = [
       lax.slice_in_dim(x, 0, w * max_runs, axis=1).reshape(pad_shape)
@@ -594,8 +883,179 @@ def _forward_runs(
   return jnp.stack(fields, axis=-1), fwd_cnt, fwd_slot_cnt
 
 
+def _forward_runs_packed(
+    is_start,
+    iw,
+    slot,
+    r,
+    j,
+    board,
+    stage_r,
+    run_len,
+    dst,
+    dst_row,
+    fwd_cnt,
+    pad_i,
+    *,
+    slot_sh,
+    wave_sh,
+    max_runs,
+    ep: int | None = None,
+):
+  """The `_forward_runs` table from one sort of the run starts only."""
+  b, board_size, t = is_start.shape
+  w = fwd_cnt.shape[1]
+  live_mask = pad_i < fwd_cnt[:, :, None]
+  # When `b <= 3`, `board_size <= 8`, `t <= 4096`, `w <= 4`, and `ep * t <=
+  # 2^17`, pack all 4 fields plus the `(bi, iw, slot, r, j)` sort order into
+  # two flat 1D `[b * board_size * t]` `T(1024)` operands `(key_1d, p0_1d)`:
+  #   key_1d (31 non-negative bits; dead = 0x7FFFFFFF has bi=3 > live bi<=2):
+  #     [29..30] bi (0..2) | [27..28] iw (0..3) | [26] slot (0..1)
+  #     | [14..25] r (0..4095) | [11..13] j (0..7)
+  #     | [2..10] (dst_row >> 8) (9 bits)
+  #     | [0..1] (dst >> FWD_DST_SHIFT) (2 bits)
+  #   p0_1d (32 bits, not compared by sort):
+  #     [0..11] stage_r | [12..23] (run_len - 1) | [24..31] (dst_row & 0xFF)
+  # Sorting 2 flat `T(1024)` operands instead of 3 `[b, bs*t]` `T(4, 128)`
+  # operands gives 2.67x VPU utilization and drops one full sort payload.
+  if (
+      b <= 3
+      and board_size <= 8
+      and t <= 4096
+      and w <= 4
+      and ep is not None
+      and ep * t <= (1 << 17)
+  ):
+    bi = lax.broadcasted_iota(jnp.int32, is_start.shape, 0)
+    tw_delta = (dst >> FWD_DST_SHIFT) & jnp.int32(0x3)
+    key_1d = jnp.where(
+        is_start,
+        (bi << 29)
+        | (iw << 27)
+        | (slot << 26)
+        | (r << 14)
+        | (j << 11)
+        | (((dst_row >> 8) & jnp.int32(0x1FF)) << 2)
+        | tw_delta,
+        jnp.int32(0x7FFFFFFF),
+    ).reshape(b * board_size * t)
+    p0_1d = jnp.where(
+        is_start,
+        (stage_r & jnp.int32(0xFFF))
+        | (((run_len - 1) & jnp.int32(0xFFF)) << 12)
+        | ((dst_row & jnp.int32(0xFF)) << 24),
+        jnp.int32(0),
+    ).reshape(b * board_size * t)
+    k_sorted, p_sorted = lax.sort(
+        (key_1d, p0_1d), dimension=0, num_keys=1, is_stable=False
+    )
+    flat_start = _exclusive_cumsum(fwd_cnt.reshape(b * w), axis=0).reshape(b, w)
+
+    def extract_1d(sorted_flat: jax.Array) -> jax.Array:
+      padded = jnp.pad(sorted_flat, (0, max_runs))
+      by_b = []
+      for bi_i in range(b):
+        by_w = [
+            lax.dynamic_slice(
+                padded,
+                (flat_start[bi_i, wi],),
+                (max_runs,),
+                allow_negative_indices=False,
+            )
+            for wi in range(w)
+        ]
+        by_b.append(jnp.stack(by_w, axis=0))
+      return jnp.stack(by_b, axis=0)
+
+    k_s = extract_1d(k_sorted)
+    p_s = extract_1d(p_sorted)
+    f_stage_r = jnp.where(live_mask, p_s & jnp.int32(0xFFF), 0)
+    f_run_len = jnp.where(live_mask, ((p_s >> 12) & jnp.int32(0xFFF)) + 1, 0)
+    j_out = (k_s >> 11) & jnp.int32(0x7)
+    tw_out = k_s & jnp.int32(0x3)
+    f_dst = jnp.where(
+        live_mask,
+        (board[:, None, None] * board_size + j_out) | (tw_out << FWD_DST_SHIFT),
+        0,
+    )
+    f_dst_row = jnp.where(
+        live_mask,
+        ((p_s >> 24) & jnp.int32(0xFF))
+        | (((k_s >> 2) & jnp.int32(0x1FF)) << 8),
+        0,
+    )
+    return jnp.stack([f_stage_r, f_run_len, f_dst, f_dst_row], axis=-1)
+
+  real_key = jnp.where(
+      is_start,
+      (iw << wave_sh) | (slot << slot_sh) | (r * MAX_BOARD_SIZE + j),
+      _BIG,
+  ).reshape(b, board_size * t)
+  # Pack the 4 fields into 2 int32 payloads:
+  #   p0: stage_r (low 16 bits, < t <= 32768) | (run_len << 16) (<= t <= 32768)
+  #   p1: dst_row (low 20 bits, < ep * t <= 2^20) | ((dst & 0xFF) << 20)
+  #       | (((dst >> FWD_DST_SHIFT) & 0xF) << 28)
+  # When ep * t >= 2^20, fall back to unpacked dst/dst_row payloads.
+  pack_p1 = (t << 8) <= (1 << 20)
+  p0_cand = jnp.where(
+      is_start, (stage_r & 0xFFFF) | (run_len << 16), 0
+  ).reshape(b, board_size * t)
+  if pack_p1:
+    p1_cand = jnp.where(
+        is_start,
+        (dst_row & 0xFFFFF)
+        | ((dst & 0xFF) << 20)
+        | (((dst >> FWD_DST_SHIFT) & 0xF) << 28),
+        0,
+    ).reshape(b, board_size * t)
+    payload_cands = [p0_cand, p1_cand]
+  else:
+    payload_cands = [
+        p0_cand,
+        jnp.where(is_start, dst, 0).reshape(b, board_size * t),
+        jnp.where(is_start, dst_row, 0).reshape(b, board_size * t),
+    ]
+  # Sort only `[b, board_size * t]` (no `[b, w * max_runs]` pad keys, which
+  # would double the bitonic sort width), then slice each issue wave's
+  # contiguous run block starting at `_exclusive_cumsum(fwd_cnt)`.
+  out = lax.sort(
+      (real_key, *payload_cands), dimension=1, num_keys=1, is_stable=False
+  )
+  wave_start = _exclusive_cumsum(fwd_cnt, axis=1)  # [b, w]
+
+  def extract_wave_runs(sorted_p: jax.Array) -> jax.Array:
+    padded = jnp.pad(sorted_p, ((0, 0), (0, max_runs)))
+    by_b = []
+    for bi in range(b):
+      by_w = [
+          lax.dynamic_slice(
+              padded,
+              (bi, wave_start[bi, wi]),
+              (1, max_runs),
+              allow_negative_indices=False,
+          )[0]
+          for wi in range(w)
+      ]
+      by_b.append(jnp.stack(by_w, axis=0))
+    return jnp.where(live_mask, jnp.stack(by_b, axis=0), 0)
+
+  p0_sorted = extract_wave_runs(out[1])
+  f_stage_r = p0_sorted & 0xFFFF
+  f_run_len = (p0_sorted >> 16) & 0xFFFF
+  if pack_p1:
+    p1_sorted = extract_wave_runs(out[2])
+    f_dst_row = p1_sorted & 0xFFFFF
+    f_dst = ((p1_sorted >> 20) & 0xFF) | (
+        ((p1_sorted >> 28) & 0xF) << FWD_DST_SHIFT
+    )
+  else:
+    f_dst = extract_wave_runs(out[2])
+    f_dst_row = extract_wave_runs(out[3])
+  return jnp.stack([f_stage_r, f_run_len, f_dst, f_dst_row], axis=-1)
+
+
 def _to_token_order(stage_perm, fprefix):
-  """Inverse permutation and fprefix in token order: one sort back."""
+  """Inverse permutation and fprefix in token order."""
   b, t = stage_perm.shape
   board_size = fprefix.shape[1]
   pos = lax.broadcasted_iota(jnp.int32, (b, t), 1)
@@ -603,12 +1063,48 @@ def _to_token_order(stage_perm, fprefix):
       lax.index_in_dim(fprefix, j, axis=1, keepdims=False)
       for j in range(board_size)
   ]
+  # When `b <= 4`, `board_size == 8`, and `t <= 4096`: pack `(bi, stage_perm,
+  # pos)` into one 26-bit 1D key and all 8 12-bit prefixes into 3 int32
+  # payloads (96 bits = 3 * 32), sorting 4 flat `T(1024)` arrays instead of 6
+  # `[b, t]` `T(4, 128)` arrays.
+  if b <= 4 and board_size == 8 and t <= 4096:
+    bi = lax.broadcasted_iota(jnp.int32, (b, t), 0)
+    key_1d = ((bi << 24) | (stage_perm << 12) | pos).reshape(b * t)
+    w0 = (fp[0] | (fp[1] << 12) | ((fp[2] & 0xFF) << 24)).reshape(b * t)
+    w1 = (
+        ((fp[2] >> 8) & 0xF)
+        | (fp[3] << 4)
+        | (fp[4] << 16)
+        | ((fp[5] & 0xF) << 28)
+    ).reshape(b * t)
+    w2 = (((fp[5] >> 4) & 0xFF) | (fp[6] << 8) | (fp[7] << 20)).reshape(b * t)
+    k_s, w0_s, w1_s, w2_s = lax.sort(
+        (key_1d, w0, w1, w2), dimension=0, num_keys=1, is_stable=False
+    )
+    k_s = k_s.reshape(b, t)
+    w0_s = w0_s.reshape(b, t)
+    w1_s = w1_s.reshape(b, t)
+    w2_s = w2_s.reshape(b, t)
+    stage_pos = k_s & jnp.int32(0xFFF)
+    unpacked = [
+        w0_s & jnp.int32(0xFFF),
+        (w0_s >> 12) & jnp.int32(0xFFF),
+        ((w0_s >> 24) & jnp.int32(0xFF)) | ((w1_s & jnp.int32(0xF)) << 8),
+        (w1_s >> 4) & jnp.int32(0xFFF),
+        (w1_s >> 16) & jnp.int32(0xFFF),
+        ((w1_s >> 28) & jnp.int32(0xF)) | ((w2_s & jnp.int32(0xFF)) << 4),
+        (w2_s >> 8) & jnp.int32(0xFFF),
+        (w2_s >> 20) & jnp.int32(0xFFF),
+    ]
+    return stage_pos, jnp.stack(unpacked, axis=1)
   # Two 16-bit prefixes per sort payload (t <= 32768, see _check_static).
   packed = [
       fp[2 * i] | ((fp[2 * i + 1] << 16) if 2 * i + 1 < board_size else 0)
       for i in range((board_size + 1) // 2)
   ]
-  out = lax.sort((stage_perm, pos, *packed), dimension=1, num_keys=1)
+  out = lax.sort(
+      (stage_perm, pos, *packed), dimension=1, num_keys=1, is_stable=False
+  )
   unpacked = []
   for p in out[2:]:
     unpacked += [p & 0xFFFF, p >> 16]
@@ -717,6 +1213,7 @@ def dedup_plan(
     need: jax.Array | None = None,
     schedule: FwdSchedule = FwdSchedule(),
     compute_fwd_runs: bool = True,
+    compact_plan: bool = False,
 ) -> SourcePlan:
   """The sender view of source s: its De-Dup rows and plan arrays.
 
@@ -733,6 +1230,12 @@ def dedup_plan(
       (`fwd_runs`, `fwd_cnt`, `fwd_slot_cnt`; empty otherwise). The layer does
       not: each gateway builds its own (`gateway_plan`). The golden tests check
         the sender's copy against the host oracle.
+    compact_plan: One stage sort unless a slot overflows, the packed forward-run
+      sort, and (min_fanout <= 1) a sender perm sorted over this board's direct
+      rows and the stage rows only. Same plan. min_fanout == 0 always takes
+      the board-gathered stage order (`_board_gather_stage_order`): staged
+      tokens in (w_stage, token) order, without forward-run demotion; its
+      `fprefix` is empty unless compute_fwd_runs.
 
   Returns:
     The plan.
@@ -749,14 +1252,28 @@ def dedup_plan(
   fw = fw.astype(jnp.int32)
   need = (fw < w) if need is None else need.astype(bool)
   boards = jnp.arange(nb, dtype=jnp.int32)
-  sel = _stage_select(
-      fw.reshape(nb, bs, t),
-      need.reshape(nb, bs, t),
-      boards != s // bs,
-      num_waves=w,
-      min_fanout=min_fanout,
-      schedule=schedule,
-  )
+  need_b = need.reshape(nb, bs, t)
+  compact = compact_plan or min_fanout == 0
+  if compact:
+    sel, order = _stage_select_and_order(
+        fw.reshape(nb, bs, t),
+        need_b,
+        boards != s // bs,
+        num_waves=w,
+        min_fanout=min_fanout,
+        schedule=schedule if (compute_fwd_runs or min_fanout != 0) else None,
+        compute_fprefix=compute_fwd_runs or min_fanout != 0,
+        compact_plan=True,
+    )
+  else:
+    sel, order = _stage_select_and_order(
+        fw.reshape(nb, bs, t),
+        need_b,
+        boards != s // bs,
+        num_waves=w,
+        min_fanout=min_fanout,
+        schedule=schedule,
+    )
 
   # Direct rows: the direct send's rows with staged (d, t) masked out.
   stage_dt = _per_device(sel.stage, bs)
@@ -785,15 +1302,10 @@ def dedup_plan(
       staged_dt, fw if ptw else _per_device(sel.w_stage, bs), w
   )
   n_fwd = jnp.sum(fwd_wave, axis=1)
-
-  order = _stage_order(
-      sel,
-      num_waves=w,
-      board_size=bs,
-      fw_b=fw.reshape(nb, bs, t) if ptw else None,
-  )
-  assert order.fprefix is not None
+  if not compact:
+    assert order.fprefix is not None
   if compute_fwd_runs:
+    assert order.fprefix is not None
     fwd_runs, fwd_cnt, fwd_slot_cnt = _forward_runs(
         order,
         n_dir.reshape(nb, bs),
@@ -801,11 +1313,37 @@ def dedup_plan(
         boards,
         num_waves=w,
         schedule=schedule,
+        ep=ep,
+        **({"packed": True} if compact_plan else {}),
     )
   else:
     empty = jnp.zeros((0,), jnp.int32)
     fwd_runs = fwd_cnt = fwd_slot_cnt = empty
-  stage_pos, fprefix_tok = _to_token_order(order.stage_perm, order.fprefix)
+  if min_fanout == 0:
+    stage_pos = order.stage_key
+    # Under board-gathered staging (min_fanout == 0), stage order is
+    # (w_stage, token), so target j's exclusive count at token t in stage order
+    # is the count of tokens on board b needed by j in waves < w_stage[b, t]
+    # plus the exclusive prefix count in wave w_stage[b, t].
+    need_bw = (
+        need_b[:, :, None, :]
+        & (sel.w_stage[:, None, None, :] == w_iota[None, None, :, None])
+        & sel.stage[:, None, None, :]
+    )  # [nb, bs, W, t]
+    cnt_bw = jnp.sum(need_bw.astype(jnp.int32), axis=3)  # [nb, bs, W]
+    off_bw = _exclusive_cumsum(cnt_bw, axis=2)  # [nb, bs, W]
+    rank_bw = exclusive_prefix(need_bw)  # [nb, bs, W, t]
+    fprefix_tok = jnp.sum(
+        jnp.where(
+            sel.w_stage[:, None, None, :] == w_iota[None, None, :, None],
+            off_bw[:, :, :, None] + rank_bw,
+            0,
+        ),
+        axis=2,
+    )  # [nb, bs, t]
+  else:
+    assert order.fprefix is not None
+    stage_pos, fprefix_tok = _to_token_order(order.stage_perm, order.fprefix)
 
   row_on_dest = jnp.where(
       dir_need,
@@ -839,24 +1377,79 @@ def dedup_plan(
   # sort domain from `(ep + nb) * t` to `ep * t` (a power of 2 for
   # power-of-2 ep and t, avoiding a 2x bitonic-sort padding jump) with
   # identical `perm[:send_total]`.
-  j0_stage = (jnp.arange(bs, dtype=jnp.int32)[None, :, None] == 0) & sel.stage[
-      :, None, :
-  ]
-  send_row_ep = jnp.where(
-      j0_stage,
-      stage_row_b[:, None, :],
-      dir_row.reshape(nb, bs, t),
-  ).reshape(ep, t)
-  tok = lax.broadcasted_iota(jnp.int32, (ep, t), 1)
-  _, perm_ep = lax.sort(
-      (
-          jnp.where(send_row_ep >= 0, send_row_ep, _BIG).reshape(-1),
-          tok.reshape(-1),
-      ),
-      dimension=0,
-      num_keys=1,
-  )
-  perm = jnp.pad(perm_ep, (0, nb * t))
+  tok_bits = max(1, (t - 1).bit_length())
+  tok_mask = jnp.int32((1 << tok_bits) - 1)
+  pack_single_op = ep * t <= (1 << (30 - tok_bits))
+
+  def full_perm():
+    j0_stage = (
+        jnp.arange(bs, dtype=jnp.int32)[None, :, None] == 0
+    ) & sel.stage[:, None, :]
+    send_row_ep = jnp.where(
+        j0_stage,
+        stage_row_b[:, None, :],
+        dir_row.reshape(nb, bs, t),
+    ).reshape(ep, t)
+    tok = lax.broadcasted_iota(jnp.int32, (ep, t), 1)
+    if pack_single_op:
+      packed_key = jnp.where(
+          send_row_ep >= 0,
+          (send_row_ep << tok_bits) | tok,
+          jnp.int32(_BIG) | tok,
+      ).reshape(-1)
+      perm_ep = lax.sort(packed_key, dimension=0, is_stable=False) & tok_mask
+      return jnp.pad(perm_ep, (0, nb * t))
+    _, perm_ep = lax.sort(
+        (
+            jnp.where(send_row_ep >= 0, send_row_ep, _BIG).reshape(-1),
+            tok.reshape(-1),
+        ),
+        dimension=0,
+        num_keys=1,
+        is_stable=False,
+    )
+    return jnp.pad(perm_ep, (0, nb * t))
+
+  def compact_perm():
+    # With every remote-board token staged, the send rows are this board's
+    # direct rows and the stage rows: sort [bs + nb, t] instead of [ep, t].
+    my_b = lax.div(s, jnp.int32(bs))
+    dir_my_b = lax.dynamic_slice(
+        dir_row.reshape(nb, bs, t), (my_b, 0, 0), (1, bs, t)
+    )[0]  # [bs, t]
+    send_row_compact = jnp.concatenate(
+        [dir_my_b, stage_row_b], axis=0
+    )  # [bs+nb, t]
+    tok_c = lax.broadcasted_iota(jnp.int32, (bs + nb, t), 1)
+    if pack_single_op:
+      packed_c = jnp.where(
+          send_row_compact >= 0,
+          (send_row_compact << tok_bits) | tok_c,
+          jnp.int32(_BIG) | tok_c,
+      ).reshape(-1)
+      perm_c = lax.sort(packed_c, dimension=0, is_stable=False) & tok_mask
+      return jnp.pad(perm_c, (0, ep * t - bs * t))
+    key_c = jnp.where(send_row_compact >= 0, send_row_compact, _BIG).reshape(-1)
+    _, perm_c = lax.sort(
+        (key_c, tok_c.reshape(-1)),
+        dimension=0,
+        num_keys=1,
+        is_stable=False,
+    )
+    return jnp.pad(perm_c, (0, ep * t - bs * t))
+
+  if min_fanout == 0:
+    # No demotion: no direct row goes to a remote board.
+    perm = compact_perm()
+  elif compact_plan and min_fanout <= 1:
+    # Demotion can send staged tokens direct to a remote board; the compact
+    # sort would drop them.
+    remote_dir = jnp.any(
+        (dir_row.reshape(nb, bs, t) >= 0) & (boards != s // bs)[:, None, None]
+    )
+    perm = lax.cond(remote_dir, full_perm, compact_perm)
+  else:
+    perm = full_perm()
   return SourcePlan(
       mask8=sel.mask8,
       stage=sel.stage,
@@ -867,7 +1460,11 @@ def dedup_plan(
       stage_pos=stage_pos,
       cnt_stage=order.cnt_stage,
       n_stage=jnp.sum(order.cnt_stage, axis=1),
-      fprefix=order.fprefix,
+      fprefix=(
+          order.fprefix
+          if order.fprefix is not None
+          else jnp.zeros((0,), jnp.int32)
+      ),
       fwd_runs=fwd_runs,
       fwd_cnt=fwd_cnt,
       fwd_slot_cnt=fwd_slot_cnt,
@@ -933,6 +1530,7 @@ def gateway_plan(
     num_waves: int,
     min_fanout: int = 2,
     schedule: FwdSchedule = FwdSchedule(),
+    compact_plan: bool = False,
 ) -> GatewayPlan:
   """The gateway view of device G.
 
@@ -945,6 +1543,7 @@ def gateway_plan(
     num_waves: W.
     min_fanout: As `dedup_plan`.
     schedule: The forward schedule (default D4).
+    compact_plan: As `dedup_plan`.
 
   Returns:
     The gateway plan.
@@ -965,21 +1564,16 @@ def gateway_plan(
   src = jnp.maximum(served, 0)
   fw_served = fw_served.astype(jnp.int32)
   need_b = fw_served < w
-  sel = _stage_select(
+  sel, order = _stage_select_and_order(
       fw_served,
       need_b,
       served >= 0,
       num_waves=w,
       min_fanout=min_fanout,
       schedule=schedule,
+      **({"compact_plan": True} if compact_plan else {}),
   )
   n_dir_b = jnp.sum((need_b & ~sel.stage[:, None, :]).astype(jnp.int32), axis=2)
-  order = _stage_order(
-      sel,
-      num_waves=w,
-      board_size=bs,
-      fw_b=fw_served if schedule.per_target_wave else None,
-  )
   fwd_runs, fwd_cnt, fwd_slot_cnt = _forward_runs(
       order,
       n_dir_b,
@@ -987,6 +1581,8 @@ def gateway_plan(
       jnp.broadcast_to(g // bs, (num_slots,)),
       num_waves=w,
       schedule=schedule,
+      ep=tables.num_devices,
+      **({"packed": True} if compact_plan else {}),
   )
   rows = lax.index_in_dim(fwd_runs, FWD_ROWS, axis=3, keepdims=False)
   dst = lax.index_in_dim(fwd_runs, FWD_DST, axis=3, keepdims=False)
@@ -1058,13 +1654,24 @@ def gateway_forward_runs_peak(
       min_fanout=min_fanout,
       schedule=None,
   )
-  order = _stage_order(
-      sel,
-      num_waves=w,
-      board_size=bs,
-      fw_b=fw_served if schedule.per_target_wave else None,
-      compute_fprefix=False,
-  )
+  # min_fanout == 0 counts the runs of the board-gathered order the gateway
+  # builds (fw_b makes it sort, so the order's bits are real).
+  if min_fanout == 0:
+    order = _board_gather_stage_order(
+        sel,
+        num_waves=w,
+        board_size=bs,
+        fw_b=fw_served,
+        compute_fprefix=False,
+    )
+  else:
+    order = _stage_order(
+        sel,
+        num_waves=w,
+        board_size=bs,
+        fw_b=fw_served if schedule.per_target_wave else None,
+        compute_fprefix=False,
+    )
   return _fwd_cnt_from_order(order, num_waves=w, schedule=schedule)
 
 
@@ -1351,21 +1958,74 @@ def served_fw(
   served = lax.dynamic_index_in_dim(
       jnp.asarray(tables.served), g, keepdims=False
   )
+  ep = tables.num_devices
   bs = tables.board_size
   base = (g // bs) * bs
   s = tables.num_slots
-  _, k = pairs_g.shape
   pairs_i32 = pairs_g.astype(jnp.int32)
   src_s = jnp.maximum(served, 0)
-  slices = [
-      lax.dynamic_slice(
-          pairs_i32,
-          (lax.index_in_dim(src_s, sigma, keepdims=False) * t, 0),
-          (t, k),
+  if pairs_g.shape[0] == ep and t > 1:
+    # Compact `[ep, t * k]` layout from routing all-gather (`{0, 1: T(8, 128)}`
+    # with `ep` minor on TPU): extract only the `S` served source rows via an
+    # exact bf16 MXU contraction over the minor `ep` axis so XLA neither
+    # materializes a padded `[ep * t, k]` copy nor emits an expensive minor-axis
+    # `dynamic_slice`.
+    k = pairs_g.shape[1] // t
+    if k * t != pairs_g.shape[1]:
+      raise ValueError(
+          f"Compact pairs_g {pairs_g.shape} not divisible by t={t}."
       )
-      for sigma in range(s)
-  ]
-  pk = jnp.concatenate(slices, axis=0).T
+    g_local = wave_of.shape[1]
+    base_e = base * g_local
+    n_board_e = bs * g_local
+    if n_board_e <= 65535:
+      on_board = (pairs_i32 >= base_e) & (pairs_i32 < base_e + n_board_e)
+      board_e = jnp.where(on_board, pairs_i32 - base_e + 1, jnp.int32(0))
+      sel = (
+          jnp.arange(ep, dtype=jnp.int32)[None, :] == src_s[:, None]
+      ).astype(jnp.bfloat16)  # [S, ep]
+      if n_board_e <= 255:
+        picked = jnp.dot(
+            sel,
+            board_e.astype(jnp.bfloat16),
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.int32)
+      else:
+        lo = jnp.dot(
+            sel,
+            (board_e & jnp.int32(0xFF)).astype(jnp.bfloat16),
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.int32)
+        hi = jnp.dot(
+            sel,
+            (board_e >> 8).astype(jnp.bfloat16),
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.int32)
+        picked = lo | (hi << 8)
+      p_s = jnp.where(picked > 0, picked - 1 + base_e, jnp.int32(-1))
+      pk = p_s.reshape(s * t, k).T
+    else:
+      slices = [
+          lax.dynamic_index_in_dim(
+              pairs_i32,
+              lax.index_in_dim(src_s, sigma, keepdims=False),
+              axis=0,
+              keepdims=False,
+          ).reshape(t, k)
+          for sigma in range(s)
+      ]
+      pk = jnp.concatenate(slices, axis=0).T
+  else:
+    _, k = pairs_g.shape
+    slices = [
+        lax.dynamic_slice(
+            pairs_i32,
+            (lax.index_in_dim(src_s, sigma, keepdims=False) * t, 0),
+            (t, k),
+        )
+        for sigma in range(s)
+    ]
+    pk = jnp.concatenate(slices, axis=0).T
   rows = direct_send_rows(
       pk,
       wave_of,

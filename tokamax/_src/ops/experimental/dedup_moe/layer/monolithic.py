@@ -21,7 +21,7 @@ expert-parallel mesh axis in seven stages:
   3. Single-collective packed routing exchange (`all_gather` over EP).
   4. Wave dispatch start (`wave_dispatch.start`) and optimization barrier.
   5. Overlapped sharded routing-table construction and `tg_assemble`.
-  6. Fused EP MoE Pallas kernel (`build_fused_ep_moe_kernel`) and send drain.
+  6. Fused De-Dup MoE Pallas kernel (`build_dedup_moe_kernel`) and send drain.
   7. Arrival combine (`combine_arrivals`), shared expert FFN, and TP restore.
 
 Stages 1-3 and the routing tables of stage 5 are shared with
@@ -35,9 +35,6 @@ combine are this layer's own.
 #   for zero-output SparseCore kernels and on the JAX writes-to-array-input
 #   check; re-enable once available and re-measure against TensorCore
 #   forwarding.
-# TODO: SparseCore sender path (SparseCore gather and
-#   contiguous senders): upstream in a follow-up once it no longer needs
-#   private JAX patches.
 # TODO: Optimize the combine phase with a hierarchical
 #   reduce-scatter: first try a SparseCore collective-offload hierarchical
 #   reduce-scatter; if that does not pan out, implement a TensorCore
@@ -54,6 +51,9 @@ combine are this layer's own.
 # TODO: Potential: EPLB / expert placement integration, and
 #   more weight formats (W4A8, sub-channel, fp4).
 
+from collections.abc import Callable, Mapping
+import functools
+import inspect
 import threading
 from typing import Any, cast
 
@@ -76,6 +76,8 @@ WeightFormat = arg.WeightFormat
 weight_form = arg.weight_form
 weight_format_of_dtype = arg.weight_format_of_dtype
 BoardTopology = topology_lib.BoardTopology
+REP_BUCKETS = topology_lib.REP_BUCKETS
+build_rep_lut = topology_lib.build_rep_lut
 
 HIDDEN_LANE_BLOCK = fused_host.HIDDEN_LANE_BLOCK
 MAX_ROUTING_BLOCK = fused_host.MAX_ROUTING_BLOCK
@@ -95,11 +97,14 @@ shard_expert_slabs = fused_host.shard_expert_slabs
 shard_push_tables_in_rows = fused_host.shard_push_tables_in_rows
 shard_transport_tables_in_blocks = fused_host.shard_transport_tables_in_blocks
 
-build_fused_ep_moe_kernel = kernel_lib.build_fused_ep_moe_kernel
+build_dedup_moe_kernel = kernel_lib.build_dedup_moe_kernel
 
 TokenReplicaLayout = input_pack.TokenReplicaLayout
 rowquant_fp8 = input_pack.rowquant_fp8
 shared_expert_ffn = input_pack.shared_expert_ffn
+_SHARED_EXPERT_PARAMS = frozenset(
+    inspect.signature(shared_expert_ffn).parameters
+)
 combine_arrivals = output_reduce.combine_arrivals
 pallas_select = router_ops.pallas_select
 
@@ -144,6 +149,316 @@ def _on_tpu(mesh) -> bool:
   return all(d.platform == "tpu" for d in mesh.devices.flat)
 
 
+_PALLAS_LUT_MAX_LEN = 16384
+_PALLAS_LUT_VMEM_MAX_ROWS = 512
+_PALLAS_LUT_GRID_BLOCK_ROWS = 64
+
+
+def _relabel_logical_to_physical(
+    topk_idx: jax.Array,
+    l2p_map: jax.Array,
+    me: jax.Array,
+    *,
+    board_size: int,
+) -> jax.Array:
+  """Maps selected logical expert ids `[t_local, topk]` to physical slots."""
+  del me, board_size
+  idx = topk_idx.astype(jnp.int32)
+  if l2p_map.ndim != 1:
+    raise ValueError(
+        f"logical_to_physical_map must be 1D; got {l2p_map.shape}"
+    )
+  return l2p_map[idx]
+
+# Maximum SMEM bytes allowed for the fused token-gather image
+# (matches fused_kernel.tg_fused.MAX_IMAGE_SMEM_BYTES).
+_FUSE_TG_MAX_SMEM_BYTES = 256 * 1024
+
+_SHARED_ACT_FNS = ("silu", "silu_and_mul_with_clamp", "gelu", "swigluoai")
+_SHARED_OVERLAP_MODES = ("auto", "dispatch", "routing_ag", "split")
+
+# Layer options that may also arrive in `kernel_options`, so a serving stack
+# can set them through one JSON knob. They are popped before the rest goes to
+# the kernel builder; an explicit keyword argument wins.
+_LAYER_KERNEL_OPTION_KEYS = (
+    "combine_dtype",
+    "direct_order",
+    "wave_order",
+    "ramp_ratio",
+    "topology_board_size",
+    "stage_hoist",
+    "dedup_fwd_lookahead",
+    "dedup_trace_scopes",
+    "return_order",
+    "push_from_vmem",
+)
+
+
+def _fuse_tg_fits(ragged_stride: int, capacity: int) -> bool:
+  """Whether the fused token-gather image fits in the 256 KiB SMEM share."""
+  return (
+      tg_assemble.gather_rows(ragged_stride, capacity)
+      * tg_assemble.LANES
+      * 4
+      <= _FUSE_TG_MAX_SMEM_BYTES
+  )
+
+
+def _shared_linear(
+    x: jax.Array,
+    w: jax.Array,
+    w_scale: jax.Array | None,
+    *,
+    on_tpu: bool,
+) -> jax.Array:
+  """Dense linear for the shared expert: bf16, per-channel fp8, or block-fp8."""
+  if w_scale is None:
+    return jnp.dot(
+        x.astype(jnp.bfloat16),
+        w.astype(jnp.bfloat16),
+        preferred_element_type=jnp.float32,
+    ).astype(x.dtype)
+  if w_scale.ndim == 4:
+    if on_tpu:
+      return input_pack.gmm_v2.gmm_v2(
+          lhs=x,
+          rhs=w[None],
+          group_sizes=jnp.array([x.shape[0]], dtype=jnp.int32),
+          rhs_scale=w_scale,
+          group_offset=jnp.array([0], dtype=jnp.int32),
+          preferred_element_type=x.dtype,
+          maybe_quantize_lhs=True,
+          zero_initialize=True,
+      )
+    k_dim, n_out = w.shape
+    n_blocks = w_scale.shape[1]
+    block_k = k_dim // n_blocks
+    w_f32 = (
+        w.reshape(n_blocks, block_k, n_out).astype(jnp.float32)
+        * w_scale.reshape(n_blocks, 1, n_out).astype(jnp.float32)
+    ).reshape(k_dim, n_out)
+    return jnp.dot(
+        x.astype(jnp.float32),
+        w_f32,
+        preferred_element_type=jnp.float32,
+    ).astype(x.dtype)
+  x_q, x_s = rowquant_fp8(x.astype(jnp.bfloat16))
+  out = (
+      jnp.dot(x_q, w, preferred_element_type=jnp.float32)
+      * x_s.astype(jnp.float32)
+      * w_scale.astype(jnp.float32).reshape(1, -1)
+  )
+  return out.astype(x.dtype)
+
+
+def _round_to(v: jax.Array, dtype: jnp.dtype) -> jax.Array:
+  """f32 `v` rounded to `dtype`'s precision, kept f32.
+
+  `lax.reduce_precision` on an f32 value is never a no-op, so XLA's excess
+  precision rewrites cannot drop the rounding however the program fuses:
+  every intermediate has the value a separate `dtype` op boundary (vLLM's
+  torch ops) would give it.
+
+  Args:
+    v: f32 values.
+    dtype: Target precision.
+
+  Returns:
+    `v` rounded to `dtype` precision, as f32.
+  """
+  v = v.astype(jnp.float32)
+  info = jnp.finfo(dtype)
+  if info.bits >= 32:
+    return v
+  return lax.reduce_precision(
+      v, exponent_bits=info.nexp, mantissa_bits=info.nmant
+  )
+
+
+def _shared_act(
+    gate: jax.Array, up: jax.Array, act_fn: str, out_dtype: jnp.dtype
+) -> jax.Array:
+  """The shared-expert gated activation; f32 values rounded to out_dtype."""
+  gate = gate.astype(jnp.float32)
+  up = up.astype(jnp.float32)
+  if act_fn == "silu":
+    return _round_to(
+        _round_to(jax.nn.silu(gate), out_dtype) * up, out_dtype
+    )
+  if act_fn == "silu_and_mul_with_clamp":
+    return _round_to(input_pack.silu_and_mul_with_clamp(gate, up), out_dtype)
+  if act_fn == "gelu":
+    return _round_to(
+        _round_to(jax.nn.gelu(gate), out_dtype) * up, out_dtype
+    )
+  if act_fn == "swigluoai":
+    return _round_to(input_pack.swigluoai(gate, up), out_dtype)
+  raise ValueError(
+      f"shared_expert_act_fn must be one of {_SHARED_ACT_FNS}; got {act_fn!r}"
+  )
+
+
+def _shared_ffn_up(
+    x: jax.Array,
+    ws1: jax.Array,
+    ws1_scale: jax.Array | None,
+    ws_gate: jax.Array | None,
+    *,
+    fs: int,
+    act_fn: str,
+    on_tpu: bool,
+    matmul_fn: Callable[..., jax.Array] | None,
+) -> tuple[jax.Array, jax.Array | None]:
+  """First half of `_shared_ffn_local`: gate/up projection, activation, and gate."""
+  if ws1.ndim == 3:
+    ws1 = ws1[0]
+  hidden = x.shape[1]
+  dt = x.dtype
+  mm = (
+      matmul_fn
+      if matmul_fn is not None
+      else functools.partial(_shared_linear, on_tpu=on_tpu)
+  )
+  gate_up = _round_to(mm(x, ws1, ws1_scale), dt)
+  mid = _shared_act(gate_up[:, :fs], gate_up[:, fs:], act_fn, dt).astype(dt)
+  gate_scale = None
+  if ws_gate is not None:
+    gate_logits = _round_to(
+        jnp.dot(
+            x,
+            ws_gate.reshape(hidden, 1).astype(dt),
+            preferred_element_type=jnp.float32,
+        ),
+        dt,
+    )
+    gate_scale = _round_to(jax.nn.sigmoid(gate_logits), dt)
+  return mid, gate_scale
+
+
+def _shared_ffn_down(
+    mid: jax.Array,
+    gate_scale: jax.Array | None,
+    ws2: jax.Array,
+    ws2_scale: jax.Array | None,
+    *,
+    out_dtype: jnp.dtype,
+    on_tpu: bool,
+    matmul_fn: Callable[..., jax.Array] | None,
+) -> jax.Array:
+  """Second half of `_shared_ffn_local`: down projection and optional gating."""
+  if ws2.ndim == 3:
+    ws2 = ws2[0]
+  mm = (
+      matmul_fn
+      if matmul_fn is not None
+      else functools.partial(_shared_linear, on_tpu=on_tpu)
+  )
+  out = _round_to(mm(mid, ws2, ws2_scale), out_dtype)
+  if gate_scale is not None:
+    out = _round_to(gate_scale * out, out_dtype)
+  return out
+
+
+def _shared_ffn_local(
+    x: jax.Array,
+    ws1: jax.Array,
+    ws2: jax.Array,
+    ws1_scale: jax.Array | None,
+    ws2_scale: jax.Array | None,
+    ws_gate: jax.Array | None,
+    *,
+    act_fn: str,
+    on_tpu: bool,
+    matmul_fn: Callable[..., jax.Array] | None,
+) -> jax.Array:
+  """Local shared-expert FFN with optional per-token sigmoid gate.
+
+  Returns f32 values rounded to x.dtype (see `_round_to`), so a TP partial
+  can be summed in f32 and rounded once, as a bf16 all-reduce does.
+
+  Args:
+    x: [tokens, hidden] activations.
+    ws1: Shared expert gate/up weights.
+    ws2: Shared expert down weights.
+    ws1_scale: Optional gate/up weight scales.
+    ws2_scale: Optional down weight scales.
+    ws_gate: Optional per-token sigmoid gate weights.
+    act_fn: Activation function name.
+    on_tpu: Whether running on TPU.
+    matmul_fn: Optional matmul override.
+
+  Returns:
+    [tokens, hidden] f32 shared expert output rounded to x.dtype.
+  """
+  if ws1.ndim == 3:
+    ws1 = ws1[0]
+    ws2 = ws2[0]
+  fs = ws2.shape[0]
+  hidden = x.shape[1]
+  dt = x.dtype
+  mm = (
+      matmul_fn
+      if matmul_fn is not None
+      else functools.partial(_shared_linear, on_tpu=on_tpu)
+  )
+  gate_up = _round_to(mm(x, ws1, ws1_scale), dt)
+  mid = _shared_act(gate_up[:, :fs], gate_up[:, fs:], act_fn, dt)
+  out = _round_to(mm(mid.astype(dt), ws2, ws2_scale), dt)
+  if ws_gate is not None:
+    gate_logits = _round_to(
+        jnp.dot(
+            x,
+            ws_gate.reshape(hidden, 1).astype(dt),
+            preferred_element_type=jnp.float32,
+        ),
+        dt,
+    )
+    gate_scale = _round_to(jax.nn.sigmoid(gate_logits), dt)
+    out = _round_to(gate_scale * out, dt)
+  return out
+
+
+def _validate_shared_scale(
+    name: str,
+    scale: jax.Array,
+    *,
+    k_dim: int,
+    n_dim: int,
+    ep: int,
+    sharded: bool,
+) -> None:
+  """Validates a shared-expert weight scale tensor."""
+  if scale.ndim == 4:
+    want_g = ep if sharded else 1
+    if (
+        scale.shape[0] != want_g
+        or scale.shape[2] != 1
+        or scale.shape[3] != n_dim
+        or scale.shape[1] <= 0
+        or k_dim % scale.shape[1] != 0
+    ):
+      raise ValueError(
+          f"{name} 4-D block scale must have shape [{want_g}, n_blocks, 1,"
+          f" {n_dim}] with n_blocks dividing {k_dim}; got {tuple(scale.shape)}"
+      )
+    return
+  if sharded:
+    if scale.ndim != 1 or scale.shape[0] not in (ep * n_dim, ep):
+      raise ValueError(
+          f"sharded {name} must have shape [{ep * n_dim}], [{ep}], or"
+          f" [{ep}, n_blocks, 1, {n_dim}]; got {tuple(scale.shape)}"
+      )
+    return
+  if scale.ndim == 1 and scale.shape[0] in (n_dim, 1):
+    return
+  if scale.ndim == 2 and scale.shape in ((1, n_dim), (1, 1)):
+    return
+  raise ValueError(
+      f"{name} must have shape [{n_dim}], [1, {n_dim}], [1], or"
+      f" [1, n_blocks, 1, {n_dim}]; got {tuple(scale.shape)}"
+  )
+
+
 # Per-config cache of the shard_map'd MoE callable; a fresh shard_map
 # body would re-trace the whole kernel for every hidden layer.
 _LAYER_SM_CACHE = {}
@@ -170,6 +485,8 @@ def dedup_ep_moe(
     act_fn="silu",
     rank=None,
     mesh_ep_ranks=None,
+    logical_to_physical_map=None,
+    expert_placement=None,
     scoring_fn="softmax",
     score_bias=None,
     hash_topk_ids=None,
@@ -181,6 +498,25 @@ def dedup_ep_moe(
     dedup_fwd_max_runs=dedup_plan_mod.MAX_FWD_RUNS,
     ws1=None,
     ws2=None,
+    ws1_scale=None,
+    ws2_scale=None,
+    ws_gate=None,
+    shared_expert_sharded: bool = False,
+    shared_expert_act_fn: str | None = None,
+    shared_expert_overlap: str = "auto",
+    shared_matmul_fn: Callable[..., jax.Array] | None = None,
+    direct_order=None,
+    wave_order=None,
+    ramp_ratio=None,
+    topology_board_size=0,
+    stage_hoist=None,
+    dedup_fwd_lookahead=0,
+    dedup_trace_scopes=False,
+    return_order="ring",
+    combine_dtype=None,
+    push_from_vmem=None,
+    kernel_options: Mapping[str, Any] | None = None,
+    combine_options: Mapping[str, Any] | None = None,
 ):
   """Run one MoE layer through the wave-dispatch (and De-Dup) fused kernel.
 
@@ -271,6 +607,10 @@ def dedup_ep_moe(
     rank: Optional [ep, 1] i32 shard index of every device, sharded over the
       mesh; None uses arange(ep).
     mesh_ep_ranks: EP rank at every mesh index, or None for identity.
+    logical_to_physical_map: Optional logical expert -> physical slot map (1-D),
+      or a replica lookup table (2-D/3-D), applied to the selected expert ids.
+    expert_placement: Optional [experts] slot -> logical expert placement;
+      converted to `logical_to_physical_map`. At most one of the two.
     scoring_fn: Router scoring function.
     score_bias: Optional selection bias added to the scores.
     hash_topk_ids: Optional [tokens, topk] precomputed expert ids.
@@ -283,6 +623,31 @@ def dedup_ep_moe(
     dedup_fwd_max_runs: Gateway forward runs per (served source, wave).
     ws1: Optional [hidden, 2 * Fs] shared expert gate/up weights.
     ws2: Optional [Fs, hidden] shared expert down weights.
+    ws1_scale: Optional shared expert gate/up weight scales (fp8).
+    ws2_scale: Optional shared expert down weight scales (fp8).
+    ws_gate: Optional per-token sigmoid gate weights of the shared expert.
+    shared_expert_sharded: Whether the shared expert weights are sharded over
+      the EP axis (tensor parallel) rather than replicated.
+    shared_expert_act_fn: Shared expert activation, or None for "silu".
+    shared_expert_overlap: Where the shared expert FFN overlaps the routed path:
+      "auto", "dispatch", "routing_ag" or "split".
+    shared_matmul_fn: Optional matmul used by the shared expert FFN.
+    direct_order: Direct-send destination order (wave_dispatch.start), or None
+      for its default.
+    wave_order: Wave order ("rows" or "xboard"), or None for the default.
+    ramp_ratio: Growth of each wave's modeled compute, or None for the default.
+    topology_board_size: Devices per board for the board-aware options when
+      there is no dedup_topology.
+    stage_hoist: De-Dup stage-send placement, or None for the default.
+    dedup_fwd_lookahead: Gateway forwarding lookahead in waves.
+    dedup_trace_scopes: Named trace scopes inside the fused kernel.
+    return_order: Order of the per-expert return pushes (bit-identical).
+    combine_dtype: Return-wire / combine dtype override ("fp8" or "bf16"); None
+      keeps the weight format's wire. "bf16" under fp8 is not bit-exact.
+    push_from_vmem: Optional override for the VMEM-to-remote return push.
+    kernel_options: Optional extra kernel builder options; may also carry the
+      layer options above (explicit arguments win).
+    combine_options: Optional extra combine kernel builder options.
 
   Returns:
     [tokens, hidden] output, sharded like x.
@@ -343,7 +708,58 @@ def dedup_ep_moe(
           f"range({ep}); got {mesh_ep_ranks}"
       )
   g_local = e_total // ep
-  if n_tokens % ep or gating.shape != (n_tokens, e_total):
+  dedup = dedup_topology is not None
+  dedup_board_size = (
+      dedup_topology.board_size
+      if dedup_topology is not None
+      else min(dedup_plan_mod.MAX_BOARD_SIZE, ep)
+  )
+  if logical_to_physical_map is not None and expert_placement is not None:
+    raise ValueError(
+        "pass at most one of logical_to_physical_map or expert_placement"
+    )
+  if expert_placement is not None:
+    # Static placement config: decide on the host so a caller's jax.jit trace
+    # never needs a concrete bool.
+    p_arr = jax.device_get(jnp.asarray(expert_placement, dtype=jnp.int32))
+    if p_arr.ndim == 1:
+      if p_arr.shape != (e_total,):
+        raise ValueError(
+            f"expert_placement must have shape ({e_total},); got {p_arr.shape}"
+        )
+      e_logical_cand = gating.shape[1]
+      p_list = [int(i) for i in p_arr.tolist()]
+      if e_total == e_logical_cand and sorted(p_list) == list(range(e_total)):
+        if p_list != list(range(e_total)):
+          inv = [0] * e_total
+          for slot, orig in enumerate(p_list):
+            inv[orig] = slot
+          logical_to_physical_map = inv
+      else:
+        logical_to_physical_map = jnp.asarray(
+            build_rep_lut(
+                p_arr,
+                ep=ep,
+                e_total=e_logical_cand,
+                board_size=dedup_board_size,
+            )
+        )
+    else:
+      logical_to_physical_map = p_arr
+  has_l2p_map = logical_to_physical_map is not None
+  if has_l2p_map:
+    logical_to_physical_map = jnp.asarray(
+        logical_to_physical_map, dtype=jnp.int32
+    )
+    if logical_to_physical_map.ndim not in (1, 2, 3):
+      raise ValueError(
+          "logical_to_physical_map must be 1D, 2D, or 3D; got"
+          f" {logical_to_physical_map.shape}"
+      )
+    e_logical = int(logical_to_physical_map.shape[0])
+  else:
+    e_logical = e_total
+  if n_tokens % ep or gating.shape != (n_tokens, e_logical):
     raise ValueError(
         "input and gating rows must agree and partition evenly over EP"
     )
@@ -380,9 +796,9 @@ def dedup_ep_moe(
     raise ValueError(
         f"scoring_fn must be one of {SCORING_FNS}; got {scoring_fn!r}"
     )
-  if has_score_bias and score_bias.shape != (e_total,):
+  if has_score_bias and score_bias.shape != (e_logical,):
     raise ValueError(
-        f"score_bias must be one value per global expert, [{e_total}]; "
+        f"score_bias must be one value per global expert, [{e_logical}]; "
         f"got {tuple(score_bias.shape)}"
     )
   if has_hash_ids:
@@ -412,20 +828,134 @@ def dedup_ep_moe(
         "both shared expert weights (ws1, ws2) are supplied together or"
         " neither is"
     )
+  if (ws1_scale is None) != (ws2_scale is None):
+    raise ValueError(
+        "both shared expert scales (ws1_scale, ws2_scale) are supplied"
+        " together or neither is"
+    )
   has_shared_expert = ws1 is not None
+  has_shared_scales = ws1_scale is not None
+  has_shared_gate = ws_gate is not None
+  if has_shared_scales and not has_shared_expert:
+    raise ValueError("ws1_scale and ws2_scale require ws1 and ws2")
+  if has_shared_gate and not has_shared_expert:
+    raise ValueError("ws_gate requires ws1 and ws2")
+  if shared_expert_sharded and not has_shared_expert:
+    raise ValueError("shared_expert_sharded requires ws1 and ws2")
+  if shared_expert_overlap not in _SHARED_OVERLAP_MODES:
+    raise ValueError(
+        f"shared_expert_overlap must be one of {_SHARED_OVERLAP_MODES}; got"
+        f" {shared_expert_overlap!r}"
+    )
+  if (
+      shared_expert_act_fn is not None
+      and shared_expert_act_fn not in _SHARED_ACT_FNS
+  ):
+    raise ValueError(
+        f"shared_expert_act_fn must be one of {_SHARED_ACT_FNS}; got"
+        f" {shared_expert_act_fn!r}"
+    )
   if ws1 is not None and ws2 is not None:
-    if (
-        ws1.ndim != 2
-        or ws2.ndim != 2
-        or ws1.shape[0] != hidden
-        or ws2.shape[1] != hidden
-        or ws1.shape[1] != 2 * ws2.shape[0]
+    if shared_expert_sharded:
+      if ws1.ndim == 2 and ws2.ndim == 2:
+        fs_local = ws2.shape[0] // ep
+        valid_ws = (
+            ws1.shape[0] == ep * hidden
+            and ws2.shape[0] == ep * fs_local
+            and fs_local > 0
+            and ws1.shape[1] == 2 * fs_local
+            and ws2.shape[1] == hidden
+        )
+      elif ws1.ndim == 3 and ws2.ndim == 3:
+        fs_local = ws2.shape[1]
+        valid_ws = (
+            ws1.shape[0] == ep
+            and ws2.shape[0] == ep
+            and ws1.shape[1] == hidden
+            and ws2.shape[2] == hidden
+            and ws1.shape[2] == 2 * fs_local
+        )
+      else:
+        valid_ws = False
+        fs_local = 0
+      if not valid_ws:
+        raise ValueError(
+            "sharded shared expert weights must have shapes"
+            f" ws1=[{ep * hidden}, 2*Fs] and ws2=[{ep}*Fs, {hidden}] (or"
+            f" [{ep}, {hidden}, 2*Fs] and [{ep}, Fs, {hidden}]); got"
+            f" ws1={tuple(ws1.shape)}, ws2={tuple(ws2.shape)}"
+        )
+    else:
+      fs_local = ws2.shape[0] if ws2.ndim == 2 else 0
+      if (
+          ws1.ndim != 2
+          or ws2.ndim != 2
+          or ws1.shape[0] != hidden
+          or ws2.shape[1] != hidden
+          or ws1.shape[1] != 2 * fs_local
+      ):
+        raise ValueError(
+            f"shared expert weights must have shapes ws1=[{hidden}, 2*Fs] and"
+            f" ws2=[Fs, {hidden}]; got ws1={tuple(ws1.shape)},"
+            f" ws2={tuple(ws2.shape)}"
+        )
+    if ws1_scale is not None and ws2_scale is not None:
+      _validate_shared_scale(
+          "ws1_scale",
+          ws1_scale,
+          k_dim=hidden,
+          n_dim=2 * fs_local,
+          ep=ep,
+          sharded=shared_expert_sharded,
+      )
+      _validate_shared_scale(
+          "ws2_scale",
+          ws2_scale,
+          k_dim=fs_local,
+          n_dim=hidden,
+          ep=ep,
+          sharded=shared_expert_sharded,
+      )
+    if ws_gate is not None and tuple(ws_gate.shape) not in (
+        (1, hidden),
+        (hidden, 1),
+        (hidden,),
     ):
       raise ValueError(
-          f"shared expert weights must have shapes ws1=[{hidden}, 2*Fs] and"
-          f" ws2=[Fs, {hidden}]; got ws1={tuple(ws1.shape)},"
-          f" ws2={tuple(ws2.shape)}"
+          f"ws_gate must have shape [1, {hidden}], [{hidden}, 1], or"
+          f" [{hidden}]; got {tuple(ws_gate.shape)}"
       )
+  has_4d_shared_scales = (
+      ws1_scale is not None and ws1_scale.ndim == 4
+  ) or (ws2_scale is not None and ws2_scale.ndim == 4)
+  use_legacy_shared = (
+      has_shared_expert
+      and not shared_expert_sharded
+      and not has_shared_gate
+      and not has_4d_shared_scales
+      and shared_expert_act_fn is None
+      and shared_matmul_fn is None
+  )
+  if use_legacy_shared:
+    shared_act = act_fn
+  elif shared_expert_act_fn is not None:
+    shared_act = shared_expert_act_fn
+  else:
+    shared_act = "silu"
+  if shared_expert_overlap == "auto":
+    shared_overlap = (
+        "dispatch"
+        if (not has_shared_expert or use_legacy_shared)
+        else "routing_ag"
+    )
+  else:
+    shared_overlap = shared_expert_overlap
+  shared_needs_reduce = (
+      has_shared_expert
+      and shared_expert_sharded
+      and len(token_layout.groups[0]) > 1
+  )
+  on_tpu = _on_tpu(mesh)
   dedup = dedup_topology is not None
   dedup_fwd_max_runs = int(dedup_fwd_max_runs)
   if dedup:
@@ -451,7 +981,98 @@ def dedup_ep_moe(
     dedup_tables = None
     dedup_slots = 0
     dedup_board_size = dedup_plan_mod.MAX_BOARD_SIZE
-  kfn = build_fused_ep_moe_kernel(
+  kernel_kw = dict(kernel_options) if kernel_options else {}
+  combine_kw = dict(combine_options) if combine_options else {}
+  kernel_opt_key = tuple(sorted(kernel_kw.items()))
+  combine_opt_key = tuple(sorted(combine_kw.items()))
+  # With `fuse_tg_assemble` the fused kernel assembles token_gather itself
+  # from the landed sender lists, so it is built inside local_fn where the
+  # list buffer's height is known.
+  fuse_tg = (
+      bool(kernel_kw.pop("fuse_tg_assemble", False))
+      and not dedup
+      and _fuse_tg_fits(ragged_stride, capacity)
+  )
+  # Layer options carried in kernel_options; explicit kwargs win.
+  layer_opts = {
+      k: kernel_kw.pop(k) for k in _LAYER_KERNEL_OPTION_KEYS if k in kernel_kw
+  }
+  if layer_opts:
+    defaults = dict(
+        combine_dtype=None,
+        direct_order=None,
+        wave_order=None,
+        ramp_ratio=None,
+        topology_board_size=0,
+        stage_hoist=None,
+        dedup_fwd_lookahead=0,
+        dedup_trace_scopes=False,
+        return_order="ring",
+        push_from_vmem=None,
+    )
+    current = dict(
+        combine_dtype=combine_dtype,
+        direct_order=direct_order,
+        wave_order=wave_order,
+        ramp_ratio=ramp_ratio,
+        topology_board_size=topology_board_size,
+        stage_hoist=stage_hoist,
+        dedup_fwd_lookahead=dedup_fwd_lookahead,
+        dedup_trace_scopes=dedup_trace_scopes,
+        return_order=return_order,
+        push_from_vmem=push_from_vmem,
+    )
+    for k, v in layer_opts.items():
+      if current[k] == defaults[k]:
+        current[k] = v
+    combine_dtype = current["combine_dtype"]
+    direct_order = current["direct_order"]
+    wave_order = current["wave_order"]
+    ramp_ratio = current["ramp_ratio"]
+    topology_board_size = current["topology_board_size"]
+    stage_hoist = current["stage_hoist"]
+    dedup_fwd_lookahead = current["dedup_fwd_lookahead"]
+    dedup_trace_scopes = current["dedup_trace_scopes"]
+    return_order = current["return_order"]
+    push_from_vmem = current["push_from_vmem"]
+  # The board size of board-aware return orders: the De-Dup topology's,
+  # else topology_board_size, else a return_board_size given directly in
+  # kernel_options.
+  if dedup_slots:
+    return_board_size = dedup_board_size
+  else:
+    return_board_size = int(topology_board_size) or int(
+        kernel_kw.get("return_board_size", 0)
+    )
+  # Only non-default options reach the kernel builder, so the default build
+  # (and its program name and cache entry) is unchanged.
+  extra_kernel_kw: dict[str, Any] = {}
+  if dedup_slots and int(dedup_fwd_lookahead):
+    extra_kernel_kw["fwd_lookahead"] = int(dedup_fwd_lookahead)
+  if dedup_trace_scopes:
+    extra_kernel_kw["trace_scopes"] = True
+  if return_order != "ring":
+    extra_kernel_kw["return_order"] = return_order
+    extra_kernel_kw["return_board_size"] = int(return_board_size)
+  if combine_dtype is not None:
+    extra_kernel_kw["combine_dtype"] = combine_dtype
+  if push_from_vmem is not None:
+    extra_kernel_kw["push_from_vmem_override"] = bool(push_from_vmem)
+  kernel_kw.update(extra_kernel_kw)
+  start_kw = {
+      k: v
+      for k, v in (
+          ("direct_order", direct_order),
+          ("wave_order", wave_order),
+          ("ramp_ratio", ramp_ratio),
+          ("stage_hoist", stage_hoist),
+      )
+      if v is not None
+  }
+  if start_kw and int(topology_board_size):
+    start_kw["board_size"] = int(topology_board_size)
+  static_recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
+  build_kw = dict(
       g_local=g_local,
       capacity=capacity,
       hidden=hidden,
@@ -466,7 +1087,9 @@ def dedup_ep_moe(
       dedup_slots=dedup_slots,
       dedup_fwd_max_runs=dedup_fwd_max_runs,
       dedup_board_size=dedup_board_size,
+      **kernel_kw,
   )
+  kfn = None if fuse_tg else build_dedup_moe_kernel(**build_kw)
 
   def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
     """One shard's half of the layer: route, dispatch, kernel, combine."""
@@ -480,6 +1103,14 @@ def dedup_ep_moe(
     gate_l = next(operands)
     hash_l = next(operands) if has_hash_ids else None
     score_bias_l = next(operands) if has_score_bias else None
+    l2p_l = next(operands) if has_l2p_map else None
+    w1b_raw = next(operands) if has_w1_bias else None
+    w2b_raw = next(operands) if has_w2_bias else None
+    ws1_l = next(operands) if has_shared_expert else None
+    ws2_l = next(operands) if has_shared_expert else None
+    ws1s_l = next(operands) if has_shared_scales else None
+    ws2s_l = next(operands) if has_shared_scales else None
+    wsg_l = next(operands) if has_shared_gate else None
 
     # ------------------------------------------------------------------
     # Step 1: Token-parallel split and input row quantization.
@@ -488,6 +1119,7 @@ def dedup_ep_moe(
     # lowers to `partition-id`, which the SPMD partitioner rejects when the
     # module is serialized and recompiled (for example through jax.export).
     me = rank_l[0, 0]
+    x_raw = x_l
     x_l = token_layout.split(x_l, me)
     gate_l = token_layout.split(gate_l, me, fill_value=-jnp.inf)
     if hash_l is not None:
@@ -536,6 +1168,13 @@ def dedup_ep_moe(
           block_rows=select_rows,
           weight_scores=scores,
       )
+    if l2p_l is not None:
+      topk_idx = _relabel_logical_to_physical(
+          topk_idx,
+          l2p_l,
+          me,
+          board_size=dedup_board_size,
+      )
     topk_idx = _relabel_expert_ids_to_mesh_order(
         topk_idx, g_local=g_local, mesh_ep_ranks=mesh_ep_ranks
     )
@@ -548,13 +1187,19 @@ def dedup_ep_moe(
     # a wider accumulator, a reassociating compiler pass, or a different
     # renormalization would silently turn such a row from dropped into
     # routed at full weight to expert zero. Mask it explicitly instead.
-    row_routes = jnp.any(jnp.isfinite(scores), axis=-1, keepdims=True)
+    row_routes = (
+        jnp.any(jnp.isfinite(scores), axis=-1, keepdims=True)
+        & jnp.any(jnp.isfinite(gate_l), axis=-1, keepdims=True)
+    )
     if renormalize:
       denom = jnp.maximum(topk_weights.sum(axis=-1, keepdims=True), 1e-20)
       topk_weights = topk_weights / jnp.where(row_routes, denom, 1.0)
     if routed_scaling_factor != 1.0:
       topk_weights = topk_weights * jnp.float32(routed_scaling_factor)
     topk_weights = jnp.where(row_routes, topk_weights, 0.0)
+    # Send masked/padded rows to out-of-range sentinel `e_total` so they
+    # contribute zero pairs to histograms, dispatch plans, and expert compute.
+    topk_idx = jnp.where(row_routes, topk_idx, jnp.int32(e_total))
 
     # ------------------------------------------------------------------
     # Step 3: Single-collective packed routing exchange across EP.
@@ -569,49 +1214,360 @@ def dedup_ep_moe(
     # One all-gather carries the indices, the row scales where the rows
     # were quantized, and the per-expert pair counts the routing plan
     # would otherwise exchange in a collective of its own.
+    fast_glue = getattr(wave_dispatch.source_plan, "_FAST_GLUE", False)
+    fast_glue_v2 = getattr(wave_dispatch.source_plan, "_FAST_GLUE_V2", False)
     local_blocks = topk_idx.astype(jnp.int32).reshape(
         t_local * topk // block, block
     )
-    block_hist = pair_block_hist(local_blocks, e_total)
+    skip_block_hist = (
+        fast_glue_v2
+        and waves <= 2
+        and t_local * topk <= 1024
+    )
+    if skip_block_hist:
+      hist_me = jnp.sum(
+          (
+              local_blocks.reshape(-1)[:, None]
+              == jnp.arange(e_total, dtype=jnp.int32)[None, :]
+          ).astype(jnp.int32),
+          axis=0,
+      )
+      block_hist_carry = hist_me
+    else:
+      block_hist = pair_block_hist(local_blocks, e_total)
+      hist_me = block_hist.sum(axis=0)
+      block_hist_carry = block_hist
     scale_bits_l = None
     if row_scale_l is not None:
       scale_bits_l = lax.bitcast_convert_type(
           row_scale_l[:, 0].astype(jnp.float32), jnp.int32
       )
-    layout = _exchange_layout(
-        t_local, topk, e_total, form.quantized_activations
+    def _run_shared_local(x_s, w1_s, w2_s, s1_s, s2_s, wg_s):
+      assert w1_s is not None and w2_s is not None
+      if use_legacy_shared:
+        shared_kw: dict[str, Any] = dict(act_fn=act_fn)
+        if has_shared_scales and "ws1_scale" in _SHARED_EXPERT_PARAMS:
+          shared_kw.update(ws1_scale=s1_s, ws2_scale=s2_s)
+        if "q_l" in _SHARED_EXPERT_PARAMS:
+          shared_kw.update(
+              q_l=q_l if form.quantized_activations else None,
+              row_scale_l=row_scale_l,
+          )
+        return shared_expert_ffn(x_s, w1_s, w2_s, **shared_kw).reshape(
+            t_local, hidden
+        )
+      return _shared_ffn_local(
+          x_s,
+          w1_s,
+          w2_s,
+          s1_s,
+          s2_s,
+          wg_s,
+          act_fn=shared_act,
+          on_tpu=on_tpu,
+          matmul_fn=shared_matmul_fn,
+      )
+
+    early_enabled = getattr(wave_dispatch, "early_dispatch_enabled", None)
+    use_early_dispatch = (
+        early_enabled is not None
+        and not start_kw
+        and early_enabled(waves=waves, dedup=dedup)
     )
-    exchange = lax.all_gather(
-        _pack_routing_exchange(
-            local_blocks.reshape(-1),
-            scale_bits_l,
-            block_hist.sum(axis=0),
-            layout,
-        ),
-        ax,
-        axis=0,
-        tiled=True,
-    ).reshape(ep, layout[-1])
-    pairs_g, _, rows_by_dest = _unpack_routing_exchange(
-        exchange, layout, t_local, topk, e_total
+    compact_w1_ag = (
+        fast_glue_v2
+        and waves == 1
+        and not dedup
+        and not use_early_dispatch
     )
+    if compact_w1_ag:
+      cnt_dir_me = wave_dispatch.w1_dest_counts(
+          topk_idx, ep=ep, g_local=g_local
+      )
+      cnt_at = align_up(ep, HIDDEN_LANE_BLOCK)
+      packed = jnp.concatenate([
+          cnt_dir_me,
+          jnp.zeros((cnt_at - ep,), jnp.int32),
+          hist_me,
+      ])
+      layout = (0, cnt_at, cnt_at + e_total)
+    else:
+      exchange_quantized = form.quantized_activations and not fast_glue_v2
+      layout = _exchange_layout(
+          t_local, topk, e_total, exchange_quantized
+      )
+      packed = _pack_routing_exchange(
+          local_blocks.reshape(-1),
+          scale_bits_l if exchange_quantized else None,
+          hist_me,
+          layout,
+      )
+    exchange_width = packed.shape[0]
+    wd_early = None
+    if use_early_dispatch:
+      # Direct W=1: the exchange needs only this shard's own routing, so it
+      # is issued before the routing all-gather, which then runs under the
+      # dispatch DMAs in flight.
+      wd_early = wave_dispatch.start_early(  # pyrefly: ignore[missing-attribute]
+          q_v,
+          topk_idx.astype(jnp.int32),
+          hist_me,
+          me,
+          ep=ep,
+          g_local=g_local,
+          n_tokens=n_tokens,
+          scale_bits=scale_bits_l,
+      )
+      packed, fut = lax.optimization_barrier((packed, wd_early.fut))
+      wd_early = wd_early._replace(fut=fut)
+    shared_y = None
+    shared_mid = None
+    shared_gscale = None
+    x_shared_ag = None
+    prepared_w1 = None
+    async_ag_fn = getattr(wave_dispatch, "async_routing_ag_enabled", None)
+    use_async_ag = (
+        async_ag_fn is not None
+        and wd_early is None
+        and async_ag_fn(waves=waves, dedup=dedup, t_local=t_local)
+    )
+    if use_async_ag:
+      topk_w1 = topk_idx.astype(jnp.int32)
+      hist_w1 = hist_me
+      sb_w1 = scale_bits_l
+      pallas_ag = on_tpu or (
+          getattr(wave_dispatch._uninit_hbm, "__name__", "") == "_uninit_hbm"  # pylint: disable=protected-access
+          and not getattr(wave_dispatch.source_plan, "_PALLAS_INTERPRET", False)
+      )
+      if pallas_ag:
+        ag_fut = wave_dispatch.routing_ag_start(
+            packed,
+            me,
+            ep=ep,
+            direct_order=direct_order,
+            board_size=int(topology_board_size),
+        )
+        if has_shared_expert and shared_overlap == "routing_ag":
+          x_shared_ag = x_raw if shared_expert_sharded else x_l
+          (
+              topk_w1,
+              hist_w1,
+              sb_w1,
+              x_shared_ag,
+              ws1_l,
+              ws2_l,
+              ws1s_l,
+              ws2s_l,
+              wsg_l,
+              ag_fut,
+          ) = lax.optimization_barrier((
+              topk_w1,
+              hist_w1,
+              sb_w1,
+              x_shared_ag,
+              ws1_l,
+              ws2_l,
+              ws1s_l,
+              ws2s_l,
+              wsg_l,
+              ag_fut,
+          ))
+        elif (
+            has_shared_expert
+            and shared_overlap == "split"
+            and not use_legacy_shared
+        ):
+          x_shared_ag = x_raw if shared_expert_sharded else x_l
+          (
+              topk_w1,
+              hist_w1,
+              sb_w1,
+              x_shared_ag,
+              ws1_l,
+              ws1s_l,
+              wsg_l,
+              ag_fut,
+          ) = lax.optimization_barrier((
+              topk_w1,
+              hist_w1,
+              sb_w1,
+              x_shared_ag,
+              ws1_l,
+              ws1s_l,
+              wsg_l,
+              ag_fut,
+          ))
+        else:
+          topk_w1, hist_w1, sb_w1, ag_fut = lax.optimization_barrier(
+              (topk_w1, hist_w1, sb_w1, ag_fut)
+          )
+      else:
+        if has_shared_expert and shared_overlap in ("routing_ag", "split"):
+          x_shared_ag = x_raw if shared_expert_sharded else x_l
+        ag_fut = None
+      prepared_w1 = wave_dispatch.prepare_local_w1(
+          topk_w1,
+          hist_w1,
+          me,
+          ep=ep,
+          g_local=g_local,
+          scale_bits=sb_w1,
+      )
+      if has_shared_expert and shared_overlap == "routing_ag":
+        shared_y = _run_shared_local(
+            x_shared_ag, ws1_l, ws2_l, ws1s_l, ws2s_l, wsg_l
+        )
+      elif (
+          has_shared_expert
+          and shared_overlap == "split"
+          and not use_legacy_shared
+      ):
+        assert x_shared_ag is not None
+        assert ws1_l is not None and ws2_l is not None
+        shared_mid, shared_gscale = _shared_ffn_up(
+            x_shared_ag,
+            ws1_l,
+            ws1s_l,
+            wsg_l,
+            fs=ws2_l.shape[-2],
+            act_fn=shared_act,
+            on_tpu=on_tpu,
+            matmul_fn=shared_matmul_fn,
+        )
+      if pallas_ag:
+        assert ag_fut is not None
+        if shared_y is not None:
+          prepared_w1, shared_y, ag_fut = lax.optimization_barrier(
+              (prepared_w1, shared_y, ag_fut)
+          )
+        elif shared_mid is not None:
+          prepared_w1, shared_mid, shared_gscale, ag_fut = (
+              lax.optimization_barrier(
+                  (prepared_w1, shared_mid, shared_gscale, ag_fut)
+              )
+          )
+        else:
+          prepared_w1, ag_fut = lax.optimization_barrier((prepared_w1, ag_fut))
+        exchange = wave_dispatch.routing_ag_done(
+            ag_fut, ep=ep, width=exchange_width
+        )
+      else:
+        exchange = lax.all_gather(
+            packed,
+            ax,
+            axis=0,
+            tiled=True,
+        ).reshape(ep, exchange_width)
+    else:
+      if has_shared_expert and shared_overlap == "routing_ag":
+        x_shared_ag = x_raw if shared_expert_sharded else x_l
+        packed, x_shared_ag, ws1_l, ws2_l, ws1s_l, ws2s_l, wsg_l = (
+            lax.optimization_barrier(
+                (packed, x_shared_ag, ws1_l, ws2_l, ws1s_l, ws2s_l, wsg_l)
+            )
+        )
+      elif (
+          has_shared_expert
+          and shared_overlap == "split"
+          and not use_legacy_shared
+      ):
+        x_shared_ag = x_raw if shared_expert_sharded else x_l
+        packed, x_shared_ag, ws1_l, ws1s_l, wsg_l = lax.optimization_barrier(
+            (packed, x_shared_ag, ws1_l, ws1s_l, wsg_l)
+        )
+      exchange = lax.all_gather(
+          packed,
+          ax,
+          axis=0,
+          tiled=True,
+      ).reshape(ep, exchange_width)
+      if has_shared_expert and shared_overlap == "routing_ag":
+        shared_y = _run_shared_local(
+            x_shared_ag, ws1_l, ws2_l, ws1s_l, ws2s_l, wsg_l
+        )
+      elif (
+          has_shared_expert
+          and shared_overlap == "split"
+          and not use_legacy_shared
+      ):
+        assert x_shared_ag is not None
+        assert ws1_l is not None and ws2_l is not None
+        shared_mid, shared_gscale = _shared_ffn_up(
+            x_shared_ag,
+            ws1_l,
+            ws1s_l,
+            wsg_l,
+            fs=ws2_l.shape[-2],
+            act_fn=shared_act,
+            on_tpu=on_tpu,
+            matmul_fn=shared_matmul_fn,
+        )
+    if compact_w1_ag:
+      cnt_at = layout[1]
+      recv_cnt_w1 = (
+          lax.dynamic_index_in_dim(
+              exchange[:, :ep], me, axis=1, keepdims=False
+          )
+          .sum(keepdims=True)
+          .astype(jnp.int32)
+      )
+      rows_by_dest = lax.slice(exchange, (0, cnt_at), (ep, cnt_at + e_total))
+      pairs_g = jnp.zeros((0,), jnp.int32)
+    else:
+      recv_cnt_w1 = None
+      pairs_g, _, rows_by_dest = _unpack_routing_exchange(
+          exchange,
+          layout,
+          t_local,
+          topk,
+          e_total,
+      )
 
     # ------------------------------------------------------------------
     # Step 4: Wave dispatch start and optimization barrier.
     # ------------------------------------------------------------------
-    wd = wave_dispatch.start(
-        q_v,
-        pairs_g.reshape(n_tokens, topk),
-        rows_by_dest,
-        me,
-        ep=ep,
-        g_local=g_local,
-        waves=waves,
-        scale_bits=scale_bits_l,
-        dedup_tables=dedup_tables,
-        min_fanout=dedup_min_fanout,
-        fwd_max_runs=dedup_fwd_max_runs,
-    )
+    if prepared_w1 is not None:
+      wd = wave_dispatch.launch_prepared_w1(
+          prepared_w1,
+          q_v,
+          rows_by_dest,
+          me,
+          ep=ep,
+          g_local=g_local,
+          n_tokens=n_tokens,
+          topk=topk,
+          recv_cnt=recv_cnt_w1,
+          pairs=None if compact_w1_ag else pairs_g,
+          **start_kw,
+      )
+    elif wd_early is not None:
+      wd = wave_dispatch.finish_early(  # pyrefly: ignore[missing-attribute]
+          wd_early,
+          pairs_g,
+          rows_by_dest,
+          me,
+          ep=ep,
+          g_local=g_local,
+          t_local=t_local,
+      )
+    else:
+      wd = wave_dispatch.start(
+          q_v,
+          None if compact_w1_ag else pairs_g,
+          rows_by_dest,
+          me,
+          ep=ep,
+          g_local=g_local,
+          waves=waves,
+          scale_bits=scale_bits_l,
+          dedup_tables=dedup_tables,
+          min_fanout=dedup_min_fanout,
+          fwd_max_runs=dedup_fwd_max_runs,
+          pairs_me=topk_idx.astype(jnp.int32),
+          hist_me=hist_me,
+          recv_cnt_override=recv_cnt_w1,
+          **start_kw,
+      )
     # The barrier makes every table op below consume a value the start
     # kernel produced, so none can be hoisted in front of it. The
     # weight-scale relayouts ride it too, so they also land under the
@@ -620,7 +1576,37 @@ def dedup_ep_moe(
     # the barrier, the view was relaid out for its consumers after it
     # (three copies per layer); formed after it, XLA lays it out for
     # them directly.
-    g_arrays = (pairs_g, local_blocks, block_hist, rows_by_dest)
+    w1b_k = w1b_raw.reshape(g_local, 2 * inter) if w1b_raw is not None else None
+    w2b_k = w2b_raw.reshape(g_local, hidden) if w2b_raw is not None else None
+    if has_shared_expert and shared_overlap == "dispatch":
+      g_arrays = (
+          pairs_g,
+          local_blocks,
+          block_hist_carry,
+          rows_by_dest,
+          ws1_l,
+          ws2_l,
+          ws1s_l,
+          ws2s_l,
+          wsg_l,
+      )
+    elif (
+        has_shared_expert
+        and shared_overlap == "split"
+        and not use_legacy_shared
+    ):
+      g_arrays = (
+          pairs_g,
+          local_blocks,
+          block_hist_carry,
+          rows_by_dest,
+          shared_mid,
+          shared_gscale,
+          ws2_l,
+          ws2s_l,
+      )
+    else:
+      g_arrays = (pairs_g, local_blocks, block_hist_carry, rows_by_dest)
     if dedup:
       wave_of_b = wd.wave_of
       (g_arrays, wave_of_b, w1s_l, w2s_l), fut = lax.optimization_barrier(
@@ -631,7 +1617,7 @@ def dedup_ep_moe(
       # so they overlap the dispatch DMAs in flight.
       wd = wave_dispatch.materialize_smem_ops(
           wd,
-          g_arrays[0].reshape(n_tokens, topk),
+          g_arrays[0],
           me,
           t_local=t_local,
           waves=waves,
@@ -643,10 +1629,42 @@ def dedup_ep_moe(
           ((g_arrays, w1s_l, w2s_l), wd.fut)
       )
       wd = wd._replace(fut=fut)
+    if has_shared_expert and shared_overlap == "dispatch":
+      ws1_l, ws2_l, ws1s_l, ws2s_l, wsg_l = g_arrays[4:]
+      x_shared_disp = x_raw if shared_expert_sharded else x_l
+      shared_y = _run_shared_local(
+          x_shared_disp, ws1_l, ws2_l, ws1s_l, ws2s_l, wsg_l
+      )
+    elif (
+        has_shared_expert
+        and shared_overlap == "split"
+        and not use_legacy_shared
+    ):
+      shared_mid, shared_gscale, ws2_l, ws2s_l = g_arrays[4:]
+      assert shared_mid is not None and ws2_l is not None
+      shared_y = _shared_ffn_down(
+          shared_mid,
+          shared_gscale,
+          ws2_l,
+          ws2s_l,
+          out_dtype=x_l.dtype,
+          on_tpu=on_tpu,
+          matmul_fn=shared_matmul_fn,
+      )
+    if skip_block_hist:
+      block_hist_b = jnp.zeros((0, e_total), jnp.int32)
+      hist_me_b = g_arrays[2]
+    else:
+      block_hist_b = g_arrays[2]
+      hist_me_b = block_hist_b.sum(axis=0) if fast_glue_v2 else None
     gathered = GatheredPairs(
-        expert_blocks=g_arrays[0].reshape(n_tokens * topk // block, block),
+        expert_blocks=(
+            jnp.zeros((0, block), jnp.int32)
+            if compact_w1_ag
+            else g_arrays[0].reshape(n_tokens * topk // block, block)
+        ),
         local_blocks=g_arrays[1],
-        block_hist=g_arrays[2],
+        block_hist=block_hist_b,
         rows_by_dest=g_arrays[3],
         n_tokens=n_tokens,
         topk=topk,
@@ -659,32 +1677,63 @@ def dedup_ep_moe(
     # tg_assemble builds token_gather and scale_slab from the sender
     # lists, so the routing plan's slab rows (and, on an unquantized wire,
     # its mirror positions) are unused and dead-code-eliminated.
-    routing = build_routing_tables_sharded(
-        None,
-        me,
-        gathered=gathered,
-        e_total=e_total,
-        ep=ep,
-        t_local=t_local,
-        block=block,
-        tile_m=capacity,
-        shard_stride=ragged_stride,
-    )
-    block_tables = shard_transport_tables_in_blocks(
-        routing, me, e_total=e_total, ep=ep
-    )
-    row_tables = shard_push_tables_in_rows(routing, me, e_total=e_total, ep=ep)
-    expert_rows, slab_base = shard_expert_slabs(
-        routing, me, e_total=e_total, ep=ep
-    )
+    nw = 2 if form.quantized_activations else 1
+    if fast_glue:
+      skt = fused_host.build_shard_kernel_tables(
+          gathered,
+          me,
+          e_total=e_total,
+          ep=ep,
+          t_local=t_local,
+          block=block,
+          tile_m=capacity,
+          shard_stride=ragged_stride,
+          hist_me=hist_me_b,
+          fast_v2=fast_glue_v2 and waves <= 2,
+      )
+      pos_arr, mirror_pos_arr = skt.pos, skt.mirror_pos
+      kernel_tables_fast = skt.kernel_tables
+      rbd_me_fast = skt.rbd_me
+      block_tables = row_tables = routing = None
+      expert_rows, slab_base = skt.expert_rows, skt.slab_base
+      counts_fast = skt.counts
+      run_start_me = skt.run_start_me
+    else:
+      kernel_tables_fast = None
+      rbd_me_fast = None
+      counts_fast = None
+      routing_kw = {}
+      if getattr(wave_dispatch, "COMPACT_PLAN", False):
+        routing_kw["skip_slab_row"] = True
+      routing = build_routing_tables_sharded(
+          None,
+          me,
+          gathered=gathered,
+          e_total=e_total,
+          ep=ep,
+          t_local=t_local,
+          block=block,
+          tile_m=capacity,
+          shard_stride=ragged_stride,
+          **routing_kw,
+      )
+      pos_arr, mirror_pos_arr = routing.pos, routing.mirror_pos
+      block_tables = shard_transport_tables_in_blocks(
+          routing, me, e_total=e_total, ep=ep
+      )
+      row_tables = shard_push_tables_in_rows(
+          routing, me, e_total=e_total, ep=ep
+      )
+      expert_rows, slab_base = shard_expert_slabs(
+          routing, me, e_total=e_total, ep=ep
+      )
+      run_start_me = lax.dynamic_slice(
+          routing.run_start_aligned, (me * g_local, 0), (g_local, ep)
+      )
     # token_gather (and the fp8 activation scale slab when the rows are
     # quantized) come from the sender lists landed in wd.tg_land, with
     # no XLA scatter.
-    nw = 2 if form.quantized_activations else 1
     scale_rows = act_scale_slab_rows(ragged_stride) if nw == 2 else None
-    run_start_me = lax.dynamic_slice(
-        routing.run_start_aligned, (me * g_local, 0), (g_local, ep)
-    )
     tg_runs, tg_meta = tg_assemble.assemble_runs(
         rows_by_dest,
         me,
@@ -695,6 +1744,7 @@ def dedup_ep_moe(
         nw=nw,
         slab_base=slab_base,
         run_start=run_start_me,
+        rbd_me=rbd_me_fast,
     )
     tg_rows = tg_assemble.gather_rows(ragged_stride, capacity)
     # The list semaphore is a DMA semaphore from the start kernel; an
@@ -705,42 +1755,70 @@ def dedup_ep_moe(
         if (wd.tg_sem is None or jnp.issubdtype(wd.tg_sem.dtype, jnp.integer))
         else wd.tg_sem
     )
-    tg_flat, scale_bits_slab = tg_assemble.tg_assemble(
-        wd.tg_land,
-        tg_runs,
-        tg_meta,
-        tg_sem,
-        ep=ep,
-        nw=nw,
-        n_tokens=n_tokens,
-        tg_rows=tg_rows,
-        scale_rows=scale_rows,
-    )
-    token_gather = tg_flat[: ragged_stride + token_gather_window_rows(capacity)]
-    scale_slab = (
-        None
-        if scale_bits_slab is None
-        else lax.bitcast_convert_type(scale_bits_slab, jnp.float32)
-    )
-    recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
-    # The bias tables are per expert and per output channel on every
-    # weight format, so they take one layout: [G, N].
-    bias_it = operands
-    w1b_k = next(bias_it).reshape(g_local, 2 * inter) if has_w1_bias else None
-    w2b_k = next(bias_it).reshape(g_local, hidden) if has_w2_bias else None
-    ws1_l = next(bias_it) if has_shared_expert else None
-    ws2_l = next(bias_it) if has_shared_expert else None
+    if fuse_tg:
+      # The fused kernel builds token_gather (and the scale slab) from
+      # wd.tg_land and the runs in its prologue.
+      token_gather = scale_slab = None
+      tg_kw = dict(
+          tg_land=wd.tg_land, tg_runs=tg_runs, tg_meta=tg_meta, tg_sem=tg_sem
+      )
+      kfn_l = build_dedup_moe_kernel(
+          **build_kw,
+          fuse_tg_assemble=True,
+          tg_land_rows=int(wd.tg_land.shape[0]),
+          tg_n_tokens=n_tokens,
+      )
+    else:
+      tg_flat, scale_bits_slab = tg_assemble.tg_assemble(
+          wd.tg_land,
+          tg_runs,
+          tg_meta,
+          tg_sem,
+          ep=ep,
+          nw=nw,
+          n_tokens=n_tokens,
+          tg_rows=tg_rows,
+          scale_rows=scale_rows,
+      )
+      token_gather = tg_flat[
+          : ragged_stride + token_gather_window_rows(capacity)
+      ]
+      scale_slab = (
+          None
+          if scale_bits_slab is None
+          else lax.bitcast_convert_type(scale_bits_slab, jnp.float32)
+      )
+      tg_kw = {}
+      assert kfn is not None
+      kfn_l = kfn
+    recv_rows = static_recv_rows
+    if shared_y is not None:
+      if fuse_tg:
+        shared_y, tg_runs_anchor = lax.optimization_barrier((shared_y, tg_runs))
+        tg_kw["tg_runs"] = tg_runs_anchor
+      else:
+        shared_y, token_gather = lax.optimization_barrier(
+            (shared_y, token_gather)
+        )
     # Fewest rows first, the order the waves were laid out in, which the
     # kernel's per-wave wait keys on; empty experts come last.
     visit = lax.dynamic_index_in_dim(wd.visit_order, me, axis=0, keepdims=False)
     # One pass builds every count the kernel needs, still spread over
     # the expert-parallel axis; the kernel's scalar core closes them.
-    counts = shard_count_vector(
-        routing, expert_rows, me, e_total=e_total, ep=ep
-    )
+    if counts_fast is not None:
+      counts = counts_fast
+    else:
+      counts = shard_count_vector(
+          routing, expert_rows, me, e_total=e_total, ep=ep
+      )
+    if kernel_tables_fast is not None:
+      push_dst_blocks = kernel_tables_fast[3]
+    else:
+      assert block_tables is not None
+      push_dst_blocks = block_tables[5]
 
     # ------------------------------------------------------------------
-    # Step 6: Fused EP MoE Pallas kernel and outgoing send drain.
+    # Step 6: Fused De-Dup MoE Pallas kernel and outgoing send drain.
     # ------------------------------------------------------------------
     # The kernel takes four of the seven transport tables and one of the
     # three push tables. The two totals are rows of `counts`, and three
@@ -750,16 +1828,22 @@ def dedup_ep_moe(
     # the kernel derives the rest. Every table shipped is another blocking
     # HBM->SMEM DMA at the head of the kernel, and the prefetch also has to
     # fit in 1 MB of SMEM.
-    kernel_tables = (*block_tables[:3], block_tables[5], row_tables[0])
+    if kernel_tables_fast is not None:
+      kernel_tables = kernel_tables_fast
+    else:
+      assert block_tables is not None and row_tables is not None
+      kernel_tables = (*block_tables[:3], push_dst_blocks, row_tables[0])
     # q_g is the exchange's receive buffer, and the kernel waits for each
     # wave on the semaphores the start kernel gave.
     wave_kw = dict(disp_tab=wd.disp_tab, wave_sems=wd.fut[1])
     if dedup:
+      smem_ops = wd.smem_ops
+      assert smem_ops is not None
       wave_kw.update(
           stage=wd.stage,
-          stage_tab=wd.smem_ops.stage_tab,
-          fwd_tab=wd.smem_ops.fwd_tab,
-          fwd_cnt=wd.smem_ops.fwd_cnt,
+          stage_tab=smem_ops.stage_tab,
+          fwd_tab=smem_ops.fwd_tab,
+          fwd_cnt=smem_ops.fwd_cnt,
           stage_sems=wd.stage_sems,
       )
     # Loop-safe scales (see the docstring): the small per-expert tables
@@ -771,7 +1855,7 @@ def dedup_ep_moe(
         None if a is None else a * one.astype(a.dtype)
         for a in (w1s_l, w2s_l, w1b_k, w2b_k)
     )
-    arrivals, arrival_scales = kfn(
+    arrivals, arrival_scales = kfn_l(
         kernel_tables,
         token_gather,
         expert_rows,
@@ -789,33 +1873,71 @@ def dedup_ep_moe(
         counts=counts,
         rank=rank_l,
         **wave_kw,
+        **tg_kw,
     )
     arrivals = wave_dispatch.finish(wd, arrivals, ep=ep)
 
     # ------------------------------------------------------------------
     # Step 7: Arrival combine, shared expert FFN, and TP restore.
     # ------------------------------------------------------------------
-    # The destination's own table: one arrival row per selection slot.
-    combined = combine_arrivals(
-        arrivals,
-        arrival_scales,
-        routing.pos,
-        routing.mirror_pos,
-        topk_weights,
-        x_l.dtype,
-    )
-    if has_shared_expert:
-      assert ws1_l is not None and ws2_l is not None
-      shared_y = shared_expert_ffn(x_l, ws1_l, ws2_l, act_fn=act_fn).reshape(
-          t_local, hidden
+    if shared_needs_reduce:
+      assert shared_y is not None
+      arrivals, shared_y = lax.optimization_barrier((arrivals, shared_y))
+      width = len(token_layout.groups[0])
+      padding = t_local * width - token_layout.input_rows
+      shared_padded = (
+          jnp.pad(shared_y, ((0, padding), (0, 0))) if padding else shared_y
       )
-      combined = (combined.astype(jnp.float32) + shared_y).astype(x_l.dtype)
+      shared_y = lax.psum_scatter(
+          shared_padded,
+          ax,
+          scatter_dimension=0,
+          tiled=True,
+          axis_index_groups=token_layout.groups,
+      )
+      shared_y = _round_to(shared_y, x_l.dtype)
+    # The destination's own table: one arrival row per selection slot.
+    if combine_kw:
+      orig_cbuild = output_reduce.build_combine_kernel
+      output_reduce.build_combine_kernel = functools.partial(
+          orig_cbuild, **combine_kw
+      )
+      try:
+        combined = combine_arrivals(
+            arrivals,
+            arrival_scales,
+            pos_arr,
+            mirror_pos_arr,
+            topk_weights,
+            x_l.dtype,
+        )
+      finally:
+        output_reduce.build_combine_kernel = orig_cbuild
+    else:
+      combined = combine_arrivals(
+          arrivals,
+          arrival_scales,
+          pos_arr,
+          mirror_pos_arr,
+          topk_weights,
+          x_l.dtype,
+      )
+    # Masked rows (row_routes=False) never route or receive valid arrivals, so
+    # their combine inputs may read unwritten HBM (NaN * 0.0 = NaN); zero them
+    # explicitly before adding any shared expert output.
+    combined = jnp.where(row_routes, combined, jnp.zeros((), combined.dtype))
+    if shared_y is not None:
+      combined = (
+          combined.astype(jnp.float32) + shared_y.astype(jnp.float32)
+      ).astype(x_l.dtype)
     return token_layout.restore(combined, ax)
 
   # The biases ride the same expert-axis sharding as the weights they
   # belong to, so no shard ever holds a bias for an expert it does not own.
   bias_args = tuple(b for b in (w1_bias, w2_bias) if b is not None)
   shared_args = (ws1, ws2) if has_shared_expert else ()
+  shared_scale_args = (ws1_scale, ws2_scale) if has_shared_scales else ()
+  shared_gate_args = (ws_gate,) if has_shared_gate else ()
   scale_args = (w1_scale, w2_scale) if form.has_scales else ()
   # `rank` rides the mesh axis so each shard reads its own index out of it.
   # A caller that serializes and recompiles the module MUST pass it as a
@@ -834,12 +1956,15 @@ def dedup_ep_moe(
   # Sharding it would give each shard a 1/ep slice of the experts and
   # silently bias the wrong ones.
   score_bias_args = (score_bias,) if has_score_bias else ()
+  l2p_args = (logical_to_physical_map,) if has_l2p_map else ()
   hash_args = (hash_topk_ids,) if has_hash_ids else ()
+  shared_spec = pspec(ax) if shared_expert_sharded else pspec()
   in_specs = (
       (pspec(ax),) * (5 + len(scale_args) + len(hash_args))
-      + (pspec(),) * len(score_bias_args)
+      + (pspec(),) * (len(score_bias_args) + len(l2p_args))
       + (pspec(ax),) * len(bias_args)
-      + (pspec(),) * len(shared_args)
+      + (shared_spec,) * (len(shared_args) + len(shared_scale_args))
+      + (pspec(),) * len(shared_gate_args)
   )
   args = (
       (x, rank, w1, w2)
@@ -847,8 +1972,11 @@ def dedup_ep_moe(
       + (gating,)
       + hash_args
       + score_bias_args
+      + l2p_args
       + bias_args
       + shared_args
+      + shared_scale_args
+      + shared_gate_args
   )
   named_sharding = jax.sharding.NamedSharding
   args = tuple(
@@ -862,6 +1990,7 @@ def dedup_ep_moe(
       n_tokens,
       hidden,
       e_total,
+      e_logical,
       inter,
       topk,
       bool(renormalize),
@@ -871,6 +2000,16 @@ def dedup_ep_moe(
       weight_format,
       act_fn,
       mesh_ep_ranks,
+      (
+          logical_to_physical_map.shape
+          if logical_to_physical_map is not None
+          else False
+      ),
+      (
+          logical_to_physical_map.dtype
+          if logical_to_physical_map is not None
+          else False
+      ),
       token_layout,
       x.dtype,
       w1.dtype,
@@ -887,8 +2026,28 @@ def dedup_ep_moe(
       dedup_topology,
       int(dedup_min_fanout),
       dedup_fwd_max_runs,
-      has_shared_expert and ws1.shape,
-      has_shared_expert and ws1.dtype,
+      ws1.shape if ws1 is not None else False,
+      ws1.dtype if ws1 is not None else False,
+      ws1_scale.shape if ws1_scale is not None else False,
+      ws1_scale.dtype if ws1_scale is not None else False,
+      ws2_scale.shape if ws2_scale is not None else False,
+      ws2_scale.dtype if ws2_scale is not None else False,
+      ws2.shape if ws2 is not None else False,
+      ws2.dtype if ws2 is not None else False,
+      ws_gate.shape if ws_gate is not None else False,
+      ws_gate.dtype if ws_gate is not None else False,
+      bool(shared_expert_sharded),
+      shared_act,
+      shared_overlap,
+      use_legacy_shared,
+      shared_matmul_fn,
+      tuple(sorted(start_kw.items())),
+      tuple(sorted(extra_kernel_kw.items())),
+      kernel_opt_key,
+      combine_opt_key,
+      getattr(wave_dispatch.source_plan, "_FAST_GLUE", False),
+      getattr(wave_dispatch.source_plan, "_FAST_GLUE_V2", False),
+      getattr(wave_dispatch, "_ASYNC_ROUTING_AG", False),
   )
   sm = _LAYER_SM_CACHE.get(key)
   if sm is None:

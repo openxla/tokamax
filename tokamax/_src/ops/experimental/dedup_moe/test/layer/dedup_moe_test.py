@@ -601,7 +601,8 @@ class DedupRaceTest(parameterized.TestCase):
           list_tab,
           stage_send_tab,
           smem_ops.stage_tab.reshape(-1),
-          smem_ops.fwd_tab.reshape(-1),
+          # The fused kernel's SoA forward-table layout (as in kernel.py).
+          memory_ref.flatten_fwd_tab_smem(smem_ops.fwd_tab),
           smem_ops.fwd_cnt.reshape(-1),
           rows_l,
           send_init,
