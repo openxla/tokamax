@@ -26,9 +26,13 @@ from jax.experimental.pallas import fuser
 from jax.extend import backend
 import jax.numpy as jnp
 from tokamax._src import batching
+from tokamax._src import benchmarking
 from tokamax._src import config as config_lib
 from tokamax._src import hlo_utils
 from tokamax._src import utils
+from tokamax._src.autotuning import api as autotuning_api
+from tokamax._src.autotuning import autotuner
+from tokamax._src.autotuning import cache as cache_lib
 from tokamax._src.ops import fuser_adapter
 from tokamax._src.ops import op as op_lib
 from tokamax._src.ops.attention import arg_specs as attn_arg_specs
@@ -871,6 +875,99 @@ class BoundArgumentsTest(parameterized.TestCase):
         ba for ba in bound_args if isinstance(ba.op, type(op_named))
     ]
     self.assertIsNone(deserialized_ba.op.residual_checkpoint_name)
+
+  def test_mesh_abstractify_matches_abstract_mesh_cache_key(self):
+    class _MeshOp(op_lib.Op[Any, jax.Array, None, _FakeOpConfig, Any]):
+      config_cls: ClassVar[type[_FakeOpConfig]] = _FakeOpConfig
+
+      def _fwd(
+          self,
+          x: jax.Array,
+          *,
+          mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh,
+          return_residuals: bool = False,
+          config: _FakeOpConfig,
+      ) -> tuple[jax.Array, None]:
+        del mesh, return_residuals, config
+        return x, None
+
+      def _get_heuristics_config(self, ba: op_lib.BoundArguments):
+        del ba
+        return _HEURISTICS_CONFIG
+
+    mesh = jax.sharding.Mesh(jax.devices()[:1], ("d",))
+    bare_abstract_mesh = jax.sharding.AbstractMesh(
+        (1,), ("d",), axis_types=(jax.sharding.AxisType.Auto,)
+    )
+    tagged_abstract_mesh = mesh.abstract_mesh
+    sharding = jax.sharding.NamedSharding(
+        bare_abstract_mesh, jax.sharding.PartitionSpec("d")
+    )
+    x_abs = jax.ShapeDtypeStruct((4, 8), jnp.float32, sharding=sharding)
+    x_val = jnp.zeros((4, 8), jnp.float32)
+
+    op = _MeshOp()
+    ba_abs = op.bind(x=x_abs, mesh=bare_abstract_mesh)
+    ba_tagged = op.bind(x=x_abs, mesh=tagged_abstract_mesh)
+    ba_concrete = op.bind(x=x_val, mesh=mesh)
+    self.assertEqual(
+        ba_abs.autotuning_cache_key, ba_tagged.autotuning_cache_key
+    )
+    self.assertEqual(
+        ba_abs.autotuning_cache_key, ba_concrete.autotuning_cache_key
+    )
+    self.assertEqual(ba_tagged.autotuning_cache_key["mesh"], bare_abstract_mesh)
+    self.assertEqual(
+        ba_concrete.autotuning_cache_key["mesh"], bare_abstract_mesh
+    )
+    self.assertIsNone(ba_abs.autotuning_cache_key["x"].sharding)
+
+    benchmark_data = benchmarking.BenchmarkData(
+        compile_time_ms=1.0,
+        lower_time_ms=0.5,
+        evaluation_times_ms=(0.1,),
+        metadata={},
+    )
+    result = autotuning_api.AutotuningResult(
+        device_kind="test_device",
+        data=(
+            (
+                ba_abs,
+                autotuner.AutotuningData({_AUTOTUNE_CONFIG: benchmark_data}),
+            ),
+        ),
+    )
+    loaded_cache = cache_lib._get_cache_adapter(op).validate_json(
+        result.dump_cache_str()
+    )
+    self.assertIn(ba_concrete.autotuning_cache_key, loaded_cache)
+    self.assertEqual(
+        loaded_cache[ba_concrete.autotuning_cache_key].fastest_config,
+        _AUTOTUNE_CONFIG,
+    )
+
+    self.assertEqual(
+        op_lib.infer_devices(op.bind(x=x_abs, mesh=mesh)),
+        set(mesh.devices.flat),
+    )
+    mock_abstract_mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("d",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=jax.sharding.AbstractDevice("mock_tpu", 1, "tpu"),
+    )
+    self.assertEqual(
+        op_lib.infer_device_kind(op.bind(x=x_abs, mesh=mock_abstract_mesh)),
+        "mock_tpu",
+    )
+
+    x_batched = batching.BatchedShapeDtype(
+        (4, 8), jnp.float32, vmap_axes=((0, 2),)
+    )
+    abstract_batched = op_lib._abstractify(x_batched)
+    self.assertIsInstance(abstract_batched, batching.BatchedShapeDtype)
+    self.assertEqual(abstract_batched, x_batched)
+    self.assertEqual(abstract_batched.vmap_axes, ((0, 2),))
 
 
 if __name__ == "__main__":

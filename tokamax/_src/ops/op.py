@@ -855,7 +855,7 @@ BOUND_ARGS_ADAPTER = pydantic.TypeAdapter(BoundArguments)
 
 
 def infer_devices(ba: BoundArguments) -> set[jax.Device]:
-  """Infers the devices from bound array arguments."""
+  """Infers the devices from bound arguments."""
   devices = set()
   for x in jax.tree.leaves(dict(ba.arguments)):
     if isinstance(x, jax.Array):
@@ -863,14 +863,22 @@ def infer_devices(ba: BoundArguments) -> set[jax.Device]:
         devices |= x.devices()
       except jax.errors.ConcretizationTypeError:
         pass
+    elif isinstance(x, jax.sharding.Mesh):
+      devices.update(x.devices.flat)
   return devices
 
 
 def infer_device_kind(ba: BoundArguments) -> DeviceKind | None:
-  """Infers the device kind from bound array arguments."""
+  """Infers the device kind from bound arguments."""
   device_kinds = {d.device_kind for d in infer_devices(ba)}
   if not device_kinds:
-    # Fall back to active abstract mesh during export or cross-compilation.
+    device_kinds = {
+        x.abstract_device.device_kind
+        for x in jax.tree.leaves(dict(ba.arguments))
+        if isinstance(x, jax.sharding.AbstractMesh)
+        and x.abstract_device is not None
+    }
+  if not device_kinds:
     abstract_mesh = jax.sharding.get_abstract_mesh()
     if abstract_mesh.abstract_device is not None:
       return abstract_mesh.abstract_device.device_kind
@@ -880,10 +888,18 @@ def infer_device_kind(ba: BoundArguments) -> DeviceKind | None:
   raise ValueError(f"Multiple device kinds found: {device_kinds}")
 
 
-def _abstractify(pytree):
-  def abstractify_leaf(x):
-    if isinstance(x, (jax.Array, np.ndarray)):
-      return jax.ShapeDtypeStruct(x.shape, x.dtype)
-    return x
+def _abstractify_leaf(x):
+  if isinstance(x, batching.BatchedShapeDtype):
+    return batching.BatchedShapeDtype(x.shape, x.dtype, vmap_axes=x.vmap_axes)
+  if isinstance(x, (jax.Array, np.ndarray, jax.ShapeDtypeStruct)):
+    return jax.ShapeDtypeStruct(x.shape, x.dtype)
+  if isinstance(x, (jax.sharding.Mesh, jax.sharding.AbstractMesh)):
+    return jax.sharding.AbstractMesh(
+        x.axis_sizes, x.axis_names, axis_types=x.axis_types
+    )
+  return x
 
-  return jax.tree.map(abstractify_leaf, pytree)
+
+def _abstractify(pytree):
+  """Canonicalizes concrete arrays, sharded shapes, and meshes for cache keys."""
+  return jax.tree.map(_abstractify_leaf, pytree)
