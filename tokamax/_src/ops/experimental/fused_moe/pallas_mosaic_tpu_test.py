@@ -14,6 +14,7 @@
 # ==============================================================================
 """Unit tests for PallasMosaicTpuFusedMoe operator."""
 
+import itertools
 from unittest import mock
 
 from absl.testing import absltest
@@ -22,6 +23,10 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh
 import numpy as np
+from tokamax._src import benchmarking
+from tokamax._src.autotuning import api as autotuning_api
+from tokamax._src.autotuning import autotuner
+from tokamax._src.autotuning import cache as autotuning_cache
 from tokamax._src.ops.experimental.fused_moe import pallas_mosaic_tpu
 from tokamax._src.ops.experimental.fused_moe import reference
 from tokamax._src.ops.experimental.fused_moe.kernel import AXIS
@@ -139,6 +144,59 @@ class PallasMosaicTpuTest(parameterized.TestCase):
           ValueError, "expects a single expert-parallel mesh axis"
       ):
         jax.export.export(bad_fn, platforms=["tpu"])(*specs)
+
+  def test_autotuning_configs_and_mesh_cache_key(self):
+    op_wrapper = pallas_mosaic_tpu.PallasMosaicTpuFusedMoe()
+    mesh = Mesh(np.asarray(jax.devices()[:1]), axis_names=(AXIS,))
+    x = jax.ShapeDtypeStruct((16, 512), jnp.bfloat16)
+    w1 = jax.ShapeDtypeStruct((4, 512, 512), jnp.bfloat16)
+    w2 = jax.ShapeDtypeStruct((4, 256, 512), jnp.bfloat16)
+    gating = jax.ShapeDtypeStruct((16, 4), jnp.float32)
+    ba_concrete = op_wrapper.bind(
+        x=x, w1=w1, w2=w2, gating=gating, topk=2, mesh=mesh
+    )
+    ba_abstract = op_wrapper.bind(
+        x=x, w1=w1, w2=w2, gating=gating, topk=2, mesh=mesh.abstract_mesh
+    )
+    self.assertEqual(
+        ba_concrete.autotuning_cache_key, ba_abstract.autotuning_cache_key
+    )
+    configs = ba_concrete.autotuning_configs
+    self.assertEqual(
+        configs,
+        {
+            pallas_mosaic_tpu.Config(
+                capacity=capacity, sharded_plan=sharded_plan
+            )
+            for capacity, sharded_plan in itertools.product(
+                (128, 256, 512), (False, True)
+            )
+        },
+    )
+
+    cfg = pallas_mosaic_tpu.Config(capacity=256, sharded_plan=True)
+    eval_data = benchmarking.BenchmarkData(
+        compile_time_ms=1.0,
+        lower_time_ms=0.5,
+        evaluation_times_ms=(0.2,),
+        metadata={},
+    )
+    result = autotuning_api.AutotuningResult(
+        device_kind="tpu7x",
+        data=((ba_concrete, autotuner.AutotuningData({cfg: eval_data})),),
+    )
+    reloaded = autotuning_api.AutotuningResult.loads(result.dumps())
+    cache_json = reloaded.dump_cache_str()
+    parsed = autotuning_cache._get_cache_adapter(op_wrapper).validate_json(  # pylint: disable=protected-access
+        cache_json
+    )
+    cached_keys = {
+        op_wrapper.bind(**k).autotuning_cache_key: v for k, v in parsed.items()
+    }
+    self.assertIn(ba_concrete.autotuning_cache_key, cached_keys)
+    self.assertEqual(
+        cached_keys[ba_concrete.autotuning_cache_key].fastest_config, cfg
+    )
 
 
 if __name__ == "__main__":
