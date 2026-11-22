@@ -198,12 +198,25 @@ class ArrayInitializer(abc.ABC):
         ' sharded abstract mesh.'
     )
 
+  def with_shape_and_sharding(
+      self,
+      shape: tuple[int, ...],
+      sharding: jax.sharding.Sharding,
+  ) -> 'ArrayInitializer':
+    """Returns a copy of this initializer with the given shape and sharding."""
+    if shape == self.shape:
+      return self.with_sharding(sharding)
+    raise NotImplementedError(
+        f'{type(self).__name__} must implement with_shape_and_sharding to be'
+        ' lifted across a sharded mesh.'
+    )
+
 
 class RangedArrayInitializer(jax.ShapeDtypeStruct, ArrayInitializer):
   """An abstract integer array with a known `[minval, maxval)` range."""
 
-  def __init__(self, shape, dtype, minval, maxval):
-    jax.ShapeDtypeStruct.__init__(self, shape, dtype)
+  def __init__(self, shape, dtype, minval, maxval, sharding=None):
+    jax.ShapeDtypeStruct.__init__(self, shape, dtype, sharding=sharding)
     self.minval = minval
     self.maxval = maxval
 
@@ -219,17 +232,32 @@ class RangedArrayInitializer(jax.ShapeDtypeStruct, ArrayInitializer):
           lambda k: _int_initializer(
               k, self.shape, self.dtype, self.minval, self.maxval
           ),
+          out_sharding=_out_sharding(self),
       )
     return _int_initializer(
         rng, self.shape, self.dtype, self.minval, self.maxval
+    )
+
+  def with_sharding(
+      self, sharding: jax.sharding.Sharding
+  ) -> 'RangedArrayInitializer':
+    return self.with_shape_and_sharding(self.shape, sharding)
+
+  def with_shape_and_sharding(
+      self,
+      shape: tuple[int, ...],
+      sharding: jax.sharding.Sharding,
+  ) -> 'RangedArrayInitializer':
+    return RangedArrayInitializer(
+        shape, self.dtype, self.minval, self.maxval, sharding=sharding
     )
 
 
 class FloatRangedArrayInitializer(jax.ShapeDtypeStruct, ArrayInitializer):
   """An abstract float array initialized uniformly in `[minval, maxval)`."""
 
-  def __init__(self, shape, dtype, minval: float, maxval: float):
-    jax.ShapeDtypeStruct.__init__(self, shape, dtype)
+  def __init__(self, shape, dtype, minval: float, maxval: float, sharding=None):
+    jax.ShapeDtypeStruct.__init__(self, shape, dtype, sharding=sharding)
     self.minval = minval
     self.maxval = maxval
 
@@ -244,8 +272,23 @@ class FloatRangedArrayInitializer(jax.ShapeDtypeStruct, ArrayInitializer):
               minval=self.minval,
               maxval=self.maxval,
           ).astype(self.dtype),
+          out_sharding=_out_sharding(self),
       )
     return rng.uniform(self.minval, self.maxval, self.shape).astype(self.dtype)
+
+  def with_sharding(
+      self, sharding: jax.sharding.Sharding
+  ) -> 'FloatRangedArrayInitializer':
+    return self.with_shape_and_sharding(self.shape, sharding)
+
+  def with_shape_and_sharding(
+      self,
+      shape: tuple[int, ...],
+      sharding: jax.sharding.Sharding,
+  ) -> 'FloatRangedArrayInitializer':
+    return FloatRangedArrayInitializer(
+        shape, self.dtype, self.minval, self.maxval, sharding=sharding
+    )
 
 
 # Threshold (in number of elements) above which arrays are initialized directly
@@ -260,6 +303,14 @@ def _promote_float_dtype(dtype: jnp.dtype) -> jnp.dtype:
     return jnp.promote_types(dtype, jnp.float32)
   except jax.dtypes.TypePromotionError:
     return jnp.dtype(jnp.float32)
+
+
+def _out_sharding(x: jax.ShapeDtypeStruct | ArrayInitializer) -> Any:
+  if x.sharding is None:
+    return None
+  return (
+      x.format if getattr(x.format, 'layout', None) is not None else x.sharding
+  )
 
 
 def _run_on_device(
@@ -297,7 +348,7 @@ def _init_array(
   """Initializes a `ShapeDtypeStruct` on host (small) or device (large)."""
   x = _as_vmap_shape(x)
   dtype = jnp.dtype(x.dtype)
-  out_sharding = None if x.sharding is None else x.format
+  out_sharding = _out_sharding(x)
 
   if jnp.issubdtype(dtype, jnp.floating):
     dtype_ = _promote_float_dtype(dtype)
@@ -372,12 +423,13 @@ def _init_qarray(rng: np.random.Generator, qarray: qwix.QArray) -> qwix.QArray:
 def _init_leaf(rng: np.random.Generator, leaf: Any) -> Any:
   """Initializes a single abstract array leaf with layout and sharding."""
   if isinstance(leaf, ArrayInitializer):
-    if leaf.sharding is None:
-      out_sharding = None
-    else:
-      out_sharding = leaf.format if leaf.format is not None else leaf.sharding
+    out_sharding = _out_sharding(leaf)
     arr = leaf(rng)
-    if isinstance(arr, jax.Array) and out_sharding is None:
+    if isinstance(arr, jax.Array) and (
+        out_sharding is None
+        or getattr(arr, 'format', None) == out_sharding
+        or arr.sharding == out_sharding
+    ):
       return arr
     return jax.device_put(arr, out_sharding)
 

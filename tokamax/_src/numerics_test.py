@@ -345,6 +345,46 @@ class NumericsTest(parameterized.TestCase):
     self.assertEqual(out.shape, (8, 16))
     self.assertTrue((np.array(out) == 1.0).all())
 
+  def test_ranged_initializers_with_shape_and_sharding(self):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:1]), ('x',))
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x'))
+    int_init = numerics.RangedArrayInitializer((4,), jnp.int32, 0, 10)
+    lifted_int = int_init.with_shape_and_sharding((8,), sharding)
+    out_int = numerics.random_initialize(lifted_int)
+    self.assertEqual(out_int.shape, (8,))
+    self.assertEqual(out_int.sharding, sharding)
+    arr_int = np.asarray(out_int)
+    self.assertTrue(((arr_int >= 0) & (arr_int < 10)).all())
+
+    flt_init = numerics.FloatRangedArrayInitializer((4,), jnp.float32, 1.0, 2.0)
+    lifted_flt = flt_init.with_shape_and_sharding((8,), sharding)
+    out_flt = numerics.random_initialize(lifted_flt)
+    self.assertEqual(out_flt.shape, (8,))
+    self.assertEqual(out_flt.sharding, sharding)
+    arr_flt = np.asarray(out_flt)
+    self.assertTrue(((arr_flt >= 1.0) & (arr_flt < 2.0)).all())
+
+    with (
+        mock.patch.object(numerics, '_DEVICE_INIT_THRESHOLD', 1),
+        mock.patch.object(jax, 'device_put', wraps=jax.device_put) as mock_put,
+    ):
+      dev_int = numerics.random_initialize(lifted_int)
+      dev_flt = numerics.random_initialize(lifted_flt)
+      mock_put.assert_not_called()
+    self.assertIsInstance(dev_int, jax.Array)
+    self.assertIsInstance(dev_flt, jax.Array)
+    self.assertEqual(dev_int.sharding, sharding)
+    self.assertEqual(dev_flt.sharding, sharding)
+
+  def test_array_initializer_with_shape_and_sharding_default(self):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:1]), ('x',))
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x'))
+    init = _ShardedCustomArrayInitializer((4, 8), jnp.float32)
+    resharded = init.with_shape_and_sharding((4, 8), sharding)
+    self.assertEqual(resharded.sharding, sharding)
+    with self.assertRaisesRegex(NotImplementedError, 'with_shape_and_sharding'):
+      init.with_shape_and_sharding((8, 8), sharding)
+
 
 if __name__ == '__main__':
   absltest.main()
