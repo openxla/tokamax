@@ -43,9 +43,22 @@ For PRs modifying existing code, follow these guidelines:
 
 *   For any potentially performance-impacting changes, run a full benchmarking
     sweep across *all* defined `ArgSpecs` for the operator, and include the
-    results in the PR, to avoid any shape-specific regressions. If the op does
-    not have pre-defined ArgSpecs, create at least one that covers the common
-    use-case, and include it in the benchmark results.
+    results in the PR, to avoid any shape-specific regressions. Use
+    [`bench_diff`](https://openxla.org/tokamax/benchmark_diff) to compare your
+    change to its base commit on your GPU or TPU:
+
+    ```shell
+    pip install -e ".[bench,cuda]"  # Or ".[bench,tpu]" on TPU.
+    python -m tokamax.benchmarks.bench_diff diff --op=<op> --base_ref=main \
+        --output_dir=/tmp/bench_diff
+    ```
+
+    Paste the generated `summary.md` into the PR description, post
+    `report.md` as a PR comment, and attach `base.json` and `pr.json`. Fix
+    every 🔴 slower arg spec, ⚠️ numerics regression and ❌ new failure you
+    can, and explain the rest below the summary. If the op does not have
+    pre-defined ArgSpecs, create at least one that covers the common use-case,
+    and include it in the benchmark results.
 
 *   If your feature is under an opt-in flag (strongly preferred during
     development), be especially careful to ensure there is no accidental
@@ -80,4 +93,10 @@ If your PR introduces a new op, follow these guidelines:
     expected use-cases, and run a full benchmark sweep across them, to establish
     a baseline performance metric in comparison to the plain JAX implementation.
     If there is negligible speedup compared to the baseline, clearly explain why
-    a kernel implementation is justified.
+    a kernel implementation is justified. The `run` command of
+    [`bench_diff`](https://openxla.org/tokamax/benchmark_diff) times every
+    implementation, including the plain JAX one, on each `ArgSpec`. It finds
+    the op in `_src/ops/<op>/` or `_src/ops/experimental/<op>/`, from
+    `IMPLEMENTATIONS` in `api.py` and `ARG_SPECS` in `arg_specs.py`. Add the op
+    to `_OP_SOURCES` in `benchmarks/bench_diff.py` only if its package name
+    differs from the op name, or it uses other names.

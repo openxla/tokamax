@@ -25,6 +25,8 @@ toc:
     path: /tokamax/autotuning
   - title: Benchmarking
     path: /tokamax/benchmarking
+  - title: Benchmark Diffs
+    path: /tokamax/benchmark_diff
   - title: PyTorch TPU API
     path: /tokamax/pytorch
   - title: Library Design
