@@ -43,9 +43,17 @@ For PRs modifying existing code, follow these guidelines:
 
 *   For any potentially performance-impacting changes, run a full benchmarking
     sweep across *all* defined `ArgSpecs` for the operator, and include the
-    results in the PR, to avoid any shape-specific regressions. If the op does
-    not have pre-defined ArgSpecs, create at least one that covers the common
-    use-case, and include it in the benchmark results.
+    results in the PR, to avoid any shape-specific regressions.
+    [`bench_diff`](https://openxla.org/tokamax/benchmark_diff) does this on
+    your GPU or TPU:
+
+    ```shell
+    python -m tokamax.benchmarks.bench_diff diff --op=<op> --base_ref=main \
+        --output_dir=/tmp/bench_diff
+    ```
+
+    If the op does not have pre-defined ArgSpecs, create at least one that
+    covers the common use-case, and include it in the benchmark results.
 
 *   If your feature is under an opt-in flag (strongly preferred during
     development), be especially careful to ensure there is no accidental
@@ -80,4 +88,6 @@ If your PR introduces a new op, follow these guidelines:
     expected use-cases, and run a full benchmark sweep across them, to establish
     a baseline performance metric in comparison to the plain JAX implementation.
     If there is negligible speedup compared to the baseline, clearly explain why
-    a kernel implementation is justified.
+    a kernel implementation is justified. The `run` command of
+    [`bench_diff`](https://openxla.org/tokamax/benchmark_diff) times every
+    implementation, including the plain JAX one, on each `ArgSpec`.

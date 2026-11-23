@@ -72,3 +72,9 @@ VJP-function only, and `forward_and_vjp` to compute a full forward and VJP pass
 for benchmarking. Note that benchmarking VJP-only could result in OOMs, because
 the forward pass is computed outside the returned standardized function, with
 all intermediates baked into the HLO which remains resident in HBM memory.
+
+### Comparing a Change Against Its Base
+
+To benchmark an op on all of its `ArgSpecs` before and after a change, and get a
+report for your pull request, see
+[Benchmark Diffs](https://openxla.org/tokamax/benchmark_diff).
