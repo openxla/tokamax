@@ -17,7 +17,6 @@
 import dataclasses
 
 import jax
-from jax.experimental import hijax
 
 
 @jax.tree_util.register_dataclass
@@ -73,23 +72,3 @@ class ContiguousFusedWeightRef[T]:
 type WeightRef[T] = (
     SingleWeightRef[T] | FusedWeightRef[T] | ContiguousFusedWeightRef[T]
 )
-
-
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
-class QuantStashSlotRef:
-  """Resolved VMEM references for one ring slot of `QuantStash`.
-
-  Attributes:
-    stash: VMEM ref `[num_chunks, tile_m, ratio, stash_packing, lanes]` of
-      stashed results, one compact tile per chunk.
-    scale: VMEM ref `f32[tile_m, lanes]` of per-lane quantization scales.
-    inv_scale: VMEM ref `[out_packing * tile_m, lanes]` of replicated
-      reciprocal scales in `stash_dtype`.
-    ratio: Number of u32 words of `stash_dtype` per u32 word of output dtype.
-  """
-
-  stash: hijax.TransformedRef
-  scale: hijax.TransformedRef
-  inv_scale: hijax.TransformedRef
-  ratio: int = dataclasses.field(metadata=dict(static=True))

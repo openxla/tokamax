@@ -14,7 +14,7 @@
 # ==============================================================================
 """Main kernel module for orchestrating DMA and computation pipeline."""
 
-from collections.abc import Callable
+from collections.abc import Sequence
 import dataclasses
 import functools
 
@@ -64,45 +64,128 @@ def _matmul(
   )
 
 
-def _deferred_out_to_stash_vmem(
-    out_stash_ref: sram_io.QuantStash,
+def _quantize_and_store_out_even(
+    vmem_ref: hijax.TransformedRef,
+    cols: Sequence[jax.Array],
+    inv_even: jax.Array,
+    *,
+    out_dtype: jnp.dtype,
+    num_chunks: int,
+    packing: int,
+) -> None:
+  """Quantizes and stores an even number of `sublanes`-row blocks."""
+  # Even pairs of sublane groups pack two adjacent columns into bf16 and cast
+  # directly to 1-byte words: word k holds [c0[2k], c1[2k], c0[2k+1], c1[2k+1]].
+  # Repacking low/high u16 halves recovers compact words for rows 2k and 2k+1.
+  inv_even_bf16 = pltpu.bitcast(inv_even, jnp.bfloat16)
+  for chunk in range(num_chunks):
+    c0, c1, c2, c3 = cols[chunk * packing : (chunk + 1) * packing]
+    lo = pltpu.bitcast(
+        pltpu.pack_elementwise([c0, c1], packed_dtype=jnp.bfloat16),
+        jnp.bfloat16,
+    )
+    hi = pltpu.bitcast(
+        pltpu.pack_elementwise([c2, c3], packed_dtype=jnp.bfloat16),
+        jnp.bfloat16,
+    )
+    reg_io.store_quant_out_even_chunk(
+        vmem_ref,
+        chunk,
+        quant_util.quantize(lo, inv_even_bf16, out_dtype),
+        quant_util.quantize(hi, inv_even_bf16, out_dtype),
+    )
+
+
+def _quantize_and_store_out_tail(
+    vmem_ref: hijax.TransformedRef,
+    cols: Sequence[jax.Array],
+    inv_tail: jax.Array,
+    *,
+    first_row: int,
+    out_dtype: jnp.dtype,
+    num_chunks: int,
+    packing: int,
+    sublanes: int,
+    lanes: int,
+) -> None:
+  """Quantizes and stores a single trailing `sublanes`-row block."""
+
+  # A single sublane block cannot be bitcast to uint32 as row pairs; interleave
+  # its packed bf16 pairs in a small scoped VMEM buffer instead.
+  @functools.partial(
+      pl.run_scoped,
+      chunk_buf=pltpu.VMEM((2 * sublanes, lanes), jnp.uint32),
+      inv_buf=pltpu.VMEM((2 * sublanes, lanes), jnp.uint32),
+  )
+  def _run(
+      chunk_buf: hijax.TransformedRef, inv_buf: hijax.TransformedRef
+  ) -> None:
+    inv_tail_bf16 = reg_io.interleave_u32_as_bf16(inv_buf, inv_tail, inv_tail)
+    for chunk in range(num_chunks):
+      c0, c1, c2, c3 = cols[chunk * packing : (chunk + 1) * packing]
+      chunk_bf16 = reg_io.interleave_u32_as_bf16(
+          chunk_buf,
+          pltpu.pack_elementwise([c0, c1], packed_dtype=jnp.bfloat16),
+          pltpu.pack_elementwise([c2, c3], packed_dtype=jnp.bfloat16),
+      )
+      q_chunk = quant_util.quantize(chunk_bf16, inv_tail_bf16, out_dtype)
+      reg_io.store_quant_out_chunk(vmem_ref, first_row, chunk, q_chunk)
+
+
+def _quantize_and_store_out(
+    vmem_ref: hijax.TransformedRef,
     value: jax.Array,
-    grid_indices: sram_io.GridIndices,
     *,
     cfg: config.RoutingGmmConfig,
 ) -> None:
-  """Computes quantization scales and stashes `value` in VMEM."""
-  assert cfg.out.spec.quant is not None
-  scale, inv_scale = quant_util.compute_scale(
-      value.astype(jnp.float32), cfg.out.spec.dtype, cfg.out.spec.quant
-  )
-  reg_io.store_quant_stash(
-      out_stash_ref.slot_ref(grid_indices), value, scale, inv_scale
-  )
-
-
-def _deferred_stash_vmem_to_out_vmem(
-    out_stash_ref: sram_io.QuantStash,
-    grid_indices: sram_io.GridIndices,
-    *,
-    cfg: config.RoutingGmmConfig,
-) -> Callable[[hijax.TransformedRef, int], None]:
-  """Returns a per-row copy-out preprocessor that quantizes stashed strips."""
-  slot_ref = out_stash_ref.slot_ref(grid_indices)
+  """Quantizes `value` with per-lane scales directly into compact `vmem_ref`."""
+  out_spec = cfg.out.spec
+  quant = out_spec.quant
+  assert isinstance(quant, tensor_spec.LaneStridedQuantSpec)
+  out_dtype = out_spec.dtype
+  num_chunks = out_spec.num_logical_chunks // cfg.num_n
   sublanes = cfg.tpu_info.num_sublanes
+  rows, num_cols = value.shape
+  packing, lanes = map(int, vmem_ref.shape[2:])
+  assert packing == 4 and num_cols % lanes == 0
 
-  def _preprocess(vmem_ref: hijax.TransformedRef, r: int) -> None:
-    if r % sublanes != 0:
-      return
-    # Quantizing sublanes rows at a time bounds the VREG live range and lets
-    # row DMAs start before the full tile is quantized.
-    stashed, scale, inv_scale = reg_io.load_quant_stash_rows(
-        slot_ref, first_row=r, num_rows=sublanes
+  vmem_ref = pltpu.annotate(vmem_ref, no_hazard_no_deps=True)
+  value_f32 = value.astype(jnp.float32)
+  scale, inv_scale = quant_util.compute_scale(value_f32, out_dtype, quant)
+  reg_io.store_quant_out_scale(vmem_ref, scale, num_chunks=num_chunks)
+  inv_packed = pltpu.pack_elementwise(
+      [inv_scale, inv_scale], packed_dtype=jnp.bfloat16
+  )
+  cols = jnp.split(value_f32, num_cols // lanes, axis=-1)
+  pad_blocks = num_chunks * packing - len(cols)
+  if pad_blocks:
+    cols.extend([jnp.zeros_like(cols[0])] * pad_blocks)
+
+  even_rows = rows - rows % (2 * sublanes)
+  if even_rows:
+    has_tail = even_rows < rows
+    _quantize_and_store_out_even(
+        vmem_ref.at[:even_rows] if has_tail else vmem_ref,
+        [col[:even_rows] for col in cols] if has_tail else cols,
+        inv_packed[:even_rows] if has_tail else inv_packed,
+        out_dtype=out_dtype,
+        num_chunks=num_chunks,
+        packing=packing,
     )
-    q = quant_util.quantize(stashed, inv_scale, cfg.out.spec.dtype)
-    reg_io.store_quant_out(vmem_ref.at[pl.ds(r, sublanes)], q, scale)
 
-  return _preprocess
+  if even_rows < rows:
+    assert rows - even_rows == sublanes
+    _quantize_and_store_out_tail(
+        vmem_ref,
+        [col[even_rows:] for col in cols],
+        inv_packed[even_rows:],
+        first_row=even_rows,
+        out_dtype=out_dtype,
+        num_chunks=num_chunks,
+        packing=packing,
+        sublanes=sublanes,
+        lanes=lanes,
+    )
 
 
 def _shift_gm(
@@ -124,6 +207,7 @@ def _core_kernel(
     bucket_m: int,
     is_first_k2_step: bool,
     is_last_k2_step: bool,
+    copy_out: bool,
     cfg: config.RoutingGmmConfig,
 ) -> None:
   """Runs one static-bucket step, overlapping manual DMAs with MXU compute.
@@ -143,12 +227,12 @@ def _core_kernel(
     bucket_m: Static number of rows to compute.
     is_first_k2_step: Whether this is the first accumulation slice of the tile.
     is_last_k2_step: Whether this is the last accumulation slice of the tile.
+    copy_out: Whether to issue the previous tile's copy-out DMA.
     cfg: Static configuration for the routing GMM kernel.
   """
   num_xo_buffers = cfg.plan.num_xo_buffers
   x_bref, out_bref = final_allocs.x_bref, final_allocs.out
   out_acc_ref = final_allocs.out_acc
-  out_stash_ref = final_allocs.out_stash
 
   # Step 1: Wait DMA for the current step slot.
   if is_first_k2_step:
@@ -197,15 +281,8 @@ def _core_kernel(
   # Start output DMA for previous step slot after the loads because a remote
   # DMA is a global memory barrier, so issuing it earlier would hold every
   # load and the matmul behind it instead of sharing bundles with the matmul.
-  if is_first_k2_step:
-    prev_grid = _shift_gm(grid_indices, -1)
-    preprocess = None
-    if cfg.defer_out_to_stash:
-      assert out_stash_ref is not None
-      preprocess = _deferred_stash_vmem_to_out_vmem(
-          out_stash_ref, prev_grid, cfg=cfg
-      )
-    out_bref.branchless_copy_out(out_hbm_ref, prev_grid, preprocess=preprocess)
+  if copy_out:
+    out_bref.branchless_copy_out(out_hbm_ref, _shift_gm(grid_indices, -1))
 
   # Later slices accumulate onto the partial sum of earlier slices.
   if not is_first_k2_step:
@@ -214,9 +291,8 @@ def _core_kernel(
 
   # Step 5: Write output into VMEM, or save the partial sum across slices.
   if is_last_k2_step:
-    if cfg.defer_out_to_stash:
-      assert out_stash_ref is not None
-      _deferred_out_to_stash_vmem(out_stash_ref, act, grid_indices, cfg=cfg)
+    if cfg.out.spec.quant is not None:
+      _quantize_and_store_out(out_ref.at[:bucket_m], act, cfg=cfg)
     else:
       reg_io.store_out(out_ref.at[:bucket_m], act)
   else:
@@ -240,7 +316,12 @@ def _inner_pipeline(
   grid_indices = (n_id, gm_id, k2_id, k1_id)
 
   def bucket_fn(bucket_m: int) -> None:
-    def _call_kernel(*, is_first_k2_step: bool, is_last_k2_step: bool) -> None:
+    def _call_kernel(
+        *,
+        is_first_k2_step: bool = False,
+        is_last_k2_step: bool = False,
+        copy_out: bool = False,
+    ) -> None:
       _core_kernel(
           in_ref,
           out_ref,
@@ -251,35 +332,60 @@ def _inner_pipeline(
           bucket_m=bucket_m,
           is_first_k2_step=is_first_k2_step,
           is_last_k2_step=is_last_k2_step,
+          copy_out=copy_out,
           cfg=cfg,
       )
 
+    # Keep copy_out on slice 0 for small-m tiles to avoid delaying decode.
+    delay_copy_out = cfg.plan.tile_m >= 64
+
     @jax.named_scope(f"bm{bucket_m}_first_last")
     def bucket_fn_first_last():
-      _call_kernel(is_first_k2_step=True, is_last_k2_step=True)
+      _call_kernel(is_first_k2_step=True, is_last_k2_step=True, copy_out=True)
 
     @jax.named_scope(f"bm{bucket_m}_first")
     def bucket_fn_first():
-      _call_kernel(is_first_k2_step=True, is_last_k2_step=False)
+      _call_kernel(is_first_k2_step=True, copy_out=not delay_copy_out)
+
+    @jax.named_scope(f"bm{bucket_m}_second")
+    def bucket_fn_second():
+      _call_kernel(copy_out=True)
 
     @jax.named_scope(f"bm{bucket_m}_mid")
     def bucket_fn_mid():
-      _call_kernel(is_first_k2_step=False, is_last_k2_step=False)
+      _call_kernel()
 
     @jax.named_scope(f"bm{bucket_m}_last")
     def bucket_fn_last():
-      _call_kernel(is_first_k2_step=False, is_last_k2_step=True)
+      _call_kernel(
+          is_last_k2_step=True,
+          copy_out=delay_copy_out and cfg.num_k2 == 2,
+      )
 
     # Only compile the variants that can run for the given num_k2.
     is_first_k2 = k2_id == 0
     is_last_k2 = k2_id == cfg.num_k2 - 1
-    if cfg.num_k2 == 1:
-      bucket_fn_first_last()
-    elif cfg.num_k2 == 2:
-      lax.cond(is_first_k2, bucket_fn_first, bucket_fn_last)
-    else:
-      k2_idx = jnp.where(is_first_k2, 0, jnp.where(is_last_k2, 2, 1))
-      lax.switch(k2_idx, [bucket_fn_first, bucket_fn_mid, bucket_fn_last])
+    match cfg.num_k2:
+      case 1:
+        bucket_fn_first_last()
+      case 2:
+        lax.cond(is_first_k2, bucket_fn_first, bucket_fn_last)
+      case 3 if delay_copy_out:
+        k2_idx = jnp.where(is_first_k2, 0, jnp.where(is_last_k2, 2, 1))
+        lax.switch(k2_idx, [bucket_fn_first, bucket_fn_second, bucket_fn_last])
+      case _ if delay_copy_out:
+        k2_idx = jnp.where(
+            is_first_k2,
+            0,
+            jnp.where(k2_id == 1, 1, jnp.where(is_last_k2, 3, 2)),
+        )
+        lax.switch(
+            k2_idx,
+            [bucket_fn_first, bucket_fn_second, bucket_fn_mid, bucket_fn_last],
+        )
+      case _:
+        k2_idx = jnp.where(is_first_k2, 0, jnp.where(is_last_k2, 2, 1))
+        lax.switch(k2_idx, [bucket_fn_first, bucket_fn_mid, bucket_fn_last])
 
   # Select which bucket to choose based on number of active rows of given tile.
   num_rows = metadata_ref.gm_id_to_num_rows[gm_id]
@@ -343,15 +449,8 @@ def _epilogue(
   # Issue DMA for final compute tile and drain all output buffers.
   # Output written into VMEM at step i is copied out at step i + 1, so the
   # final compute step's output DMA is issued here.
-  last_grid = (last_n, num_gm - 1, 0, 0)
-  preprocess = None
-  if cfg.defer_out_to_stash:
-    assert final_allocs.out_stash is not None
-    preprocess = _deferred_stash_vmem_to_out_vmem(
-        final_allocs.out_stash, last_grid, cfg=cfg
-    )
   final_allocs.out.branchless_copy_out(
-      out_hbm_ref, last_grid, preprocess=preprocess
+      out_hbm_ref, (last_n, num_gm - 1, 0, 0)
   )
   for buf_idx in range(cfg.plan.num_xo_buffers):
     final_allocs.out.branchless_wait_out(
