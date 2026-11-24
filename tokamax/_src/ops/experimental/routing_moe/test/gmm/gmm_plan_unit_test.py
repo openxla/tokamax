@@ -892,88 +892,6 @@ class W2MatmulDtypeTest(parameterized.TestCase):
     self.assertEqual(resolved.w2_matmul_dtype, jnp.dtype(jnp.float8_e4m3fn))
 
 
-class QuantStashPlanTest(parameterized.TestCase):
-
-  def test_unquantized_out_resolves_stash_fields_to_none(self):
-    resolved = _resolve(8)
-    self.assertIsNone(resolved.num_stash_buffers)
-    self.assertIsNone(resolved.stash_dtype)
-
-  def test_quantized_out_resolves_default_stash_fields(self):
-    fmt = out_format_lib.ActivationFormat(
-        dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
-    )
-    resolved = _resolve(8, out_format=fmt, size_n=1024)
-    self.assertEqual(resolved.num_stash_buffers, 2)
-    self.assertEqual(resolved.stash_dtype, jnp.dtype(jnp.bfloat16))
-
-  def test_explicit_supported_stash_fields_are_preserved(self):
-    fmt = out_format_lib.ActivationFormat(
-        dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
-    )
-    custom_plan = gmm_plan.RoutingGmmPlan(
-        num_stash_buffers=2, stash_dtype=jnp.bfloat16
-    )
-    resolved = _resolve(8, custom_plan, out_format=fmt, size_n=1024)
-    self.assertEqual(resolved.num_stash_buffers, 2)
-    self.assertEqual(resolved.stash_dtype, jnp.dtype(jnp.bfloat16))
-
-  @parameterized.named_parameters(
-      dict(
-          testcase_name="extra_stash_buffers",
-          extra_plan=gmm_plan.RoutingGmmPlan(num_stash_buffers=3),
-      ),
-      dict(
-          testcase_name="wider_stash_dtype",
-          extra_plan=gmm_plan.RoutingGmmPlan(stash_dtype=jnp.float32),
-      ),
-  )
-  def test_tiling_and_fusion_vmem_estimates_account_for_stash(
-      self, extra_plan: gmm_plan.RoutingGmmPlan
-  ):
-    fmt = out_format_lib.ActivationFormat(
-        dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
-    )
-    # 13.5 MB fits tile_m=256 with 2 bf16 stash buffers (13,377,536 bytes), but
-    # overflows to tile_m=128 with 3 buffers or f32 stash dtype. 512 tokens with
-    # 16 experts give 320 expected rows per group so target >= 256.
-    single_budget = dict(vmem_limit_bytes=13_500_000, vmem_usage_fraction=1.0)
-    default_single = _resolve(
-        512,
-        gmm_plan.RoutingGmmPlan(**single_budget),
-        out_format=fmt,
-        size_n=1024,
-        num_experts=16,
-    )
-    larger_stash_single = _resolve(
-        512,
-        dataclasses.replace(extra_plan, **single_budget),
-        out_format=fmt,
-        size_n=1024,
-        num_experts=16,
-    )
-    self.assertEqual(default_single.tile_m, 256)
-    self.assertEqual(larger_stash_single.tile_m, 128)
-
-    # 13.55 MB fits fused up/down with 2 bf16 stash buffers (13,459,456 bytes),
-    # but unfuses with 3 buffers or f32 stash dtype. 32 tokens give tile_m=32.
-    fused_budget = dict(vmem_limit_bytes=13_550_000, vmem_usage_fraction=1.0)
-    default_two_stage = _resolve(
-        32,
-        gmm_plan.RoutingGmmPlan(**fused_budget),
-        with_down=True,
-        out_format=fmt,
-    )
-    larger_stash_two_stage = _resolve(
-        32,
-        dataclasses.replace(extra_plan, **fused_budget),
-        with_down=True,
-        out_format=fmt,
-    )
-    self.assertTrue(default_two_stage.fuse_up_and_down)
-    self.assertFalse(larger_stash_two_stage.fuse_up_and_down)
-
-
 def _shape_bytes(shape: tuple[int, ...], dtype: jax.typing.DTypeLike) -> int:
   return math.prod(shape) * jnp.dtype(dtype).itemsize
 
@@ -1719,6 +1637,56 @@ class VmemEstimateTest(parameterized.TestCase):
         num_w_buffers * 19 * size_n * bytes_per_f32,
     )
 
+  def test_vmem_estimate_quantized_out_tail_buffers(self):
+    tpu_info = _tpu_info()
+    gmm_spec = _make_spec(8)
+    out_quant = out_format_lib.ResolvedLaneStrided(
+        block_col_size=gmm_spec.size_out_n
+    )
+
+    def estimate(tile_m: int, *, quantized_out: bool) -> int:
+      out_dtype = jnp.float8_e4m3fn if quantized_out else jnp.bfloat16
+      return gmm_plan._vmem_estimate(
+          x=gmm_spec.x,
+          w=gmm_spec.w,
+          is_fused_act=gmm_spec.is_fused_act,
+          matmul_dtype=jnp.dtype(jnp.float8_e4m3fn),
+          acc_dtype=jnp.dtype(jnp.bfloat16),
+          out_dtype=jnp.dtype(out_dtype),
+          out_quant=out_quant if quantized_out else None,
+          tile_m=tile_m,
+          tile_k=gmm_spec.size_k,
+          tile_n=gmm_spec.size_out_n,
+          num_xo_buffers=3,
+          num_w_buffers=2,
+          tpu_info=tpu_info,
+      )
+
+    sublanes = tpu_info.num_sublanes
+    tail_bytes = 4 * sublanes * tpu_info.sublane_bytes
+    # For even multiples of sublanes, out_vmem scales linearly with tile_m; an
+    # odd sublane count adds `tail_bytes` once when `out_quant` is set.
+    even_step = estimate(4 * sublanes, quantized_out=True) - estimate(
+        2 * sublanes, quantized_out=True
+    )
+    per_sublane = even_step // 2
+    self.assertEqual(
+        estimate(sublanes, quantized_out=True),
+        estimate(2 * sublanes, quantized_out=True) - per_sublane + tail_bytes,
+    )
+    self.assertEqual(
+        estimate(3 * sublanes, quantized_out=True),
+        estimate(2 * sublanes, quantized_out=True) + per_sublane + tail_bytes,
+    )
+    unquant_per_sublane = (
+        estimate(4 * sublanes, quantized_out=False)
+        - estimate(2 * sublanes, quantized_out=False)
+    ) // 2
+    self.assertEqual(
+        estimate(3 * sublanes, quantized_out=False),
+        estimate(2 * sublanes, quantized_out=False) + unquant_per_sublane,
+    )
+
   @parameterized.named_parameters(
       dict(testcase_name="single", with_down=False),
       dict(testcase_name="up_down", with_down=True),
@@ -2159,7 +2127,7 @@ class BufferingAndLookaheadTest(parameterized.TestCase):
         tpu_info=tpu_8i,
         remote_scatter=True,
     )
-    self.assertEqual(max_fp8.num_xo_buffers, 9)
+    self.assertEqual(max_fp8.num_xo_buffers, 10)
 
     flash_bf16 = _resolve(
         16384,
@@ -2792,10 +2760,8 @@ class GmmPlanDefaultsTest(parameterized.TestCase):
     self.assertEqual(
         defaults,
         gmm_plan.GmmPlanDefaults(
-            num_stash_buffers=2,
             acc_dtype=jnp.bfloat16.dtype,
             x_quant_block_size=512,
-            stash_dtype=jnp.bfloat16.dtype,
             vmem_usage_fraction=0.9,
             max_num_xo_buffers=16,
             max_tile_m=256,

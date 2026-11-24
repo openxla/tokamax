@@ -50,7 +50,6 @@ class RoutingGmmPlan:
   bucket_base: int | None = None
   num_xo_buffers: int | None = None
   num_w_buffers: int | None = None
-  num_stash_buffers: int | None = None
   # Accumulator dtype across quantization blocks and K tiles.
   acc_dtype: jax.typing.DTypeLike | None = None
   # Dtype in which inputs are fed to the MXU. Performs dynamic quantization if
@@ -61,8 +60,6 @@ class RoutingGmmPlan:
   w2_matmul_dtype: jax.typing.DTypeLike | None = None
   # Block size if dynamic quantization is performed.
   x_quant_block_size: int | None = None
-  # VMEM staging dtype for output tiles before output quantization.
-  stash_dtype: jax.typing.DTypeLike | None = None
   # Whether gate/up and down projections run in one fused kernel when w2 is set.
   fuse_up_and_down: bool | None = None
   vmem_limit_bytes: int | None = None
@@ -135,13 +132,9 @@ class RoutingGmmPlan:
 class GmmPlanDefaults:
   """Static and hardware-derived defaults for unset RoutingGmmPlan fields."""
 
-  # Applied when output quantization is enabled.
-  num_stash_buffers: int
   acc_dtype: jnp.dtype
   # Applied when activation subchannel quantization is enabled.
   x_quant_block_size: int
-  # Applied when output quantization is enabled.
-  stash_dtype: jnp.dtype
   vmem_usage_fraction: float
   max_num_xo_buffers: int
   max_tile_m: int
@@ -166,11 +159,9 @@ class GmmPlanDefaults:
     """
     del tpu_info
     return cls(
-        num_stash_buffers=2,
         acc_dtype=jnp.bfloat16.dtype,
         # TODO: Choose different block size based on HW.
         x_quant_block_size=512,
-        stash_dtype=jnp.bfloat16.dtype,
         vmem_usage_fraction=0.9,
         # TODO: Derive the default cap of 16 analytically from
         # remote scatter latency and Mosaic pipeline overhead.
@@ -280,16 +271,12 @@ class ResolvedGmmPlan:
   bucket_base: int
   num_xo_buffers: int
   num_w_buffers: int
-  # It is None unless the output is quantized.
-  num_stash_buffers: int | None
   acc_dtype: jnp.dtype
   matmul_dtype: jnp.dtype
   # It is None unless w2 is set.
   w2_matmul_dtype: jnp.dtype | None
   # It is None unless x is dynamically quantized.
   x_quant_block_size: int | None
-  # It is None unless the output is quantized.
-  stash_dtype: jnp.dtype | None
   fuse_up_and_down: bool
   vmem_limit_bytes: int
   live_group_walk: bool
@@ -367,9 +354,6 @@ class ResolvedGmmPlan:
         out_format=out_format,
         tpu_info=tpu_info,
     )
-    num_stash_buffers, stash_dtype = _resolve_stash(
-        plan, defaults=defaults, out_quant=out_format.quant
-    )
 
     live_group_walk = _resolve_live_group_walk(plan, spec=spec)
     smem_indices = _resolve_smem_indices(plan, spec=spec, tpu_info=tpu_info)
@@ -401,8 +385,6 @@ class ResolvedGmmPlan:
         acc_dtype=acc_dtype,
         out_dtype=out_format.dtype,
         out_quant=out_format.quant,
-        num_stash_buffers=num_stash_buffers,
-        stash_dtype=stash_dtype,
         vmem_limit_bytes=effective_vmem_limit_bytes,
         tpu_info=tpu_info,
     )
@@ -439,8 +421,6 @@ class ResolvedGmmPlan:
           matmul_dtype=matmul_dtype,
           w2_matmul_dtype=w2_matmul_dtype,
           acc_dtype=acc_dtype,
-          num_stash_buffers=num_stash_buffers,
-          stash_dtype=stash_dtype,
           fuse_up_and_down=fuse_up_and_down,
           smem_indices=smem_indices,
           spec=spec,
@@ -456,12 +436,10 @@ class ResolvedGmmPlan:
         bucket_base=tiling.bucket_base,
         num_xo_buffers=num_xo_buffers,
         num_w_buffers=tiling.num_w_buffers,
-        num_stash_buffers=num_stash_buffers,
         acc_dtype=acc_dtype,
         matmul_dtype=matmul_dtype,
         w2_matmul_dtype=w2_matmul_dtype,
         x_quant_block_size=x_quant_block_size,
-        stash_dtype=stash_dtype,
         fuse_up_and_down=fuse_up_and_down,
         vmem_limit_bytes=vmem_limit_bytes,
         live_group_walk=live_group_walk,
@@ -515,8 +493,6 @@ def resolve_tiling_and_fusion(
     acc_dtype: jnp.dtype,
     out_dtype: jnp.dtype,
     out_quant: out_format_lib.ResolvedQuantFormat | None,
-    num_stash_buffers: int | None = None,
-    stash_dtype: jnp.dtype | None = None,
     vmem_limit_bytes: int,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> tuple[Tiling, bool]:
@@ -537,8 +513,6 @@ def resolve_tiling_and_fusion(
     acc_dtype: Accumulator dtype.
     out_dtype: Output dtype of the layer.
     out_quant: Optional output quantization format of the layer.
-    num_stash_buffers: Stash buffer count when `out_quant` is set, else None.
-    stash_dtype: Stash VMEM dtype when `out_quant` is set, else None.
     vmem_limit_bytes: VMEM budget of the kernel.
     tpu_info: TPU the kernel runs on.
 
@@ -559,8 +533,6 @@ def resolve_tiling_and_fusion(
         acc_dtype=acc_dtype,
         out_dtype=out_dtype,
         out_quant=out_quant,
-        num_stash_buffers=num_stash_buffers,
-        stash_dtype=stash_dtype,
         vmem_limit_bytes=vmem_limit_bytes,
         tpu_info=tpu_info,
     )
@@ -581,8 +553,6 @@ def resolve_tiling_and_fusion(
       acc_dtype=acc_dtype,
       out_dtype=out_dtype,
       out_quant=out_quant,
-      num_stash_buffers=num_stash_buffers,
-      stash_dtype=stash_dtype,
       vmem_limit_bytes=vmem_limit_bytes,
       tpu_info=tpu_info,
   )
@@ -928,25 +898,6 @@ def _resolve_live_group_walk(
   return True
 
 
-def _resolve_stash(
-    plan: RoutingGmmPlan,
-    *,
-    defaults: GmmPlanDefaults,
-    out_quant: out_format_lib.ResolvedQuantFormat | None,
-) -> tuple[int | None, jnp.dtype | None]:
-  """Resolves VMEM stash parameters for quantized output."""
-  num_stash_buffers = plan.num_stash_buffers
-  stash_dtype = (
-      None if plan.stash_dtype is None else jnp.dtype(plan.stash_dtype)
-  )
-  if out_quant is not None:
-    if num_stash_buffers is None:
-      num_stash_buffers = defaults.num_stash_buffers
-    if stash_dtype is None:
-      stash_dtype = defaults.stash_dtype
-  return num_stash_buffers, stash_dtype
-
-
 def _resolve_w2_matmul_dtype(
     plan: RoutingGmmPlan,
     *,
@@ -1111,8 +1062,6 @@ def _fused_tiling(
     acc_dtype: jnp.dtype,
     out_dtype: jnp.dtype,
     out_quant: out_format_lib.ResolvedQuantFormat | None,
-    num_stash_buffers: int | None = None,
-    stash_dtype: jnp.dtype | None = None,
     vmem_limit_bytes: int,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> Tiling | None:
@@ -1131,8 +1080,6 @@ def _fused_tiling(
     acc_dtype: Accumulator dtype.
     out_dtype: Output dtype.
     out_quant: Optional output quantization format.
-    num_stash_buffers: Stash buffer count when `out_quant` is set, else None.
-    stash_dtype: Stash VMEM dtype when `out_quant` is set, else None.
     vmem_limit_bytes: VMEM budget of the kernel.
     tpu_info: TPU the kernel runs on.
 
@@ -1167,8 +1114,6 @@ def _fused_tiling(
       tile_k=tile_k,
       tile_n=tile_n,
       num_xo_buffers=num_xo_buffers,
-      num_stash_buffers=num_stash_buffers,
-      stash_dtype=stash_dtype,
       tpu_info=tpu_info,
   )
 
@@ -1429,8 +1374,6 @@ def _vmem_estimate(
     tile_n: int,
     num_xo_buffers: int,
     num_w_buffers: int,
-    num_stash_buffers: int | None = None,
-    stash_dtype: jnp.dtype | None = None,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> int:
   """Estimates VMEM usage in bytes for routing GMM."""
@@ -1455,14 +1398,9 @@ def _vmem_estimate(
   )
   x_vmem = num_xo_buffers * tile_m * x_chunks * chunk_bytes
   out_vmem = num_xo_buffers * tile_m * out_chunks * chunk_bytes
-  if out_quant is not None:
-    assert num_stash_buffers is not None and stash_dtype is not None
-    out_bits = jax.dtypes.itemsize_bits(out_dtype)
-    stash_bits = jax.dtypes.itemsize_bits(stash_dtype)
-    stash_ratio = max(stash_bits // out_bits, 1)
-    stash_cols = out_logical_chunks * out_chunk_cols
-    out_vmem += num_stash_buffers * tile_m * stash_cols * stash_bits // 8
-    out_vmem += num_stash_buffers * (1 + stash_ratio) * tile_m * chunk_bytes
+  if out_quant is not None and tile_m % (2 * tpu_info.num_sublanes) != 0:
+    # Scoped `chunk_buf` and `inv_buf` in `_quantize_and_store_out_tail`.
+    out_vmem += 4 * tpu_info.num_sublanes * chunk_bytes
 
   num_w1_refs = 2 if is_fused_act else 1
   w1_n_tile = tile_n if w2 is None else tile_k2
@@ -1727,8 +1665,6 @@ def _grow_num_xo_buffers(
     matmul_dtype: jnp.dtype,
     w2_matmul_dtype: jnp.dtype | None,
     acc_dtype: jnp.dtype,
-    num_stash_buffers: int | None,
-    stash_dtype: jnp.dtype | None,
     fuse_up_and_down: bool,
     smem_indices: bool,
     spec: gmm_spec_lib.RoutingGmmSpec,
@@ -1788,8 +1724,6 @@ def _grow_num_xo_buffers(
         tile_n=tiling.tile_n,
         num_xo_buffers=num_xo_buffers,
         num_w_buffers=tiling.num_w_buffers,
-        num_stash_buffers=num_stash_buffers,
-        stash_dtype=stash_dtype,
         tpu_info=tpu_info,
     )
     if vmem > vmem_limit_bytes:
@@ -1820,8 +1754,6 @@ def calculate_tiling(
     acc_dtype: jnp.dtype,
     out_dtype: jnp.dtype | None = None,
     out_quant: out_format_lib.ResolvedQuantFormat | None = None,
-    num_stash_buffers: int | None = None,
-    stash_dtype: jnp.dtype | None = None,
     vmem_limit_bytes: int,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> Tiling:
@@ -1835,8 +1767,6 @@ def calculate_tiling(
     acc_dtype: Accumulator dtype.
     out_dtype: Output dtype of the kernel, or None to default to `spec.x.dtype`.
     out_quant: Optional output quantization format.
-    num_stash_buffers: Stash buffer count when `out_quant` is set, else None.
-    stash_dtype: Stash VMEM dtype when `out_quant` is set, else None.
     vmem_limit_bytes: VMEM budget of the kernel.
     tpu_info: TPU the kernel runs on.
 
@@ -1876,13 +1806,11 @@ def calculate_tiling(
     w_plan_tile_n = plan.tile_n
     w_out_dtype = act_dtype if out_dtype is None else out_dtype
     w_out_quant = out_quant
-    w_num_stash_buffers, w_stash_dtype = num_stash_buffers, stash_dtype
   else:
     w_out_n = spec.size_k2
     w_plan_tile_n = plan.tile_k2
     w_out_dtype = act_dtype
     w_out_quant = None
-    w_num_stash_buffers, w_stash_dtype = None, None
 
   out_chunk_cols = layout_util.get_packing(w_out_dtype) * tpu_info.num_lanes
 
@@ -1899,8 +1827,6 @@ def calculate_tiling(
       tile_k=tile_k,
       num_xo_buffers=num_xo_buffers,
       num_w_buffers=num_w_buffers,
-      num_stash_buffers=w_num_stash_buffers,
-      stash_dtype=w_stash_dtype,
       tpu_info=tpu_info,
   )
 
