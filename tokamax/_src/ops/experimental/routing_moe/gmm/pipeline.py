@@ -124,6 +124,7 @@ def _core_kernel(
     bucket_m: int,
     is_first_k2_step: bool,
     is_last_k2_step: bool,
+    copy_out: bool,
     cfg: config.RoutingGmmConfig,
 ) -> None:
   """Runs one static-bucket step, overlapping manual DMAs with MXU compute.
@@ -143,6 +144,7 @@ def _core_kernel(
     bucket_m: Static number of rows to compute.
     is_first_k2_step: Whether this is the first accumulation slice of the tile.
     is_last_k2_step: Whether this is the last accumulation slice of the tile.
+    copy_out: Whether to issue the previous tile's copy-out DMA.
     cfg: Static configuration for the routing GMM kernel.
   """
   num_xo_buffers = cfg.plan.num_xo_buffers
@@ -197,7 +199,7 @@ def _core_kernel(
   # Start output DMA for previous step slot after the loads because a remote
   # DMA is a global memory barrier, so issuing it earlier would hold every
   # load and the matmul behind it instead of sharing bundles with the matmul.
-  if is_first_k2_step:
+  if copy_out:
     prev_grid = _shift_gm(grid_indices, -1)
     preprocess = None
     if cfg.defer_out_to_stash:
@@ -240,7 +242,12 @@ def _inner_pipeline(
   grid_indices = (n_id, gm_id, k2_id, k1_id)
 
   def bucket_fn(bucket_m: int) -> None:
-    def _call_kernel(*, is_first_k2_step: bool, is_last_k2_step: bool) -> None:
+    def _call_kernel(
+        *,
+        is_first_k2_step: bool = False,
+        is_last_k2_step: bool = False,
+        copy_out: bool = False,
+    ) -> None:
       _core_kernel(
           in_ref,
           out_ref,
@@ -251,35 +258,60 @@ def _inner_pipeline(
           bucket_m=bucket_m,
           is_first_k2_step=is_first_k2_step,
           is_last_k2_step=is_last_k2_step,
+          copy_out=copy_out,
           cfg=cfg,
       )
 
+    # Keep copy_out on slice 0 for small-m tiles to avoid delaying decode.
+    delay_copy_out = cfg.plan.tile_m >= 64
+
     @jax.named_scope(f"bm{bucket_m}_first_last")
     def bucket_fn_first_last():
-      _call_kernel(is_first_k2_step=True, is_last_k2_step=True)
+      _call_kernel(is_first_k2_step=True, is_last_k2_step=True, copy_out=True)
 
     @jax.named_scope(f"bm{bucket_m}_first")
     def bucket_fn_first():
-      _call_kernel(is_first_k2_step=True, is_last_k2_step=False)
+      _call_kernel(is_first_k2_step=True, copy_out=not delay_copy_out)
+
+    @jax.named_scope(f"bm{bucket_m}_second")
+    def bucket_fn_second():
+      _call_kernel(copy_out=True)
 
     @jax.named_scope(f"bm{bucket_m}_mid")
     def bucket_fn_mid():
-      _call_kernel(is_first_k2_step=False, is_last_k2_step=False)
+      _call_kernel()
 
     @jax.named_scope(f"bm{bucket_m}_last")
     def bucket_fn_last():
-      _call_kernel(is_first_k2_step=False, is_last_k2_step=True)
+      _call_kernel(
+          is_last_k2_step=True,
+          copy_out=delay_copy_out and cfg.num_k2 == 2,
+      )
 
     # Only compile the variants that can run for the given num_k2.
     is_first_k2 = k2_id == 0
     is_last_k2 = k2_id == cfg.num_k2 - 1
-    if cfg.num_k2 == 1:
-      bucket_fn_first_last()
-    elif cfg.num_k2 == 2:
-      lax.cond(is_first_k2, bucket_fn_first, bucket_fn_last)
-    else:
-      k2_idx = jnp.where(is_first_k2, 0, jnp.where(is_last_k2, 2, 1))
-      lax.switch(k2_idx, [bucket_fn_first, bucket_fn_mid, bucket_fn_last])
+    match cfg.num_k2:
+      case 1:
+        bucket_fn_first_last()
+      case 2:
+        lax.cond(is_first_k2, bucket_fn_first, bucket_fn_last)
+      case 3 if delay_copy_out:
+        k2_idx = jnp.where(is_first_k2, 0, jnp.where(is_last_k2, 2, 1))
+        lax.switch(k2_idx, [bucket_fn_first, bucket_fn_second, bucket_fn_last])
+      case _ if delay_copy_out:
+        k2_idx = jnp.where(
+            is_first_k2,
+            0,
+            jnp.where(k2_id == 1, 1, jnp.where(is_last_k2, 3, 2)),
+        )
+        lax.switch(
+            k2_idx,
+            [bucket_fn_first, bucket_fn_second, bucket_fn_mid, bucket_fn_last],
+        )
+      case _:
+        k2_idx = jnp.where(is_first_k2, 0, jnp.where(is_last_k2, 2, 1))
+        lax.switch(k2_idx, [bucket_fn_first, bucket_fn_mid, bucket_fn_last])
 
   # Select which bucket to choose based on number of active rows of given tile.
   num_rows = metadata_ref.gm_id_to_num_rows[gm_id]
