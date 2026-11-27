@@ -15,7 +15,7 @@
 
 import dataclasses
 import math
-from typing import Any
+from typing import Any, Literal
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -1051,7 +1051,7 @@ class FlashLcePallasMosaicTpuKernelTest(parameterized.TestCase):
       ),
   )
   def test_bwd_single_w_h1_multi_b_blocks(
-      self, b_dim: int, v_dim: int, reduction: str
+      self, b_dim: int, v_dim: int, reduction: Literal["sum", "mean", "none"]
   ) -> None:
     """Tests backward with num_h_blocks=1 (single_w_h1 on Gen7+) and num_b>1."""
     h_dim = 256
@@ -1117,7 +1117,10 @@ class FlashLcePallasMosaicTpuKernelTest(parameterized.TestCase):
       ),
   )
   def test_bwd_non_finite_dout_oob_batch_masking(
-      self, h_dim: int, h_block_size: int, reduction: str
+      self,
+      h_dim: int,
+      h_block_size: int,
+      reduction: Literal["sum", "mean", "none"],
   ) -> None:
     """Verifies non-finite dout does not leak NaNs from OOB batch rows."""
     b_dim, v_dim = 1152, 1024  # rem_b = 128 for b_block_size=1024
@@ -1146,6 +1149,150 @@ class FlashLcePallasMosaicTpuKernelTest(parameterized.TestCase):
     self.assertFalse(bool(jnp.any(jnp.isnan(kernel_grad_w))))
     self.assertTrue(bool(jnp.all(kernel_grad_w[:, 0] == -jnp.inf)))
     self.assertTrue(bool(jnp.all(kernel_grad_w[:, 1:] == jnp.inf)))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="small_sum_f32",
+          b_dim=1024,
+          h_dim=512,
+          v_dim=2048,
+          reduction="sum",
+          dtype=jnp.float32,
+          buffer_count=(2, 2),
+      ),
+      dict(
+          testcase_name="medium_mean_bf16",
+          b_dim=4096,
+          h_dim=1024,
+          v_dim=4096,
+          reduction="mean",
+          dtype=jnp.bfloat16,
+          buffer_count=(2, 2),
+      ),
+      dict(
+          testcase_name="unaligned_none_f32",
+          b_dim=2300,
+          h_dim=520,
+          v_dim=2664,
+          reduction="none",
+          dtype=jnp.float32,
+          buffer_count=(2, 2),
+      ),
+      dict(
+          testcase_name="single_w_h1_multi_v_odd_bf16",
+          b_dim=1024,
+          h_dim=512,
+          v_dim=2500,
+          reduction="mean",
+          dtype=jnp.bfloat16,
+          buffer_count=(2, 2),
+          block_sizes=(1024, 512, 512),
+      ),
+      dict(
+          testcase_name="single_buffered_bf16",
+          b_dim=2048,
+          h_dim=1024,
+          v_dim=2560,
+          reduction="sum",
+          dtype=jnp.bfloat16,
+          buffer_count=1,
+      ),
+  )
+  def test_kernel_bwd_skip_w_grad_matches_full(
+      self,
+      b_dim,
+      h_dim,
+      v_dim,
+      reduction,
+      dtype,
+      buffer_count,
+      block_sizes=None,
+  ):
+    if block_sizes is None:
+      config = kernel.get_heuristic_bwd_config(
+          b_dim,
+          h_dim,
+          v_dim,
+          dtype=dtype,
+          buffer_count=buffer_count,
+          compute_w_grad=False,
+      )
+      bt, ht, vt = (
+          config.b_block_size,
+          config.h_block_size,
+          config.v_block_size,
+      )
+      full_config = kernel.get_heuristic_bwd_config(
+          b_dim, h_dim, v_dim, dtype=dtype, buffer_count=buffer_count
+      )
+      full_bt, full_ht, full_vt = (
+          full_config.b_block_size,
+          full_config.h_block_size,
+          full_config.v_block_size,
+      )
+    else:
+      bt, ht, vt = block_sizes
+      full_bt, full_ht, full_vt = block_sizes
+    x_shape = jax.ShapeDtypeStruct((b_dim, h_dim), dtype)
+    labels_shape = numerics.RangedArrayInitializer(
+        (b_dim,), jnp.int32, 0, v_dim
+    )
+    w_shape = jax.ShapeDtypeStruct((h_dim, v_dim), dtype)
+    x, labels, w = numerics.random_initialize(
+        (x_shape, labels_shape, w_shape), seed=42
+    )
+    lse = jax.nn.logsumexp(
+        x.astype(jnp.float32) @ w.astype(jnp.float32), axis=-1
+    )
+    dout_shape = (b_dim,) if reduction == "none" else ()
+    dout = numerics.random_initialize(
+        (jax.ShapeDtypeStruct(dout_shape, jnp.float32),), seed=42
+    )[0]
+
+    dx_only, dw_only = (
+        kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+            dout,
+            lse,
+            x,
+            labels,
+            w,
+            reduction=reduction,
+            b_block_size=bt,
+            h_block_size=ht,
+            v_block_size=vt,
+            buffer_count=buffer_count,
+            compute_w_grad=False,
+        )
+    )
+    self.assertIsInstance(dx_only, jax.Array)
+    self.assertEqual(dx_only.shape, (b_dim, h_dim))
+    self.assertIsNone(dw_only)
+
+    dx_full, _ = kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+        dout,
+        lse,
+        x,
+        labels,
+        w,
+        reduction=reduction,
+        b_block_size=full_bt,
+        h_block_size=full_ht,
+        v_block_size=full_vt,
+        buffer_count=buffer_count,
+    )
+    self._assert_allclose(dx_only, dx_full, atol=1e-4, rtol=1e-4, name="dx")
+
+    ref_dx, _ = reference.linear_softmax_cross_entropy_loss_bwd_reference(
+        dout,
+        lse,
+        x.astype(jnp.float32),
+        labels,
+        w.astype(jnp.float32),
+        reduction=reduction,
+    )
+    self._assert_allclose(
+        dx_only, ref_dx, atol=5e-2, rtol=5e-2, name="dx_vs_ref"
+    )
 
 
 class HeuristicConfigTest(parameterized.TestCase):
@@ -1401,6 +1548,198 @@ class CostEstimateTest(parameterized.TestCase):
     self.assertEqual(cost.flops, expected_flops)
     self.assertEqual(cost.transcendentals, expected_transcendentals)
     self.assertEqual(cost.bytes_accessed, expected_bytes)
+
+  def test_bwd_cost_estimate_without_w_grad(self):
+    b, h, v = 1024, 512, 2048
+    dout = jax.ShapeDtypeStruct(shape=(b,), dtype=jnp.float32)
+    x = jax.ShapeDtypeStruct(shape=(b, h), dtype=jnp.bfloat16)
+    labels = jax.ShapeDtypeStruct(shape=(b,), dtype=jnp.int32)
+    w = jax.ShapeDtypeStruct(shape=(h, v), dtype=jnp.bfloat16)
+    lse = jax.ShapeDtypeStruct(shape=(b,), dtype=jnp.float32)
+    out_type = [jax.ShapeDtypeStruct(shape=(1, b, h), dtype=jnp.float32)]
+
+    cost = kernel.linear_softmax_cross_entropy_loss_bwd_cost_estimate(
+        dout=dout,
+        x=x,
+        labels=labels,
+        w=w,
+        lse=lse,
+        out_type=out_type,
+        compute_w_grad=False,
+    )
+    cost_default_out = (
+        kernel.linear_softmax_cross_entropy_loss_bwd_cost_estimate(
+            dout=dout,
+            x=x,
+            labels=labels,
+            w=w,
+            lse=lse,
+            compute_w_grad=False,
+        )
+    )
+
+    expected_flops = 2 * (2 * b * h * v) + 3 * b * v
+    expected_bytes = b * 4 + b * h * 2 + b * 4 + h * v * 2 + b * 4 + b * h * 4
+    self.assertEqual(cost.flops, expected_flops)
+    self.assertEqual(cost.transcendentals, b * v)
+    self.assertEqual(cost.bytes_accessed, expected_bytes)
+    self.assertEqual(cost_default_out, cost)
+
+    # Verify the backward kernel builder passes w_grad output bytes to
+    # `pl.kernel`'s cost_estimate only when compute_w_grad=True.
+    captured_costs: dict[bool, Any] = {}
+
+    def _capture_kernel(*, out_type, cost_estimate, **kwargs):
+      del kwargs
+      captured_costs[len(out_type) == 2] = cost_estimate
+
+      def _decorate(fn):
+        del fn
+        return lambda *args: [
+            jnp.zeros(spec.shape, spec.dtype) for spec in out_type
+        ]
+
+      return _decorate
+
+    with (
+        mock.patch.object(
+            kernel.pltpu,
+            "get_tpu_info",
+            return_value=_mock_tpu_info(),
+            autospec=True,
+        ),
+        mock.patch.object(
+            kernel.pl, "kernel", side_effect=_capture_kernel, autospec=True
+        ),
+    ):
+      for compute_w_grad in (True, False):
+        jax.eval_shape(
+            lambda d, xv, lab, wv, lv, cwg=compute_w_grad: (
+                kernel.linear_softmax_cross_entropy_loss_backward_pallas_kernel(
+                    d,
+                    xv,
+                    lab,
+                    wv,
+                    lv,
+                    b_dim=b,
+                    h_dim=h,
+                    v_dim=v,
+                    preferred_element_type=jnp.dtype(jnp.float32),
+                    b_block_size=1024,
+                    h_block_size=512,
+                    v_block_size=1024,
+                    compute_w_grad=cwg,
+                )
+            ),
+            dout,
+            x,
+            labels,
+            w,
+            lse,
+        )
+    self.assertEqual(
+        captured_costs[True].bytes_accessed
+        - captured_costs[False].bytes_accessed,
+        h * v * 4,
+    )
+
+  def test_bwd_vmem_and_heuristic_without_w_grad(self):
+    vmem_with = kernel._calculate_bwd_vmem_bytes(
+        1024, 512, 2048, dtype=jnp.dtype(jnp.bfloat16), compute_w_grad=True
+    )
+    vmem_without = kernel._calculate_bwd_vmem_bytes(
+        1024, 512, 2048, dtype=jnp.dtype(jnp.bfloat16), compute_w_grad=False
+    )
+    self.assertLess(vmem_without, vmem_with)
+
+    vmem_h1_with = kernel._calculate_bwd_vmem_bytes(
+        1024,
+        512,
+        2048,
+        dtype=jnp.dtype(jnp.bfloat16),
+        single_w_h1=True,
+        compute_w_grad=True,
+    )
+    vmem_h1_without = kernel._calculate_bwd_vmem_bytes(
+        1024,
+        512,
+        2048,
+        dtype=jnp.dtype(jnp.bfloat16),
+        single_w_h1=True,
+        compute_w_grad=False,
+    )
+    self.assertEqual(vmem_h1_with - vmem_h1_without, 512 * 2048 * 16)
+
+    mock_tpu_info = _mock_tpu_info()
+    with mock.patch.object(
+        kernel.pltpu,
+        "get_tpu_info",
+        return_value=mock_tpu_info,
+        autospec=True,
+    ):
+      vmem_limit = 32 * 1024 * 1024
+      cfg_with = kernel.get_heuristic_bwd_config(
+          4096,
+          512,
+          32768,
+          dtype=jnp.dtype(jnp.bfloat16),
+          vmem_limit_bytes=vmem_limit,
+          compute_w_grad=True,
+      )
+      cfg_without = kernel.get_heuristic_bwd_config(
+          4096,
+          512,
+          32768,
+          dtype=jnp.dtype(jnp.bfloat16),
+          vmem_limit_bytes=vmem_limit,
+          compute_w_grad=False,
+      )
+    self.assertGreater(cfg_without.v_block_size, cfg_with.v_block_size)
+    self.assertLessEqual(
+        kernel._calculate_bwd_vmem_bytes(
+            cfg_without.b_block_size,
+            cfg_without.h_block_size,
+            cfg_without.v_block_size,
+            dtype=jnp.dtype(jnp.bfloat16),
+            compute_w_grad=False,
+        ),
+        vmem_limit,
+    )
+
+    vmem_64mb = 64 * 1024 * 1024
+    mock_64mb = _mock_tpu_info(vmem_capacity_bytes=vmem_64mb)
+    with mock.patch.object(
+        kernel.pltpu, "get_tpu_info", return_value=mock_64mb, autospec=True
+    ):
+      cfg_lv_with = kernel.get_heuristic_bwd_config(
+          4096,
+          4096,
+          65536,
+          dtype=jnp.dtype(jnp.float32),
+          vmem_limit_bytes=None,
+          compute_w_grad=True,
+      )
+      cfg_lv_without = kernel.get_heuristic_bwd_config(
+          4096,
+          4096,
+          65536,
+          dtype=jnp.dtype(jnp.float32),
+          vmem_limit_bytes=None,
+          compute_w_grad=False,
+      )
+    self.assertEqual(cfg_lv_with.b_block_size, 2048)
+    self.assertEqual(cfg_lv_without.b_block_size, 2048)
+    self.assertGreater(cfg_lv_without.v_block_size, cfg_lv_with.v_block_size)
+    self.assertLessEqual(
+        kernel._calculate_bwd_vmem_bytes(
+            cfg_lv_without.b_block_size,
+            cfg_lv_without.h_block_size,
+            cfg_lv_without.v_block_size,
+            dtype=jnp.dtype(jnp.float32),
+            compute_w_grad=False,
+        ),
+        int(0.95 * vmem_64mb),
+    )
 
 
 class SafeInputOutputBufferCountTest(parameterized.TestCase):
