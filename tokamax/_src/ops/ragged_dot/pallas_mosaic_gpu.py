@@ -86,6 +86,52 @@ def _rhs_contracting_dim(ba: op.BoundArguments) -> int:
   return int(rhs_contract[0])
 
 
+def _avg_rows_per_group(ba: op.BoundArguments) -> float | None:
+  """Returns average active rows per group, or None for symbolic shapes."""
+  lhs, rhs = ba.args
+  if len(rhs.shape) != 3:
+    return None
+  num_groups = rhs.shape[0]
+  if not isinstance(num_groups, int) or num_groups <= 0:
+    return None
+  group_sizes = ba.arguments.get("group_sizes")
+  if isinstance(group_sizes, GroupSizes):
+    repr_val = group_sizes.repr_value_or_total_size
+    active_rows = repr_val if isinstance(repr_val, int) else sum(repr_val)
+  else:
+    active_rows = lhs.shape[0]
+    if not isinstance(active_rows, int):
+      return None
+  return active_rows / num_groups
+
+
+def _sm100_fp8_block_k(
+    lhs, rhs_subchannel: int | None, lhs_subchannel: int | None
+) -> int:
+  """Returns the heuristic block_k for SM100 fp8 x int4 ragged dot."""
+  if not isinstance(rhs_subchannel, int) or rhs_subchannel <= 0:
+    return 128
+  subchannel = rhs_subchannel
+  # Packed `[scale | x_sum]` float32 scales double the scale count along K,
+  # while the activation subchannel still matches `rhs_subchannel`.
+  is_packed_f32_scale = (
+      isinstance(lhs, QArray)
+      and lhs.scale.dtype == jnp.float32
+      and isinstance(lhs.shape[1], int)
+      and lhs.scale.shape[1] == 2 * (lhs.shape[1] // rhs_subchannel)
+  )
+  if (
+      not is_packed_f32_scale
+      and isinstance(lhs_subchannel, int)
+      and lhs_subchannel > 0
+  ):
+    subchannel = min(subchannel, lhs_subchannel)
+  for bk in (512, 256, 128):
+    if subchannel % bk == 0:
+      return bk
+  return 128
+
+
 # On sm90, bf16 x int8 ragged dots with at least this many lhs rows use the
 # large-M configs in `_get_heuristics_config`; smaller M keeps the default.
 _SM90_INT8_LARGE_M_MIN_ROWS = 16384
@@ -322,117 +368,161 @@ class PallasMosaicGpuRaggedDot(base.RaggedDot[Config, None]):
 
   @override
   def _get_heuristics_config(self, ba: op.BoundArguments) -> Config:
-    lhs, rhs = ba.args
-    _is_fp8 = lambda x: _input_qtype(x) == jnp.float8_e4m3fn
-    _is_int8 = lambda x: _input_qtype(x) == jnp.int8
-
-    # avoid OOMs by having too large block_k
+    if gpu_utils.is_sm80():
+      return sm80.get_heuristics_config(ba)
     rhs_cdim = _rhs_contracting_dim(ba)
-    rhs_subchannel = _input_subchannel(rhs, rhs_cdim)
-    block_k = min(rhs_subchannel, 256) if rhs_subchannel is not None else 128
-    if gpu_utils.is_sm100():
-      # Clamp to the activation subchannel so a finer lhs (e.g. fp8 output of a
-      # previous dot) keeps `tile_xk % block_k == 0`.
-      lhs_subchannel = _input_subchannel(lhs)
-      if lhs_subchannel is not None:
-        block_k = min(block_k, lhs_subchannel)
-
+    rhs_subchannel = _input_subchannel(ba.args[1], rhs_cdim)
     if gpu_utils.is_sm90():
-      # For large-M bf16 x int8 ragged dots, autotuning found `block_m=128`
-      # faster than the default below, with the best remaining parameters
-      # depending on whether the rhs is wide (K < N) or tall (K >= N). Other
-      # cases (quantized lhs, non-int8 rhs, small or symbolic M) keep the
-      # default.
-      m = lhs.shape[0]
-      if (
-          isinstance(rhs, (QArray, AsQArray))
-          and _is_int8(rhs)
-          and not _is_quantized_input(lhs)
-          and isinstance(m, int)
-          and m >= _SM90_INT8_LARGE_M_MIN_ROWS
-      ):
-        k, n = rhs.shape[rhs_cdim], rhs.shape[3 - rhs_cdim]
-        if k < n:
-          return Config(
-              block_m=128,
-              block_n=64,
-              block_k=min(block_k, 128),
-              num_stages=4,
-              split_k=1,
-              persistent=True,
-              grid_minor_dim=common.MatmulDimension.M,
-              grid_tile_width=1,
-          )
+      # avoid OOMs by having too large block_k
+      block_k = (
+          min(rhs_subchannel, 256) if isinstance(rhs_subchannel, int) else 128
+      )
+      return self._get_sm90_heuristics_config(ba, rhs_cdim, block_k)
+    if gpu_utils.is_sm100():
+      return self._get_sm100_heuristics_config(ba, rhs_cdim, rhs_subchannel)
+    raise NotImplementedError("Unsupported GPU architecture.")
+
+  def _get_sm90_heuristics_config(
+      self, ba: op.BoundArguments, rhs_cdim: int, block_k: int
+  ) -> Config:
+    lhs, rhs = ba.args
+    # For large-M bf16 x int8 ragged dots, autotuning found `block_m=128`
+    # faster than the default below, with the best remaining parameters
+    # depending on whether the rhs is wide (K < N) or tall (K >= N). Other
+    # cases (quantized lhs, non-int8 rhs, small or symbolic M) keep the
+    # default.
+    m = lhs.shape[0]
+    if (
+        isinstance(rhs, (QArray, AsQArray))
+        and _input_qtype(rhs) == jnp.int8
+        and not _is_quantized_input(lhs)
+        and isinstance(m, int)
+        and m >= _SM90_INT8_LARGE_M_MIN_ROWS
+    ):
+      k, n = rhs.shape[rhs_cdim], rhs.shape[3 - rhs_cdim]
+      if k < n:
         return Config(
             block_m=128,
             block_n=64,
-            block_k=block_k,
-            num_stages=2,
+            block_k=min(block_k, 128),
+            num_stages=4,
             split_k=1,
-            persistent=False,
+            persistent=True,
             grid_minor_dim=common.MatmulDimension.M,
             grid_tile_width=1,
         )
       return Config(
-          block_m=64,
+          block_m=128,
           block_n=64,
           block_k=block_k,
           num_stages=2,
           split_k=1,
-          persistent=_is_quantized_input(rhs),
+          persistent=False,
           grid_minor_dim=common.MatmulDimension.M,
           grid_tile_width=1,
       )
-    elif gpu_utils.is_sm100():
-      if _is_quantized_input(rhs):
-        if _is_int8(lhs):
-          return Config(
-              block_m=16,
-              block_n=128,
-              block_k=block_k,
-              num_stages=2,
-              split_k=1,
-          )
-        elif _is_fp8(lhs):
-          preferred_element_type = ba.arguments.get("preferred_element_type")
-          epilogue_quant_qtype = None
-          epilogue_quant_subchannel_size = None
-          if self.enable_fused_epilogue_quant and preferred_element_type == jnp.float8_e4m3fn:
-            epilogue_quant_qtype = jnp.float8_e4m3fn
-            epilogue_quant_subchannel_size = 128
-          return Config(
-              block_m=16,
-              block_n=128,
-              block_k=block_k,
-              collective=False,
-              num_stages=2,
-              split_k=1,
-              epilogue_quant_qtype=epilogue_quant_qtype,
-              epilogue_quant_subchannel_size=epilogue_quant_subchannel_size,
-          )
-        return Config(
-            block_m=64,
-            block_n=128,
-            block_k=block_k,
-            num_stages=2,
-            split_k=1,
-        )
-      else:
-        return Config(
-            block_m=64,
-            block_n=128,
-            block_k=256,
-            num_stages=2,
-            split_k=1,
-            persistent=False,
-            collective=True,
-            grid_minor_dim=common.MatmulDimension.M,
-            grid_tile_width=4,
-        )
-    elif gpu_utils.is_sm80():
-      return sm80.get_heuristics_config(ba)
+    return Config(
+        block_m=64,
+        block_n=64,
+        block_k=block_k,
+        num_stages=2,
+        split_k=1,
+        persistent=_is_quantized_input(rhs),
+        grid_minor_dim=common.MatmulDimension.M,
+        grid_tile_width=1,
+    )
+
+  def _get_sm100_heuristics_config(
+      self,
+      ba: op.BoundArguments,
+      rhs_cdim: int,
+      rhs_subchannel: int | None,
+  ) -> Config:
+    lhs, rhs = ba.args
+    if not _is_quantized_input(rhs):
+      return Config(
+          block_m=64,
+          block_n=128,
+          block_k=256,
+          num_stages=2,
+          split_k=1,
+          persistent=False,
+          collective=True,
+          grid_minor_dim=common.MatmulDimension.M,
+          grid_tile_width=4,
+      )
+    lhs_subchannel = _input_subchannel(lhs)
+    lhs_qtype = _input_qtype(lhs)
+    if lhs_qtype == jnp.float8_e4m3fn:
+      return self._sm100_fp8_heuristics_config(
+          ba, rhs_cdim, rhs_subchannel, lhs_subchannel
+      )
+    # avoid OOMs by having too large block_k, and clamp to the activation
+    # subchannel so a finer lhs keeps `tile_xk % block_k == 0`.
+    block_k = (
+        min(rhs_subchannel, 256) if isinstance(rhs_subchannel, int) else 128
+    )
+    if isinstance(lhs_subchannel, int):
+      block_k = min(block_k, lhs_subchannel)
+    if lhs_qtype == jnp.int8:
+      return Config(
+          block_m=16,
+          block_n=128,
+          block_k=block_k,
+          num_stages=2,
+          split_k=1,
+      )
+    return Config(
+        block_m=64,
+        block_n=128,
+        block_k=block_k,
+        num_stages=2,
+        split_k=1,
+    )
+
+  def _sm100_fp8_heuristics_config(
+      self,
+      ba: op.BoundArguments,
+      rhs_cdim: int,
+      rhs_subchannel: int | None,
+      lhs_subchannel: int | None,
+  ) -> Config:
+    lhs, rhs = ba.args
+    n = (
+        rhs.shape[3 - rhs_cdim]
+        if len(rhs.shape) == 3 and rhs_cdim in (1, 2)
+        else None
+    )
+    block_k = _sm100_fp8_block_k(lhs, rhs_subchannel, lhs_subchannel)
+    avg_rows = _avg_rows_per_group(ba)
+    if avg_rows is not None and avg_rows >= 24:
+      block_m = 32
+      collective = isinstance(n, int) and n >= 256 and n % 256 == 0
+    elif avg_rows is not None and avg_rows >= 16:
+      block_m = 32
+      collective = False
     else:
-      raise NotImplementedError("Unsupported GPU architecture.")
+      block_m = 16
+      collective = False
+    preferred_element_type = ba.arguments.get("preferred_element_type")
+    epilogue_quant_qtype = None
+    epilogue_quant_subchannel_size = None
+    if (
+        self.enable_fused_epilogue_quant
+        and preferred_element_type == jnp.float8_e4m3fn
+    ):
+      epilogue_quant_qtype = jnp.float8_e4m3fn
+      epilogue_quant_subchannel_size = 128
+    return Config(
+        block_m=block_m,
+        block_n=128,
+        block_k=block_k,
+        collective=collective,
+        num_stages=2,
+        split_k=1,
+        epilogue_quant_qtype=epilogue_quant_qtype,
+        epilogue_quant_subchannel_size=epilogue_quant_subchannel_size,
+    )
 
   @override
   def _get_autotuning_configs(self, ba: op.BoundArguments) -> set[Config]:
