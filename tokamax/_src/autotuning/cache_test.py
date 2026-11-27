@@ -27,6 +27,8 @@ from tokamax._src.autotuning import cache
 from tokamax._src.ops import op as op_lib
 from tokamax._src.ops.attention import base as attention_base
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import pallas_mosaic_tpu as gdn_pallas_mosaic_tpu
+from tokamax._src.ops.linear_softmax_cross_entropy_loss import base as lce_base
+from tokamax._src.ops.linear_softmax_cross_entropy_loss import pallas_mosaic_tpu as lce_pallas_mosaic_tpu
 from tokamax._src.ops.normalization import base as normalization_base
 
 try:
@@ -134,6 +136,72 @@ class CacheTest(parameterized.TestCase):
     for file_name in _KNOWN_CACHE_FILE_NAMES:
       path = tokamax_files / _CACHE_PATHS["external"] / file_name
       self.assertTrue(path.is_file())
+
+  def test_legacy_lce_cache_ignores_default_matmul_precision(self):
+    """Legacy LCE cache entries without `precision` bind to DEFAULT_PRECISION."""
+    x = cast(jax.Array, jax.ShapeDtypeStruct((1024, 4096), jnp.float32))
+    labels = cast(jax.Array, jax.ShapeDtypeStruct((1024,), jnp.int32))
+    w = cast(jax.Array, jax.ShapeDtypeStruct((4096, 151936), jnp.bfloat16))
+    lse = cast(jax.Array, jax.ShapeDtypeStruct((1024,), jnp.float32))
+    scalar = cast(jax.Array, jax.ShapeDtypeStruct((), jnp.float32))
+
+    fwd_op = (
+        lce_pallas_mosaic_tpu.PallasMosaicTpuLinearSoftmaxCrossEntropyLoss()
+    )
+    vjp_op = (
+        lce_pallas_mosaic_tpu.PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp()
+    )
+    with jax.default_matmul_precision("highest"):
+      fwd_cache = cache.AutotuningCache(
+          fwd_op, paths=[_CACHE_PATHS["external"]]
+      )._load_cache("TPU7x")
+      vjp_cache = cache.AutotuningCache(
+          vjp_op, paths=[_CACHE_PATHS["external"]]
+      )._load_cache("TPU7x")
+
+      fwd_default_key = fwd_op.bind(
+          x,
+          labels,
+          w,
+          reduction="mean",
+          precision=lce_base.DEFAULT_PRECISION,
+          return_residuals=False,
+      ).autotuning_cache_key
+      fwd_highest_key = fwd_op.bind(
+          x,
+          labels,
+          w,
+          reduction="mean",
+          precision=None,
+          return_residuals=False,
+      ).autotuning_cache_key
+      self.assertIn(fwd_default_key, fwd_cache)
+      self.assertNotIn(fwd_highest_key, fwd_cache)
+
+      vjp_default_key = vjp_op.bind(
+          (lse,),
+          scalar,
+          scalar,
+          x,
+          labels,
+          w,
+          reduction="mean",
+          precision=lce_base.DEFAULT_PRECISION,
+          return_residuals=False,
+      ).autotuning_cache_key
+      vjp_highest_key = vjp_op.bind(
+          (lse,),
+          scalar,
+          scalar,
+          x,
+          labels,
+          w,
+          reduction="mean",
+          precision=None,
+          return_residuals=False,
+      ).autotuning_cache_key
+      self.assertIn(vjp_default_key, vjp_cache)
+      self.assertNotIn(vjp_highest_key, vjp_cache)
 
 
 if __name__ == "__main__":
