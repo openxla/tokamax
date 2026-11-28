@@ -15,6 +15,7 @@
 
 """Implementation of Ring Attention."""
 
+import dataclasses
 import functools
 from typing import Any
 
@@ -687,6 +688,15 @@ def make_ring_attention(
         (bq_dkv, bkv_dkv),
         is_dkv=True,
         return_dynamic_grid=config.dq_reduction_steps in (1, 3),
+        omit_empty_dkv_rows=True,
+    )
+    assert bkv_dkv is not None
+    kv_blocks_per_shard = mask.shape[1] // kv_seq_shards // bkv_dkv
+    config = dataclasses.replace(
+        config,
+        dkv_has_unvisited_kv_rows=mask_info_lib.dkv_has_unvisited_kv_rows(
+            dkv_mask_info, kv_blocks_per_shard
+        ),
     )
     assert (mask_function_fwd is None) == (mask_function_dkv is None)
     dkv_mask_sparsity = float(np.mean(dkv_mask_info.block_mask != 0))
