@@ -2774,6 +2774,104 @@ class GmmTest(parameterized.TestCase):
     ).astype(jnp.bfloat16)
     assert_arrays_all_close(actual, expected)
 
+  def test_gmm_blockwise128_prequantized_subchannel_lhs_scale(self):
+    """Pre-quantized 128x128 blockwise int8 with 2D lhs_scale & skewed groups."""
+    num_groups, in_size, out_size, block_size = 8, 1024, 512, 128
+    group_sizes = jnp.array([133, 123, 133, 123, 133, 123, 133, 123], jnp.int32)
+    batch_size = int(group_sizes.sum())
+    k0, k1 = jax.random.split(jax.random.key(11), 2)
+    lhs = jax.random.normal(k0, (batch_size, in_size), jnp.bfloat16) * 0.5
+    rhs = jax.random.normal(k1, (num_groups, in_size, out_size), jnp.bfloat16) * 0.1
+    lhs_q, lhs_scale = quantize_tensor(lhs, jnp.dtype(jnp.int8), axis=1, block_size=block_size)
+    rhs_q, rhs_scale = quantize_tensor(rhs, jnp.dtype(jnp.int8), axis=1, block_size=block_size)
+    rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+
+    tiles = gmm_v2.TileSizes(tile_m=256, tile_k=512, tile_n=512, bucket_base=128)
+    actual = gmm_v2.gmm_v2(
+        lhs_q,
+        rhs_q,
+        group_sizes,
+        rhs_scale=rhs_scale,
+        lhs_scale=lhs_scale,
+        tile_info=tiles,
+        maybe_quantize_lhs=False,
+        preferred_element_type=jnp.bfloat16,
+    )
+    lhs_deq = (
+        lhs_q.astype(jnp.float32).reshape(batch_size, in_size // block_size, block_size)
+        * lhs_scale[:, :, None]
+    ).reshape(batch_size, in_size)
+    rhs_deq = (
+        rhs_q.astype(jnp.float32).reshape(num_groups, in_size // block_size, block_size, out_size)
+        * rhs_scale
+    ).reshape(num_groups, in_size, out_size)
+    expected = jax.lax.ragged_dot(
+        lhs_deq, rhs_deq, group_sizes, precision=jax.lax.Precision.HIGHEST
+    ).astype(jnp.bfloat16)
+    rel_l2 = float(
+        jnp.linalg.norm(actual.astype(jnp.float32) - expected.astype(jnp.float32))
+        / (jnp.linalg.norm(expected.astype(jnp.float32)) + 1e-8)
+    )
+    self.assertLess(rel_l2, 1e-2)
+
+  def test_gmm_blockwise128_hoisted_dynamic_lhs(self):
+    """Hoisted 128-wide dynamic LHS quantization with N-stripe interleaving."""
+    num_groups, batch_size, in_size, out_size = 8, 1024, 1024, 512
+    k0, k1 = jax.random.split(jax.random.key(12), 2)
+    lhs = jax.random.normal(k0, (batch_size, in_size), jnp.bfloat16) * 0.5
+    rhs = jax.random.normal(k1, (num_groups, in_size, out_size), jnp.bfloat16) * 0.1
+    rhs_q, rhs_scale = quantize_tensor(rhs, jnp.dtype(jnp.int8), axis=1, block_size=128)
+    rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+    group_sizes = jnp.full((num_groups,), batch_size // num_groups, jnp.int32)
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_q,
+        group_sizes,
+        rhs_scale=rhs_scale,
+        maybe_quantize_lhs=True,
+        lhs_quant_block_size=128,
+        preferred_element_type=jnp.bfloat16,
+    )
+    expected = reference_gmm(lhs, rhs_q, group_sizes, rhs_scale=rhs_scale).astype(jnp.bfloat16)
+    rel_l2 = float(
+        jnp.linalg.norm(actual.astype(jnp.float32) - expected.astype(jnp.float32))
+        / (jnp.linalg.norm(expected.astype(jnp.float32)) + 1e-8)
+    )
+    self.assertLess(rel_l2, 2e-2)
+
+  @parameterized.parameters(False, True)
+  def test_gmm_nibble_packed_int8_w4a16_and_w4a8(self, maybe_quantize_lhs):
+    """On-chip jax#39018 nibble-unpacked W4A16 & W4A8 from int8 [E, K//2, N]."""
+    num_groups, batch_size, in_size, out_size, block_size = 4, 512, 512, 512, 128
+    k0, k1 = jax.random.split(jax.random.key(13), 2)
+    lhs = jax.random.normal(k0, (batch_size, in_size), jnp.bfloat16) * 0.5
+    rhs = jax.random.normal(k1, (num_groups, in_size, out_size), jnp.bfloat16) * 0.1
+    wf = rhs.astype(jnp.float32).reshape(num_groups, in_size // block_size, block_size, out_size)
+    rhs_scale = (jnp.maximum(jnp.max(jnp.abs(wf), axis=2, keepdims=True), 1e-7) / 7.0).astype(jnp.float32)
+    w_i4 = jnp.clip(jnp.round(wf / rhs_scale), -7, 7).astype(jnp.int8).reshape(num_groups, in_size, out_size)
+    rhs_packed = gmm_v2.pack_int4_nibbles_to_int8(w_i4, block_size=block_size)
+    group_sizes = jnp.full((num_groups,), batch_size // num_groups, jnp.int32)
+
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_packed,
+        group_sizes,
+        rhs_scale=rhs_scale,
+        maybe_quantize_lhs=maybe_quantize_lhs,
+        lhs_quant_block_size=128,
+        rhs_quant_dtype=jnp.int4,
+        preferred_element_type=jnp.bfloat16,
+    )
+    rhs_deq = (w_i4.astype(jnp.float32).reshape(num_groups, in_size // block_size, block_size, out_size) * rhs_scale).reshape(num_groups, in_size, out_size)
+    expected = jax.lax.ragged_dot(
+        lhs.astype(jnp.float32), rhs_deq, group_sizes, precision=jax.lax.Precision.HIGHEST
+    ).astype(jnp.bfloat16)
+    rel_l2 = float(
+        jnp.linalg.norm(actual.astype(jnp.float32) - expected.astype(jnp.float32))
+        / (jnp.linalg.norm(expected.astype(jnp.float32)) + 1e-8)
+    )
+    self.assertLess(rel_l2, 2e-2 if maybe_quantize_lhs else 1e-2)
+
   def test_int8_lhs_rejects_pre_matmul_rhs_dequant(self):
     """Integer lhs with sub-MXU rhs quant blocks raises ValueError."""
     batch_size, in_size, out_size, num_groups = 128, 256, 256, 4
