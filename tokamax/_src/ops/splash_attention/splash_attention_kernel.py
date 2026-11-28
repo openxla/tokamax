@@ -476,6 +476,9 @@ class SplashConfig:
   # directly from VMEM without HBM read-modify-write aliasing.
   dkv_q_blocks_are_contiguous: bool = False
   quant_config: SplashQuantConfig = SplashQuantConfig()
+  # Set to False by _make_splash_attention when every shard of the static dkv
+  # schedule already visits all KV block rows.
+  dkv_has_unvisited_kv_rows: bool = True
 
   @property
   def active_dropout_block_q(self) -> int:
@@ -1490,6 +1493,7 @@ def _refine_mask_info_with_segments(
     bkv: int,
     is_dkv: bool,
     keep_empty_rows: bool = False,
+    omit_empty_dkv_rows: bool = False,
 ) -> tuple[
     MaskInfo,
     jax.Array | np.ndarray | None,
@@ -1522,6 +1526,7 @@ def _refine_mask_info_with_segments(
     row_has_active_per_tile = jnp.broadcast_to(
         row_has_active[:, None], (num_rows, num_cols)
     ).reshape(m_size)
+    row_eq = None
     is_first_in_row = (idx % num_cols) == 0
     keep_empty = jnp.asarray(keep_empty_rows)
   else:
@@ -1562,13 +1567,43 @@ def _refine_mask_info_with_segments(
     )
     keep_empty = jnp.asarray(keep_empty_rows) & jnp.all(jnp.any(row_eq, axis=0))
 
-  # Every output row needs >= 1 scheduled step (with block_mask=0 if inactive)
-  # so `bounds_start`/`bounds_end` still zero-initialize and write that row.
-  keep = active | (
-      (is_dkv | keep_empty | jnp.any(active))
-      & ~row_has_active_per_tile
-      & is_first_in_row
-  )
+  # Forward (and legacy `is_dkv=True` when `omit_empty_dkv_rows=False`) keeps
+  # >= 1 step per output row so `bounds_start`/`bounds_end` zero-initialize and
+  # write every row (plus `keep_empty` when `sinks` or `save_residuals` are
+  # set). When `is_dkv and omit_empty_dkv_rows`, empty KV rows are omitted and
+  # non-empty schedules with `num_rows >= 3` pad to >= 3 distinct KV rows for
+  # `alias_dkv`'s 2-deep DMA pipeline. Lookups avoid XLA gather.
+  if is_dkv and omit_empty_dkv_rows:
+    if num_rows >= 3:
+      row_present = (
+          jnp.ones((num_rows,), dtype=bool)
+          if row_eq is None
+          else jnp.any(row_eq, axis=0)
+      )
+      num_active_rows = jnp.sum(row_has_active)
+      need_pad = jnp.maximum(0, 3 - num_active_rows)
+      pad_candidate = row_present & (~row_has_active)
+      empty_rank = jnp.cumsum(pad_candidate) - 1
+      row_needs_pad = (
+          pad_candidate & (num_active_rows > 0) & (empty_rank < need_pad)
+      )
+      if row_eq is None:
+        row_needs_pad_per_tile = jnp.broadcast_to(
+            row_needs_pad[:, None], (num_rows, num_cols)
+        ).reshape(m_size)
+      else:
+        row_needs_pad_per_tile = jnp.any(
+            row_eq & row_needs_pad[None, :], axis=1
+        )
+      keep = active | (row_needs_pad_per_tile & is_first_in_row)
+    else:
+      keep = active
+  else:
+    keep = active | (
+        (is_dkv | keep_empty | jnp.any(active))
+        & ~row_has_active_per_tile
+        & is_first_in_row
+    )
 
   block_mask = jnp.where(active, block_mask, 0).astype(block_mask.dtype)
   mask_next = (
@@ -3594,6 +3629,7 @@ def _splash_attention_bwd_dkv_single(
         bq=bq,
         bkv=bkv,
         is_dkv=True,
+        omit_empty_dkv_rows=True,
     )
   else:
     bounds_start, bounds_end = mask_info_lib.find_bounds(mask_info.active_rows)  # pyrefly: ignore[bad-argument-type]
@@ -4160,11 +4196,24 @@ def _splash_attention_bwd_dkv_single(
   else:
     dq_scratch = pltpu.VMEM((bq, head_dim_qk), jnp.float32)
 
+  has_unvisited_kv_rows = dynamic_grid and (
+      segment_ids is not None
+      or (
+          config.dkv_has_unvisited_kv_rows
+          and (
+              isinstance(mask_info.active_rows, jax.core.Tracer)
+              or isinstance(mask_info.num_active_blocks, jax.core.Tracer)
+              or mask_info_lib.dkv_has_unvisited_kv_rows(mask_info, kv_steps)
+          )
+      )
+  )
   if alias_dkv:
-    # in/out aliasing to accumulate within kv groups.
+    # in/out aliasing to accumulate within kv groups; zero-initialize when empty
+    # KV rows are omitted from the dynamic grid.
     in_specs += [dk_spec, dv_spec]
-    dk = lax.empty(k.shape, dtype=jnp.float32)
-    dv = lax.empty(v.shape, dtype=jnp.float32)
+    alloc = jnp.zeros if has_unvisited_kv_rows else lax.empty
+    dk = alloc(k.shape, dtype=jnp.float32)
+    dv = alloc(v.shape, dtype=jnp.float32)
     # Keep gradients in fp32 when accumulating over head groups.
     dk_type = dv_type = jnp.float32
   else:
@@ -4405,6 +4454,10 @@ def _splash_attention_bwd_dkv_single(
     if is_mqa:
       dk = jnp.squeeze(dk, axis=0)
       dv = jnp.squeeze(dv, axis=0)
+  if has_unvisited_kv_rows and not alias_dkv:
+    dk, dv = mask_info_lib.zero_unvisited_dkv_rows(
+        mask_info, kv_steps, bkv, dk, dv
+    )
   dq = dq.astype(_unquantized_dtype(q))
   if not keep_dkv_fp32:
     dk = dk.astype(_unquantized_dtype(k))
@@ -4786,13 +4839,18 @@ def _make_splash_attention(
         (bq_dkv, bkv_dkv),
         is_dkv=True,
         return_dynamic_grid=config.dq_reduction_steps in (1, 3),
+        omit_empty_dkv_rows=True,
     )
-    assert bq_dkv is not None
+    assert bq_dkv is not None and bkv_dkv is not None
     q_blocks_per_shard = mask.shape[0] // q_seq_shards // bq_dkv
+    kv_blocks_per_shard = mask.shape[1] // bkv_dkv
     config = dataclasses.replace(
         config,
         dkv_q_blocks_are_contiguous=mask_info_lib.dkv_q_blocks_are_contiguous(
             dkv_mask_info, q_blocks_per_shard
+        ),
+        dkv_has_unvisited_kv_rows=mask_info_lib.dkv_has_unvisited_kv_rows(
+            dkv_mask_info, kv_blocks_per_shard
         ),
     )
     assert (mask_function_fwd is None) == (mask_function_dkv is None)
@@ -4857,6 +4915,7 @@ def _make_dynamic_splash_attention(
           3 if config.dq_reduction_steps is None else config.dq_reduction_steps
       ),
       dkv_q_blocks_are_contiguous=False,
+      dkv_has_unvisited_kv_rows=True,
   )
 
   def process_mask_shard(mask):
@@ -4873,7 +4932,10 @@ def _make_dynamic_splash_attention(
     dkv_mask_info = None
     if config.has_backward_blocks:
       dkv_mask_info = process_mask_fn(
-          mask, (config.block_q_dkv, config.block_kv_dkv), is_dkv=True  # pyrefly: ignore[bad-argument-type]
+          mask,
+          (config.block_q_dkv, config.block_kv_dkv),  # pyrefly: ignore[bad-argument-type]
+          is_dkv=True,
+          omit_empty_dkv_rows=True,
       )
 
     return fwd_mask_info, dkv_mask_info
