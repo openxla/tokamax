@@ -1530,8 +1530,11 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
           grid=grid,
           in_specs=in_specs,
           out_specs=out_specs,
+          # All three grid axes carry cross-iteration state: B accumulates into
+          # w_grad, V accumulates into x_grad, and H accumulates into
+          # xw_scratch.
           dimension_semantics=(
-              pltpu.PARALLEL,
+              pltpu.ARBITRARY,
               pltpu.ARBITRARY,
               pltpu.ARBITRARY,
           ),
