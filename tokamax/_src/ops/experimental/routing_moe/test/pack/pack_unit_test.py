@@ -28,6 +28,7 @@ from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 
 jax.config.parse_flags_with_absl()
@@ -155,19 +156,17 @@ class InputPackUnitTest(parameterized.TestCase):
     x = jax.random.normal(
         jax.random.key(0), (batch_size, dim_size), dtype=dtype
     )
-    expected_shape = layout_util.to_compact_shape(
-        (batch_size, dim_size), x.dtype
-    )
-    expected = x.reshape(expected_shape)
+    expected = helper_reference.xla_input_pack(x)
 
     actual = kernel.input_pack(x)
 
-    self.assertEqual(actual.data.shape, expected_shape)
-    self.assertEqual(actual.data.dtype, dtype)
+    self.assertEqual(actual.data.shape, expected.data.shape)
+    self.assertEqual(actual.data.dtype, expected.data.dtype)
     self.assertIsNone(actual.scale)
-    self.assertEqual(actual.spec.row_size, batch_size)
-    self.assertEqual(actual.spec.col_size, dim_size)
-    np.testing.assert_array_equal(np.asarray(actual.data), np.asarray(expected))
+    self.assertEqual(actual.spec, expected.spec)
+    np.testing.assert_array_equal(
+        np.asarray(actual.data), np.asarray(expected.data)
+    )
 
   @parameterized.named_parameters(
       dict(
@@ -380,18 +379,18 @@ class InputPackUnitTest(parameterized.TestCase):
     x = jax.random.normal(
         jax.random.key(1), (batch_size, dim_size), dtype=dtype
     )
-    expected_shape = layout_util.to_compact_shape(
-        (batch_size, dim_size), x.dtype
-    )
-    expected = x.reshape(expected_shape)
+    expected = helper_reference.xla_input_pack(x)
 
     actual = kernel.input_pack(
         x, plan=kernel.InputPackPlan(tile_rows=tile_size)
     )
 
-    self.assertEqual(actual.data.shape, expected_shape)
-    self.assertEqual(actual.data.dtype, dtype)
-    np.testing.assert_array_equal(np.asarray(actual.data), np.asarray(expected))
+    self.assertEqual(actual.data.shape, expected.data.shape)
+    self.assertEqual(actual.data.dtype, expected.data.dtype)
+    self.assertEqual(actual.spec, expected.spec)
+    np.testing.assert_array_equal(
+        np.asarray(actual.data), np.asarray(expected.data)
+    )
 
   @parameterized.product(
       batch_size=[128, 768],
@@ -404,9 +403,7 @@ class InputPackUnitTest(parameterized.TestCase):
     x = jax.random.normal(
         jax.random.key(7), (batch_size, dim_size), dtype=dtype
     )
-    expected = np.asarray(
-        x.reshape(layout_util.to_compact_shape((batch_size, dim_size), x.dtype))
-    )
+    expected = np.asarray(helper_reference.xla_input_pack(x).data)
 
     for _ in range(2):
       actual = kernel.input_pack(
@@ -438,7 +435,7 @@ class InputPackUnitTest(parameterized.TestCase):
       self.assertNotIn(f" {op}", hlo, msg=f"Unexpected `{op}` in:\n{hlo}")
 
     x = _random_input(jax.random.key(5), shape, dtype)
-    expected = x.reshape(layout_util.to_compact_shape(shape, x.dtype))
+    expected = helper_reference.xla_input_pack(x).data
     _assert_bitwise_equal(compiled(x), expected)
 
   @parameterized.product(

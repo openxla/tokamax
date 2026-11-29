@@ -21,6 +21,8 @@ import jax.numpy as jnp
 import numpy as np
 from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import arg
+from tokamax._src.ops.experimental.routing_moe.common import layout_util
+from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
@@ -228,6 +230,101 @@ class HelperReferenceBlockScaledTest(absltest.TestCase):
     self.assertEqual(quantized.w2_scale.shape, (4, 2 * rows_256, 512))
     self.assertEqual(quantized.w1_shared_scale.shape, (1, rows_512, 1024))
     self.assertEqual(quantized.w2_shared_scale.shape, (1, 2 * rows_256, 512))
+
+
+def _unpack_scales(
+    packed: arg.ActivationWrapper[jax.Array],
+) -> tuple[np.ndarray, np.ndarray]:
+  """Splits compact `packed` into 2D payload and 2D f32 scale chunks."""
+  raw = np.asarray(packed.data)
+  n_logical = packed.spec.num_logical_chunks
+  payload = raw[:, :n_logical]
+  data = payload.reshape(layout_util.to_large_shape(payload.shape))
+  scale_chunks = raw[:, n_logical:]
+  scales = np.ascontiguousarray(scale_chunks.transpose(0, 1, 3, 2)).view(
+      np.float32
+  )
+  return data, scales.reshape(data.shape[0], -1)
+
+
+class XlaInputPackTest(parameterized.TestCase):
+
+  @parameterized.product(
+      shape=[(5, 512), (32, 1024)],
+      dtype=[jnp.bfloat16, jnp.float32, jnp.int8, jnp.float8_e4m3fn],
+  )
+  def test_unquantized_matches_reshape(
+      self, shape: tuple[int, int], dtype: jnp.dtype
+  ):
+    if jnp.issubdtype(dtype, jnp.integer):
+      info = jnp.iinfo(dtype)
+      x = jax.random.randint(
+          jax.random.key(0), shape, info.min, info.max, dtype=dtype
+      )
+    else:
+      x = jax.random.normal(jax.random.key(0), shape, jnp.float32).astype(dtype)
+    packed = helper_reference.xla_input_pack(x)
+    expected_shape = layout_util.to_compact_shape(shape, x.dtype)
+    self.assertEqual(packed.data.shape, expected_shape)
+    self.assertEqual(packed.data.dtype, x.dtype)
+    self.assertIsNone(packed.scale)
+    self.assertEqual(
+        packed.spec,
+        spec.ActivationSpec(shape[0], shape[1], x.dtype, quant=None),
+    )
+    uint_dtype = np.dtype(f"uint{x.dtype.itemsize * 8}")
+    np.testing.assert_array_equal(
+        np.asarray(packed.data).view(uint_dtype),
+        np.asarray(x.reshape(expected_shape)).view(uint_dtype),
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="rowwise", cols=1024, block_size=1024),
+      dict(testcase_name="block_256", cols=1536, block_size=256),
+      dict(testcase_name="non_dividing_block", cols=1536, block_size=1024),
+      dict(testcase_name="multi_scale_chunk", cols=16896, block_size=128),
+  )
+  def test_subchannel_quantized(self, cols: int, block_size: int):
+    rows = 8
+    x = jax.random.normal(jax.random.key(1), (rows, cols), dtype=jnp.bfloat16)
+    x = x.at[0].set(0)
+    # Row max 3.49 yields an f32 scale containing a 0xFF (fp8 NaN) byte.
+    x = x.at[1].multiply(0.5).at[1, 0].set(3.49)
+    quant = spec.SubchannelQuantSpec(
+        block_size=block_size, is_replicated_scale=block_size == cols
+    )
+    packed = helper_reference.xla_input_pack(
+        x, out_dtype=jnp.float8_e4m3fn, quant=quant
+    )
+    data, scales = _unpack_scales(packed)
+    num_blocks = (cols + block_size - 1) // block_size
+    if quant.is_replicated_scale:
+      np.testing.assert_array_equal(
+          scales, np.broadcast_to(scales[:, :1], scales.shape)
+      )
+    col_scales = np.repeat(scales[:, :num_blocks], block_size, axis=1)[:, :cols]
+    dequant = data.astype(np.float32) * col_scales
+    np.testing.assert_allclose(
+        dequant, np.asarray(x, np.float32), rtol=0.07, atol=1e-4
+    )
+
+  def test_lane_strided_quantized(self):
+    rows, cols = 8, 1024
+    x = jax.random.normal(jax.random.key(2), (rows, cols), dtype=jnp.bfloat16)
+    x = x.at[0].set(0)
+    quant = spec.LaneStridedQuantSpec(block_col_size=cols)
+    packed = helper_reference.xla_input_pack(
+        x, out_dtype=jnp.float8_e4m3fn, quant=quant
+    )
+    self.assertEqual(packed.spec.quant, quant)
+    data, scales = _unpack_scales(packed)
+    self.assertEqual(scales.shape, (rows, 128))
+    dequant = (
+        data.astype(np.float32).reshape(rows, -1, 128) * scales[:, None, :]
+    ).reshape(rows, cols)
+    np.testing.assert_allclose(
+        dequant, np.asarray(x, np.float32), rtol=0.07, atol=1e-4
+    )
 
 
 if __name__ == "__main__":

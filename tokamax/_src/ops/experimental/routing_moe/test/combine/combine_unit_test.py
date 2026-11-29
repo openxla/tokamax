@@ -22,8 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.routing_moe.combine import kernel
-from tokamax._src.ops.experimental.routing_moe.common import out_format
-from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
+from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.test.combine import combine_test_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -142,7 +141,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
             case.rows, in_dtype, valid=valid
         )
       else:
-        rows_shard = pack.input_pack(
+        rows_shard = helper_reference.xla_input_pack(
             jnp.where(valid[:, None], case.rows, jnp.nan)
         )
       out_shard = kernel.output_reduce_unpack(
@@ -166,7 +165,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
     """Zero weights produce zeros without reading the (NaN) rows."""
     num_tokens, top_k, hidden_size = 256, 10, 2048
     if jnp.dtype(in_dtype) == jnp.bfloat16:
-      rows_nan = pack.input_pack(
+      rows_nan = helper_reference.xla_input_pack(
           jnp.full(
               (num_tokens * top_k, hidden_size), jnp.nan, dtype=jnp.bfloat16
           )
@@ -185,7 +184,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
 
   def test_unsupported_rows_dtype_raises(self):
     num_tokens, top_k, hidden_size = 16, 4, 512
-    rows_i8 = pack.input_pack(
+    rows_i8 = helper_reference.xla_input_pack(
         jnp.zeros((num_tokens * top_k, hidden_size), dtype=jnp.int8)
     )
     weights = jnp.ones((num_tokens, top_k), dtype=jnp.float32)
@@ -194,13 +193,11 @@ class OutputReduceUnitTest(parameterized.TestCase):
 
   def test_non_strided_activation_quant_raises(self):
     num_tokens, top_k, hidden_size = 16, 4, 512
-    rows = pack.input_pack(
+    rows = helper_reference.xla_input_pack(
         jnp.zeros((num_tokens * top_k, hidden_size), dtype=jnp.bfloat16),
-        out_format=out_format.ResolvedActivationFormat(
-            dtype=jnp.float8_e4m3fn.dtype,
-            quant=out_format.ResolvedSubchannel(
-                block_size=out_format.tile_size
-            ),
+        out_dtype=jnp.float8_e4m3fn,
+        quant=spec.SubchannelQuantSpec(
+            block_size=hidden_size, is_replicated_scale=True
         ),
     )
     weights = jnp.ones((num_tokens, top_k), dtype=jnp.float32)

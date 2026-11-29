@@ -22,9 +22,7 @@ import jax
 import jax.numpy as jnp
 from tokamax._src import test_utils
 from tokamax._src.ops.experimental.routing_moe.common import arg
-from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
-from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -39,30 +37,19 @@ def quantize_to_compact(
 ) -> arg.ActivationWrapper[jax.Array]:
   """Quantizes `[m, hidden]` rows to `[m, chunks + 1, 4, 128]` with scales."""
   dtype = jnp.dtype(dtype)
-  lanes = 128
-  m, cols = rows.shape
-  rows_3d = rows.astype(jnp.float32).reshape(m, -1, lanes)
-  absmax = jnp.max(jnp.abs(rows_3d), axis=1)
-  dtype_max = float(jnp.finfo(dtype).max)
-  scales = jnp.where(absmax == 0, 1.0, absmax / dtype_max)
-  q_rows = (rows_3d / scales[:, None, :]).astype(dtype).reshape(rows.shape)
-  payload = q_rows.reshape(layout_util.to_compact_shape(q_rows.shape, dtype))
-  scale_bytes = jnp.swapaxes(
-      jax.lax.bitcast_convert_type(scales, jnp.uint8), 1, 2
+  packed = helper_reference.xla_input_pack(
+      rows,
+      out_dtype=dtype,
+      quant=spec_lib.LaneStridedQuantSpec(block_col_size=rows.shape[1]),
   )
-  scale_chunk = jax.lax.bitcast_convert_type(scale_bytes[:, None], dtype)
-  compact = jnp.concatenate([payload, scale_chunk], axis=1)
-  if valid is not None:
-    nan_bytes = jnp.full(compact.shape, 0xFF, dtype=jnp.uint8)
-    nan_compact = jax.lax.bitcast_convert_type(nan_bytes, dtype)
-    compact = jnp.where(valid[:, None, None, None], compact, nan_compact)
-  spec = spec_lib.ActivationSpec(
-      row_size=m,
-      col_size=cols,
-      dtype=dtype,
-      quant=spec_lib.LaneStridedQuantSpec(block_col_size=cols),
+  if valid is None:
+    return packed
+  nan_bytes = jnp.full(packed.data.shape, 0xFF, dtype=jnp.uint8)
+  data_u8 = jax.lax.bitcast_convert_type(packed.data, jnp.uint8)
+  masked = jnp.where(valid[:, None, None, None], data_u8, nan_bytes)
+  return dataclasses.replace(
+      packed, data=jax.lax.bitcast_convert_type(masked, dtype)
   )
-  return arg.ActivationWrapper(data=compact, scale=None, spec=spec)
 
 
 @jax.jit
@@ -117,14 +104,14 @@ class ReduceCase:
     if self.in_dtype.itemsize == 1:
       return quantize_to_compact(self.rows, self.in_dtype, valid=valid)
     rows = jnp.where(valid[:, None], self.rows, jnp.nan)
-    return pack.input_pack(rows)
+    return helper_reference.xla_input_pack(rows)
 
   @property
   def rows_clean_compact(self) -> jax.Array:
     """`rows` in the compact layout with no NaN, for the XLA baseline."""
     if self.in_dtype.itemsize == 1:
       return quantize_to_compact(self.rows, self.in_dtype).data
-    return pack.input_pack(self.rows).data
+    return helper_reference.xla_input_pack(self.rows).data
 
   @property
   def dequantized_rows(self) -> jax.Array:
