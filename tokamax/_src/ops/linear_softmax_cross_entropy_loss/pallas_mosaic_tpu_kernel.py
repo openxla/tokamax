@@ -44,8 +44,9 @@ class Config:
     v_block_size: The block size for the vocabulary dimension.
     buffer_count: The buffer count configuration for input/output buffering. Can
       be an integer or a tuple of (input_buffer_count, output_buffer_count). On
-      JAX versions without separate input/output buffering support, gradient
-      input_output buffers are single-buffered (buffer_count=1).
+      JAX versions without separate input/output buffering support, requesting
+      multi-buffering uses explicit async DMA for gradient read/write instead of
+      falling back to single-buffered synchronous write-back (`buffer_count=1`).
   """
 
   b_block_size: int = 1024
@@ -57,10 +58,35 @@ class Config:
 # Separate (in, out) input_output buffering was added to Pallas TPU
 # emit_pipeline in jax-ml/jax@c7dadc8 (first released in JAX 0.12.0).
 # Older JAX shares the N slots between prefetch and async write-back, which
-# races for N > 1, so only buffer_count=1 is safe there.
+# races for N > 1, so only buffer_count=1 is safe with BufferedRef.input_output.
 _HAS_SEPARATE_INPUT_OUTPUT_BUFFERING: bool = hasattr(
     pltpu.BufferedRef, "in_buffer_count"
 )
+
+
+def _use_async_grad_dma(buffer_count: tuple[int, int] | int) -> bool:
+  """Returns whether backward should use explicit async DMA for gradients.
+
+  On JAX versions without separate input/output buffering support (JAX <=
+  0.11.2), `BufferedRef.input_output` is only safe with single-buffered
+  synchronous write-back (`buffer_count=1`), causing a large backward
+  regression. When multi-buffering is requested on such JAX builds, use
+  explicit `pltpu.make_async_copy` gradient read/write overlapped with the
+  gradient matmuls instead of falling back to synchronous single buffering.
+  Explicitly requesting single buffering (`buffer_count=1` or `(1, 1)`) still
+  exercises the single-buffered `emit_pipeline` path.
+
+  Args:
+    buffer_count: Requested buffer count, either an `(in, out)` pair or int.
+
+  Returns:
+    True if explicit async gradient DMA should be used.
+  """
+  if _HAS_SEPARATE_INPUT_OUTPUT_BUFFERING:
+    return False
+  if isinstance(buffer_count, int):
+    return buffer_count > 1
+  return buffer_count[0] > 1 or buffer_count[1] > 1
 
 
 def _safe_input_output_buffer_count(
@@ -1139,17 +1165,21 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
     h_block_size: Block size for hidden dimension.
     v_block_size: Block size for vocabulary dimension.
     buffer_count: The buffer count configuration for input/output buffering. On
-      JAX versions without separate input/output buffering support, gradient
-      input_output buffers are single-buffered (buffer_count=1).
+      JAX versions without separate input/output buffering support, requesting
+      multi-buffering uses explicit async DMA for gradient read/write instead of
+      falling back to single-buffered synchronous write-back (`buffer_count=1`).
 
   Returns:
     A tuple of (x_grad, w_grad).
   """
+  tpu_info = pltpu.get_tpu_info()
+  num_lanes = tpu_info.num_lanes
+  num_sublanes = tpu_info.num_sublanes
   num_b_blocks = math.ceil(b_dim / b_block_size)
   num_h_blocks = math.ceil(h_dim / h_block_size)
   num_v_blocks_unpadded = math.ceil(v_dim / v_block_size)
   num_v_blocks = num_v_blocks_unpadded
-  max_cores = pltpu.get_tpu_info().num_cores
+  max_cores = tpu_info.num_cores
   if max_cores > 1:
     if num_v_blocks % max_cores != 0:
       num_v_blocks = int(math.ceil(num_v_blocks / max_cores) * max_cores)
@@ -1158,15 +1188,50 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
     num_cores = 1
   num_v_blocks_per_core = num_v_blocks // num_cores
   num_v_steps = num_v_blocks_per_core + 1
+  use_async_grad_dma = _use_async_grad_dma(buffer_count)
 
-  out_type = [
-      jax.ShapeDtypeStruct(
-          (num_cores, b_dim, h_dim), dtype=jnp.float32
-      ),  # x_grad
-      jax.ShapeDtypeStruct(
-          (h_dim, num_v_blocks * v_block_size), dtype=jnp.float32
-      ),  # w_grad
-  ]
+  if use_async_grad_dma:
+    b_dim_aligned = int(math.ceil(b_dim / num_sublanes) * num_sublanes)
+    h_dim_lane_aligned = int(math.ceil(h_dim / num_lanes) * num_lanes)
+    h_dim_sublane_aligned = int(math.ceil(h_dim / num_sublanes) * num_sublanes)
+    v_dim_lane_aligned = int(math.ceil(v_dim / num_lanes) * num_lanes)
+    out_type = [
+        jax.ShapeDtypeStruct(
+            (num_cores, b_dim_aligned, h_dim_lane_aligned), dtype=jnp.float32
+        ),  # x_grad
+        jax.ShapeDtypeStruct(
+            (h_dim_sublane_aligned, v_dim_lane_aligned), dtype=jnp.float32
+        ),  # w_grad
+    ]
+    scratch_types = (
+        pltpu.VMEM(
+            (2, b_block_size, v_block_size), dtype=jnp.float32
+        ),  # xw_scratch
+        pltpu.VMEM(
+            (b_block_size, h_block_size), dtype=jnp.float32
+        ),  # x_grad_tile
+        pltpu.VMEM(
+            (h_block_size, v_block_size), dtype=jnp.float32
+        ),  # w_grad_tile
+        pltpu.SemaphoreType.DMA,  # x_read_sem
+        pltpu.SemaphoreType.DMA,  # w_read_sem
+        pltpu.SemaphoreType.DMA,  # x_write_sem
+        pltpu.SemaphoreType.DMA,  # w_write_sem
+    )
+  else:
+    out_type = [
+        jax.ShapeDtypeStruct(
+            (num_cores, b_dim, h_dim), dtype=jnp.float32
+        ),  # x_grad
+        jax.ShapeDtypeStruct(
+            (h_dim, num_v_blocks * v_block_size), dtype=jnp.float32
+        ),  # w_grad
+    ]
+    scratch_types = (
+        pltpu.VMEM(
+            (2, b_block_size, v_block_size), dtype=jnp.float32
+        ),  # xw_scratch
+    )
   cost_estimate = linear_softmax_cross_entropy_loss_bwd_cost_estimate(
       dout=dout,
       x=x,
@@ -1179,11 +1244,7 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
   @pl.kernel(
       out_type=out_type,
       mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=num_cores),
-      scratch_types=(
-          pltpu.VMEM(
-              (2, b_block_size, v_block_size), dtype=jnp.float32
-          ),  # xw_scratch
-      ),
+      scratch_types=scratch_types,
       compiler_params=pltpu.CompilerParams(
           vmem_limit_bytes=_get_vmem_limit_bytes(),
           disable_bounds_checks=True,
@@ -1203,6 +1264,7 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
       x_grad_hbm_ref,
       w_grad_hbm_ref,
       xw_scratch_ref,
+      *grad_dma_scratches,
   ):
     c_index = jax.lax.axis_index("core")
     grid = (
@@ -1274,60 +1336,6 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
             memory_space=pltpu.VMEM,
         ),
     ]
-    out_specs = [
-        pl.BlockSpec(  # x_grad
-            (
-                None,
-                pl.BoundedSlice(b_block_size),
-                pl.BoundedSlice(h_block_size),
-            ),
-            lambda i, j, k: (c_index, get_b_ds(i), get_h_ds(k)),
-            memory_space=pltpu.VMEM,
-        ),
-        pl.BlockSpec(  # w_grad
-            (pl.BoundedSlice(h_block_size), pl.BoundedSlice(v_block_size)),
-            lambda i, j, k: (
-                get_h_ds(k),
-                get_v_ds_w_grad(
-                    c_index * num_v_blocks_per_core + jnp.maximum(0, j - 1)
-                ),
-            ),
-            memory_space=pltpu.VMEM,
-        ),
-    ]
-    x_grad_revisit = None if num_h_blocks == 1 else num_h_blocks
-    # Within a B block, w_grad visits block 0 at v_step 0 and v_step 1.
-    # v_step 0 does not write to w_grad, so that recurrence is content-benign.
-    # The first real write is at v_step 1, and the block recurs at v_step 0 of
-    # the next B block, exactly num_v_blocks_per_core * num_h_blocks steps
-    # later.
-    w_grad_revisit = (
-        None if num_b_blocks == 1 else num_v_blocks_per_core * num_h_blocks
-    )
-    x_grad_buffer_count = _input_output_buffer_count(
-        buffer_count, x_grad_revisit
-    )
-    w_grad_buffer_count = _input_output_buffer_count(
-        buffer_count, w_grad_revisit
-    )
-    inner_allocs = [
-        pltpu.BufferedRef.input(in_specs[0], dout.dtype),
-        pltpu.BufferedRef.input(in_specs[1], x.dtype),
-        pltpu.BufferedRef.input(in_specs[2], labels.dtype),
-        pltpu.BufferedRef.input(in_specs[3], w.dtype),
-        pltpu.BufferedRef.input(in_specs[4], w.dtype),
-        pltpu.BufferedRef.input(in_specs[5], lse.dtype),
-        pltpu.BufferedRef.input_output(
-            out_specs[0],
-            jnp.float32,
-            buffer_count=x_grad_buffer_count,
-        ),
-        pltpu.BufferedRef.input_output(
-            out_specs[1],
-            jnp.float32,
-            buffer_count=w_grad_buffer_count,
-        ),
-    ]
 
     def bwd_pipeline(
         step,
@@ -1340,6 +1348,7 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
         x_grad_ref,
         w_grad_ref,
         xw_scratch_ref,
+        *pipeline_grad_dma_scratches,
     ):
       b_index, v_step, h_index = step.index
       global_v = c_index * num_v_blocks_per_core + v_step
@@ -1484,54 +1493,204 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
         return w_val
 
       # 3. Gradient calculation for current tile (v_step - 1)
-      # Init W gradient
-      @pl.when((v_step > 0) & (b_index == 0))
-      @jax.named_scope("init_w_grad")
-      def init_w_grad():
-        w_grad_ref[...] = jax.lax.dot_general(
-            get_clean_x(),
-            xw_scratch_ref.at[vm1_buf_idx][...],
-            (((0,), (0,)), ((), ())),
+      if use_async_grad_dma:
+        (
+            x_grad_tile_ref,
+            w_grad_tile_ref,
+            x_read_sem,
+            w_read_sem,
+            x_write_sem,
+            w_write_sem,
+        ) = pipeline_grad_dma_scratches
+
+        global_v_vm1_clamped = jnp.minimum(
+            global_v_vm1, num_v_blocks_unpadded - 1
+        )
+        cur_v_block_size = jnp.minimum(
+            v_dim - v_block_size * global_v_vm1_clamped, v_block_size
+        )
+        cur_v_lane_size = pl.multiple_of(
+            (pl.cdiv(cur_v_block_size, num_lanes) * num_lanes).astype(
+                jnp.int32
+            ),
+            num_lanes,
+        )
+        cur_h_block_size = jnp.minimum(
+            h_dim - h_block_size * h_index, h_block_size
+        )
+        cur_h_lane_size = pl.multiple_of(
+            (pl.cdiv(cur_h_block_size, num_lanes) * num_lanes).astype(
+                jnp.int32
+            ),
+            num_lanes,
+        )
+        cur_h_sublane_size = pl.multiple_of(
+            (pl.cdiv(cur_h_block_size, num_sublanes) * num_sublanes).astype(
+                jnp.int32
+            ),
+            num_sublanes,
+        )
+        cur_b_block_size = jnp.minimum(
+            b_dim - b_block_size * b_index, b_block_size
+        )
+        cur_b_sublane_size = pl.multiple_of(
+            (pl.cdiv(cur_b_block_size, num_sublanes) * num_sublanes).astype(
+                jnp.int32
+            ),
+            num_sublanes,
         )
 
-      # Init X gradient
-      @pl.when(v_step == 1)
-      @jax.named_scope("init_x_grad")
-      def init_x_grad():
-        x_grad_ref[...] = jax.lax.dot_general(
-            xw_scratch_ref.at[vm1_buf_idx][...],
-            get_clean_w_vm1(),
-            (((1,), (1,)), ((), ())),
+        x_grad_slice = x_grad_ref.at[
+            c_index,
+            pl.ds(b_index * b_block_size, cur_b_sublane_size),
+            pl.ds(h_index * h_block_size, cur_h_lane_size),
+        ]
+        w_grad_slice = w_grad_ref.at[
+            pl.ds(h_index * h_block_size, cur_h_sublane_size),
+            pl.ds(global_v_vm1_clamped * v_block_size, cur_v_lane_size),
+        ]
+        x_grad_tile_slice = x_grad_tile_ref.at[
+            pl.ds(0, cur_b_sublane_size),
+            pl.ds(0, cur_h_lane_size),
+        ]
+        w_grad_tile_slice = w_grad_tile_ref.at[
+            pl.ds(0, cur_h_sublane_size),
+            pl.ds(0, cur_v_lane_size),
+        ]
+
+        x_grad_write_future = pltpu.make_async_copy(
+            x_grad_tile_slice, x_grad_slice, sem=x_write_sem
+        )
+        w_grad_write_future = pltpu.make_async_copy(
+            w_grad_tile_slice, w_grad_slice, sem=w_write_sem
+        )
+        x_grad_read_future = pltpu.make_async_copy(
+            x_grad_slice, x_grad_tile_slice, sem=x_read_sem
+        )
+        w_grad_read_future = pltpu.make_async_copy(
+            w_grad_slice, w_grad_tile_slice, sem=w_read_sem
         )
 
-      # Accumulate W grad on B dimension
-      @pl.when((v_step > 0) & (b_index != 0))
-      @jax.named_scope("accumulate_w_grad")
-      def accumulate_w_grad():
-        w_grad_ref[...] += jax.lax.dot_general(
-            get_clean_x(),
-            xw_scratch_ref.at[vm1_buf_idx][...],
-            (((0,), (0,)), ((), ())),
-        )
+        valid_v = (v_step > 0) & (global_v_vm1 < num_v_blocks_unpadded)
 
-      # Accumulate X grad on V dimension
-      @pl.when(v_step > 1)
-      @jax.named_scope("accumulate_x_grad")
-      def accumulate_x_grad():
-        x_grad_ref[...] += jax.lax.dot_general(
-            xw_scratch_ref.at[vm1_buf_idx][...],
-            get_clean_w_vm1(),
-            (((1,), (1,)), ((), ())),
-        )
+        # Preload w_grad and x_grad asynchronously before computing matmuls.
+        # First writes (b_index == 0 for w_grad, v_step == 1 for x_grad) skip
+        # reading from HBM entirely.
+        @pl.when(valid_v & (b_index != 0))
+        @jax.named_scope("w_grad_read_start")
+        def w_read():
+          w_grad_read_future.start()
 
-    def run_pipeline(allocations):
+        @pl.when(v_step > 1)
+        @jax.named_scope("x_grad_read_start")
+        def x_read():
+          x_grad_read_future.start()
+
+        @pl.when(valid_v & (b_index == 0))
+        @jax.named_scope("init_w_grad")
+        def init_w_grad():
+          w_grad_tile_ref[...] = jax.lax.dot_general(
+              get_clean_x(),
+              xw_scratch_ref.at[vm1_buf_idx][...],
+              (((0,), (0,)), ((), ())),
+          )
+          w_grad_write_future.start()
+
+        @pl.when(v_step == 1)
+        @jax.named_scope("init_x_grad")
+        def init_x_grad():
+          x_grad_tile_ref[...] = jax.lax.dot_general(
+              xw_scratch_ref.at[vm1_buf_idx][...],
+              get_clean_w_vm1(),
+              (((1,), (1,)), ((), ())),
+          )
+          x_grad_write_future.start()
+
+        @pl.when(valid_v & (b_index != 0))
+        @jax.named_scope("accumulate_w_grad")
+        def accumulate_w_grad():
+          res = jax.lax.dot_general(
+              get_clean_x(),
+              xw_scratch_ref.at[vm1_buf_idx][...],
+              (((0,), (0,)), ((), ())),
+          )
+          w_grad_read_future.wait()
+          w_grad_tile_ref[...] += res
+          w_grad_write_future.start()
+
+        @pl.when(v_step > 1)
+        @jax.named_scope("accumulate_x_grad")
+        def accumulate_x_grad():
+          res = jax.lax.dot_general(
+              xw_scratch_ref.at[vm1_buf_idx][...],
+              get_clean_w_vm1(),
+              (((1,), (1,)), ((), ())),
+          )
+          x_grad_read_future.wait()
+          x_grad_tile_ref[...] += res
+          x_grad_write_future.start()
+
+        @pl.when(valid_v)
+        @jax.named_scope("wait_w_grad")
+        def wait_w_grad():
+          w_grad_write_future.wait()
+
+        @pl.when(v_step > 0)
+        @jax.named_scope("wait_x_grad")
+        def wait_x_grad():
+          x_grad_write_future.wait()
+      else:
+        # Init W gradient
+        @pl.when((v_step > 0) & (b_index == 0))
+        @jax.named_scope("init_w_grad")
+        def init_w_grad():
+          w_grad_ref[...] = jax.lax.dot_general(
+              get_clean_x(),
+              xw_scratch_ref.at[vm1_buf_idx][...],
+              (((0,), (0,)), ((), ())),
+          )
+
+        # Init X gradient
+        @pl.when(v_step == 1)
+        @jax.named_scope("init_x_grad")
+        def init_x_grad():
+          x_grad_ref[...] = jax.lax.dot_general(
+              xw_scratch_ref.at[vm1_buf_idx][...],
+              get_clean_w_vm1(),
+              (((1,), (1,)), ((), ())),
+          )
+
+        # Accumulate W grad on B dimension
+        @pl.when((v_step > 0) & (b_index != 0))
+        @jax.named_scope("accumulate_w_grad")
+        def accumulate_w_grad():
+          w_grad_ref[...] += jax.lax.dot_general(
+              get_clean_x(),
+              xw_scratch_ref.at[vm1_buf_idx][...],
+              (((0,), (0,)), ((), ())),
+          )
+
+        # Accumulate X grad on V dimension
+        @pl.when(v_step > 1)
+        @jax.named_scope("accumulate_x_grad")
+        def accumulate_x_grad():
+          x_grad_ref[...] += jax.lax.dot_general(
+              xw_scratch_ref.at[vm1_buf_idx][...],
+              get_clean_w_vm1(),
+              (((1,), (1,)), ((), ())),
+          )
+
+    if use_async_grad_dma:
       pltpu.emit_pipeline(
           bwd_pipeline,
           grid=grid,
           in_specs=in_specs,
-          out_specs=out_specs,
+          out_specs=[
+              pl.BlockSpec(memory_space=pltpu.HBM),  # x_grad
+              pl.BlockSpec(memory_space=pltpu.HBM),  # w_grad
+          ],
           dimension_semantics=(
-              pltpu.PARALLEL,
+              pltpu.ARBITRARY,
               pltpu.ARBITRARY,
               pltpu.ARBITRARY,
           ),
@@ -1545,16 +1704,99 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
           lse_hbm_ref,
           x_grad_hbm_ref,
           w_grad_hbm_ref,
-          scratches=(xw_scratch_ref,),
-          allocations=allocations,
+          scratches=(xw_scratch_ref, *grad_dma_scratches),
       )
+    else:
+      out_specs = [
+          pl.BlockSpec(  # x_grad
+              (
+                  None,
+                  pl.BoundedSlice(b_block_size),
+                  pl.BoundedSlice(h_block_size),
+              ),
+              lambda i, j, k: (c_index, get_b_ds(i), get_h_ds(k)),
+              memory_space=pltpu.VMEM,
+          ),
+          pl.BlockSpec(  # w_grad
+              (pl.BoundedSlice(h_block_size), pl.BoundedSlice(v_block_size)),
+              lambda i, j, k: (
+                  get_h_ds(k),
+                  get_v_ds_w_grad(
+                      c_index * num_v_blocks_per_core + jnp.maximum(0, j - 1)
+                  ),
+              ),
+              memory_space=pltpu.VMEM,
+          ),
+      ]
+      x_grad_revisit = None if num_h_blocks == 1 else num_h_blocks
+      # Within a B block, w_grad visits block 0 at v_step 0 and v_step 1.
+      # v_step 0 does not write to w_grad, so that recurrence is content-benign.
+      # The first real write is at v_step 1, and the block recurs at v_step 0 of
+      # the next B block, exactly num_v_blocks_per_core * num_h_blocks steps
+      # later.
+      w_grad_revisit = (
+          None if num_b_blocks == 1 else num_v_blocks_per_core * num_h_blocks
+      )
+      x_grad_buffer_count = _input_output_buffer_count(
+          buffer_count, x_grad_revisit
+      )
+      w_grad_buffer_count = _input_output_buffer_count(
+          buffer_count, w_grad_revisit
+      )
+      inner_allocs = [
+          pltpu.BufferedRef.input(in_specs[0], dout.dtype),
+          pltpu.BufferedRef.input(in_specs[1], x.dtype),
+          pltpu.BufferedRef.input(in_specs[2], labels.dtype),
+          pltpu.BufferedRef.input(in_specs[3], w.dtype),
+          pltpu.BufferedRef.input(in_specs[4], w.dtype),
+          pltpu.BufferedRef.input(in_specs[5], lse.dtype),
+          pltpu.BufferedRef.input_output(
+              out_specs[0],
+              jnp.float32,
+              buffer_count=x_grad_buffer_count,
+          ),
+          pltpu.BufferedRef.input_output(
+              out_specs[1],
+              jnp.float32,
+              buffer_count=w_grad_buffer_count,
+          ),
+      ]
 
-    pl.run_scoped(run_pipeline, inner_allocs)
+      def run_pipeline(allocations):
+        pltpu.emit_pipeline(
+            bwd_pipeline,
+            grid=grid,
+            in_specs=in_specs,
+            out_specs=out_specs,
+            dimension_semantics=(
+                pltpu.PARALLEL,
+                pltpu.ARBITRARY,
+                pltpu.ARBITRARY,
+            ),
+            _explicit_indices=True,
+        )(
+            dout_hbm_ref,
+            x_hbm_ref,
+            labels_hbm_ref,
+            w_hbm_ref,
+            w_hbm_ref,
+            lse_hbm_ref,
+            x_grad_hbm_ref,
+            w_grad_hbm_ref,
+            scratches=(xw_scratch_ref,),
+            allocations=allocations,
+        )
+
+      pl.run_scoped(run_pipeline, inner_allocs)
 
   # pylint: disable-next=unpacking-non-sequence
   x_grad_blocks, w_grad = bwd_kernel(dout, x, labels, w, lse)
   x_grad = jnp.sum(x_grad_blocks, axis=0)
-  w_grad = w_grad[:, :v_dim]
+  if use_async_grad_dma:
+    x_grad = x_grad[:b_dim, :h_dim]
+    w_grad = w_grad[:h_dim, :v_dim]
+  else:
+    w_grad = w_grad[:, :v_dim]
   return x_grad, w_grad
 
 
@@ -1605,8 +1847,9 @@ def linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
       "sum", "mean" or "none" explicitly.
     preferred_element_type: Preferred element type for computation.
     buffer_count: The buffer count configuration for input/output buffering. On
-      JAX versions without separate input/output buffering support, gradient
-      input_output buffers are single-buffered (buffer_count=1).
+      JAX versions without separate input/output buffering support, requesting
+      multi-buffering uses explicit async DMA for gradient read/write instead of
+      falling back to single-buffered synchronous write-back (`buffer_count=1`).
 
   Returns:
     The tuple of gradient of the loss with respect to x and w.

@@ -912,6 +912,141 @@ class FlashLcePallasMosaicTpuKernelTest(parameterized.TestCase):
         kernel_grad_w, ref_grad_w, atol=5e-2, rtol=5e-2, name="grad_w"
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="both_b_and_h_revisits_fp32",
+          b_dim=2048,
+          h_dim=1024,
+          v_dim=2048,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          dtype=jnp.float32,
+          reduction="sum",
+      ),
+      dict(
+          testcase_name="single_h_block_mean",
+          b_dim=2048,
+          h_dim=512,
+          v_dim=2048,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          dtype=jnp.float32,
+          reduction="mean",
+      ),
+      dict(
+          testcase_name="non_aligned_all_dims_fp32_none",
+          b_dim=1032,
+          h_dim=520,
+          v_dim=2049,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          dtype=jnp.float32,
+          reduction="none",
+      ),
+      dict(
+          testcase_name="non_aligned_all_dims_bf16_sum",
+          b_dim=1032,
+          h_dim=520,
+          v_dim=2049,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          dtype=jnp.bfloat16,
+          reduction="sum",
+      ),
+      dict(
+          testcase_name="odd_num_v_blocks_multi_core",
+          b_dim=1024,
+          h_dim=512,
+          v_dim=2560,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          dtype=jnp.float32,
+          reduction="sum",
+      ),
+  )
+  def test_kernel_bwd_async_grad_dma_matches_reference(
+      self,
+      b_dim: int,
+      h_dim: int,
+      v_dim: int,
+      b_block_size: int,
+      h_block_size: int,
+      v_block_size: int,
+      dtype: jnp.dtype,
+      reduction: str,
+  ) -> None:
+    """Verifies explicit async gradient DMA fallback on JAX <= 0.11.2."""
+    x_shape = jax.ShapeDtypeStruct((b_dim, h_dim), dtype)
+    labels_shape = numerics.RangedArrayInitializer(
+        (b_dim,), jnp.int32, 0, v_dim
+    )
+    w_shape = jax.ShapeDtypeStruct((h_dim, v_dim), dtype)
+    x, labels, w = numerics.random_initialize(
+        (x_shape, labels_shape, w_shape), seed=42
+    )
+    lse = jax.nn.logsumexp(
+        x.astype(jnp.float32) @ w.astype(jnp.float32), axis=-1
+    )
+    dout_shape = (b_dim,) if reduction == "none" else ()
+    dout = numerics.random_initialize(
+        (jax.ShapeDtypeStruct(dout_shape, jnp.float32),), seed=42
+    )[0]
+
+    ref_grad_x, ref_grad_w = (
+        reference.linear_softmax_cross_entropy_loss_bwd_reference(
+            dout,
+            lse,
+            x.astype(jnp.float32),
+            labels,
+            w.astype(jnp.float32),
+            reduction=reduction,
+        )
+    )
+
+    bwd_fn = kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu
+    with mock.patch.object(
+        kernel, "_HAS_SEPARATE_INPUT_OUTPUT_BUFFERING", False
+    ):
+      bwd_fn.clear_cache()
+      first_grad_x, first_grad_w = bwd_fn(
+          dout,
+          lse,
+          x,
+          labels,
+          w,
+          reduction=reduction,
+          b_block_size=b_block_size,
+          h_block_size=h_block_size,
+          v_block_size=v_block_size,
+      )
+      for i in range(3):
+        grad_x, grad_w = bwd_fn(
+            dout,
+            lse,
+            x,
+            labels,
+            w,
+            reduction=reduction,
+            b_block_size=b_block_size,
+            h_block_size=h_block_size,
+            v_block_size=v_block_size,
+        )
+        # Repeated executions must be bit-deterministic (zero RAW races).
+        self.assertEqual(float(jnp.max(jnp.abs(grad_x - first_grad_x))), 0.0)
+        self.assertEqual(float(jnp.max(jnp.abs(grad_w - first_grad_w))), 0.0)
+        self._assert_allclose(
+            grad_x, ref_grad_x, atol=5e-2, rtol=5e-2, name=f"grad_x_run_{i}"
+        )
+        self._assert_allclose(
+            grad_w, ref_grad_w, atol=5e-2, rtol=5e-2, name=f"grad_w_run_{i}"
+        )
+    bwd_fn.clear_cache()
+
 
 class HeuristicConfigTest(parameterized.TestCase):
 
@@ -1556,6 +1691,28 @@ class InputOutputBufferCountTest(parameterized.TestCase):
           kernel._input_output_buffer_count(requested, revisit_distance),
           expected,
       )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="tuple_2_2", requested=(2, 2), expected_legacy=True),
+      dict(testcase_name="tuple_2_1", requested=(2, 1), expected_legacy=True),
+      dict(testcase_name="tuple_1_2", requested=(1, 2), expected_legacy=True),
+      dict(testcase_name="tuple_1_1", requested=(1, 1), expected_legacy=False),
+      dict(testcase_name="int_2", requested=2, expected_legacy=True),
+      dict(testcase_name="int_1", requested=1, expected_legacy=False),
+  )
+  def test_use_async_grad_dma(
+      self,
+      requested: tuple[int, int] | int,
+      expected_legacy: bool,
+  ) -> None:
+    with mock.patch.object(
+        kernel, "_HAS_SEPARATE_INPUT_OUTPUT_BUFFERING", False
+    ):
+      self.assertEqual(kernel._use_async_grad_dma(requested), expected_legacy)
+    with mock.patch.object(
+        kernel, "_HAS_SEPARATE_INPUT_OUTPUT_BUFFERING", True
+    ):
+      self.assertFalse(kernel._use_async_grad_dma(requested))
 
 
 class AutotuningCandidateConfigsTest(parameterized.TestCase):
