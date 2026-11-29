@@ -429,6 +429,8 @@ SHARDS: ShardMap = {
     ),
     'experimental-routing-moe-pack': Spec(
         paths=(
+            'tokamax/_src/ops/experimental/routing_moe/test/pack/pack_aot_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/pack/pack_prod_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/pack/pack_unit_test.py',
         ),
         minutes=8,
