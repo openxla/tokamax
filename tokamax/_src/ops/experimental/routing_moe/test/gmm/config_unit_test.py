@@ -739,6 +739,18 @@ class OutSpecAndValidationTest(parameterized.TestCase):
       block_specs.get_scale_spec(w_spec, tile_k=1024, tile_n=256)
 
 
+class PrefetchedXConfigTest(parameterized.TestCase):
+
+  def test_prefetched_x_places_input_in_vmem(self):
+    vmem_cfg = _make_config(8, gmm_plan.RoutingGmmPlan(prefetched_x=True))
+    self.assertEqual(vmem_cfg.x.mode, gmm_config.RoutingMode.LOCAL)
+    self.assertEqual(vmem_cfg.x.memory_space, pltpu.VMEM)
+
+    local_cfg = _make_config(8, gmm_plan.RoutingGmmPlan(prefetched_x=False))
+    self.assertEqual(local_cfg.x.mode, gmm_config.RoutingMode.LOCAL)
+    self.assertEqual(local_cfg.x.memory_space, pltpu.HBM)
+
+
 class IndexWindowTest(parameterized.TestCase):
 
   def test_smem_indices_window_is_whole_table(self):

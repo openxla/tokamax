@@ -587,7 +587,7 @@ class QuantStash:
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class BranchlessBufferedRef(RoutingBufferedRef):
-  """BufferedRef that performs branchless DMAs to allow matmul overlap.
+  """BufferedRef that performs branchless DMAs (or VMEM gathers) for overlap.
 
   Attributes:
     quant_stash: VMEM stash that quantizes output tiles before copy-out DMAs, or
@@ -606,9 +606,12 @@ class BranchlessBufferedRef(RoutingBufferedRef):
       **kwargs: Any,
   ) -> Self:
     assert act_cfg.spec.quant is None
-    return super().input(
+    bref = super().input(
         *args, cfg=cfg, act_cfg=act_cfg, quant_stash=None, **kwargs
     )
+    if act_cfg.memory_space == pltpu.VMEM:
+      return dataclasses.replace(bref, sem_recvs=None)
+    return bref
 
   @classmethod
   @override
@@ -619,6 +622,8 @@ class BranchlessBufferedRef(RoutingBufferedRef):
       act_cfg: config.ActivationConfig,
       **kwargs: Any,
   ) -> Self:
+    if act_cfg.memory_space == pltpu.VMEM:
+      raise NotImplementedError("VMEM scatter is not supported yet.")
     quant_stash = (
         QuantStash.create(cfg, act_cfg)
         if act_cfg.spec.quant is not None
@@ -663,38 +668,60 @@ class BranchlessBufferedRef(RoutingBufferedRef):
     else:
       self.quant_stash.store(value, grid_indices[1])
 
+  def _copy_in_row(
+      self,
+      src_ref: hijax.TransformedRef,
+      dst_ref: hijax.TransformedRef,
+      src_row: jax.Array,
+      dst_row: int,
+      size: jax.Array,
+      cols_ds: pl.Slice,
+      slot: jax.Array,
+  ) -> None:
+    """Copies one input row `src_row` to VMEM `dst_ref` at `dst_row`."""
+    if self.act_cfg.memory_space == pltpu.VMEM:
+      chunks, stride, lanes = cols_ds.size, dst_ref.shape[1], src_ref.shape[3]
+      src_u32 = src_ref.bitcast(jnp.uint32).reshape(-1, lanes)
+      dst_u32 = dst_ref.bitcast(jnp.uint32).reshape(-1, lanes)
+      src_start = src_row * src_ref.shape[1] + cols_ds.start
+      dst_u32[pl.ds(dst_row * stride, chunks)] = src_u32[
+          pl.ds(src_start, chunks)
+      ]
+      return
+    assert self.sem_recvs is not None
+    pltpu.make_async_copy(
+        src_ref=src_ref.at[pl.ds(src_row, size), cols_ds],
+        dst_ref=dst_ref.at[pl.ds(dst_row, size), pl.ds(0, cols_ds.size)],
+        sem=self.sem_recvs.at[slot],
+    ).start()
+
   @override
   def branchless_copy_in(
       self, src_ref: hijax.TransformedRef, grid_indices: GridIndices
   ) -> None:
-    assert self.sem_recvs is not None
     assert self.idx_ref is not None
 
     slot = self.metadata_ref.slot(*grid_indices, self.buffer_count)
     rows_ds, cols_ds, *_ = self.compute_index(*grid_indices)
-    sem = self.sem_recvs.at[slot]
+    src = src_ref
+    if self.act_cfg.memory_space == pltpu.VMEM:
+      src = pltpu.annotate(src_ref, no_store=True)
     vmem_dst = pltpu.annotate(self._window_ref_at(slot), no_hazard_no_deps=True)
     offset = self._idx_offset(grid_indices, rows_ds)
 
     for r in range(self.cfg.plan.tile_m):
       size = jnp.where(r < rows_ds.size, 1, 0)
       row = self._read_idx(offset, r)
-      pltpu.make_async_copy(
-          src_ref=src_ref.at[pl.ds(row, size), cols_ds],
-          dst_ref=vmem_dst.at[pl.ds(r, size), pl.ds(0, cols_ds.size)],
-          sem=sem,
-      ).start()
+      self._copy_in_row(src, vmem_dst, row, r, size, cols_ds, slot)
 
   @override
   def branchless_copy_out(
       self, dst_ref: hijax.TransformedRef, grid_indices: GridIndices
   ) -> None:
-    assert self.sem_sends is not None
     assert self.idx_ref is not None
 
     slot = self.metadata_ref.slot(*grid_indices, self.buffer_count)
     rows_ds, cols_ds, *_ = self.compute_index(*grid_indices)
-    sem = self.sem_sends.at[slot]
     offset = self._idx_offset(grid_indices, rows_ds)
 
     vmem_src = self._window_ref_at(slot)
@@ -720,26 +747,29 @@ class BranchlessBufferedRef(RoutingBufferedRef):
           )
       live = r < rows_ds.size
       size = jnp.where(live, 1, 0)
-      src = vmem_src.at[pl.ds(r, size), pl.ds(0, cols_ds.size)]
       row = self._read_idx(offset, r)
-      self._copy_out_row(src, dst_ref, row, size, cols_ds, live, sem)
+      self._copy_out_row(vmem_src, dst_ref, r, row, size, cols_ds, live, slot)
 
   def _copy_out_row(
       self,
       src_ref: hijax.TransformedRef,
       dst_ref: hijax.TransformedRef,
-      idx: jax.Array,
+      src_row: int,
+      dst_row: jax.Array,
       size: jax.Array,
       cols_ds: pl.Slice,
       live: jax.Array,
-      sem: Any,
+      slot: jax.Array,
   ) -> None:
-    """Starts the DMA of one VMEM row src to output row idx."""
+    """Copies one output row `src_row` from VMEM `src_ref` to `dst_row`."""
     del live
+    if self.act_cfg.memory_space == pltpu.VMEM:
+      raise NotImplementedError("VMEM scatter is not supported yet.")
+    assert self.sem_sends is not None
     pltpu.make_async_copy(
-        src_ref=src_ref,
-        dst_ref=dst_ref.at[pl.ds(idx, size), cols_ds],
-        sem=sem,
+        src_ref=src_ref.at[pl.ds(src_row, size), pl.ds(0, cols_ds.size)],
+        dst_ref=dst_ref.at[pl.ds(dst_row, size), cols_ds],
+        sem=self.sem_sends.at[slot],
     ).start(priority=1)
 
   @override
@@ -747,6 +777,8 @@ class BranchlessBufferedRef(RoutingBufferedRef):
       self, src_ref: hijax.TransformedRef, grid_indices: GridIndices
   ) -> None:
     del src_ref
+    if self.act_cfg.memory_space == pltpu.VMEM:
+      return
     assert self.sem_recvs is not None
 
     slot = self.metadata_ref.slot(*grid_indices, self.buffer_count)
@@ -803,26 +835,28 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
       self,
       src_ref: hijax.TransformedRef,
       dst_ref: hijax.TransformedRef,
-      idx: jax.Array,
+      src_row: int,
+      dst_row: jax.Array,
       size: jax.Array,
       cols_ds: pl.Slice,
       live: jax.Array,
-      sem: Any,
+      slot: jax.Array,
   ) -> None:
     assert self.cfg.spec.scatter is not None
     axis = self.cfg.spec.scatter.remote_axis
     assert axis is not None
+    assert self.sem_sends is not None
     # Unsigned lax div/rem skip the sign fixups of int32 jnp.divmod.
     rows_per_dev = jnp.uint32(self.act_cfg.spec.row_size)
-    uidx = idx.astype(jnp.uint32)
+    uidx = dst_row.astype(jnp.uint32)
     dev = lax.div(uidx, rows_per_dev).astype(jnp.int32)
     row = lax.rem(uidx, rows_per_dev).astype(jnp.int32)
     # Remote DMAs must use priority 0. A dead row may read a stale index, so
     # its empty DMA is aimed at a real device.
     pltpu.make_async_remote_copy(
-        src_ref=src_ref,
+        src_ref=src_ref.at[pl.ds(src_row, size), pl.ds(0, cols_ds.size)],
         dst_ref=dst_ref.at[pl.ds(row, size), cols_ds],
-        send_sem=sem,
+        send_sem=self.sem_sends.at[slot],
         recv_sem=self.recv_sem,
         device_id={axis: jnp.where(live, dev, 0)},
     ).start()
@@ -1179,12 +1213,15 @@ class PipelineInputs[T]:
   scatter_idx: T | None = None
 
   def with_memory_constraints(
-      self, *, idx_space: pltpu.MemorySpace = pltpu.HBM
+      self,
+      *,
+      x_space: pltpu.MemorySpace = pltpu.HBM,
+      idx_space: pltpu.MemorySpace = pltpu.HBM,
   ) -> Self:
-    """Applies HBM constraints to operands and `idx_space` to index tables."""
+    """Applies memory constraints to operands and index tables."""
     return dataclasses.replace(
         self,
-        x=map_memory_constraint(self.x, pltpu.HBM),
+        x=map_memory_constraint(self.x, x_space),
         w=map_memory_constraint(self.w, pltpu.HBM),
         w2=map_memory_constraint(self.w2, pltpu.HBM),
         gather_idx=map_memory_constraint(self.gather_idx, idx_space),

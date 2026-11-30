@@ -64,18 +64,24 @@ def _make_spec(
     routed: bool = True,
     with_gather: bool = True,
     fused_gate_up: bool | None = None,
+    prequantized_x: bool = False,
+    size_out_m_override: int | None = None,
 ) -> gmm_spec_lib.RoutingGmmSpec:
   """Builds a RoutingGmmSpec, by default for a 512-expert, top-10 MoE layer."""
   if with_down:
     size_n = 2 * size_k2
   if fused_gate_up is None:
     fused_gate_up = with_down
-  routed_rows = num_tokens * top_k
+  routed_rows = (
+      num_tokens * top_k if size_out_m_override is None else size_out_m_override
+  )
   x = spec.ActivationSpec(
       row_size=num_tokens if with_gather else routed_rows,
       col_size=size_k,
-      dtype=jnp.dtype(jnp.bfloat16),
-      quant=None,
+      dtype=jnp.dtype(jnp.float8_e4m3fn if prequantized_x else jnp.bfloat16),
+      quant=spec.LaneStridedQuantSpec(block_col_size=size_k)
+      if prequantized_x
+      else None,
   )
   w_dtype = (
       w_dtype
@@ -133,6 +139,7 @@ def _resolve(
     custom_plan: gmm_plan.RoutingGmmPlan | None = None,
     *,
     quantized: bool = True,
+    prequantized_x: bool = False,
     with_down: bool = False,
     out_format: out_format_lib.ActivationFormat | None = None,
     size_n: int = 1280,
@@ -149,6 +156,7 @@ def _resolve(
       size_n=size_n,
       w_dtype=w_dtype,
       row_group=row_group,
+      prequantized_x=prequantized_x,
       **spec_kwargs,
   )
   resolved_out_format = out_format_lib.ResolvedActivationFormat.create(
@@ -377,12 +385,42 @@ class TileMTest(parameterized.TestCase):
     tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
     expected = tpu_info.vmem_capacity_bytes - expected_reserve
     self.assertEqual(tpu_info.vmem_budget_bytes, expected)
-    self.assertEqual(_resolve(8, tpu_info=tpu_info).vmem_limit_bytes, expected)
+    self.assertEqual(
+        _resolve(
+            8, gmm_plan.RoutingGmmPlan(prefetched_x=False), tpu_info=tpu_info
+        ).vmem_limit_bytes,
+        expected,
+    )
     oversized = gmm_plan.RoutingGmmPlan(
         vmem_limit_bytes=tpu_info.vmem_capacity_bytes
     )
     self.assertEqual(
         _resolve(8, oversized, tpu_info=tpu_info).vmem_limit_bytes, expected
+    )
+
+  def test_vmem_limit_reserves_prefetched_x_headroom(self):
+    tpu_info = _tpu_info()
+    budget = tpu_info.vmem_budget_bytes
+    x = _make_spec(9).x
+    sublanes = tpu_info.num_sublanes
+    padded_m = ((x.row_size + sublanes - 1) // sublanes) * sublanes
+    x_bytes = padded_m * x.num_physical_chunks * 4 * tpu_info.num_lanes
+    expected = (budget - 2 * x_bytes) & ~4095
+    self.assertEqual(_resolve(9, tpu_info=tpu_info).vmem_limit_bytes, expected)
+    self.assertEqual(
+        _resolve(
+            9, gmm_plan.RoutingGmmPlan(prefetched_x=False), tpu_info=tpu_info
+        ).vmem_limit_bytes,
+        budget,
+    )
+    explicit_limit = 16 * 1024 * 1024
+    self.assertEqual(
+        _resolve(
+            9,
+            gmm_plan.RoutingGmmPlan(vmem_limit_bytes=explicit_limit),
+            tpu_info=tpu_info,
+        ).vmem_limit_bytes,
+        explicit_limit,
     )
 
   def test_forced_fusion_steps_tile_m_down_to_fit_vmem(self):
@@ -1436,6 +1474,99 @@ class BufferingAndLookaheadTest(parameterized.TestCase):
     self.assertEqual(
         _resolve(num_tokens, custom_plan).weight_lookahead, weight_lookahead
     )
+
+
+class PrefetchedXTest(parameterized.TestCase):
+  """Checks the prefetched_x heuristic and validation."""
+
+  @parameterized.named_parameters(
+      dict(testcase_name="decode_1", num_tokens=1, routed=True, expected=True),
+      dict(testcase_name="decode_8", num_tokens=8, routed=True, expected=True),
+      dict(
+          testcase_name="at_threshold",
+          num_tokens=16,
+          routed=True,
+          expected=True,
+      ),
+      dict(
+          testcase_name="above_threshold",
+          num_tokens=17,
+          routed=True,
+          expected=False,
+      ),
+      dict(
+          testcase_name="direct_mode",
+          num_tokens=8,
+          routed=False,
+          expected=False,
+      ),
+  )
+  def test_prefetched_x_default(
+      self, num_tokens: int, routed: bool, expected: bool
+  ) -> None:
+    self.assertEqual(_resolve(num_tokens, routed=routed).prefetched_x, expected)
+
+  def test_prefetched_x_disabled_when_smem_indices_disabled(self) -> None:
+    custom_plan = gmm_plan.RoutingGmmPlan(smem_indices=False)
+    self.assertFalse(_resolve(8, custom_plan).prefetched_x)
+
+  @parameterized.parameters((32, True), (8, False))
+  def test_explicit_prefetched_x_is_kept(
+      self, num_tokens: int, prefetched_x: bool
+  ) -> None:
+    custom_plan = gmm_plan.RoutingGmmPlan(prefetched_x=prefetched_x)
+    self.assertEqual(
+        _resolve(num_tokens, custom_plan).prefetched_x, prefetched_x
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unrouted",
+          custom_plan=gmm_plan.RoutingGmmPlan(prefetched_x=True),
+          num_tokens=8,
+          routed=False,
+      ),
+      dict(
+          testcase_name="without_smem_indices",
+          custom_plan=gmm_plan.RoutingGmmPlan(
+              prefetched_x=True, smem_indices=False
+          ),
+          num_tokens=8,
+      ),
+      dict(
+          testcase_name="prequantized_x",
+          custom_plan=gmm_plan.RoutingGmmPlan(prefetched_x=True),
+          num_tokens=8,
+          prequantized_x=True,
+      ),
+      dict(
+          testcase_name="tiled_k",
+          custom_plan=gmm_plan.RoutingGmmPlan(prefetched_x=True, tile_k=1024),
+          num_tokens=8,
+      ),
+      dict(
+          testcase_name="empty_tokens",
+          custom_plan=gmm_plan.RoutingGmmPlan(prefetched_x=True),
+          num_tokens=0,
+          size_out_m_override=8,
+      ),
+  )
+  def test_invalid_prefetched_x_raises(
+      self,
+      custom_plan: gmm_plan.RoutingGmmPlan,
+      num_tokens: int,
+      routed: bool = True,
+      prequantized_x: bool = False,
+      size_out_m_override: int | None = None,
+  ) -> None:
+    with self.assertRaisesRegex(ValueError, r"prefetched_x=True requires"):
+      _resolve(
+          num_tokens,
+          custom_plan,
+          prequantized_x=prequantized_x,
+          routed=routed,
+          size_out_m_override=size_out_m_override,
+      )
 
 
 if __name__ == "__main__":

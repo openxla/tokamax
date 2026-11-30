@@ -1125,6 +1125,215 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         atol=6e-2,
     )
 
+  @parameterized.parameters(
+      (1, False, None),
+      (1, True, None),
+      (9, False, 256),
+      (9, True, None),
+      (16, False, None),
+      (16, True, 256),
+  )
+  def test_prefetched_x_matches_streaming(
+      self, num_tokens: int, quant_w1: bool, tile_n: int | None
+  ) -> None:
+    shape = helper_shapes.MoEShape(
+        "prefetched_x",
+        num_experts=16,
+        top_k=4,
+        hidden_size=1024,
+        intermediate_size=512,
+    )
+    case = gmm_test_lib.GmmCase.make_case(
+        helper_cases.Case(f"prefetched_{num_tokens}", shape, num_tokens),
+        quant_w1=quant_w1,
+    )
+    routing = case.routing
+    kwargs = dict(
+        gather=routing.gather,
+        fuse_act="silu",
+        **routing.kernel_kwargs,
+    )
+    streaming = kernel.routing_gmm(
+        case.x_compact,
+        case.w1,
+        custom_plan=gmm_plan.RoutingGmmPlan(tile_n=tile_n, prefetched_x=False),
+        **kwargs,
+    )
+    prefetched = kernel.routing_gmm(
+        case.x_compact,
+        case.w1,
+        custom_plan=gmm_plan.RoutingGmmPlan(tile_n=tile_n, prefetched_x=True),
+        **kwargs,
+    )
+    rows = routing.sorted_rows
+    actual = np.asarray(gmm_test_lib.to_large_layout(prefetched)[rows])
+    expected = np.asarray(gmm_test_lib.to_large_layout(streaming)[rows])
+    self.assertNotEmpty(rows)
+    self.assertGreater(np.count_nonzero(actual), 0)
+    np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
+
+  @parameterized.product(
+      num_tokens=[1, 16],
+      x_quant_block_size=[256, 1024],
+  )
+  def test_prefetched_x_fp8_matmul_matches_streaming(
+      self, num_tokens: int, x_quant_block_size: int
+  ) -> None:
+    shape = helper_shapes.MoEShape(
+        "prefetched_x_fp8",
+        num_experts=16,
+        top_k=4,
+        hidden_size=1024,
+        intermediate_size=512,
+    )
+    case = gmm_test_lib.GmmCase.make_case(
+        helper_cases.Case(f"prefetched_fp8_{num_tokens}", shape, num_tokens),
+        quant_w1=True,
+    )
+    routing = case.routing
+    plan_kwargs = dict(matmul_dtype=FP8, x_quant_block_size=x_quant_block_size)
+    kwargs = dict(
+        gather=routing.gather,
+        fuse_act="silu",
+        **routing.kernel_kwargs,
+    )
+    streaming = kernel.routing_gmm(
+        case.x_compact,
+        case.w1,
+        custom_plan=gmm_plan.RoutingGmmPlan(prefetched_x=False, **plan_kwargs),
+        **kwargs,
+    )
+    prefetched = kernel.routing_gmm(
+        case.x_compact,
+        case.w1,
+        custom_plan=gmm_plan.RoutingGmmPlan(prefetched_x=True, **plan_kwargs),
+        **kwargs,
+    )
+    rows = routing.sorted_rows
+    actual = np.asarray(gmm_test_lib.to_large_layout(prefetched)[rows])
+    expected = np.asarray(gmm_test_lib.to_large_layout(streaming)[rows])
+    self.assertNotEmpty(rows)
+    self.assertGreater(np.count_nonzero(actual), 0)
+    np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
+
+  @parameterized.parameters(True, False)
+  def test_prefetched_x_two_projection_matches_streaming(
+      self, fuse_up_and_down: bool
+  ) -> None:
+    case = gmm_test_lib.GmmCase.make_case(
+        helper_cases.DECODE_16, quant_w1=True, quant_w2=True
+    )
+    routing = case.routing
+    kwargs = dict(
+        w2=case.w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        **routing.kernel_kwargs,
+    )
+    streaming = kernel.routing_gmm(
+        case.x_compact,
+        case.w1,
+        custom_plan=gmm_plan.RoutingGmmPlan(
+            fuse_up_and_down=fuse_up_and_down, prefetched_x=False
+        ),
+        **kwargs,
+    )
+    prefetched = kernel.routing_gmm(
+        case.x_compact,
+        case.w1,
+        custom_plan=gmm_plan.RoutingGmmPlan(
+            fuse_up_and_down=fuse_up_and_down, prefetched_x=True
+        ),
+        **kwargs,
+    )
+    rows = np.asarray(routing.scattered_rows)
+    actual = np.asarray(gmm_test_lib.to_large_layout(prefetched)[rows])
+    expected = np.asarray(gmm_test_lib.to_large_layout(streaming)[rows])
+    self.assertNotEmpty(rows)
+    self.assertGreater(np.count_nonzero(actual), 0)
+    np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
+
+  @parameterized.parameters(True, False)
+  def test_prefetched_x_empty_local_shard(self, live_group_walk: bool) -> None:
+    # Shard at group_offset=4 owns experts 4..7, which are skipped so
+    # num_gm == 0 before the active shard (group_offset=0, owning all 16
+    # routed rows) executes.
+    shape = helper_shapes.MoEShape(
+        "empty_ep",
+        num_experts=8,
+        top_k=2,
+        hidden_size=1024,
+        intermediate_size=512,
+    )
+    case_spec = helper_cases.Case(
+        "empty_ep_8", shape, 8, sharding=helper_cases.MoESharding(ep=2)
+    )
+    empty_shard = gmm_test_lib.GmmCase.make_case(
+        case_spec, quant_w1=True, group_offset=4, num_skipped=4
+    )
+    active_shard = gmm_test_lib.GmmCase.make_case(
+        case_spec, quant_w1=True, group_offset=0, num_skipped=4
+    )
+    streaming_plan = gmm_plan.RoutingGmmPlan(
+        prefetched_x=False, live_group_walk=live_group_walk
+    )
+    prefetched_plan = gmm_plan.RoutingGmmPlan(
+        prefetched_x=True, live_group_walk=live_group_walk
+    )
+    empty_kwargs = dict(
+        gather=empty_shard.routing.gather,
+        scatter=empty_shard.routing.scatter,
+        fuse_act="silu",
+        **empty_shard.routing.kernel_kwargs,
+    )
+    active_kwargs = dict(
+        gather=active_shard.routing.gather,
+        scatter=active_shard.routing.scatter,
+        fuse_act="silu",
+        **active_shard.routing.kernel_kwargs,
+    )
+
+    empty_streaming = kernel.routing_gmm(
+        empty_shard.x_compact,
+        empty_shard.w1,
+        custom_plan=streaming_plan,
+        **empty_kwargs,
+    )
+    empty_prefetched = kernel.routing_gmm(
+        empty_shard.x_compact,
+        empty_shard.w1,
+        custom_plan=prefetched_plan,
+        **empty_kwargs,
+    )
+    jax.block_until_ready(empty_prefetched.data)
+    streaming = kernel.routing_gmm(
+        active_shard.x_compact,
+        active_shard.w1,
+        custom_plan=streaming_plan,
+        **active_kwargs,
+    )
+    prefetched = kernel.routing_gmm(
+        active_shard.x_compact,
+        active_shard.w1,
+        custom_plan=prefetched_plan,
+        **active_kwargs,
+    )
+
+    empty_rows = np.asarray(empty_shard.routing.scattered_rows)
+    self.assertEmpty(empty_rows)
+    self.assertEqual(empty_prefetched.spec, empty_streaming.spec)
+    np.testing.assert_array_equal(
+        np.asarray(gmm_test_lib.to_large_layout(empty_prefetched)[empty_rows]),
+        np.asarray(gmm_test_lib.to_large_layout(empty_streaming)[empty_rows]),
+    )
+    rows = np.asarray(active_shard.routing.scattered_rows)
+    actual = np.asarray(gmm_test_lib.to_large_layout(prefetched)[rows])
+    expected = np.asarray(gmm_test_lib.to_large_layout(streaming)[rows])
+    self.assertNotEmpty(rows)
+    self.assertGreater(np.count_nonzero(actual), 0)
+    np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
+
 
 class RemoteRoutingGmmUnitTest(parameterized.TestCase):
 

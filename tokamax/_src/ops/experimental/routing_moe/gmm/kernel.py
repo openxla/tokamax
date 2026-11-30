@@ -20,6 +20,7 @@ other modules. This is because we want any XLA side logic that is handled
 outside of the kernel to be consolidated here without scavenging other modules.
 """
 
+import dataclasses
 import functools
 from typing import Any
 
@@ -103,7 +104,9 @@ def _prepare_kernel_args(
   )
 
   idx_space = pltpu.SMEM if smem_indices else pltpu.HBM
-  inputs = inputs.with_memory_constraints(idx_space=idx_space)
+  inputs = inputs.with_memory_constraints(
+      x_space=cfg.x.memory_space, idx_space=idx_space
+  )
   metadata_in = memory_ref.map_memory_constraint(metadata_in, pltpu.SMEM)
   out = pltpu.HBM(cfg.out.spec.physical_compact_shape, cfg.out.spec.dtype)
   return metadata_in, metadata_scratch, inputs, out
@@ -191,6 +194,12 @@ def routing_gmm(
         fuse_act=fuse_act,
         custom_plan=custom_plan,
     )
+    # The w2 call reads the gathered `gmm1_res`, so `prefetched_x` is skipped.
+    w2_plan = (
+        None
+        if custom_plan is None
+        else dataclasses.replace(custom_plan, prefetched_x=None)
+    )
     return routing_gmm(
         x=gmm1_res,
         w=w2,
@@ -199,7 +208,7 @@ def routing_gmm(
         group_offset=group_offset,
         scatter=scatter,
         out_format=resolved_out_format,
-        custom_plan=custom_plan,
+        custom_plan=w2_plan,
     )
 
   cfg = config.RoutingGmmConfig.create(

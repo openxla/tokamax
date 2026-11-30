@@ -27,6 +27,7 @@ from typing import Self
 
 import jax
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
@@ -182,7 +183,7 @@ def _validate_block_scaled_weight(
 
 
 def _resolve_mode(routing: tensor_spec.RoutingSpec | None) -> RoutingMode:
-  """Resolves the DMA routing mode from a routing specification."""
+  """Resolves the routing mode from a routing specification."""
   if routing is None:
     return RoutingMode.DIRECT
   if routing.remote_axis is None:
@@ -211,7 +212,7 @@ def _resolve_out_spec(
 @dataclass_util.require_no_default
 @dataclasses.dataclass(frozen=True)
 class ActivationConfig:
-  """Resolved spec and routing mode of an activation.
+  """Resolved spec, routing mode, and memory space of an activation.
 
   When `spec.quant` is `LaneStridedQuantSpec`, each row in compact layout
   `[m, n // (packing * lanes) + 1, packing, lanes]` stores its logical chunks
@@ -224,6 +225,7 @@ class ActivationConfig:
 
   spec: tensor_spec.ActivationSpec
   mode: RoutingMode
+  memory_space: pltpu.MemorySpace
 
 
 @dataclass_util.require_no_default
@@ -284,10 +286,18 @@ class RoutingGmmConfig:
     cfg = cls(
         spec=spec,
         plan=plan,
-        x=ActivationConfig(spec=spec.x, mode=_resolve_mode(spec.gather)),
+        x=ActivationConfig(
+            spec=spec.x,
+            mode=_resolve_mode(spec.gather),
+            memory_space=pltpu.VMEM if plan.prefetched_x else pltpu.HBM,
+        ),
         compute=compute_cfg,
         compute2=compute2_cfg,
-        out=ActivationConfig(spec=out_spec, mode=_resolve_mode(spec.scatter)),
+        out=ActivationConfig(
+            spec=out_spec,
+            mode=_resolve_mode(spec.scatter),
+            memory_space=pltpu.HBM,
+        ),
         tpu_info=tpu_info,
     )
     cfg._validate_dtypes()
@@ -529,6 +539,16 @@ class RoutingGmmConfig:
     ):
       raise ValueError(
           "smem_indices=True requires gather or scatter and size_out_m > 0."
+      )
+    if self.plan.prefetched_x and (
+        self.x.mode != RoutingMode.LOCAL
+        or self.x.memory_space != pltpu.VMEM
+        or not self.plan.smem_indices
+        or self.spec.x.row_size <= 0
+    ):
+      raise ValueError(
+          "prefetched_x=True requires LOCAL input routing in VMEM,"
+          " smem_indices=True, and size_m > 0."
       )
 
   @property

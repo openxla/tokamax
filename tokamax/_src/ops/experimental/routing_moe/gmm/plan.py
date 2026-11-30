@@ -73,6 +73,8 @@ class RoutingGmmPlan:
   smem_indices: bool | None = None
   # Scan ahead in weight BufferedRefs to deduplicate consecutive expert tiles.
   weight_lookahead: bool | None = None
+  # Keep small x in VMEM outside the kernel so rows gather in VMEM.
+  prefetched_x: bool | None = None
   # These fields bound the heuristic search and are omitted once resolved.
   vmem_usage_fraction: float | None = None
   # Upper bound when num_w_buffers is grown into spare VMEM, so that the next
@@ -120,6 +122,33 @@ def _resolve_smem_indices(
   return sum(allocs.values()) <= tpu_info.smem_budget_bytes
 
 
+def _resolve_prefetched_x(
+    plan: RoutingGmmPlan,
+    *,
+    spec: gmm_spec_lib.RoutingGmmSpec,
+    smem_indices: bool,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> bool:
+  """Resolves whether `x` is constrained to VMEM for in-VMEM gathering."""
+  x, gather = spec.x, spec.gather
+  has_local_gather = gather is not None and gather.remote_axis is None
+  can_prefetch_x = (
+      has_local_gather
+      and smem_indices
+      and x.quant is None
+      and x.row_size > 0
+      and (plan.tile_k is None or plan.tile_k == spec.size_k)
+  )
+  if plan.prefetched_x is not None:
+    if plan.prefetched_x and not can_prefetch_x:
+      raise ValueError(
+          "prefetched_x=True requires local gather, smem_indices=True,"
+          " unquantized non-empty x, and untiled K."
+      )
+    return plan.prefetched_x
+  return can_prefetch_x and x.row_size <= 2 * tpu_info.num_sublanes
+
+
 @dataclass_util.resolves_from(
     RoutingGmmPlan,
     dropped=(
@@ -157,6 +186,7 @@ class ResolvedGmmPlan:
   live_group_walk: bool
   smem_indices: bool
   weight_lookahead: bool
+  prefetched_x: bool
 
   @property
   def bucket_rows(self) -> list[int]:
@@ -212,6 +242,9 @@ class ResolvedGmmPlan:
     smem_indices = _resolve_smem_indices(
         plan, spec=spec, live_group_walk=live_group_walk, tpu_info=tpu_info
     )
+    prefetched_x = _resolve_prefetched_x(
+        plan, spec=spec, smem_indices=smem_indices, tpu_info=tpu_info
+    )
 
     if spec.w2 is None and plan.tile_k2 is not None:
       raise ValueError("tile_k2 requires w2 to be set.")
@@ -222,7 +255,14 @@ class ResolvedGmmPlan:
 
     vmem_usage_fraction = plan.vmem_usage_fraction or 0.9
     vmem_budget = tpu_info.vmem_budget_bytes
-    vmem_limit_bytes = min(plan.vmem_limit_bytes or vmem_budget, vmem_budget)
+    if prefetched_x and plan.vmem_limit_bytes is None:
+      sublanes = tpu_info.num_sublanes
+      padded_m = pl.cdiv(spec.x.row_size, sublanes) * sublanes
+      x_bytes = padded_m * spec.x.num_physical_chunks * tpu_info.sublane_bytes
+      # Leave headroom outside scoped VMEM so XLA can stage `x` in VMEM.
+      vmem_limit_bytes = (vmem_budget - 2 * x_bytes) & ~4095
+    else:
+      vmem_limit_bytes = min(plan.vmem_limit_bytes or vmem_budget, vmem_budget)
     tiling, fuse_up_and_down = resolve_tiling_and_fusion(
         plan,
         spec=spec,
@@ -270,6 +310,7 @@ class ResolvedGmmPlan:
         live_group_walk=live_group_walk,
         smem_indices=smem_indices,
         weight_lookahead=weight_lookahead,
+        prefetched_x=prefetched_x,
     )
     if spec.w2 is None or fuse_up_and_down:
       check_smem(smem_estimate(spec, resolved), tpu_info)
