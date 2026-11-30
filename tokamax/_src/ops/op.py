@@ -94,10 +94,10 @@ class Residuals[T, R]:
     args_tree, array_idxs, other = aux_data
     arrays, out, residuals = children
     arrays, other = map(lambda x: list(reversed(x)), (arrays, other))
-    args, kwargs = args_tree.unflatten((
+    args, kwargs = args_tree.unflatten(
         arrays.pop() if i in array_idxs else other.pop()
         for i in range(len(array_idxs) + len(other))
-    ))
+    )
     return cls(args, kwargs, out, residuals)
 
 
@@ -314,6 +314,7 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
       def bwd(f_vjp, dout, batched_args):
         del batched_args  # Unused.
         return f_vjp(dout[0] if return_residuals else dout)
+
     else:
 
       def fwd_vjp(*arrays):
@@ -400,6 +401,11 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
         autotuning_cache_miss_fallback=None,
         residual_checkpoint_name=None,
     )
+
+  @property
+  def _use_on_disk_autotuning_cache(self) -> bool:
+    """Whether on-disk JSON autotuning caches apply to this op instance."""
+    return True
 
   def get_autotuning_cache(
       self, device_kind: DeviceKind | None = None
@@ -783,6 +789,7 @@ class BoundArguments[C, K: Hashable]:
       vmap_axis_sizes = self.vmap_axis_sizes
       vmap_axes = tuple((0, s) for s in vmap_axis_sizes)
       n = len(vmap_axis_sizes)
+
       def to_batched(leaf: Any) -> Any:
         if isinstance(leaf, jax.ShapeDtypeStruct):
           return batching.BatchedShapeDtype(
