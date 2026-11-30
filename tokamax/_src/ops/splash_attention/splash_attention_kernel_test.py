@@ -2429,6 +2429,202 @@ class SplashAttentionDropoutTest(test_utils.SplashAttentionTestCase):
     for r, g in zip(ref_vals, opt_vals):
       self._assert_allclose(g, r, atol=2e-2, rtol=2e-2)
 
+  @parameterized.parameters(
+      (512, 1024, 128, jnp.bfloat16, True),
+      (1024, 1024, 256, jnp.bfloat16, True),
+      (512, 1024, 256, jnp.bfloat16, False),
+      (512, 1024, 256, jnp.float32, True),
+      (1024, 256, 256, jnp.bfloat16, False),
+      (128, 128, 128, jnp.bfloat16, False),
+      (256, 2048, 192, jnp.bfloat16, False),
+      (1024, 1024, 512, jnp.bfloat16, False),
+      (2048, 2048, 512, jnp.bfloat16, True),
+      (128, 128, 32, jnp.float32, True),
+      (512, 512, 128, jnp.float8_e4m3fn, False),
+      (512, 512, 128, jnp.float8_e5m2, False),
+      (512, 512, 124, jnp.bfloat16, False),
+  )
+  def test_use_transposed_dq_matmul(
+      self, k_rows, q_cols, head_dim, k_dtype, expected
+  ):
+    self.assertEqual(
+        splash._use_transposed_dq_matmul(k_rows, q_cols, head_dim, k_dtype),
+        expected,
+    )
+
+  @parameterized.parameters(jnp.float8_e4m3fn, jnp.float8_e5m2)
+  def test_dq_matmul_sub16bit_avoids_8bit_transpose(self, k_dtype):
+    ds = jax.ShapeDtypeStruct((512, 512), jnp.float32)
+    ds_lo = jax.ShapeDtypeStruct((512, 512), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((512, 128), k_dtype)
+    jaxpr = jax.make_jaxpr(splash._dq_matmul)(ds, ds_lo, k)
+    transposes = [
+        e for e in jaxpr.jaxpr.eqns if e.primitive.name == "transpose"
+    ]
+    self.assertNotEmpty(transposes)
+    for eqn in transposes:
+      aval = eqn.invars[0].aval
+      assert isinstance(aval, jax.core.ShapedArray)
+      self.assertGreaterEqual(aval.dtype.itemsize, 2)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="d64_bf16_transposed",
+          head_dim=64,
+          seq_len=512,
+          bq=256,
+          bkv=256,
+          dtype=jnp.bfloat16,
+          diag_band_skip=False,
+          k_layout=splash.QKVLayout.HEAD_DIM_MINOR,
+      ),
+      dict(
+          testcase_name="d128_bf16_small_direct",
+          head_dim=128,
+          seq_len=256,
+          bq=128,
+          bkv=128,
+          dtype=jnp.bfloat16,
+          diag_band_skip=False,
+          k_layout=splash.QKVLayout.HEAD_DIM_MINOR,
+      ),
+      dict(
+          testcase_name="d128_bf16_transposed",
+          head_dim=128,
+          seq_len=1024,
+          bq=512,
+          bkv=512,
+          dtype=jnp.bfloat16,
+          diag_band_skip=False,
+          k_layout=splash.QKVLayout.HEAD_DIM_MINOR,
+      ),
+      dict(
+          testcase_name="d128_bf16_band_skip",
+          head_dim=128,
+          seq_len=1024,
+          bq=512,
+          bkv=512,
+          dtype=jnp.bfloat16,
+          diag_band_skip=True,
+          k_layout=splash.QKVLayout.HEAD_DIM_MINOR,
+      ),
+      dict(
+          testcase_name="d128_bf16_seq_minor",
+          head_dim=128,
+          seq_len=1024,
+          bq=512,
+          bkv=512,
+          dtype=jnp.bfloat16,
+          diag_band_skip=False,
+          k_layout=splash.QKVLayout.SEQ_MINOR,
+      ),
+      dict(
+          testcase_name="d256_bf16_direct",
+          head_dim=256,
+          seq_len=512,
+          bq=256,
+          bkv=256,
+          dtype=jnp.bfloat16,
+          diag_band_skip=False,
+          k_layout=splash.QKVLayout.HEAD_DIM_MINOR,
+      ),
+      dict(
+          testcase_name="d256_bf16_transposed_band_skip",
+          head_dim=256,
+          seq_len=2048,
+          bq=1024,
+          bkv=1024,
+          dtype=jnp.bfloat16,
+          diag_band_skip=True,
+          k_layout=splash.QKVLayout.HEAD_DIM_MINOR,
+      ),
+      dict(
+          testcase_name="d256_bf16_narrow_q_direct",
+          head_dim=256,
+          seq_len=1024,
+          bq=256,
+          bkv=1024,
+          dtype=jnp.bfloat16,
+          diag_band_skip=False,
+          k_layout=splash.QKVLayout.HEAD_DIM_MINOR,
+      ),
+      dict(
+          testcase_name="d256_f32_transposed",
+          head_dim=256,
+          seq_len=1024,
+          bq=1024,
+          bkv=512,
+          dtype=jnp.float32,
+          diag_band_skip=False,
+          k_layout=splash.QKVLayout.HEAD_DIM_MINOR,
+      ),
+      dict(
+          testcase_name="d512_bf16_direct",
+          head_dim=512,
+          seq_len=512,
+          bq=256,
+          bkv=256,
+          dtype=jnp.bfloat16,
+          diag_band_skip=False,
+          k_layout=splash.QKVLayout.HEAD_DIM_MINOR,
+      ),
+      dict(
+          testcase_name="d512_bf16_band_skip",
+          head_dim=512,
+          seq_len=512,
+          bq=256,
+          bkv=256,
+          dtype=jnp.bfloat16,
+          diag_band_skip=True,
+          k_layout=splash.QKVLayout.HEAD_DIM_MINOR,
+      ),
+  )
+  def test_dkv_dq_matmul_equivalence(
+      self, head_dim, seq_len, bq, bkv, dtype, diag_band_skip, k_layout
+  ):
+    """Fused dkv with reused cast ds and byte-cost dq matmul matches f32 ref."""
+    num_q_heads, num_kv_heads = 2, 1
+    k1, k2, k3, k4 = random.split(random.key(11), 4)
+    scale = head_dim**-0.5
+    q = (
+        random.normal(k1, (num_q_heads, seq_len, head_dim), jnp.float32) * scale
+    ).astype(dtype)
+    k = random.normal(k2, (num_kv_heads, seq_len, head_dim), dtype)
+    v = random.normal(k3, (num_kv_heads, seq_len, head_dim), dtype)
+    do = random.normal(k4, (num_q_heads, seq_len, head_dim), dtype)
+    mask = mask_lib.CausalMask(shape=(seq_len, seq_len))
+    config = splash.SplashConfig(
+        block_q=bq,
+        block_kv=bkv,
+        block_kv_compute=bkv,
+        block_q_dkv=bq,
+        block_kv_dkv=bkv,
+        block_kv_dkv_compute=bkv,
+        k_layout=k_layout,
+        use_fused_bwd_kernel=True,
+        use_base2_exp=True,
+        qk_diag_skip=diag_band_skip,
+        qk_diag_grid=2,
+        diag_band_skip=diag_band_skip,
+        dq_reduction_steps=3 if diag_band_skip else None,
+        interpret=self.INTERPRET,
+    )
+    attn = splash.make_splash_mha_single_device(mask, config=config)
+    out, vjp = jax.vjp(attn, q, k, v)
+    dq, dk, dv = vjp(do)
+    ref_out, ref_vjp = jax.vjp(
+        lambda q_, k_, v_: base.attention_reference(
+            q_, k_, v_, mask[:, :], is_mqa=False
+        ),
+        q.astype(jnp.float32),
+        k.astype(jnp.float32),
+        v.astype(jnp.float32),
+    )
+    ref_dq, ref_dk, ref_dv = ref_vjp(do.astype(jnp.float32))
+    for g, r in zip((out, dq, dk, dv), (ref_out, ref_dq, ref_dk, ref_dv)):
+      self.assertTrue(jnp.isfinite(g).all())
+      self.assertLess(_rel_l2(g, r), 1e-2)
+
 
 if __name__ == "__main__":
   absltest.main()

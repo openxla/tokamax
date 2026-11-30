@@ -2617,6 +2617,53 @@ def _flash_attention_dq_kernel(
     dq_ref[...] = dq_scratch_ref[...].astype(dq_ref.dtype)
 
 
+def _use_transposed_dq_matmul(
+    k_rows: int, q_cols: int, head_dim: int, k_dtype: jax.typing.DTypeLike
+) -> bool:
+  """Whether `(k.T @ rhs).T` moves fewer transpose bytes than `rhs.T @ k`."""
+  k_bytes = jnp.dtype(k_dtype).itemsize
+  if k_bytes < 2 or head_dim % NUM_SUBLANES != 0:
+    return False
+  out_bytes = jnp.dtype(jnp.float32).itemsize
+  direct_bytes = k_bytes * k_rows * q_cols
+  transposed_bytes = (
+      k_bytes * k_rows * head_dim + out_bytes * head_dim * q_cols
+  )
+  return transposed_bytes < direct_bytes
+
+
+def _dq_matmul(ds: jax.Array, ds_lo: jax.Array, k: jax.Array) -> jax.Array:
+  """Computes `ds.T @ k` in f32, reusing `ds_lo` when dtypes match.
+
+  Uses `(k.T @ rhs).T` when transposing `k` and the f32 result moves fewer bytes
+  than transposing `rhs`, and `rhs.T @ k` otherwise. Sub-16-bit keys stay on the
+  direct `ds.T` path to avoid 8-bit XLU transposes on pre-v7 TPUs.
+
+  Args:
+    ds: Uncast `ds` tile of shape `[k_rows, q_cols]` in f32.
+    ds_lo: `ds` already cast to `do.dtype` for the `dk` matmul.
+    k: Key tile of shape `[k_rows, head_dim]`.
+
+  Returns:
+    `ds.T @ k` of shape `[q_cols, head_dim]` in f32.
+  """
+  if k.dtype.itemsize < 2:
+    lhs = ds.T if _is_fp8(k) else ds.T.astype(k.dtype)
+    return lax.dot_general(
+        lhs, k, NN_DIM_NUMBERS, preferred_element_type=jnp.float32
+    )
+  rhs = ds_lo if ds_lo.dtype == k.dtype else ds.astype(k.dtype)
+  k_rows, q_cols = ds.shape
+  head_dim = k.shape[-1]
+  if _use_transposed_dq_matmul(k_rows, q_cols, head_dim, k.dtype):
+    return lax.dot_general(
+        k.T, rhs, NN_DIM_NUMBERS, preferred_element_type=jnp.float32
+    ).T
+  return lax.dot_general(
+      rhs.T, k, NN_DIM_NUMBERS, preferred_element_type=jnp.float32
+  )
+
+
 def _flash_attention_dkv_kernel(
     # Prefetched inputs
     active_rows_ref,
@@ -2843,8 +2890,9 @@ def _flash_attention_dkv_kernel(
         dv_scratch_ref[kv_rows, :] += lax.dot(
             p_b.astype(do.dtype), do_b, preferred_element_type=jnp.float32
         ).astype(dv_scratch_ref.dtype)
+        ds_b_lo = ds_b.astype(do.dtype)
         dk_b = lax.dot_general(
-            ds_b.astype(do.dtype),
+            ds_b_lo,
             scaled_q_b if config.dkv_reuse_scaled_q else q_b,
             dk_dims,
             preferred_element_type=jnp.float32,
@@ -2855,12 +2903,7 @@ def _flash_attention_dkv_kernel(
           dk_b = dk_b / LOG2E
         dk_scratch_ref[kv_rows, :] += dk_b.astype(dk_scratch_ref.dtype)
         if dq_scratch_ref is not None or dq_ref is not None:
-          dq_b = lax.dot_general(
-              ds_b.T if _is_fp8(k) else ds_b.T.astype(k.dtype),
-              k_b,
-              NN_DIM_NUMBERS,
-              preferred_element_type=jnp.float32,
-          )
+          dq_b = _dq_matmul(ds_b, ds_b_lo, k_b)
           if config.q_prescaled_log2e:
             dq_b = dq_b / LOG2E
           if dq_scratch_ref is not None:
@@ -2995,8 +3038,9 @@ def _flash_attention_dkv_kernel(
     dk_dims = (
         NN_DIM_NUMBERS if config.q_layout == HEAD_DIM_MINOR else NT_DIM_NUMBERS
     )
+    ds_lo = ds.astype(do.dtype)
     dk = lax.dot_general(
-        ds.astype(do.dtype),
+        ds_lo,
         scaled_q if config.dkv_reuse_scaled_q else q,
         dk_dims,
         preferred_element_type=jnp.float32,
@@ -3009,12 +3053,7 @@ def _flash_attention_dkv_kernel(
     dk = dk.astype(dk_scratch_ref.dtype) + dk_scratch_ref[slice_k, :]
     dk_scratch_ref[slice_k, :] = dk
     if dq_scratch_ref is not None or dq_ref is not None:
-      dq = lax.dot_general(
-          ds.T if _is_fp8(k) else ds.T.astype(k.dtype),
-          k,
-          NN_DIM_NUMBERS,
-          preferred_element_type=jnp.float32,
-      )
+      dq = _dq_matmul(ds, ds_lo, k)
       if config.q_prescaled_log2e:
         dq = dq / LOG2E
       if dq_scratch_ref is not None:
