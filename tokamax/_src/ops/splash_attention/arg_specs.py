@@ -82,7 +82,7 @@ def _splash_attention_arg_specs() -> tuple[arg_spec.ArgSpec, ...]:
   num_q_heads = 32
   num_kv_heads = 8
   head_dim_sizes = [(128, 128), (192, 128), (256, 256)]
-  seq_lens = [4096, 8192, 32768, 131072]
+  seq_lens = [1024, 1152, 1536, 2048, 4096, 8192, 32768, 131072]
   dropout_rates = [0.0, 0.1]
   specs = []
 

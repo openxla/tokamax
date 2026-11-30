@@ -31,6 +31,12 @@ PallasTpuSplash = pallas_mosaic_tpu.PallasMosaicTpuSplashAttention
 ReferenceSplash = base.SplashAttention
 
 
+def _abstract_array(
+    shape: tuple[int, ...], dtype: jax.typing.DTypeLike
+) -> jax.Array:
+  return typing.cast(jax.Array, jax.ShapeDtypeStruct(shape, dtype))
+
+
 class PallasMosaicTpuSplashAttentionTest(parameterized.TestCase):
 
   def setUp(self):
@@ -113,6 +119,8 @@ class PallasMosaicTpuSplashAttentionTest(parameterized.TestCase):
       (4, 2, 128, 128, 64, False, 30.0),
       (4, 2, 128, 256, 64, False),
       (4, 2, 256, 128, 64, False),
+      (4, 2, 384, 384, 64, False),
+      (4, 2, 768, 768, 64, False),
   )
   def test_pallas_mosaic_tpu_vs_reference(
       self,
@@ -568,7 +576,6 @@ class PallasMosaicTpuSplashAttentionTest(parameterized.TestCase):
     chex.assert_trees_all_close(dq, dq_base, atol=1e-3)
     chex.assert_trees_all_close(dk, dk_base, atol=1e-3)
     chex.assert_trees_all_close(dv, dv_base, atol=1e-4)
-
 
 if __name__ == "__main__":
   absltest.main()
