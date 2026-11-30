@@ -782,6 +782,7 @@ SHARDS: ShardMap = {
             'tokamax/_src/pydantic_test.py',
             'tokamax/_src/shape_test.py',
             'tokamax/_src/test_utils_test.py',
+            'tokamax/ops/experimental/tpu_test.py',
         ),
         minutes=1,
         compat_minutes=1,
