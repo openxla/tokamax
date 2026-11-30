@@ -320,3 +320,33 @@ class RoutingSpec:
     if not self.remote_axis:
       raise ValueError("remote_axis must be non-empty or None.")
     normalize_axis(self.remote_axis)
+
+
+@dataclass_util.require_no_default
+@dataclasses.dataclass(frozen=True)
+class TileMetadataSpec:
+  """Static description of pre-computed GMM tile schedule tables."""
+
+  num_rows: int
+  num_global_groups: int
+  size_local_groups: int
+  tile_m: int
+
+  def __post_init__(self) -> None:
+    if self.num_rows < 0:
+      raise ValueError(f"num_rows must be non-negative. Got {self.num_rows}.")
+    if self.size_local_groups <= 0:
+      raise ValueError(
+          f"size_local_groups must be positive. Got {self.size_local_groups}."
+      )
+    if self.num_global_groups < self.size_local_groups:
+      raise ValueError(
+          f"num_global_groups ({self.num_global_groups}) must be at least"
+          f" size_local_groups ({self.size_local_groups})."
+      )
+    if self.tile_m <= 0:
+      raise ValueError(f"tile_m must be positive. Got {self.tile_m}.")
+
+  @property
+  def max_num_gm(self) -> int:
+    return self.size_local_groups + _cdiv(self.num_rows, self.tile_m)

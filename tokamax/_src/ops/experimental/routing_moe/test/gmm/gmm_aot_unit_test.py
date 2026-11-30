@@ -241,6 +241,7 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         fuse_act=fuse_act,
         size_ep=ep if remote_scatter else 1,
         size_row_group=case.num_rows,
+        precomputed_metadata=False,
     )
 
     replicated = sharding.PartitionSpec()

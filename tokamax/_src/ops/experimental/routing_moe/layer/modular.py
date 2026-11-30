@@ -29,6 +29,7 @@ from tokamax._src.ops.experimental.routing_moe.layer import config
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
+from tokamax._src.ops.experimental.routing_moe.route import kernel as route
 
 
 def _prepare_inputs(
@@ -77,11 +78,11 @@ def _routing_moe_local(
     ep_shard_idx: jax.Array | None,
     *,
     cfg: config.RoutingMoEConfig,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> jax.Array:
   """MPMD MoE function that invokes io kernels and routing gmm."""
 
   local_num_experts = w1.shape[0]
-  topk = topk_indices.shape[-1]
 
   # Step 1: Bookkeep sharding related logistics.
   global_num_experts, group_offset, topk_indices, topk_weights = (
@@ -119,38 +120,45 @@ def _routing_moe_local(
           axis_name=cfg.spec.reduction_axis,
       )
 
-  # Step 4: Sort indices and compute expert group sizes.
+  # Step 4: Sort indices and build routing / tile metadata.
   # NOTE: Unlike topk, index sorting has to be done after all-gather to ensure
   # all shards have the same information.
-  topk_indices_flat = topk_indices.flatten()
-  # One stable sort gives both the order of the routed rows and, as its sorted
-  # keys, the group of each sorted row (`row_group`), so the latter is free.
-  row_group, topk_argsort_indices = jax.lax.sort_key_val(
-      topk_indices_flat,
-      jnp.arange(topk_indices_flat.size, dtype=jnp.int32),
-      is_stable=True,
+  w1_wrapper = arg.SingleWeightWrapper.create(
+      w1, w1_scale, w1_bias, fused_gate_up=True
   )
-  group_sizes = jax.nn.one_hot(
-      topk_indices_flat, global_num_experts, dtype=jnp.int32
-  ).sum(axis=0)
+  w2_wrapper = arg.SingleWeightWrapper.create(w2, w2_scale, w2_bias)
+  remote_axis = (cfg.spec.ep_axis or None) if cfg.plan.remote_scatter else None
+  tile_m, route_plan = moe_plan_lib.resolve_route_params(
+      x_spec=x_compact.spec,
+      w1_spec=w1_wrapper.spec,
+      w2_spec=w2_wrapper.spec,
+      spec=cfg.spec,
+      plan=cfg.plan,
+      tpu_info=tpu_info,
+  )
+  routing = route.routing_sort(
+      topk_indices,
+      num_global_groups=global_num_experts,
+      size_local_groups=local_num_experts,
+      tile_m=tile_m,
+      group_offset=group_offset,
+      remote_axis=remote_axis,
+      plan=route_plan,
+  )
 
   # Step 5: Invoke GMM Gate and Up.
   gmm_res = gmm.routing_gmm(
       x=x_compact,
-      w=arg.SingleWeightWrapper.create(
-          w1, w1_scale, w1_bias, fused_gate_up=True
-      ),
-      w2=arg.SingleWeightWrapper.create(w2, w2_scale, w2_bias),
-      group_sizes=group_sizes,
-      gather=arg.RoutingWrapper.create(topk_argsort_indices // topk),
-      scatter=arg.RoutingWrapper.create(
-          topk_argsort_indices,
-          remote_axis=cfg.spec.ep_axis if cfg.plan.remote_scatter else None,
-      ),
+      w=w1_wrapper,
+      w2=w2_wrapper,
+      group_sizes=routing.group_sizes,
+      gather=routing.gather,
+      scatter=routing.scatter,
       fuse_act=cfg.spec.activation,
       out_format=cfg.gmm_out_format,
-      group_offset=group_offset,
-      row_group=row_group,
+      group_offset=None if routing.tile_metadata is not None else group_offset,
+      row_group=routing.row_group,
+      precomputed_metadata=routing.tile_metadata,
       custom_plan=cfg.plan.gmm_plan,
   )
 
@@ -284,10 +292,11 @@ def routing_moe(
       use_sp=use_sp,
       reduce_output=reduce_output,
   )
+  tpu_info = extended_tpu_info.get_extended_tpu_info(mesh=mesh)
   resolved_plan = moe_plan_lib.ResolvedMoEPlan.create(
       plan,
       spec=moe_spec,
-      tpu_info=extended_tpu_info.get_extended_tpu_info(mesh=mesh),
+      tpu_info=tpu_info,
   )
   cfg = config.RoutingMoEConfig(spec=moe_spec, plan=resolved_plan)
 
@@ -296,6 +305,7 @@ def routing_moe(
       functools.partial(
           _routing_moe_local,
           cfg=cfg,
+          tpu_info=tpu_info,
       ),
       mesh=mesh,
       in_specs=(

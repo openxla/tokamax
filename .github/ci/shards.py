@@ -444,6 +444,14 @@ SHARDS: ShardMap = {
         ),
         minutes=8,
     ),
+    'experimental-routing-moe-route': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/routing_moe/test/route/route_plan_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/route/route_prod_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/route/route_unit_test.py',
+        ),
+        minutes=8,
+    ),
     'experimental-proj-and-save-state': Spec(
         paths=(
             'tokamax/_src/ops/proj_and_save_state/api_test.py',

@@ -146,6 +146,7 @@ def _make_spec(
       fuse_act="silu" if with_down else None,
       size_ep=ep_size if remote_scatter else 1,
       size_row_group=routed_rows if row_group else 0,
+      precomputed_metadata=False,
   )
 
 
