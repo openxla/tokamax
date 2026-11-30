@@ -113,10 +113,7 @@ def _stitch_prefill_lane(
 ):
   """Rolls the full staged new-KV buffer into `stitch_dst` for MIXED/PREFILL."""
   total_head_words = (
-      cfgs.model.num_kv_heads
-      * 2
-      * cfgs.aligned_kv_head_dim
-      // cfgs.serve.packing_kv
+      cfgs.kv_hbm_stride * cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
   )
   num_sublanes = cfgs.layout.num_sublanes
   words_per_sublane = total_head_words // num_sublanes
@@ -156,10 +153,7 @@ def _store_stitched_lane(
       strided_vmem_ref[pl.ds(col, outer_dim, lanes_per_col)] = merged_vreg
   else:
     total_head_words = (
-        cfgs.model.num_kv_heads
-        * 2
-        * cfgs.aligned_kv_head_dim
-        // cfgs.serve.packing_kv
+        cfgs.kv_hbm_stride * cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
     )
     num_sublanes = cfgs.layout.num_sublanes
     words_per_sublane = total_head_words // num_sublanes
@@ -183,7 +177,8 @@ def stitch_kv_along_lane(
   avoid VMEM RAW hazards across batch slots.
 
   Args:
-    kv_vref: VMEM KV slot ref `[B, 2 * H_kv, D // pack, pack, kv_vmem_lanes]`.
+    kv_vref: VMEM KV slot ref `[B, kv_hbm_stride, D // pack, pack,
+      kv_vmem_lanes]`.
     stitch_dst: Per-lane destination token index (`bkv_sz_cache`).
     stitch_src: Per-lane staged new-KV source token index in `kv_vref`.
     stitch_len: Per-lane count of valid new KV tokens to merge.
@@ -287,6 +282,44 @@ def _extract_per_token_scales(
   return k, v, k_scale, v_scale
 
 
+def _load_kv_seq_along_lane_subspace(
+    kv_in_vref: Any, *, rot_dim: int, cfgs: configs.RpaConfigs
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array | float | None,
+    jax.Array | float | None,
+]:
+  """Loads single-slot Subspace-RPA `SEQ_ALONG_LANE` KV tiles from VMEM."""
+  k_b = []
+  v_b = []
+  pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
+  target_shape = (-1, cfgs.kv_vmem_lanes)
+  for b_idx in range(cfgs.batch_size):
+    ks = []
+    vs = []
+    for kv_head in range(cfgs.model.num_kv_heads):
+      kv_slice = (
+          kv_in_vref.at[b_idx, kv_head]
+          .bitcast(jnp.uint32)
+          .reshape(target_shape)
+      )
+      kv_u32 = utils.strided_load(kv_slice, 0, pack_dim, 1)
+      kv_loaded = pltpu.bitcast(kv_u32, cfgs.serve.dtype_kv)[
+          :, : cfgs.bkv_sz
+      ].reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz)
+      ks.append(kv_loaded[:rot_dim, :])
+      vs.append(kv_loaded[rot_dim : rot_dim + cfgs.compute_kv_head_dim, :])
+    k_b.append(jnp.stack(ks, axis=0))
+    v_b.append(jnp.stack(vs, axis=0))
+  return (
+      jnp.stack(k_b, axis=0),
+      jnp.stack(v_b, axis=0),
+      cfgs.serve.scale_k,
+      cfgs.serve.scale_v,
+  )
+
+
 def load_kv_seq_along_lane(
     kv_in_vref: Any, *, cfgs: configs.RpaConfigs
 ) -> tuple[
@@ -295,7 +328,12 @@ def load_kv_seq_along_lane(
     jax.Array | float | None,
     jax.Array | float | None,
 ]:
-  """Loads `SEQ_ALONG_LANE` KV into `[B, H_kv, D_compute, bkv_sz]` + scales."""
+  """Loads `SEQ_ALONG_LANE` KV into `[B, H_kv, D_k/D_v, bkv_sz]` + scales."""
+  if cfgs.serve.subspace_k_rot_dim is not None:
+    return _load_kv_seq_along_lane_subspace(
+        kv_in_vref, rot_dim=cfgs.serve.subspace_k_rot_dim, cfgs=cfgs
+    )
+
   k_b = []
   v_b = []
   pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
@@ -383,6 +421,54 @@ def _strided_load_bkv(
   )
 
 
+def _load_kv_head_along_sublane_subspace(
+    kv_in_vref: Any, *, rot_dim: int, cfgs: configs.RpaConfigs
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array | float | None,
+    jax.Array | float | None,
+]:
+  """Unpacks Subspace-RPA `[v0, v1, k_rot_lo, k_rot_hi]` words from VMEM."""
+  k_b = []
+  v_b = []
+  for b_idx in range(cfgs.batch_size):
+    kv_u32_ref = pltpu.annotate(
+        kv_in_vref.at[b_idx]
+        .bitcast(jnp.uint32)
+        .reshape(-1, cfgs.aligned_kv_head_dim),
+        no_hazard_no_deps=True,
+    )
+    ks = []
+    vs = []
+    for kv_head in range(cfgs.model.num_kv_heads):
+      kv_u32 = utils.strided_load(
+          kv_u32_ref,
+          kv_head,
+          cfgs.bkv_sz * cfgs.bkv_stride,
+          cfgs.bkv_stride,
+      )
+      [(v0, v1)] = utils.convert_to_target_bitwidth(
+          kv_u32.astype(jnp.uint16),
+          target_bitwidth=8,
+          kv_dtype=cfgs.serve.dtype_kv,
+      )
+      v_head = jnp.concatenate([v0, v1], axis=-1)[:, : cfgs.compute_kv_head_dim]
+      k_head = pltpu.bitcast((kv_u32 >> 16).astype(jnp.uint16), jnp.bfloat16)[
+          :, :rot_dim
+      ]
+      ks.append(k_head)
+      vs.append(v_head)
+    k_b.append(jnp.stack(ks, axis=0))
+    v_b.append(jnp.stack(vs, axis=0))
+  return (
+      jnp.stack(k_b, axis=0),
+      jnp.stack(v_b, axis=0),
+      cfgs.serve.scale_k,
+      cfgs.serve.scale_v,
+  )
+
+
 def load_kv_head_along_sublane(
     kv_in_vref: Any, *, cfgs: configs.RpaConfigs
 ) -> tuple[
@@ -391,9 +477,15 @@ def load_kv_head_along_sublane(
     jax.Array | float | None,
     jax.Array | float | None,
 ]:
-  """Loads `HEAD_ALONG_SUBLANE` KV into `[B, H_kv, bkv_sz, D_compute]`."""
+  """Loads `HEAD_ALONG_SUBLANE` KV into `[B, H_kv, bkv_sz, D_k/D_v]`."""
+  if cfgs.serve.subspace_k_rot_dim is not None:
+    return _load_kv_head_along_sublane_subspace(
+        kv_in_vref, rot_dim=cfgs.serve.subspace_k_rot_dim, cfgs=cfgs
+    )
+
   k_b = []
   v_b = []
+
   heads_per_load = pl.cdiv(cfgs.serve.packing_kv, 2)
   num_kv_heads = cfgs.model.num_kv_heads
   num_kv_chunks = num_kv_heads * cfgs.num_lane_folds_in_head_dim

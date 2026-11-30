@@ -68,25 +68,17 @@ class BatchedRpa(op.Op[Any, Any, None, _Config, Any]):
           Array | AbstractArray, "total_q_tokens num_q_heads head_dim"
       ],
       keys: (
-          Float[
-              Array | AbstractArray, "total_q_tokens num_kv_heads kv_head_dim"
-          ]
-          | Int[
-              Array | AbstractArray, "total_q_tokens num_kv_heads kv_head_dim"
-          ]
+          Float[Array | AbstractArray, "total_q_tokens num_kv_heads k_head_dim"]
+          | Int[Array | AbstractArray, "total_q_tokens num_kv_heads k_head_dim"]
           | UInt[
-              Array | AbstractArray, "total_q_tokens num_kv_heads kv_head_dim"
+              Array | AbstractArray, "total_q_tokens num_kv_heads k_head_dim"
           ]
       ),
       values: (
-          Float[
-              Array | AbstractArray, "total_q_tokens num_kv_heads kv_head_dim"
-          ]
-          | Int[
-              Array | AbstractArray, "total_q_tokens num_kv_heads kv_head_dim"
-          ]
+          Float[Array | AbstractArray, "total_q_tokens num_kv_heads v_head_dim"]
+          | Int[Array | AbstractArray, "total_q_tokens num_kv_heads v_head_dim"]
           | UInt[
-              Array | AbstractArray, "total_q_tokens num_kv_heads kv_head_dim"
+              Array | AbstractArray, "total_q_tokens num_kv_heads v_head_dim"
           ]
       ),
       kv_cache: Shaped[Array | AbstractArray, "..."],
@@ -122,19 +114,36 @@ class BatchedRpa(op.Op[Any, Any, None, _Config, Any]):
       attention_scope: AttentionScope | str = AttentionScope.FULL,
       return_lse: bool = False,
       quantize_p: bool = False,
+      subspace_k_rot_dim: int | None = None,
       return_residuals: bool = False,
   ) -> op.BoundArguments:
     """Validates structural dimensions and binds input arguments."""
-    total_q_tokens, num_q_heads, head_dim = queries.shape
-    _, num_kv_heads, kv_head_dim = keys.shape
-    _validate_head_dims(head_dim, kv_head_dim, keys.dtype)
+    _, num_q_heads, head_dim = queries.shape
+    _, num_kv_heads, k_head_dim = keys.shape
+    v_head_dim = values.shape[2]
+    effective_subspace = (
+        subspace_k_rot_dim
+        if subspace_k_rot_dim is not None
+        else (k_head_dim if k_head_dim < v_head_dim else None)
+    )
+    if effective_subspace is not None:
+      if keys.shape[:2] != values.shape[:2]:
+        raise ValueError(f"Keys {keys.shape[:2]} != Values {values.shape[:2]}")
+      if k_head_dim != effective_subspace or v_head_dim != head_dim:
+        raise ValueError(
+            "Subspace-RPA head dim mismatch: expected k_head_dim="
+            f"{effective_subspace} and v_head_dim={head_dim}, got"
+            f" {k_head_dim=} and {v_head_dim=}"
+        )
+    else:
+      _validate_head_dims(head_dim, k_head_dim, keys.dtype)
+      assert (
+          keys.shape == values.shape
+      ), f"Keys {keys.shape} != Values {values.shape}"
     assert num_q_heads % num_kv_heads == 0, (
         f"num_q_heads ({num_q_heads}) must be divisible by num_kv_heads"
         f" ({num_kv_heads})"
     )
-    assert (
-        keys.shape == values.shape
-    ), f"Keys {keys.shape} != Values {values.shape}"
     assert (
         cu_q_lens.shape[0] == kv_lens.shape[0] + 1
     ), "cu_q_lens must have len(kv_lens) + 1"
@@ -180,6 +189,7 @@ class BatchedRpa(op.Op[Any, Any, None, _Config, Any]):
         attention_scope=attention_scope,
         return_lse=return_lse,
         quantize_p=quantize_p,
+        subspace_k_rot_dim=subspace_k_rot_dim,
         return_residuals=return_residuals,
     )
 
@@ -223,6 +233,7 @@ class BatchedRpa(op.Op[Any, Any, None, _Config, Any]):
       attention_scope: AttentionScope | str = AttentionScope.FULL,
       return_lse: bool = False,
       quantize_p: bool = False,
+      subspace_k_rot_dim: int | None = None,
       return_residuals: bool = False,
       config: _Config | None = None,
   ) -> tuple[
@@ -266,6 +277,7 @@ class BatchedRpa(op.Op[Any, Any, None, _Config, Any]):
         attention_scope=attention_scope,
         return_lse=return_lse,
         quantize_p=quantize_p,
+        subspace_k_rot_dim=subspace_k_rot_dim,
     )
     if return_lse:
       return (ref_res[0], ref_res[1], ref_res[2]), None
