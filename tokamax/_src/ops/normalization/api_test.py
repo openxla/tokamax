@@ -123,12 +123,13 @@ class LayerNormTritonTest(test_base.NormalizationTestBase):
   IMPL = "triton"
 
   def __init__(self, *args):
+    norm_fn = functools.partial(api.layer_norm, implementation=self.IMPL)  # pyrefly: ignore[bad-argument-type]
+    super().__init__(*args, norm_fn=norm_fn)
+
+  def setUp(self):
     if not gpu_utils.has_triton_support():
-      norm_fn = functools.partial(api.layer_norm, implementation="xla")
-      super().__init__(*args, norm_fn=norm_fn)
-    else:
-      norm_fn = functools.partial(api.layer_norm, implementation=self.IMPL)  # pyrefly: ignore[bad-argument-type]
-      super().__init__(*args, norm_fn=norm_fn)
+      self.skipTest("Triton not supported on this platform.")
+    super().setUp()
 
 
 class LayerNormXlATest(test_base.NormalizationTestBase):
