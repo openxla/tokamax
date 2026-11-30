@@ -35,9 +35,8 @@ from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 
 jax.config.parse_flags_with_absl()
 
-FP8 = gmm_test_lib.FP8
 _FP8_OUT_FORMAT = out_format.ActivationFormat(
-    dtype=FP8, quant=out_format.LaneStrided()
+    dtype=jnp.float8_e4m3fn, quant=out_format.LaneStrided()
 )
 
 
@@ -249,7 +248,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         out_format=_FP8_OUT_FORMAT,
         **routing.kernel_kwargs,
     ).data
-    self.assertEqual(actual.dtype, FP8)
+    self.assertEqual(actual.dtype, jnp.float8_e4m3fn)
     expected = helper_reference.reference_gmm(
         case.x_sorted[routing.sorted_rows],
         case.w1,
@@ -263,7 +262,9 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     payload, _ = gmm_test_lib.split_scaled_rows(actual)
     payload = np.asarray(payload, np.float32)[rows]
     lane_max = np.abs(payload.reshape(len(rows), -1, 128)).max(axis=1)
-    np.testing.assert_array_equal(lane_max, float(jnp.finfo(FP8).max))
+    np.testing.assert_array_equal(
+        lane_max, float(jnp.finfo(jnp.float8_e4m3fn).max)
+    )
 
   def test_gmm_scatter_fp8_zero_row_has_zero_scale(self):
     # A zero row has a zero absmax, so its scales and payload are all 0.
@@ -566,7 +567,11 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         ),
     )
     case = gmm_test_lib.GmmCase.make_case(
-        case_spec, quant_w1=quant, quant_w2=quant, has_bias=has_bias
+        case_spec,
+        quant_w1=quant,
+        quant_w2=quant,
+        has_bias=has_bias,
+        weight_only=weight_only,
     )
     w1 = case.w1
     if has_bias:
@@ -608,7 +613,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         fuse_act="silu",
     )
     if fp8_out:
-      self.assertEqual(actual.data.dtype, FP8)
+      self.assertEqual(actual.data.dtype, jnp.float8_e4m3fn)
       rows = np.asarray(routing.scattered_rows)
       deq = np.asarray(gmm_test_lib.dequantize_rows(actual.data))[rows]
       expected = np.asarray(expected, np.float32)
@@ -742,7 +747,8 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         w_quant_block_size=w_q_block_size,
     )
     case = gmm_test_lib.GmmCase.make_case(
-        helper_cases.Case("weight_only_256", shape, num_tokens=256)
+        helper_cases.Case("weight_only_256", shape, num_tokens=256),
+        weight_only=True,
     )
     routing = case.routing
     actual = kernel.routing_gmm(
@@ -777,7 +783,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
           helper_cases.DECODE_16,
           helper_cases.QWEN_38_FLASH_NEXT_8,
       ),
-      out_dtype=[None, FP8],
+      out_dtype=[None, jnp.float8_e4m3fn],
   )
   def test_decode_gather_gmm_gmm_scatter(
       self,
@@ -922,7 +928,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         custom_plan=gmm_plan.RoutingGmmPlan(fuse_up_and_down=fuse_up_and_down),
         **routing.kernel_kwargs,
     ).data
-    self.assertEqual(actual.dtype, FP8)
+    self.assertEqual(actual.dtype, jnp.float8_e4m3fn)
     expected = helper_reference.reference_gmm(
         case.x_sorted[routing.sorted_rows],
         case.w1,
@@ -960,7 +966,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     quant_w2 = kernel.routing_gmm(
         case.x_compact,
         case.w1,
-        custom_plan=gmm_plan.RoutingGmmPlan(matmul_dtype=FP8),
+        custom_plan=gmm_plan.RoutingGmmPlan(matmul_dtype=jnp.float8_e4m3fn),
         **kwargs,
     )
     expected = helper_reference.reference_gmm(
@@ -1191,7 +1197,9 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         quant_w1=True,
     )
     routing = case.routing
-    plan_kwargs = dict(matmul_dtype=FP8, x_quant_block_size=x_quant_block_size)
+    plan_kwargs = dict(
+        matmul_dtype=jnp.float8_e4m3fn, x_quant_block_size=x_quant_block_size
+    )
     kwargs = dict(
         gather=routing.gather,
         fuse_act="silu",
@@ -1348,7 +1356,7 @@ class RemoteRoutingGmmUnitTest(parameterized.TestCase):
       ],
       num_tokens_topk=[(256, 2), (1024, 4)],
       skip_last_shard=[False, True],
-      out_dtype=[None, FP8],
+      out_dtype=[None, jnp.float8_e4m3fn],
   )
   def test_remote_scatter_matches_single_device(
       self,

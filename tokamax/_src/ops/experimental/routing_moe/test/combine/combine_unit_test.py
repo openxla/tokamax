@@ -45,6 +45,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
       *,
       in_dtype: jax.typing.DTypeLike = jnp.bfloat16,
   ) -> None:
+    helper_util.check_reference_hbm(case_spec)
     case = combine_test_lib.ReduceCase.make_case(
         case_spec, in_dtype=in_dtype, seed=42
     )

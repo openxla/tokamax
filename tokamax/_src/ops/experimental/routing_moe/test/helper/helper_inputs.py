@@ -31,10 +31,12 @@ from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
 Mesh = jax.sharding.Mesh
 
 
-def mesh_devices() -> list[jax.Device]:
+def mesh_devices(
+    devices: Sequence[jax.Device] | None = None,
+) -> list[jax.Device]:
   """Returns devices ordered so mesh neighbors are physical neighbors."""
   return sorted(
-      jax.devices(),
+      jax.devices() if devices is None else devices,
       key=lambda x: (
           x.coords[0],
           (-1 if x.coords[0] % 2 else 1) * x.coords[1],
@@ -48,9 +50,13 @@ def make_mesh(
     devices: Sequence[jax.Device] | None = None,
 ) -> Mesh:
   """Creates a `(dp, ep, tp)` device mesh for `sharding`."""
-  all_devices = mesh_devices() if devices is None else list(devices)
+  if devices is None:
+    # Slice before sorting so sub-meshes stay within device IDs [0, num_cores).
+    mesh_devs = mesh_devices(jax.devices()[: sharding.num_cores])
+  else:
+    mesh_devs = list(devices)[: sharding.num_cores]
   return Mesh(
-      np.array(all_devices[: sharding.num_cores]).reshape(sharding),
+      np.array(mesh_devs).reshape(sharding),
       axis_names=helper_cases.MESH_AXES,
   )
 

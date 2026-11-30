@@ -238,7 +238,7 @@ class RemoteRoutingGmmProdTest(parameterized.TestCase):
 
   @parameterized.product(
       num_tokens=[1280, 2560, 5120, 10240],
-      out_dtype=[None, gmm_test_lib.FP8],
+      out_dtype=[None, jnp.float8_e4m3fn],
   )
   def test_remote_vs_local_scatter(
       self, num_tokens: int, out_dtype: jax.typing.DTypeLike | None

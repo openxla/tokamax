@@ -64,8 +64,8 @@ def skip_unless_supported(
   ):
     test_case.skipTest("TPU_8T is not available in this JAX version.")
   tpu_info, device_count = _tpu_info_and_device_count(test_case, topology)
-  if tpu_info.generation < 7:
-    test_case.skipTest("Only validated on TPU generation >= 7.")
+  if tpu_info.generation < 6:
+    test_case.skipTest("Only validated on TPU generation >= 6.")
   if device_count < min_devices:
     test_case.skipTest(f"Requires at least {min_devices} devices.")
   if block_scaled_case and not tpu_info.supports_block_scaled:
