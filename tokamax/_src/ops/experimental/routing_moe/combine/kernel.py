@@ -28,6 +28,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import arg
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
 
@@ -66,7 +67,7 @@ class Config:
   hidden_size: int
   num_batches: int
   tokens_per_batch: int
-  tpu_info: pltpu.TpuInfo
+  tpu_info: extended_tpu_info.ExtendedTpuInfo
   in_dtype: jnp.dtype
   out_dtype: jnp.dtype
   acc_dtype: jnp.dtype = jnp.bfloat16.dtype
@@ -80,11 +81,11 @@ class Config:
 
   @property
   def in_packing(self) -> int:
-    return 4 // self.in_dtype.itemsize
+    return layout_util.get_packing(self.in_dtype)
 
   @property
   def acc_packing(self) -> int:
-    return 4 // self.acc_dtype.itemsize
+    return layout_util.get_packing(self.acc_dtype)
 
   @property
   def quant_scale_offset(self) -> int:
@@ -106,7 +107,7 @@ class Config:
       weights: jax.Array,
       out_dtype: jax.typing.DTypeLike,
       acc_dtype: jax.typing.DTypeLike,
-      tpu_info: pltpu.TpuInfo,
+      tpu_info: extended_tpu_info.ExtendedTpuInfo,
   ) -> Self:
     """Derives batching parameters and validates SMEM capacity."""
     spec = rows.spec
@@ -171,7 +172,11 @@ class Config:
 
   @property
   def stride(self) -> int:
-    return layout_util.to_bank_conflict_aware_stride(self.acc_chunks)
+    return layout_util.to_bank_conflict_aware_stride(
+        self.acc_chunks,
+        bank_size=self.tpu_info.num_vmem_banks,
+        num_steps=self.tpu_info.num_sublanes,
+    )
 
   @property
   def num_topk_weights_buffers(self) -> int:
@@ -198,11 +203,7 @@ class Config:
 
   @property
   def smem_threshold(self) -> int:
-    # Same budget as gmm/config.py: cap explicit scratch at 45% of SMEM so the
-    # compiler keeps enough room for scalar spills, loop state and sflags.
-    # The ring buffer makes `smem_allocation` independent of `num_batches`, so
-    # this only trips for very large `topk`.
-    return int(0.45 * self.tpu_info.smem_capacity_bytes)
+    return self.tpu_info.smem_budget_bytes
 
   @property
   def smem_allocation(self) -> int:
@@ -221,7 +222,7 @@ class Config:
     """The JSON-serialized config metadata for XProf."""
 
     def to_json(obj: object) -> object:
-      if isinstance(obj, pltpu.TpuInfo):
+      if isinstance(obj, extended_tpu_info.ExtendedTpuInfo):
         return str(obj.chip_version)
       if dataclasses.is_dataclass(obj):
         return vars(obj)
@@ -488,7 +489,7 @@ def output_reduce_unpack(
       weights=weights,
       out_dtype=out_dtype,
       acc_dtype=acc_dtype,
-      tpu_info=pltpu.get_tpu_info(),
+      tpu_info=extended_tpu_info.ExtendedTpuInfo.current(),
   )
 
   if topk_indices is not None:
@@ -551,7 +552,7 @@ def output_reduce_unpack(
       scratch_types=cfg.scratch_types(),
       compiler_params=pltpu.CompilerParams(
           disable_bounds_checks=True,
-          vmem_limit_bytes=cfg.tpu_info.vmem_capacity_bytes,
+          vmem_limit_bytes=cfg.tpu_info.vmem_budget_bytes,
       ),
       name=cfg.kernel_name,
       metadata=cfg.kernel_metadata,

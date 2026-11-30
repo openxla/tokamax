@@ -1011,7 +1011,11 @@ class PipelineBlockSpecs:
     """Builds the VMEM BlockSpec for a compact activation tensor."""
     hbm_shape = act_cfg.spec.physical_compact_shape
     tile_chunks = hbm_shape[1] // num_tiles
-    num_tile_chunks = layout_util.to_bank_conflict_aware_stride(tile_chunks)
+    num_tile_chunks = layout_util.to_bank_conflict_aware_stride(
+        tile_chunks,
+        bank_size=self.cfg.tpu_info.num_vmem_banks,
+        num_steps=self.cfg.tpu_info.num_sublanes,
+    )
     block_shape = (
         pl.BoundedSlice(self.cfg.plan.tile_m),
         pl.BoundedSlice(num_tile_chunks),

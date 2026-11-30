@@ -17,9 +17,9 @@
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.test.gmm import metadata_test_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
@@ -58,10 +58,8 @@ class MetadataUnitTest(parameterized.TestCase):
         group_offset=routing_case.group_offset,
         num_local_experts=case.num_local_experts,
     )
-    tpu_info = pltpu.get_tpu_info()
-    if plan.live_group_walk and (
-        4 * case.num_rows > gmm_plan.smem_budget_bytes(tpu_info)
-    ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.current()
+    if plan.live_group_walk and 4 * case.num_rows > tpu_info.smem_budget_bytes:
       # A forced walk whose row_group overflows the SMEM budget is rejected.
       with self.assertRaisesRegex(ValueError, "row_group"):
         metadata_test_lib.make_gmm_config(

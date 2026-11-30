@@ -30,6 +30,7 @@ from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import arg
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config as gmm_config
@@ -38,8 +39,8 @@ from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
 
 
-def _tpu_info() -> pltpu.TpuInfo:
-  return pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+def _tpu_info() -> extended_tpu_info.ExtendedTpuInfo:
+  return extended_tpu_info.ExtendedTpuInfo.from_chip(pltpu.ChipVersion.TPU_7X)
 
 
 def _make_spec(
@@ -135,7 +136,7 @@ def _resolve(
     with_down: bool = False,
     out_format: out_format_lib.ActivationFormat | None = None,
     size_n: int = 1280,
-    tpu_info: pltpu.TpuInfo | None = None,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo | None = None,
     w_dtype: jnp.dtype | None = None,
     row_group: bool = True,
     **spec_kwargs: Any,
@@ -373,9 +374,9 @@ class TileMTest(parameterized.TestCase):
   def test_default_vmem_limit_reserves_xla_headroom(
       self, chip: pltpu.ChipVersion, expected_reserve: int
   ):
-    tpu_info = pltpu.get_tpu_info_for_chip(chip, 1)
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
     expected = tpu_info.vmem_capacity_bytes - expected_reserve
-    self.assertEqual(gmm_plan.vmem_budget_bytes(tpu_info), expected)
+    self.assertEqual(tpu_info.vmem_budget_bytes, expected)
     self.assertEqual(_resolve(8, tpu_info=tpu_info).vmem_limit_bytes, expected)
     oversized = gmm_plan.RoutingGmmPlan(
         vmem_limit_bytes=tpu_info.vmem_capacity_bytes
@@ -508,11 +509,24 @@ class MatmulDtypeTest(parameterized.TestCase):
   def test_fp8_weights_without_supported_fp8_activation_raises(self):
     # TPU v6e has no matmul for float8_e4m3fn, and float8_e4m3b11fnuz cannot
     # hold every float8_e4m3fn value.
-    tpu_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_V6E, 1)
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V6E
+    )
     with self.assertRaisesRegex(
         NotImplementedError, "No supported fp8 activation dtype"
     ):
       _resolve(8, tpu_info=tpu_info, w_dtype=jnp.dtype(jnp.float8_e4m3fn))
+
+  def test_explicit_matmul_dtype_bypasses_fp8_activation_lookup(self):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V6E
+    )
+    custom_plan = gmm_plan.RoutingGmmPlan(matmul_dtype=jnp.bfloat16)
+    resolved = _resolve(
+        8, custom_plan, tpu_info=tpu_info, w_dtype=jnp.dtype(jnp.float8_e4m3fn)
+    )
+    self.assertEqual(resolved.matmul_dtype, jnp.bfloat16)
+    self.assertIsNone(resolved.x_quant_block_size)
 
   def test_small_w_blocks_keep_x_unquantized(self):
     # size_k=2560 in 20 blocks gives 128-wide blocks, below the MXU width so we
@@ -853,7 +867,7 @@ class SmemBudgetTest(parameterized.TestCase):
 
   def test_budget(self):
     # int(0.6 * 1 MiB) - 32 KiB = 596,377 B on TPU v7x.
-    self.assertEqual(gmm_plan.smem_budget_bytes(_tpu_info()), 596_377)
+    self.assertEqual(_tpu_info().smem_budget_bytes, 596_377)
 
   def test_smem_allocations_outside_jit_raises(self):
     cfg = _make_config(8, quantized=False)
@@ -1153,7 +1167,7 @@ class SmemIndicesTest(parameterized.TestCase):
     chip_8t = getattr(pltpu.ChipVersion, "TPU_8T", None)
     if chip_8t is None:
       self.skipTest("TPU_8T is not available in this JAX version.")
-    tpu_8t = pltpu.get_tpu_info_for_chip(chip_8t, 1)
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(chip_8t)
     bs_spec, resolved_fmt = self._block_scaled_spec_and_fmt()
     resolved = gmm_plan.ResolvedGmmPlan.create(
         None, spec=bs_spec, out_format=resolved_fmt, tpu_info=tpu_8t
@@ -1178,7 +1192,7 @@ class SmemIndicesTest(parameterized.TestCase):
     chip_8t = getattr(pltpu.ChipVersion, "TPU_8T", None)
     if chip_8t is None:
       self.skipTest("TPU_8T is not available in this JAX version.")
-    tpu_8t = pltpu.get_tpu_info_for_chip(chip_8t, 1)
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(chip_8t)
     base = _make_spec(8, with_down=True)
     mixed_spec = dataclasses.replace(
         base,

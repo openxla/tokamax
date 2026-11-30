@@ -28,6 +28,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import arg
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config
@@ -147,7 +148,7 @@ def routing_gmm(
   w2_spec = None if w2 is None else w2.spec
 
   # Step 1: Build problem spec, resolve format and plan, and assemble config.
-  tpu_info = pltpu.get_tpu_info()
+  tpu_info = extended_tpu_info.ExtendedTpuInfo.current()
   size_ep = 1
   if scatter_spec is not None and scatter_spec.remote_axis is not None:
     size_ep = jax.lax.axis_size(scatter_spec.remote_axis)

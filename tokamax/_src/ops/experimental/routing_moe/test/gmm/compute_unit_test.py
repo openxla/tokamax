@@ -20,6 +20,7 @@ import jax
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import quant_util
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import compute
@@ -41,7 +42,9 @@ def _compute_config(
       matmul_mode=mode,
       matmul_dtype=jnp.dtype(matmul_dtype),
       acc_dtype=jnp.dtype(jnp.bfloat16),
-      tpu_info=pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+      tpu_info=extended_tpu_info.ExtendedTpuInfo.from_chip(
+          pltpu.ChipVersion.TPU_7X
+      ),
       dynamic_quant=quant,
       w_quant=None,
   )

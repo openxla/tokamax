@@ -42,6 +42,7 @@ routing_moe/
 ├── common/
 │   ├── arg.py: PyTree wrappers pairing tensor data with static specs.
 │   ├── dataclass_util.py: Invariant decorators for unresolved/resolved classes.
+│   ├── extended_tpu_info.py: Extended TPU hardware info, budgets, and capabilities.
 │   ├── layout_util.py: Utility for compact and large layout transformation.
 │   ├── out_format.py: Target representation formats for kernel outputs.
 │   ├── quant_util.py: Dynamic activation quantization helpers.

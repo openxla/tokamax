@@ -27,6 +27,7 @@ from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import quant_util
@@ -65,7 +66,7 @@ class ResolvedInputPackPlan:
       vmem_chunks: int,
       in_dtype: jax.typing.DTypeLike,
       out_dtype: jax.typing.DTypeLike,
-      tpu_info: pltpu.TpuInfo,
+      tpu_info: extended_tpu_info.ExtendedTpuInfo,
       requested_tile_rows: int | None,
       num_buffers: int,
       max_tile_rows: int,
@@ -118,15 +119,11 @@ class ResolvedInputPackPlan:
     # (preserving sublane alignment) until all scratch tensors fit within the
     # VMEM budget (`max_scratch_vmem_ratio` of capacity, leaving headroom for
     # compiler-managed VMEM allocations).
-    out_packing = layout_util.get_packing(out_dtype)
     bytes_per_row = (
-        dim_size * x_dtype.itemsize
-        + vmem_chunks * out_packing * tpu_info.num_lanes * out_dtype.itemsize
+        dim_size * x_dtype.itemsize + vmem_chunks * tpu_info.sublane_bytes
     )
 
-    max_scratch_bytes = int(
-        tpu_info.vmem_capacity_bytes * max_scratch_vmem_ratio
-    )
+    max_scratch_bytes = int(tpu_info.vmem_budget_bytes * max_scratch_vmem_ratio)
 
     def scratch_bytes(tile_rows: int) -> int:
       return num_buffers * tile_rows * bytes_per_row
@@ -150,7 +147,7 @@ class ResolvedInputPackPlan:
       vmem_chunks: int,
       in_dtype: jax.typing.DTypeLike,
       out_spec: spec_lib.ActivationSpec,
-      tpu_info: pltpu.TpuInfo,
+      tpu_info: extended_tpu_info.ExtendedTpuInfo,
   ) -> Self:
     """Resolves unset plan fields into concrete execution parameters."""
     if plan is None:
@@ -167,7 +164,7 @@ class ResolvedInputPackPlan:
 
     scoped_vmem_reserved_bytes = plan.scoped_vmem_reserved_bytes
     if scoped_vmem_reserved_bytes is None:
-      scoped_vmem_reserved_bytes = 64 * 1024
+      scoped_vmem_reserved_bytes = tpu_info.vmem_reserved_bytes
     if scoped_vmem_reserved_bytes < 0:
       raise ValueError(
           f"scoped_vmem_reserved_bytes ({scoped_vmem_reserved_bytes}) must be"
@@ -215,7 +212,7 @@ class _InputPackConfig:
   in_dtype: jnp.dtype
   out_spec: spec_lib.ActivationSpec
   plan: ResolvedInputPackPlan
-  tpu_info: pltpu.TpuInfo
+  tpu_info: extended_tpu_info.ExtendedTpuInfo
 
   @classmethod
   def create(
@@ -224,7 +221,7 @@ class _InputPackConfig:
       x: jax.Array,
       out_format: out_format_lib.ActivationFormatLike | None,
       plan: InputPackPlan | None,
-      tpu_info: pltpu.TpuInfo,
+      tpu_info: extended_tpu_info.ExtendedTpuInfo,
   ) -> Self:
     """Validates inputs, resolves `plan`, and builds the static config."""
     if x.ndim != 2:
@@ -273,12 +270,11 @@ class _InputPackConfig:
             f" SubChannelQuant. Got {quant_spec}."
         )
 
-    packing = layout_util.get_packing(out_dtype)
-    num_lanes = tpu_info.num_lanes
-    if dim_size % (packing * num_lanes) != 0:
+    chunk_cols = layout_util.get_packing(out_dtype) * tpu_info.num_lanes
+    if dim_size % chunk_cols != 0:
       raise ValueError(
           f"dim_size ({dim_size}) must be divisible by packing * num_lanes"
-          f" ({packing * num_lanes}) for dtype {out_dtype}."
+          f" ({chunk_cols}) for dtype {out_dtype}."
       )
 
     out_spec = spec_lib.ActivationSpec(
@@ -289,7 +285,9 @@ class _InputPackConfig:
     )
 
     vmem_chunks = layout_util.to_bank_conflict_aware_stride(
-        out_spec.num_physical_chunks, num_steps=tpu_info.num_sublanes
+        out_spec.num_physical_chunks,
+        bank_size=tpu_info.num_vmem_banks,
+        num_steps=tpu_info.num_sublanes,
     )
     resolved_plan = ResolvedInputPackPlan.create(
         plan,
@@ -333,7 +331,9 @@ class _InputPackConfig:
   def vmem_chunks(self) -> int:
     # `store_large_to_compact` stores with stride `vmem_chunks * packing`.
     return layout_util.to_bank_conflict_aware_stride(
-        self.num_physical_chunks, num_steps=self.num_sublanes
+        self.num_physical_chunks,
+        bank_size=self.tpu_info.num_vmem_banks,
+        num_steps=self.tpu_info.num_sublanes,
     )
 
   @property
@@ -538,7 +538,7 @@ def input_pack(
       x=x,
       out_format=out_format,
       plan=plan,
-      tpu_info=pltpu.get_tpu_info(),
+      tpu_info=extended_tpu_info.ExtendedTpuInfo.current(),
   )
   # TODO: Remove this padding and use `pl.pad_ref` in
   # `_input_pack_kernel` once the minimum JAX version is >= 0.12.1.

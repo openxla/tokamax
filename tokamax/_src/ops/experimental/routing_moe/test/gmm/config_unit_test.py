@@ -22,6 +22,7 @@ from absl.testing import parameterized
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src import block_scaled
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config as gmm_config
@@ -30,8 +31,8 @@ from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
 
 
-def _tpu_info() -> pltpu.TpuInfo:
-  return pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+def _tpu_info() -> extended_tpu_info.ExtendedTpuInfo:
+  return extended_tpu_info.ExtendedTpuInfo.from_chip(pltpu.ChipVersion.TPU_7X)
 
 
 def _make_config(
@@ -50,11 +51,7 @@ def _make_config(
 ) -> gmm_config.RoutingGmmConfig:
   """Builds a RoutingGmmConfig for a 512-expert, top-`top_k` MoE layer."""
   num_experts, ep_size, size_k = 512, 4, 2560
-  w_q_block_size = (
-      w_q_block_size
-      if w_q_block_size is not None
-      else size_k
-  )
+  w_q_block_size = w_q_block_size if w_q_block_size is not None else size_k
   x = spec.ActivationSpec(
       row_size=num_tokens,
       col_size=size_k,
@@ -379,7 +376,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
             block_col_size=out_format_lib.tile_size
         ),
     )
-    tpu_8t = pltpu.get_tpu_info_for_chip(chip_8t, 1)
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(chip_8t)
     plan_8t = gmm_plan.ResolvedGmmPlan.create(
         None, spec=gmm_spec, out_format=resolved_fmt, tpu_info=tpu_8t
     )
@@ -452,7 +449,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
           spec=gmm_spec,
           out_format=resolved_fmt,
           plan=plan_8t,
-          tpu_info=pltpu.get_tpu_info_for_chip(bad_chip, 1),
+          tpu_info=extended_tpu_info.ExtendedTpuInfo.from_chip(bad_chip),
       )
 
   @parameterized.named_parameters(
@@ -609,9 +606,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         has_bias=False,
         fused_gate_up=False,
     )
-    bad_w2_spec = dataclasses.replace(
-        gmm_spec, w=w1, w2=w2, fuse_act="silu"
-    )
+    bad_w2_spec = dataclasses.replace(gmm_spec, w=w1, w2=w2, fuse_act="silu")
     bad_w2_plan = gmm_plan.ResolvedGmmPlan.create(
         None, spec=bad_w2_spec, out_format=resolved_fmt, tpu_info=tpu_8t
     )
@@ -766,6 +761,7 @@ class IndexWindowTest(parameterized.TestCase):
             ring_size=cfg.plan.idx_ring_size,
         ),
     )
+
 
 if __name__ == "__main__":
   absltest.main()

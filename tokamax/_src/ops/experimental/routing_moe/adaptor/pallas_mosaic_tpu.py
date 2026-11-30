@@ -17,7 +17,6 @@
 import itertools
 from typing import ClassVar
 import jax
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from jaxtyping import Array
 from jaxtyping import Float
@@ -26,6 +25,7 @@ import pydantic
 from tokamax._src import jaxtyping
 from tokamax._src.ops import op
 from tokamax._src.ops.experimental.routing_moe.adaptor import base
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import modular
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
@@ -42,13 +42,6 @@ class Config:
   tile_n: pydantic.PositiveInt | None = None
   num_xo_buffers: pydantic.PositiveInt | None = None
   num_w_buffers: pydantic.PositiveInt | None = None
-
-
-def _tpu_generation() -> int | None:
-  try:
-    return pltpu.get_tpu_info().generation
-  except (RuntimeError, ValueError, AttributeError):
-    return None
 
 
 def _is_fp8_weight(w: Array) -> bool:
@@ -91,11 +84,9 @@ class PallasMosaicTpuRoutingMoe(base.RoutingMoe):
     if w1_bias is not None or w2_bias is not None:
       raise NotImplementedError("Bias is currently not supported.")
 
-    tpu_gen = _tpu_generation()
     if (
-        tpu_gen is not None
-        and tpu_gen < 7
-        and (_is_fp8_weight(w1) or _is_fp8_weight(w2))
+        (_is_fp8_weight(w1) or _is_fp8_weight(w2))
+        and extended_tpu_info.ExtendedTpuInfo.current().generation < 7
     ):
       raise NotImplementedError(
           "Routing MoE Mosaic TPU kernel requires TPU generation >= 7 for FP8."

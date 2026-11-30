@@ -28,10 +28,10 @@ from typing import Self
 
 import jax
 from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
@@ -96,33 +96,12 @@ class RoutingGmmPlan:
       )
 
 
-def vmem_budget_bytes(tpu_info: pltpu.TpuInfo) -> int:
-  """Bytes of TensorCore VMEM allocatable to a kernel after XLA reserves."""
-  # XLA carves out top-of-VMEM regions before allocating scoped kernel VMEM:
-  # - TPU <= 7: 16 `(num_sublanes, num_lanes)` f32 chunks (64 KiB on v5p-7x)
-  #   for compiler overlay register spills.
-  # - TPU >= 8: SparseCore subcore SPMEM mirrored in TensorCore VMEM (e.g.
-  #   2 MiB on 8i, 8 MiB on 8t).
-  # Compiler flags or future XLA changes can reserve additional module-level
-  # VMEM; default planning absorbs that headroom via `vmem_usage_fraction`.
-  if tpu_info.generation >= 8:
-    sc = tpu_info.sparse_core
-    reserved = (
-        0
-        if sc is None
-        else sc.num_cores * sc.num_subcores * sc.vmem_capacity_bytes
-    )
-  else:
-    reserved = 16 * tpu_info.num_sublanes * tpu_info.num_lanes * 4
-  return tpu_info.vmem_capacity_bytes - reserved
-
-
 def _resolve_smem_indices(
     plan: RoutingGmmPlan,
     *,
     spec: gmm_spec_lib.RoutingGmmSpec,
     live_group_walk: bool,
-    tpu_info: pltpu.TpuInfo,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> bool:
   """Resolves whether routing indices reside entirely in SMEM."""
   if plan.smem_indices is not None:
@@ -138,7 +117,7 @@ def _resolve_smem_indices(
       tile_m=min_tile_m,
       smem_indices=True,
   )
-  return sum(allocs.values()) <= smem_budget_bytes(tpu_info)
+  return sum(allocs.values()) <= tpu_info.smem_budget_bytes
 
 
 @dataclass_util.resolves_from(
@@ -216,7 +195,7 @@ class ResolvedGmmPlan:
       *,
       spec: gmm_spec_lib.RoutingGmmSpec,
       out_format: out_format_lib.ResolvedActivationFormat,
-      tpu_info: pltpu.TpuInfo,
+      tpu_info: extended_tpu_info.ExtendedTpuInfo,
   ) -> Self:
     """Resolves unset plan fields into concrete execution parameters."""
     if plan is None:
@@ -242,7 +221,7 @@ class ResolvedGmmPlan:
       raise ValueError("w2_matmul_dtype requires w2 to be set.")
 
     vmem_usage_fraction = plan.vmem_usage_fraction or 0.9
-    vmem_budget = vmem_budget_bytes(tpu_info)
+    vmem_budget = tpu_info.vmem_budget_bytes
     vmem_limit_bytes = min(plan.vmem_limit_bytes or vmem_budget, vmem_budget)
     tiling, fuse_up_and_down = resolve_tiling_and_fusion(
         plan,
@@ -297,24 +276,12 @@ class ResolvedGmmPlan:
     return resolved
 
 
-def smem_budget_bytes(tpu_info: pltpu.TpuInfo) -> int:
-  """Bytes of SMEM that routing gmm may allocate without slowing down."""
-  # XLA gives a custom call this fraction of SMEM by default
-  # (xla_tpu_impure_smem_callee_ratio); the caller keeps the rest. Past this
-  # split, sreg spill slots go to HBM and routing gmm runs much slower. Under
-  # dynamic SMEM negotiation the kernel gets at least as much, so this static
-  # budget stays safe (only conservative).
-  callee_ratio = 0.6
-  # Left for sreg spill slots, the compiler's own SMEM, and Mosaic rounding
-  # each kernel SMEM buffer up to 512 B (a few KiB at most).
-  reserved_bytes = 32 * 1024
-  return int(callee_ratio * tpu_info.smem_capacity_bytes) - reserved_bytes
-
-
-def check_smem(allocations: dict[str, int], tpu_info: pltpu.TpuInfo) -> None:
+def check_smem(
+    allocations: dict[str, int], tpu_info: extended_tpu_info.ExtendedTpuInfo
+) -> None:
   """Raises if the kernel's SMEM `allocations` (bytes) exceed the budget."""
   total = sum(allocations.values())
-  budget = smem_budget_bytes(tpu_info)
+  budget = tpu_info.smem_budget_bytes
   if total <= budget:
     return
   raise ValueError(
@@ -348,7 +315,7 @@ def resolve_tiling_and_fusion(
     num_stash_buffers: int | None = None,
     stash_dtype: jnp.dtype | None = None,
     vmem_limit_bytes: int,
-    tpu_info: pltpu.TpuInfo,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> tuple[Tiling, bool]:
   """Decides together whether to fuse the projections and how to tile them.
 
@@ -418,7 +385,7 @@ def resolve_tiling_and_fusion(
 
 def _row_align(
     spec: gmm_spec_lib.RoutingGmmSpec,
-    tpu_info: pltpu.TpuInfo,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> int:
   """Returns row alignment (`2 * num_sublanes` on multi-tile routed ops)."""
   min_tile_m = tpu_info.num_sublanes
@@ -431,7 +398,7 @@ def _row_align(
 
 def _max_group_rows(
     spec: gmm_spec_lib.RoutingGmmSpec,
-    tpu_info: pltpu.TpuInfo,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> int:
   """Rows a tile ever needs, aligned to packed sublane width."""
   row_align = _row_align(spec, tpu_info)
@@ -475,7 +442,9 @@ def _tile_m_candidates(
 
 
 def _tile_k2_candidates(
-    size_k2: int, w2: tensor_spec.WeightSpec, tpu_info: pltpu.TpuInfo
+    size_k2: int,
+    w2: tensor_spec.WeightSpec,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> list[int]:
   """The k2 tilings the fused kernel accepts, fewest first."""
   candidates = []
@@ -495,28 +464,8 @@ def _tile_k2_candidates(
   return candidates
 
 
-def _fits_in(src: jnp.dtype, dst: jnp.dtype) -> bool:
-  """Returns whether every value of floating-point `src` is exact in `dst`."""
-  s, d = jnp.finfo(src), jnp.finfo(dst)
-  return (
-      d.nmant >= s.nmant  # number of mantissa bits
-      and float(d.max) >= float(s.max)
-      # smallest_subnormal is the smallest positive value the format can
-      # represent.
-      and float(d.smallest_subnormal) <= float(s.smallest_subnormal)
-  )
-
-
-def is_block_scaled_tpu(tpu_info: pltpu.TpuInfo) -> bool:
-  """Returns whether `tpu_info` supports block-scaled matmul."""
-  tpu_8t = getattr(pltpu.ChipVersion, "TPU_8T", None)
-  return (tpu_8t is not None and tpu_info.chip_version == tpu_8t) or (
-      tpu_info.generation > 8
-  )
-
-
 def _w_has_small_quant_block(
-    w: tensor_spec.WeightSpec, tpu_info: pltpu.TpuInfo
+    w: tensor_spec.WeightSpec, tpu_info: extended_tpu_info.ExtendedTpuInfo
 ) -> bool:
   """Returns whether w's quant blocks are narrower than the MXU."""
   if not isinstance(w.quant, tensor_spec.SubchannelQuantSpec):
@@ -529,33 +478,37 @@ def dequantizes_w_before_matmul(
     x_dtype: jnp.dtype,
     matmul_dtype: jnp.dtype,
     w: tensor_spec.WeightSpec,
-    tpu_info: pltpu.TpuInfo,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> bool:
   """Returns whether w is dequantized in VMEM before the matmul."""
   return matmul_dtype == x_dtype and _w_has_small_quant_block(w, tpu_info)
 
 
-def _quantized_x_dtype(
-    w_dtype: jnp.dtype, tpu_info: pltpu.TpuInfo
+def _resolve_matmul_dtype(
+    plan: RoutingGmmPlan,
+    *,
+    x: tensor_spec.ActivationSpec,
+    w: tensor_spec.WeightSpec,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> jnp.dtype:
-  """Returns the narrowest x dtype the MXU can pair with quantized w."""
-  # matmul_dtype is the dtype x is converted to right before it goes
-  # into the MXU. See RoutingGmmConfig.create(). compute.py converts the
-  # weight dtype to matmul_dtype before the matmul if
-  # is_matmul_supported(matmul_dtype, w.dtype) is false.
-  # We pick the narrowest x dtype that satisfies is_matmul_supported.
-  if not jnp.issubdtype(w_dtype, jnp.floating):
-    return w_dtype
-  for dtype in (jnp.float8_e4m3fn, jnp.float8_e4m3b11fnuz):
-    dtype = jnp.dtype(dtype)
-    if tpu_info.is_matmul_supported(dtype, w_dtype) or (
-        _fits_in(w_dtype, dtype) and tpu_info.is_matmul_supported(dtype, dtype)
-    ):
-      return dtype
-  raise NotImplementedError(
-      f"No supported fp8 activation dtype for {w_dtype} weights on"
-      f" {tpu_info.chip_version}"
-  )
+  """Resolves the MXU activation dtype for `x @ w`."""
+  if plan.matmul_dtype is not None:
+    return jnp.dtype(plan.matmul_dtype)
+  if w.quant is None or x.quant is not None:
+    return x.dtype
+  match w.quant:
+    case tensor_spec.BlockScaledQuantSpec():
+      return w.dtype
+    case tensor_spec.SubchannelQuantSpec():
+      if _w_has_small_quant_block(w, tpu_info):
+        return x.dtype
+      matmul_dtype = tpu_info.preferred_quantized_matmul_dtype(w.dtype)
+      if matmul_dtype is None:
+        raise NotImplementedError(
+            f"No supported fp8 activation dtype for {w.dtype} weights on"
+            f" {tpu_info.chip_version}"
+        )
+      return matmul_dtype
 
 
 def _resolve_dtypes(
@@ -563,31 +516,20 @@ def _resolve_dtypes(
     *,
     x: tensor_spec.ActivationSpec,
     w: tensor_spec.WeightSpec,
-    tpu_info: pltpu.TpuInfo,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> tuple[jnp.dtype, jnp.dtype, int | None]:
   """Resolves execution dtypes and `x` quantization block size."""
   x_quant_block_size = plan.x_quant_block_size
-  match w.quant:
-    case None:
-      default_matmul_dtype = x.dtype
-    case tensor_spec.BlockScaledQuantSpec():
-      if not is_block_scaled_tpu(tpu_info):
-        raise NotImplementedError(
-            "Block-scaled quantization requires TPU_8T or newer. Got"
-            f" {tpu_info.chip_version}."
-        )
-      default_matmul_dtype = w.dtype if x.quant is None else x.dtype
-    case tensor_spec.SubchannelQuantSpec():
-      if x.quant is None and not _w_has_small_quant_block(w, tpu_info):
-        default_matmul_dtype = _quantized_x_dtype(w.dtype, tpu_info)
-      else:
-        default_matmul_dtype = x.dtype
+  if (
+      isinstance(w.quant, tensor_spec.BlockScaledQuantSpec)
+      and not tpu_info.supports_block_scaled
+  ):
+    raise NotImplementedError(
+        "Block-scaled quantization requires TPU_8T or newer. Got"
+        f" {tpu_info.chip_version}."
+    )
 
-  matmul_dtype = (
-      default_matmul_dtype
-      if plan.matmul_dtype is None
-      else jnp.dtype(plan.matmul_dtype)
-  )
+  matmul_dtype = _resolve_matmul_dtype(plan, x=x, w=w, tpu_info=tpu_info)
   if (
       x_quant_block_size is None
       and matmul_dtype != x.dtype
@@ -651,7 +593,7 @@ def _resolve_w2_matmul_dtype(
     w2: tensor_spec.WeightSpec | None,
     matmul_dtype: jnp.dtype,
     tile_m: int,
-    tpu_info: pltpu.TpuInfo,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> jnp.dtype | None:
   """Resolves the LHS execution dtype for the fused down projection `w2`.
 
@@ -760,7 +702,7 @@ def _sliced_tile_k2_candidates(
     *,
     size_k2: int,
     w2: tensor_spec.WeightSpec,
-    tpu_info: pltpu.TpuInfo,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> list[int]:
   """The tile_k2 values to try with k2 sliced, fewest slices first."""
   if plan.tile_k2 is not None:
@@ -783,7 +725,7 @@ def _fused_tiling(
     num_stash_buffers: int | None = None,
     stash_dtype: jnp.dtype | None = None,
     vmem_limit_bytes: int,
-    tpu_info: pltpu.TpuInfo,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> Tiling | None:
   """Returns the tiling of the fused kernel, or None if none fits VMEM.
 
@@ -1003,7 +945,7 @@ def _matmul_vmem_bytes(
     n_tile: int,
     num_w_buffers: int,
     num_w_refs: int,
-    tpu_info: pltpu.TpuInfo,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> int:
   """Estimates VMEM bytes for one matmul's weights, scales, and accumulators."""
   w_bits = jax.dtypes.itemsize_bits(weight.dtype)
@@ -1064,19 +1006,27 @@ def _vmem_estimate(
     num_w_buffers: int,
     num_stash_buffers: int | None = None,
     stash_dtype: jnp.dtype | None = None,
-    tpu_info: pltpu.TpuInfo,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> int:
   """Estimates VMEM usage in bytes for routing GMM."""
   acc_bits = jax.dtypes.itemsize_bits(acc_dtype)
 
   # Chunk size equals the bytes of a single sublane.
-  chunk_bytes = 4 * tpu_info.num_lanes
+  chunk_bytes = tpu_info.sublane_bytes
   # NOTE: x_chunk size stays as-is since we don't support K tiling yet.
-  x_chunks = layout_util.to_bank_conflict_aware_stride(x.num_physical_chunks)
+  x_chunks = layout_util.to_bank_conflict_aware_stride(
+      x.num_physical_chunks,
+      bank_size=tpu_info.num_vmem_banks,
+      num_steps=tpu_info.num_sublanes,
+  )
   out_chunk_cols = layout_util.get_packing(out_dtype) * tpu_info.num_lanes
   out_logical_chunks = pl.cdiv(tile_n, out_chunk_cols)
   out_physical_chunks = out_logical_chunks + (1 if out_quant is not None else 0)
-  out_chunks = layout_util.to_bank_conflict_aware_stride(out_physical_chunks)
+  out_chunks = layout_util.to_bank_conflict_aware_stride(
+      out_physical_chunks,
+      bank_size=tpu_info.num_vmem_banks,
+      num_steps=tpu_info.num_sublanes,
+  )
   x_vmem = num_xo_buffers * tile_m * x_chunks * chunk_bytes
   out_vmem = num_xo_buffers * tile_m * out_chunks * chunk_bytes
   if out_quant is not None:
@@ -1337,7 +1287,7 @@ def calculate_tiling(
     num_stash_buffers: int | None = None,
     stash_dtype: jnp.dtype | None = None,
     vmem_limit_bytes: int,
-    tpu_info: pltpu.TpuInfo,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> Tiling:
   """Resolves tile sizes and buffer counts of the unfused routing GMM.
 

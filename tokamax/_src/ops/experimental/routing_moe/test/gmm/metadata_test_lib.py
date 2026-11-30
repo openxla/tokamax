@@ -21,6 +21,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config
@@ -91,7 +92,7 @@ def make_gmm_config(
       has_bias=False,
       fused_gate_up=False,
   )
-  tpu_info = pltpu.get_tpu_info()
+  tpu_info = extended_tpu_info.ExtendedTpuInfo.current()
   gmm_spec = gmm_spec_lib.RoutingGmmSpec(
       x=x,
       w=w,

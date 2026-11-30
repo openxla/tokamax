@@ -19,7 +19,6 @@ from absl.testing import parameterized
 import jax
 from jax import lax
 from jax.experimental import multihost_utils
-import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 from jax.sharding import Mesh
 from jax.sharding import NamedSharding
@@ -29,6 +28,7 @@ from tokamax._src.ops.experimental.routing_moe.adaptor import api
 from tokamax._src.ops.experimental.routing_moe.adaptor import arg_specs
 from tokamax._src.ops.experimental.routing_moe.adaptor import pallas_mosaic_tpu
 from tokamax._src.ops.experimental.routing_moe.adaptor import reference
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 
 _EP = 8
 _AXIS = "d"
@@ -69,7 +69,7 @@ def _skip_unless_supported(
   """Skips `test_case` unless TPU backend, arch, and device count match."""
   if jax.default_backend() != "tpu":
     test_case.skipTest("Routing MoE requires TPU.")
-  if require_fp8 and pltpu.get_tpu_info().generation < 7:
+  if require_fp8 and extended_tpu_info.ExtendedTpuInfo.current().generation < 7:
     test_case.skipTest(
         "FP8 weights require TPU generation >= 7 (kernel limitation)."
     )
@@ -254,7 +254,7 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
     )
     ref = reference.routing_moe_reference(**args, activation="silu")
 
-    if pltpu.get_tpu_info().generation < 7:
+    if extended_tpu_info.ExtendedTpuInfo.current().generation < 7:
       with self.assertRaises(NotImplementedError):
         api.routing_moe(
             **args,
@@ -415,7 +415,6 @@ class HostTest(parameterized.TestCase):
     self.assertFalse(
         pallas_mosaic_tpu.PallasMosaicTpuRoutingMoe().supported_on(device)
     )
-    self.assertIsNone(pallas_mosaic_tpu._tpu_generation())
 
   def test_is_fp8_weight(self):
     self.assertTrue(

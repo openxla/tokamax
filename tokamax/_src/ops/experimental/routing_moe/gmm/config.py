@@ -27,10 +27,10 @@ from typing import Self
 
 import jax
 from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
@@ -98,7 +98,7 @@ class ComputeConfig:
   matmul_mode: MatmulMode
   matmul_dtype: jnp.dtype
   acc_dtype: jnp.dtype
-  tpu_info: pltpu.TpuInfo
+  tpu_info: extended_tpu_info.ExtendedTpuInfo
   dynamic_quant: tensor_spec.SubchannelQuantSpec | None
   w_quant: tensor_spec.WeightQuantSpec | None
 
@@ -110,7 +110,7 @@ def _make_compute_config(
     w: tensor_spec.WeightSpec,
     acc_dtype: jnp.dtype,
     block_size: int | None,
-    tpu_info: pltpu.TpuInfo,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> ComputeConfig:
   """Builds the `ComputeConfig` for one projection from its LHS dtype."""
   match w.quant:
@@ -172,9 +172,7 @@ def _validate_block_scaled_weight(
   assert isinstance(w_spec.quant, tensor_spec.BlockScaledQuantSpec)
   block_scaled.check_contracting_size(w_spec.in_size, lhs_dtype)
   compact_rows = block_scaled.scale_rows(w_spec.in_size, dtype=lhs_dtype)
-  padded_rows = block_scaled.kernel_scale_rows(
-      w_spec.in_size, dtype=lhs_dtype
-  )
+  padded_rows = block_scaled.kernel_scale_rows(w_spec.in_size, dtype=lhs_dtype)
   if w_spec.quant.scale_rows not in (compact_rows, padded_rows):
     expected = " or ".join(map(str, dict.fromkeys((compact_rows, padded_rows))))
     raise ValueError(
@@ -239,7 +237,7 @@ class RoutingGmmConfig:
   compute: ComputeConfig
   compute2: ComputeConfig | None
   out: ActivationConfig
-  tpu_info: pltpu.TpuInfo
+  tpu_info: extended_tpu_info.ExtendedTpuInfo
 
   @classmethod
   def create(
@@ -248,7 +246,7 @@ class RoutingGmmConfig:
       spec: gmm_spec_lib.RoutingGmmSpec,
       out_format: out_format_lib.ResolvedActivationFormat,
       plan: plan_lib.ResolvedGmmPlan,
-      tpu_info: pltpu.TpuInfo,
+      tpu_info: extended_tpu_info.ExtendedTpuInfo,
   ) -> Self:
     """Assembles the config and validates the plan against specs and HW."""
     if spec.x.quant is not None:
@@ -335,7 +333,7 @@ class RoutingGmmConfig:
       raise ValueError(
           "plan.x_quant_block_size is not supported with BlockScaledQuantSpec."
       )
-    if not plan_lib.is_block_scaled_tpu(self.tpu_info):
+    if not self.tpu_info.supports_block_scaled:
       raise NotImplementedError(
           "Block-scaled quantization requires TPU_8T or newer. Got"
           f" {self.tpu_info.chip_version}."
@@ -598,7 +596,7 @@ class RoutingGmmConfig:
     """The JSON-serialized config metadata for XProf."""
 
     def to_json(obj: object) -> object:
-      if isinstance(obj, pltpu.TpuInfo):
+      if isinstance(obj, extended_tpu_info.ExtendedTpuInfo):
         return str(obj.chip_version)
       if dataclasses.is_dataclass(obj):
         return vars(obj)
