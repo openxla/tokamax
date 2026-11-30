@@ -14,6 +14,7 @@
 # ==============================================================================
 """Common utilities for Mosaic GPU attention implementations."""
 
+import functools
 from typing import Annotated, Any
 
 import jax
@@ -400,6 +401,30 @@ def unpack_bool_bits_tmem_native(a):
     )
 
   return unpack_booleans(a)
+
+
+def warp_any(x: jax.Array, layout: Any) -> jax.Array:
+  """Returns a per-warp boolean indicating if any element in `x` is True."""
+  per_warp_type = plgpu.ShapeDtypeStruct((), jnp.bool_, plgpu.Layout.WG_SPLAT)  # pyrefly: ignore[bad-argument-type]
+
+  @plgpu.inline_mgpu(arg_types=(layout,), return_type=per_warp_type)
+  def _warp_any(_, x_fa):
+    regs_flat = x_fa.registers.flat
+    thread_val = functools.reduce(arith.ori, regs_flat)
+    if isinstance(thread_val.type, ir.VectorType):
+      vec_len = ir.VectorType(thread_val.type).shape[0]
+      if vec_len == 1:
+        thread_val = vector.extract(thread_val, [], [0])
+      else:
+        elems = [vector.extract(thread_val, [], [i]) for i in range(vec_len)]
+        thread_val = functools.reduce(arith.ori, elems)
+    i32 = ir.IntegerType.get_signless(32)
+    mask = arith.constant(i32, 0xFFFFFFFF)
+    warp_val = nvvm.vote_sync(mask, thread_val, "any")
+    return mgpu.FragmentedArray.splat(warp_val, (), is_signed=False)
+
+  return _warp_any(x)
+
 
 def safe_downcast(
     arr: jax.Array, target_dtype: jax.typing.DTypeLike

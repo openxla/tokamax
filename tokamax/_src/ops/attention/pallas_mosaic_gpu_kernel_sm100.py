@@ -22,16 +22,11 @@ from typing import Any, Literal, cast
 
 import jax
 from jax import lax
-from jax.experimental.mosaic import gpu as mgpu
 import jax.experimental.pallas as pl
 import jax.experimental.pallas.mosaic_gpu as plgpu
 from jax.extend import backend
 import jax.numpy as jnp
 from jaxtyping import Array, Bool, Float, Int  # pylint: disable=g-multiple-import,g-importing-member
-from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith
-from jaxlib.mlir.dialects import nvvm
-from jaxlib.mlir.dialects import vector
 import pydantic
 from tokamax._src import jaxtyping
 from tokamax._src import mosaic_gpu as mgpu_lib
@@ -51,7 +46,6 @@ _TMEM_COL = _TMEM.reduce(0)
 _TMEM_ROW = _TMEM.reduce(1)
 _TCGEN05 = plgpu.Layout.TCGEN05
 _TCGEN05_ROW = _TCGEN05.reduce(1)
-_WG_SPLAT = plgpu.Layout.WG_SPLAT
 
 _MMA_TMA_WG = 0
 _SOFTMAX_WG = 1
@@ -870,18 +864,6 @@ def flash_attention_kernel(
               | ((not normalize_output) & (ki == ub - 1))
           )
 
-          per_warp_type = plgpu.ShapeDtypeStruct((), jnp.bool_, _WG_SPLAT)  # pyrefly: ignore[bad-argument-type]
-
-          @plgpu.inline_mgpu(arg_types=(_TMEM_ROW,), return_type=per_warp_type)
-          def warp_any(_, needs_rescale):
-            regs_flat = needs_rescale.registers.flat
-            thread_val = functools.reduce(arith.ori, regs_flat)
-            thread_val = vector.extract(thread_val, [], [0])
-            i32 = ir.IntegerType.get_signless(32)
-            mask = arith.constant(i32, 0xFFFFFFFF)
-            warp_val = nvvm.vote_sync(mask, thread_val, "any")
-            return mgpu.FragmentedArray.splat(warp_val, (), is_signed=False)
-
           def rescale_acc(ds=ds, acc=acc):
             for i in range(num_tma_splits):
               for _ in range(0, head_dim_out // num_tma_splits, tile_d):
@@ -912,7 +894,9 @@ def flash_attention_kernel(
             # If none of the threads in the warp need to rescale, then we can
             # skip loading the accumulator from tmem entirely as the warps
             # operate independently.
-            rescale_warp = (rescale_threshold == 1.0) or warp_any(needs_rescale)
+            rescale_warp = (rescale_threshold == 1.0) or common.warp_any(
+                needs_rescale, _TMEM_ROW
+            )
             lax.cond(rescale_warp, rescale_acc, no_rescale)
 
         with jax.named_scope("epilogue"):
