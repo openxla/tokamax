@@ -17,7 +17,6 @@
 import dataclasses
 import functools
 import math
-import re
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -30,6 +29,7 @@ from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.layer import modular
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_hlo
 
 jax.config.parse_flags_with_absl()
 
@@ -42,15 +42,6 @@ class _MeshSpec:
 
   def __post_init__(self) -> None:
     assert len(self.axis_name) == len(self.mesh_shape)
-
-
-def _extract_hlo_instructions(hlo_text: str) -> list[tuple[bool, str, str]]:
-  """Extracts `(is_root, shape, opcode)` across all computations in HLO text."""
-  # Matches "%name = <shape> <opcode>(...)", with an optional "ROOT" prefix.
-  matches = re.findall(
-      r"^\s*(ROOT )?%\S+ = (.+?) ([\w-]+)\(", hlo_text, re.MULTILINE
-  )
-  return [(bool(root), shape, op) for root, shape, op in matches]
 
 
 def _call_all_gather_activation(
@@ -80,6 +71,7 @@ class MoEAotUnitTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
+    helper_hlo.skip_unless_supported(self)
     backend = jax.default_backend()
     if backend not in ("cpu", "tpu"):
       self.skipTest(
@@ -151,24 +143,33 @@ class MoEAotUnitTest(parameterized.TestCase):
     self.assertEqual(lowered.out_info.spec, expected_spec)
     self.assertEqual(lowered.out_info.data.shape, global_shape)
 
-    hlo_text = lowered.compile().as_text()
-    assert hlo_text is not None
+    compiled = lowered.compile()
+    modules = helper_hlo.hlo_modules(compiled)
+    hlo_text = compiled.as_text()
 
     # Compact and 128-lane large layouts share the same physical arrangement,
     # so XLA lowers both reshapes around all-gather to zero-cost bitcasts.
-    entries = _extract_hlo_instructions(hlo_text)
-    opcodes = [op for _, _, op in entries]
-    non_root_opcodes = [op for is_root, _, op in entries if not is_root]
-    all_gather_shapes = [
-        shape for _, shape, op in entries if op.startswith("all-gather")
+    entries = helper_hlo.instructions(modules)
+    opcodes = [inst.opcode.name for inst, _ in entries]
+    non_root_opcodes = [
+        inst.opcode.name for inst, is_root in entries if not is_root
     ]
-    self.assertLen(all_gather_shapes, 1, msg=hlo_text)
-    expected_large_dims = f"[{math.prod(global_shape[:-1])},{global_shape[-1]}]"
-    self.assertIn(expected_large_dims, all_gather_shapes[0], msg=hlo_text)
-    self.assertIn("bitcast", opcodes, msg=hlo_text)
-    self.assertNotIn("reshape", opcodes, msg=hlo_text)
-    self.assertNotIn("transpose", opcodes, msg=hlo_text)
-    self.assertNotIn("copy", non_root_opcodes, msg=hlo_text)
+    all_gather_insts = [
+        inst for inst, _ in entries if inst.opcode.name.startswith("kAllGather")
+    ]
+    self.assertLen(all_gather_insts, 1, msg=hlo_text)
+    expected_large_dims = (math.prod(global_shape[:-1]), global_shape[-1])
+    ag_shape = all_gather_insts[0].shape
+    ag_dims = (
+        [s.dimensions() for s in ag_shape.tuple_shapes()]
+        if ag_shape.is_tuple()
+        else [ag_shape.dimensions()]
+    )
+    self.assertIn(expected_large_dims, ag_dims, msg=hlo_text)
+    self.assertIn("kBitcast", opcodes, msg=hlo_text)
+    self.assertNotIn("kReshape", opcodes, msg=hlo_text)
+    self.assertNotIn("kTranspose", opcodes, msg=hlo_text)
+    self.assertNotIn("kCopy", non_root_opcodes, msg=hlo_text)
 
 
 if __name__ == "__main__":

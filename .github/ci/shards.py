@@ -376,11 +376,13 @@ SHARDS: ShardMap = {
             'tokamax/_src/ops/experimental/routing_moe/test/common/out_format_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/common/quant_util_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/config_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_aot_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_block_scaled_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/metadata_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/plan_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/spec_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/helper/helper_hlo_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/helper/helper_inputs_unit_test.py',
         ),
         minutes=12,
@@ -429,7 +431,7 @@ SHARDS: ShardMap = {
     ),
     'experimental-routing-moe-pack': Spec(
         paths=(
-            'tokamax/_src/ops/experimental/routing_moe/test/pack/pack_aot_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/pack/pack_aot_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/pack/pack_prod_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/pack/pack_unit_test.py',
         ),

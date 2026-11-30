@@ -24,6 +24,7 @@ from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_hlo
 
 jax.config.parse_flags_with_absl()
 
@@ -61,6 +62,7 @@ class InputPackAotTest(parameterized.TestCase):
   def test_input_pack_has_no_extra_hbm_copies(
       self, batch_size: int, dtype: jax.typing.DTypeLike
   ):
+    helper_hlo.skip_unless_supported(self)
     # With the input in XLA's default layout (e.g. a jit parameter), the
     # compiled module should only contain the Pallas kernel, without
     # pad/slice/copy ops that would move the input or output through HBM an
@@ -72,11 +74,12 @@ class InputPackAotTest(parameterized.TestCase):
       compiled = (
           jax.jit(lambda arr: kernel.input_pack(arr).data).lower(x).compile()
       )
-    hlo = compiled.as_text()
-    if hlo is None:
-      self.fail("Expected compiled HLO text.")
-    for op in ("pad(", "slice(", "copy(", "copy-start("):
-      self.assertNotIn(f" {op}", hlo, msg=f"Unexpected `{op}` in:\n{hlo}")
+    modules = helper_hlo.hlo_modules(compiled)
+    opcodes = {inst.opcode.name for inst, _ in helper_hlo.instructions(modules)}
+    for op in ("kPad", "kSlice", "kCopy", "kCopyStart"):
+      self.assertNotIn(
+          op, opcodes, msg=f"Unexpected `{op}` in:\n{compiled.as_text()}"
+      )
 
   def test_input_pack_rejects_unaligned_quant_block_size(self):
     device = _tpu_device()

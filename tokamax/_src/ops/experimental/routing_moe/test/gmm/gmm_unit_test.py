@@ -68,7 +68,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
         fuse_act="silu",
@@ -92,7 +92,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
         fuse_act=fuse_act,
@@ -119,7 +119,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
     )
@@ -153,7 +153,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
     )
@@ -192,7 +192,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         w1,
         routing.local_group_sizes,
         fuse_act="silu",
@@ -225,7 +225,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
         w2=case.w2,
@@ -251,7 +251,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     ).data
     self.assertEqual(actual.dtype, FP8)
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
     )
@@ -298,7 +298,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     ).data
     expected = helper_reference.reference_gmm(
-        x[routing.row_start : routing.row_end],
+        x[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
     )
@@ -366,7 +366,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
         w2=case.w2,
@@ -454,7 +454,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
         fuse_act="silu",
@@ -497,7 +497,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
         w2=case.w2,
@@ -601,7 +601,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     )
     # Against the reference.
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         w1,
         routing.local_group_sizes,
         w2=case.w2,
@@ -663,7 +663,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
         w2=case.w2,
@@ -705,7 +705,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
         w2=case.w2,
@@ -758,7 +758,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
         w2=case.w2,
@@ -799,7 +799,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
         w2=case.w2,
@@ -924,7 +924,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     ).data
     self.assertEqual(actual.dtype, FP8)
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
         w2=case.w2,
@@ -964,7 +964,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
         w2=case.w2,
@@ -1112,7 +1112,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     expected = helper_reference.reference_gmm(
-        case.x_sorted[routing.row_start : routing.row_end],
+        case.x_sorted[routing.sorted_rows],
         case.w1,
         routing.local_group_sizes,
         w2=case.w2,

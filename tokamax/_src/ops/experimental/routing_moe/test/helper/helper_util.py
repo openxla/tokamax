@@ -21,6 +21,8 @@ from typing import Any, Self
 from absl import logging
 from absl.testing import absltest
 import jax
+from jax.experimental import topologies
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src import benchmarking
@@ -29,16 +31,45 @@ from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 
 
+def _tpu_info_and_device_count(
+    test_case: absltest.TestCase, topology: str | None
+) -> tuple[extended_tpu_info.ExtendedTpuInfo, int]:
+  """Returns `(tpu_info, device_count)` for live TPU or AOT `topology`."""
+  if topology is None:
+    if jax.default_backend() != "tpu":
+      test_case.skipTest("Only supported on TPUs.")
+    return extended_tpu_info.ExtendedTpuInfo.current(), jax.device_count()
+  if jax.default_backend() not in ("cpu", "tpu"):
+    test_case.skipTest("TPU AOT compilation requires CPU or TPU backend.")
+  devices = topologies.get_topology_desc(topology, platform="tpu").devices
+  with jax.set_mesh(jax.sharding.Mesh(np.asarray(devices), ("x",))):
+    return extended_tpu_info.ExtendedTpuInfo.current(), len(devices)
+
+
 def skip_unless_supported(
-    test_case: absltest.TestCase, *, min_devices: int = 1
+    test_case: absltest.TestCase,
+    *,
+    min_devices: int = 1,
+    topology: str | None = None,
+    case: helper_cases.Case | None = None,
 ) -> None:
-  """Skips `test_case` unless platform, TPU generation, and devices match."""
-  if jax.default_backend() != "tpu":
-    test_case.skipTest("Only supported on TPUs.")
-  if extended_tpu_info.ExtendedTpuInfo.current().generation < 7:
+  """Skips `test_case` unless platform, TPU, devices, and `case` match."""
+  block_scaled_case = case is not None and case.shape.w_block_scaled
+  if block_scaled_case and not block_scaled.is_available():
+    test_case.skipTest("Block-scaled matmul is not available in OSS.")
+  if (
+      block_scaled_case
+      and topology
+      and getattr(pltpu.ChipVersion, "TPU_8T", None) is None
+  ):
+    test_case.skipTest("TPU_8T is not available in this JAX version.")
+  tpu_info, device_count = _tpu_info_and_device_count(test_case, topology)
+  if tpu_info.generation < 7:
     test_case.skipTest("Only validated on TPU generation >= 7.")
-  if jax.device_count() < min_devices:
+  if device_count < min_devices:
     test_case.skipTest(f"Requires at least {min_devices} devices.")
+  if block_scaled_case and not tpu_info.supports_block_scaled:
+    test_case.skipTest("Block-scaled matmul requires TPU_8T or newer.")
 
 
 def skip_unless_block_scaled_supported(

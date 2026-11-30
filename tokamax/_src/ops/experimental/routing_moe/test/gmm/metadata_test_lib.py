@@ -156,7 +156,7 @@ def fill_metadata(
   """Runs the metadata walk of `cfg` on TPU and returns `[num_gm, 3]` tiles."""
   metadata_in, metadata_scratch = metadata.create_metadata(
       routing.group_sizes.astype(jnp.int32),
-      jnp.array([routing.group_offset], dtype=jnp.int32),
+      routing.group_offset.reshape((1,)),
       cfg,
       row_group=routing.row_group if cfg.plan.live_group_walk else None,
   )
@@ -189,7 +189,7 @@ def expected_metadata(
   group_cum_sum = np.concatenate([[0], np.cumsum(routing.group_sizes)])
   tiles = []
   for local_group_id in range(routing.num_local_experts):
-    group_id = routing.group_offset + local_group_id
+    group_id = int(routing.group_offset) + local_group_id
     start, end = int(group_cum_sum[group_id]), int(group_cum_sum[group_id + 1])
     for offset in range(start, end, tile_m):
       tiles.append((local_group_id, offset, min(end - offset, tile_m)))

@@ -14,6 +14,7 @@
 # ==============================================================================
 """Input generation and routing helpers shared across routing_moe tests."""
 
+from collections.abc import Sequence
 import dataclasses
 import math
 import statistics
@@ -43,11 +44,13 @@ def mesh_devices() -> list[jax.Device]:
 
 def make_mesh(
     sharding: helper_cases.MoESharding = helper_cases.MoESharding(),
+    *,
+    devices: Sequence[jax.Device] | None = None,
 ) -> Mesh:
   """Creates a `(dp, ep, tp)` device mesh for `sharding`."""
-  devices = mesh_devices()[: sharding.num_cores]
+  all_devices = mesh_devices() if devices is None else list(devices)
   return Mesh(
-      np.array(devices).reshape(sharding),
+      np.array(all_devices[: sharding.num_cores]).reshape(sharding),
       axis_names=helper_cases.MESH_AXES,
   )
 
@@ -104,9 +107,9 @@ def random_gating(
     key: PRNG key.
     num_tokens: Number of tokens.
     num_experts: Number of routed experts.
-    max_to_mean_load: Expected rows of the most-loaded expert over the mean
-      rows per expert. Above 1, each token samples its experts without
-      replacement, in proportion to long-tailed per-expert probabilities.
+    max_to_mean_load: Expected rows of the most-loaded expert over the mean rows
+      per expert. Above 1, each token samples its experts without replacement,
+      in proportion to long-tailed per-expert probabilities.
     num_skipped: Number of trailing experts that are never selected.
     force_expert: Expert that token 0 always selects.
     dtype: Logit dtype.
@@ -307,6 +310,36 @@ class MoEInputs:
       )
     return inputs
 
+  @classmethod
+  def generate_abstract(
+      cls,
+      shape: helper_shapes.MoEShape,
+      num_tokens: int,
+      *,
+      has_bias: bool = False,
+      quantize: bool = False,
+      fold_shared: bool = False,
+      w2_k_shards: int = 1,
+      shared_w2_k_shards: int = 1,
+  ) -> Self:
+    """Returns abstract `MoEInputs` of `ShapeDtypeStruct`s via `eval_shape`."""
+
+    def _build() -> Self:
+      inputs = cls.generate(shape, num_tokens, has_bias=has_bias)
+      if fold_shared:
+        inputs = inputs.fold_shared_expert()
+      if quantize and shape.w_dtype is not None:
+        inputs = inputs.quantize(
+            shape.w_dtype,
+            shape.w_quant_block_size,
+            block_scaled=shape.w_block_scaled,
+            w2_k_shards=w2_k_shards,
+            shared_w2_k_shards=shared_w2_k_shards,
+        )
+      return inputs
+
+    return jax.eval_shape(_build)
+
   def fold_shared_expert(self) -> Self:
     """Appends the shared expert as expert `num_experts` of routed weights."""
     assert self.w1_shared is not None and self.w2_shared is not None
@@ -360,6 +393,7 @@ class MoEInputs:
     )
 
 
+@jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class Routing:
   """A top-k routing sorted by expert, and the slice one EP shard serves.
@@ -373,20 +407,20 @@ class Routing:
     group_sizes: `[num_experts]` rows routed to each expert.
     row_group: `[num_rows]` expert of each sorted row.
     sorted_to_flat: `[num_rows]` flat `(token, pick)` slot of each sorted row.
-    group_offset: First expert of the shard.
+    group_offset: Scalar int32 first expert of the shard.
+    row_start: Scalar int32 first sorted row of the shard.
+    row_end: Scalar int32 one past the last sorted row of the shard.
     num_local_experts: Experts per shard.
-    row_start: First sorted row of the shard.
-    row_end: One past the last sorted row of the shard.
   """
 
   topk_indices: jax.Array
   group_sizes: jax.Array
   row_group: jax.Array
   sorted_to_flat: jax.Array
-  group_offset: int
-  num_local_experts: int
-  row_start: int
-  row_end: int
+  group_offset: jax.Array
+  row_start: jax.Array
+  row_end: jax.Array
+  num_local_experts: int = dataclasses.field(metadata=dict(static=True))
 
   @property
   def topk(self) -> int:
@@ -401,18 +435,19 @@ class Routing:
   @property
   def local_group_sizes(self) -> jax.Array:
     """Row counts for the experts on this shard."""
-    lo = self.group_offset
-    return self.group_sizes[lo : lo + self.num_local_experts]
+    return jax.lax.dynamic_slice_in_dim(
+        self.group_sizes, self.group_offset, self.num_local_experts
+    )
 
   @property
-  def sorted_rows(self) -> np.ndarray:
+  def sorted_rows(self) -> jax.Array:
     """Output rows written by the shard when output stays in sorted order."""
-    return np.arange(self.row_start, self.row_end)
+    return jnp.arange(int(self.row_start), int(self.row_end))
 
   @property
   def scattered_rows(self) -> jax.Array:
     """Output rows written by the shard when output is scattered by slot."""
-    return self.sorted_to_flat[self.row_start : self.row_end]
+    return self.sorted_to_flat[int(self.row_start) : int(self.row_end)]
 
   @property
   def gather(self) -> arg.RoutingWrapper[jax.Array]:
@@ -429,7 +464,7 @@ class Routing:
     """Group size and offset keyword arguments for `routing_gmm`."""
     return dict(
         group_sizes=self.group_sizes,
-        group_offset=jnp.array([self.group_offset], jnp.int32),
+        group_offset=self.group_offset.reshape((1,)),
         row_group=self.row_group,
     )
 
@@ -439,7 +474,7 @@ class Routing:
       topk_indices: jax.Array,
       num_experts: int,
       *,
-      group_offset: int = 0,
+      group_offset: jax.Array | int = 0,
       num_local_experts: int | None = None,
   ) -> Self:
     """Sorts `topk_indices` by expert and locates the shard's row range."""
@@ -451,13 +486,35 @@ class Routing:
     )
     group_sizes = jnp.bincount(flat, length=num_experts)
     group_cum_sum = jnp.cumulative_sum(group_sizes, include_initial=True)
+    offset = jnp.asarray(group_offset, dtype=jnp.int32)
     return cls(
         topk_indices=topk_indices,
         group_sizes=group_sizes,
         row_group=row_group,
         sorted_to_flat=sorted_to_flat,
-        group_offset=group_offset,
+        group_offset=offset,
+        row_start=group_cum_sum[offset],
+        row_end=group_cum_sum[offset + num_local_experts],
         num_local_experts=num_local_experts,
-        row_start=int(group_cum_sum[group_offset]),
-        row_end=int(group_cum_sum[group_offset + num_local_experts]),
+    )
+
+  @classmethod
+  def make_abstract(
+      cls,
+      num_tokens: int,
+      topk: int,
+      num_experts: int,
+      *,
+      group_offset: int = 0,
+      num_local_experts: int | None = None,
+  ) -> Self:
+    """Returns abstract `Routing` of `ShapeDtypeStruct`s via `eval_shape`."""
+    return jax.eval_shape(
+        lambda topk_idx: cls.make_routing(
+            topk_idx,
+            num_experts,
+            group_offset=group_offset,
+            num_local_experts=num_local_experts,
+        ),
+        jax.ShapeDtypeStruct((num_tokens, topk), jnp.int32),
     )

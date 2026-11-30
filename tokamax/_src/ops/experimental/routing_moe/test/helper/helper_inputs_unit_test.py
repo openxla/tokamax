@@ -232,6 +232,77 @@ class HelperReferenceBlockScaledTest(absltest.TestCase):
     self.assertEqual(quantized.w2_shared_scale.shape, (1, 2 * rows_256, 512))
 
 
+class AbstractInputsParityTest(parameterized.TestCase):
+
+  def _assert_trees_match(self, abstract, concrete):
+    abs_leaves, abs_treedef = jax.tree.flatten(abstract)
+    con_leaves, con_treedef = jax.tree.flatten(concrete)
+    self.assertEqual(abs_treedef, con_treedef)
+    for a, c in zip(abs_leaves, con_leaves, strict=True):
+      self.assertIsInstance(a, jax.ShapeDtypeStruct)
+      self.assertEqual(a.shape, c.shape)
+      self.assertEqual(a.dtype, c.dtype)
+
+  @parameterized.named_parameters(
+      ("bf16", None, None, False, False, False),
+      ("fp8_per_channel", jnp.float8_e4m3fn, None, False, True, False),
+      ("fp8_subchannel", jnp.float8_e4m3fn, 256, False, False, True),
+      ("fp4_bias_shared", jnp.float4_e2m1fn, 256, False, True, True),
+      ("block_scaled", jnp.float8_e4m3fn, None, True, True, True),
+  )
+  def test_moe_inputs_abstract_matches_concrete(
+      self, w_dtype, block_size, is_block_scaled, has_bias, has_shared
+  ):
+    if is_block_scaled and not block_scaled.is_available():
+      self.skipTest("Block-scaled matmul is not available in this build.")
+    shape = helper_shapes.MoEShape(
+        "parity",
+        num_experts=4,
+        top_k=2,
+        hidden_size=512,
+        intermediate_size=512,
+        w_dtype=None if w_dtype is None else jnp.dtype(w_dtype),
+        w_quant_block_size=block_size,
+        w_block_scaled=is_block_scaled,
+        has_bias=has_bias,
+        has_shared_expert=has_shared,
+    )
+    abstract = helper_inputs.MoEInputs.generate_abstract(shape, 8)
+    concrete = helper_inputs.MoEInputs.generate(shape, 8)
+    self._assert_trees_match(abstract, concrete)
+
+    if w_dtype is not None:
+      w_dtype = jnp.dtype(w_dtype)
+      w2_k_shards = 2 if is_block_scaled else 1
+      abstract_q = helper_inputs.MoEInputs.generate_abstract(
+          shape, 8, quantize=True, w2_k_shards=w2_k_shards
+      )
+      concrete_q = concrete.quantize(
+          w_dtype,
+          block_size,
+          block_scaled=is_block_scaled,
+          w2_k_shards=w2_k_shards,
+      )
+      self._assert_trees_match(abstract_q, concrete_q)
+
+    if has_shared:
+      self._assert_trees_match(
+          helper_inputs.MoEInputs.generate_abstract(shape, 8, fold_shared=True),
+          concrete.fold_shared_expert(),
+      )
+
+  def test_routing_abstract_matches_concrete(self):
+    gating = helper_inputs.random_gating(jax.random.key(0), 16, 8)
+    _, topk_indices = helper_inputs.top_k(gating, 2)
+    concrete = helper_inputs.Routing.make_routing(
+        topk_indices, 8, group_offset=2, num_local_experts=4
+    )
+    abstract = helper_inputs.Routing.make_abstract(
+        16, 2, 8, group_offset=2, num_local_experts=4
+    )
+    self._assert_trees_match(abstract, concrete)
+
+
 def _unpack_scales(
     packed: arg.ActivationWrapper[jax.Array],
 ) -> tuple[np.ndarray, np.ndarray]:
