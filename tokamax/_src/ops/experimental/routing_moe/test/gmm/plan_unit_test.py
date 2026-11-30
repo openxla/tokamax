@@ -129,11 +129,14 @@ def _make_spec(
   gather = scatter = None
   if routed:
     if with_gather:
-      gather = spec.RoutingSpec(num_indices=routed_rows, remote_axis=None)
+      gather = spec.RoutingSpec(
+          num_indices=routed_rows, remote_axis=None, pad_size=0
+      )
     if with_scatter:
       scatter = spec.RoutingSpec(
           num_indices=routed_rows,
           remote_axis="ep" if remote_scatter else None,
+          pad_size=0,
       )
   return gmm_spec_lib.RoutingGmmSpec(
       x=x,
@@ -145,6 +148,7 @@ def _make_spec(
       fuse_act="silu" if with_down else None,
       size_ep=ep_size if remote_scatter else 1,
       size_row_group=routed_rows if row_group else 0,
+      precomputed_metadata=False,
   )
 
 
@@ -249,7 +253,7 @@ class TileMTest(parameterized.TestCase):
 
   def test_zero_or_unspecified_load_uses_token_cap(self):
     base = _make_spec(128, quantized=False, row_group=False)
-    no_rows = spec.RoutingSpec(num_indices=0, remote_axis=None)
+    no_rows = spec.RoutingSpec(num_indices=0, remote_axis=None, pad_size=0)
     spec_zero_m = dataclasses.replace(base, gather=no_rows, scatter=no_rows)
     spec_zero_groups = dataclasses.replace(
         base, w=dataclasses.replace(base.w, group_size=0), num_global_groups=0

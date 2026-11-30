@@ -90,10 +90,13 @@ def _make_config(
   routed_rows = num_tokens * top_k
   gather = scatter = None
   if routed:
-    gather = spec.RoutingSpec(num_indices=routed_rows, remote_axis=None)
+    gather = spec.RoutingSpec(
+        num_indices=routed_rows, remote_axis=None, pad_size=0
+    )
     scatter = spec.RoutingSpec(
         num_indices=routed_rows,
         remote_axis=None if size_ep == 1 else "ep",
+        pad_size=0,
     )
   resolved_out_format = out_format_lib.ResolvedActivationFormat.create(
       out_format,
@@ -112,6 +115,7 @@ def _make_config(
       fuse_act=fuse_act,
       size_ep=size_ep,
       size_row_group=routed_rows,
+      precomputed_metadata=False,
   )
   tpu_info = _tpu_info()
   resolved_plan = gmm_plan.ResolvedGmmPlan.create(
@@ -371,6 +375,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         fuse_act=None,
         size_ep=1,
         size_row_group=0,
+        precomputed_metadata=False,
     )
     resolved_fmt = out_format_lib.ResolvedActivationFormat.create(
         None,
@@ -888,12 +893,17 @@ class PrequantizedXConfigTest(parameterized.TestCase):
         x=x,
         w=w,
         w2=w2,
-        gather=spec.RoutingSpec(num_indices=routed, remote_axis=None),
-        scatter=spec.RoutingSpec(num_indices=routed, remote_axis=None),
+        gather=spec.RoutingSpec(
+            num_indices=routed, remote_axis=None, pad_size=0
+        ),
+        scatter=spec.RoutingSpec(
+            num_indices=routed, remote_axis=None, pad_size=0
+        ),
         num_global_groups=512,
         fuse_act="silu" if with_w2 else None,
         size_ep=1,
         size_row_group=routed,
+        precomputed_metadata=False,
     )
 
   def test_prequant_config_single_and_fused_w2(self):

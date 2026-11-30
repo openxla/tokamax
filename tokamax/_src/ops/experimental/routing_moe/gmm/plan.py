@@ -677,6 +677,12 @@ def _resolve_live_group_walk(
     plan: RoutingGmmPlan, *, spec: gmm_spec_lib.RoutingGmmSpec
 ) -> bool:
   """Resolves whether metadata walks only the groups with rows."""
+  if spec.precomputed_metadata:
+    if plan.live_group_walk:
+      raise ValueError(
+          "live_group_walk cannot be True when precomputed_metadata is used."
+      )
+    return False
   live_group_walk = plan.live_group_walk
   if live_group_walk is None:
     # The walk pays off while most of this shard's groups are empty.
@@ -1008,10 +1014,11 @@ def _estimate_smem_allocations(
 ) -> dict[str, int]:
   """Estimates SMEM allocation sizes in bytes for routing GMM."""
   allocs = {}
-  allocs["group_sizes"] = 4 * spec.num_global_groups
-  allocs["group_offset"] = 4
-  if live_group_walk and spec.size_row_group:
-    allocs["row_group"] = 4 * spec.size_row_group
+  if not spec.precomputed_metadata:
+    allocs["group_sizes"] = 4 * spec.num_global_groups
+    allocs["group_offset"] = 4
+    if live_group_walk and spec.size_row_group:
+      allocs["row_group"] = 4 * spec.size_row_group
 
   max_num_gm = spec.size_local_groups + pl.cdiv(spec.size_out_m, tile_m)
   allocs["gm_id_to_group_id"] = 4 * max_num_gm
@@ -1026,7 +1033,7 @@ def _estimate_smem_allocations(
   ):
     if routing is not None:
       if smem_indices:
-        allocs[name] = 4 * routing.num_indices
+        allocs[name] = 4 * routing.physical_num_indices
       else:
         allocs[f"{name}_buffers"] = 4 * num_idx_buffers * idx_buffer_size
 

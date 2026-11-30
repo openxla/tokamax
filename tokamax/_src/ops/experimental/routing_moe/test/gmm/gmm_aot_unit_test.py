@@ -213,12 +213,12 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
     gather_spec = None
     if gather:
       gather_spec = tensor_spec.RoutingSpec(
-          num_indices=case.num_rows, remote_axis=None
+          num_indices=case.num_rows, remote_axis=None, pad_size=0
       )
     scatter_spec = None
     if scatter:
       scatter_spec = tensor_spec.RoutingSpec(
-          num_indices=case.num_rows, remote_axis=remote_axis
+          num_indices=case.num_rows, remote_axis=remote_axis, pad_size=0
       )
     gmm_spec = gmm_spec_lib.RoutingGmmSpec(
         x=x_spec,
@@ -230,6 +230,7 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         fuse_act=fuse_act,
         size_ep=ep if remote_scatter else 1,
         size_row_group=case.num_rows,
+        precomputed_metadata=False,
     )
 
     replicated = sharding.PartitionSpec()
