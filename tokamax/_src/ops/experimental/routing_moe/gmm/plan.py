@@ -80,6 +80,9 @@ class RoutingGmmPlan:
   # Upper bound when num_w_buffers is grown into spare VMEM, so that the next
   # groups' weight DMAs stay in flight during the current group's compute.
   max_num_w_buffers: int | None = None
+  # Upper bound when num_xo_buffers is grown into spare VMEM on remote-scatter
+  # prefill.
+  max_num_xo_buffers: int | None = None
   # Upper bound on tile_m when it spans more than one bucket.
   max_tile_m: int | None = None
   # Upper bound on the number of buckets (tile_m / bucket_base).
@@ -92,6 +95,11 @@ class RoutingGmmPlan:
   dma_floor_divisor: int | None = None
 
   def __post_init__(self) -> None:
+    if self.max_num_xo_buffers is not None and self.max_num_xo_buffers <= 0:
+      raise ValueError(
+          "max_num_xo_buffers must be positive, got"
+          f" {self.max_num_xo_buffers}."
+      )
     if self.dma_floor_divisor is not None and self.dma_floor_divisor <= 0:
       raise ValueError(
           f"dma_floor_divisor must be positive, got {self.dma_floor_divisor}."
@@ -154,6 +162,7 @@ def _resolve_prefetched_x(
     dropped=(
         "vmem_usage_fraction",
         "max_num_w_buffers",
+        "max_num_xo_buffers",
         "max_tile_m",
         "max_num_buckets",
         "dma_floor_divisor",
@@ -263,6 +272,7 @@ class ResolvedGmmPlan:
       vmem_limit_bytes = (vmem_budget - 2 * x_bytes) & ~4095
     else:
       vmem_limit_bytes = min(plan.vmem_limit_bytes or vmem_budget, vmem_budget)
+    effective_vmem_limit_bytes = int(vmem_usage_fraction * vmem_limit_bytes)
     tiling, fuse_up_and_down = resolve_tiling_and_fusion(
         plan,
         spec=spec,
@@ -272,7 +282,7 @@ class ResolvedGmmPlan:
         out_quant=out_format.quant,
         num_stash_buffers=num_stash_buffers,
         stash_dtype=stash_dtype,
-        vmem_limit_bytes=int(vmem_usage_fraction * vmem_limit_bytes),
+        vmem_limit_bytes=effective_vmem_limit_bytes,
         tpu_info=tpu_info,
     )
     if not fuse_up_and_down and plan.w2_matmul_dtype is not None:
@@ -313,6 +323,15 @@ class ResolvedGmmPlan:
         prefetched_x=prefetched_x,
     )
     if spec.w2 is None or fuse_up_and_down:
+      num_xo_buffers = _grow_num_xo_buffers(
+          plan,
+          resolved=resolved,
+          spec=spec,
+          out_format=out_format,
+          vmem_limit_bytes=effective_vmem_limit_bytes,
+          tpu_info=tpu_info,
+      )
+      resolved = dataclasses.replace(resolved, num_xo_buffers=num_xo_buffers)
       check_smem(smem_estimate(spec, resolved), tpu_info)
     return resolved
 
@@ -1315,6 +1334,82 @@ def _grow_num_w_buffers(
   ):
     num_w_buffers += 1
   return num_w_buffers
+
+
+def _grow_num_xo_buffers(
+    plan: RoutingGmmPlan,
+    *,
+    resolved: ResolvedGmmPlan,
+    spec: gmm_spec_lib.RoutingGmmSpec,
+    out_format: out_format_lib.ResolvedActivationFormat,
+    vmem_limit_bytes: int,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> int:
+  """Grows activation buffer count into spare VMEM on remote-scatter prefill."""
+  if plan.num_xo_buffers is not None:
+    return resolved.num_xo_buffers
+  remote_scatter = (
+      spec.scatter is not None and spec.scatter.remote_axis is not None
+  )
+  if not remote_scatter:
+    return resolved.num_xo_buffers
+  # Keep compact pre-v8 VMEM chips and sub-lane-width small-batch tilings
+  # (where weight DMA dominates small activation gathers/scatters) at the
+  # baseline buffer count unless explicitly requested via num_xo_buffers.
+  if tpu_info.generation < 8:
+    return resolved.num_xo_buffers
+  if resolved.tile_m < tpu_info.num_lanes:
+    return resolved.num_xo_buffers
+
+  # Wait to grow xo buffers until tiling and w buffers are fixed so deeper
+  # buffering never shrinks tile_m or triggers k2 slicing. Cap buffers at half
+  # the expected dense shard tiles so prologue/drain overhead never dominates
+  # steady state, and cap at max_num_xo_buffers to bound SMEM index ring size
+  # and unrolled DMA IR.
+  # TODO: Derive the default cap of 16 analytically from remote
+  # scatter latency and Mosaic pipeline overhead.
+  max_num_xo_buffers = plan.max_num_xo_buffers or 16
+  expected_dense_tiles = spec.size_out_m // (spec.size_ep * resolved.tile_m)
+  max_buffers = min(max_num_xo_buffers, expected_dense_tiles // 2)
+  if resolved.num_xo_buffers >= max_buffers:
+    return resolved.num_xo_buffers
+
+  smem_budget = tpu_info.smem_budget_bytes
+  w2 = spec.w2 if resolved.fuse_up_and_down else None
+
+  def fits(candidate: ResolvedGmmPlan) -> bool:
+    vmem = _vmem_estimate(
+        x=spec.x,
+        w=spec.w,
+        w2=w2,
+        is_fused_act=spec.is_fused_act,
+        matmul_dtype=candidate.matmul_dtype,
+        w2_matmul_dtype=candidate.w2_matmul_dtype,
+        acc_dtype=candidate.acc_dtype,
+        out_dtype=out_format.dtype,
+        out_quant=out_format.quant,
+        tile_m=candidate.tile_m,
+        tile_k=candidate.tile_k,
+        tile_k2=candidate.tile_k2,
+        tile_n=candidate.tile_n,
+        num_xo_buffers=candidate.num_xo_buffers,
+        num_w_buffers=candidate.num_w_buffers,
+        num_stash_buffers=candidate.num_stash_buffers,
+        stash_dtype=candidate.stash_dtype,
+        tpu_info=tpu_info,
+    )
+    if vmem > vmem_limit_bytes:
+      return False
+    return sum(smem_estimate(spec, candidate).values()) <= smem_budget
+
+  while resolved.num_xo_buffers < max_buffers:
+    candidate = dataclasses.replace(
+        resolved, num_xo_buffers=resolved.num_xo_buffers + 1
+    )
+    if not fits(candidate):
+      break
+    resolved = candidate
+  return resolved.num_xo_buffers
 
 
 def calculate_tiling(
