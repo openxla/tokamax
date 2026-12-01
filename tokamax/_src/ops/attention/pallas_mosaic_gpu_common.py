@@ -436,6 +436,26 @@ def safe_downcast(
   return jnp.clip(arr, finfo.min, finfo.max).astype(target_dtype)
 
 
+def ptxas_schedule_barrier():
+  """Prevents ptxas from reordering barriers or WGMMA waits across this point."""
+  per_wg_bool = plgpu.ShapeDtypeStruct((), jnp.bool_, plgpu.Layout.WG_SPLAT)  # pyrefly: ignore[bad-argument-type]
+
+  @plgpu.inline_mgpu(return_type=per_wg_bool)
+  def _never(_):
+    i32 = ir.IntegerType.get_signless(32)
+    ctaid = mgpu.utils.inline_ptx(
+        "mov.u32 $0, %ctaid.x;", result_types=i32, has_side_effects=True
+    )
+    pred = arith.cmpi(arith.CmpIPredicate.eq, ctaid, arith.constant(i32, -1))
+    return mgpu.FragmentedArray.splat(pred, (), is_signed=False)
+
+  @plgpu.inline_mgpu()
+  def _wg_sync(_):
+    mgpu.warpgroup_barrier()
+
+  jax.lax.while_loop(lambda _: _never(), lambda _: _wg_sync(), None)
+
+
 @plgpu.inline_mgpu()
 def commit_cp_async_group(_):
   """Commits an empty `cp.async` group to keep wait_group counts constant."""

@@ -775,6 +775,77 @@ class PallasMosaicGpuFlashAttentionTest(test_base.AttentionTestBase):
       _, vjp_512 = jax.vjp(self._attention_fn, q_512, q_512, q_512)
       vjp_512(q_512)
 
+  @parameterized.product(
+      rescale_threshold=(1.0, 0.5, 2**-6),
+      normalize_output=(True, False),
+  )
+  def test_rescale_skip_late_outlier(self, rescale_threshold, normalize_output):
+    if gpu_utils.is_sm80() and rescale_threshold != 1.0:
+      self.skipTest("rescale_threshold != 1.0 unsupported on SM80.")
+    op_cls = type(self._attention_fn)
+    if not hasattr(op_cls, "rescale_threshold"):
+      self.skipTest("rescale_threshold unsupported for this implementation.")
+    q, k, v, _, _, ss = test_base._create_inputs(
+        q_shape=(1, 128, 2, 64), kv_shape=(1, 512, 2, 64), dtype=jnp.bfloat16
+    )
+    q = (q * 0.25).astype(jnp.bfloat16)
+    k = (k * 0.25).astype(jnp.bfloat16)
+    # Trigger a late-step rescale on only warp 0 of each warpgroup.
+    q = q.at[:, :16, :, :8].set(3.0)
+    q = q.at[:, 64:80, :, :8].set(3.0)
+    k = k.at[:, 384:400, :, :8].set(3.0)
+    impl = op_cls(rescale_threshold=rescale_threshold)
+    self._run_test_with_inputs(
+        q,
+        k,
+        v,
+        impl=impl,
+        normalize_output=normalize_output,
+        return_residuals=True,
+        ref_impl=base.DotProductAttention(),
+        seed_seq=ss,
+        atol=0.02 if normalize_output else 0.4,
+        test_vjp=False,
+    )
+
+  @parameterized.product(
+      persistent=(False, True),
+      with_bias=(False, True),
+      is_causal=(False, True),
+  )
+  def test_sm90_wgmma_pipeline_edge_cases(
+      self, persistent, with_bias, is_causal
+  ):
+    if not gpu_utils.is_sm90() or not isinstance(
+        self._attention_fn, fa.PallasMosaicGpuFlashAttention
+    ):
+      self.skipTest("SM90-specific test.")
+    # Mix empty (k_end=0), single-step (k_end=128), and multi-step tiles.
+    q, k, v, bias, _, ss = test_base._create_inputs(
+        q_shape=(4, 256, 4, 64),
+        kv_shape=(4, 384, 4, 64),
+        bias_shape=(1, 4, 256, 384) if with_bias else None,
+        dtype=jnp.bfloat16,
+    )
+    k_end = jnp.array([0, 128, 256, 384], dtype=jnp.int32)[:, None, None]
+    mask = base.Mask(is_causal=is_causal, k_end=k_end)
+    impl = fa.PallasMosaicGpuFlashAttention(
+        config=fa.ConfigSM90(
+            block_q=64, block_kv=128, num_stages=2, persistent=persistent
+        )
+    )
+    self._run_test_with_inputs(
+        q,
+        k,
+        v,
+        bias=bias,
+        mask=mask,
+        impl=impl,
+        ref_impl=base.DotProductAttention(),
+        seed_seq=ss,
+        atol=0.02,
+        test_vjp=False,
+    )
 
 # TODO: Add manual partitioning test.
 
