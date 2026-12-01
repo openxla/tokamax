@@ -214,7 +214,7 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
     self.assertEqual(out.shape, ref.shape)
     self._assert_rel_l2_close(out, ref, 0.06 if quantized else 0.02)
 
-  def test_bias_rejects_mosaic_and_falls_back_to_xla(self):
+  def test_bias_matches_reference(self):
     mesh = self._make_mesh(1)
     args = self._inputs(
         mesh=mesh,
@@ -227,23 +227,6 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
     k_b1, k_b2 = jax.random.split(jax.random.PRNGKey(99), 2)
     w1_bias = jax.random.normal(k_b1, (16, 1, 512), jnp.bfloat16) / 10
     w2_bias = jax.random.normal(k_b2, (16, 1, 256), jnp.bfloat16) / 10
-    moe_op = pallas_mosaic_tpu.PallasMosaicTpuRoutingMoe()
-    with self.assertRaisesRegex(NotImplementedError, "Bias"):
-      moe_op(
-          **args,
-          w1_bias=w1_bias,
-          mesh=mesh,
-          ep_axis=_AXIS,
-      )
-    with self.assertRaisesRegex(NotImplementedError, "Bias"):
-      api.routing_moe(
-          **args,
-          w1_bias=w1_bias,
-          mesh=mesh,
-          ep_axis=_AXIS,
-          implementation="mosaic_tpu",
-      )
-
     out = api.routing_moe(
         **args,
         w1_bias=w1_bias,
@@ -251,7 +234,7 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
         mesh=mesh,
         ep_axis=_AXIS,
         use_sp=True,
-        implementation=("mosaic_tpu", "xla"),
+        implementation="mosaic_tpu",
     )
     ref = reference.routing_moe_reference(
         **args,

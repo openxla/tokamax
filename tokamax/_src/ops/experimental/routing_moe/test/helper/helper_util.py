@@ -161,8 +161,6 @@ def check_moe_supported(
   """Skips the test if `case` or the mesh layout is unsupported."""
   check_gmm_supported(case)
   check_reference_hbm(case)
-  if case.shape.has_bias:
-    raise absltest.SkipTest("TODO: Support bias in routing_moe.")
   if remote_scatter and case.sharding.ep > 1 and case.sharding.tp > 1:
     raise absltest.SkipTest(
         "TODO: Support remote_scatter with hybrid parallelism."

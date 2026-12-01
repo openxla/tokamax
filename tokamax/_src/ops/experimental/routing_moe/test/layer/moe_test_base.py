@@ -246,3 +246,19 @@ class MoEUnitTest(MoETestCase):
         helper_shapes.BASIC, renormalize=False, has_bias=True
     )
     self.check_matches_reference(shape)
+
+  @parameterized.product(sharding=_UNIT_SHARDINGS)
+  def test_bias_sharded(self, sharding: helper_cases.MoESharding):
+    shape = dataclasses.replace(
+        helper_shapes.BASIC, renormalize=False, has_bias=True
+    )
+    layout = moe_test_lib.WeightLayout(sharding)
+    self.check_matches_reference(shape, layout)
+
+  def test_bias_remote_scatter(self):
+    shape = dataclasses.replace(
+        helper_shapes.BASIC, renormalize=False, has_bias=True
+    )
+    layout = moe_test_lib.WeightLayout(helper_cases.MoESharding(ep=2))
+    moe_plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=True)
+    self.check_matches_reference(shape, layout, moe_plan=moe_plan)

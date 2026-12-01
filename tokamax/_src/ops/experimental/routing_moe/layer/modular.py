@@ -32,18 +32,16 @@ from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
 
 def _prepare_ep_inputs(
     topk_weights: jax.Array,
-    w2_bias: jax.Array | None,
     ep_shard_idx: jax.Array | None,
     *,
     local_num_experts: int,
     cfg: config.RoutingMoEConfig,
-) -> tuple[int, jax.Array, jax.Array | None, jax.Array]:
+) -> tuple[int, jax.Array, jax.Array]:
   """Derives global expert count, shard group offset, and EP-local inputs."""
   if cfg.ep_axis is None:
     return (
         local_num_experts,
         jnp.array([0], dtype=jnp.int32),
-        w2_bias,
         topk_weights,
     )
 
@@ -54,8 +52,6 @@ def _prepare_ep_inputs(
   elif not jnp.isscalar(ep_shard_idx):
     ep_shard_idx = ep_shard_idx[0]
   group_offset = jnp.array([ep_shard_idx * local_num_experts], dtype=jnp.int32)
-  if w2_bias is not None:
-    w2_bias = jnp.where(ep_shard_idx == 0, w2_bias, 0)
   if cfg.plan.remote_scatter and not cfg.use_sp:
     num_local_tokens = topk_weights.shape[0] // num_ep_shards
     topk_weights = jax.lax.dynamic_slice_in_dim(
@@ -64,7 +60,7 @@ def _prepare_ep_inputs(
         num_local_tokens,
         axis=0,
     )
-  return global_num_experts, group_offset, w2_bias, topk_weights
+  return global_num_experts, group_offset, topk_weights
 
 
 def _all_gather_activation(
@@ -107,13 +103,18 @@ def _routing_moe_local(
   topk = topk_indices.shape[-1]
 
   # Step 1: Bookkeep sharding related logistics.
-  global_num_experts, group_offset, w2_bias, topk_weights = _prepare_ep_inputs(
+  global_num_experts, group_offset, topk_weights = _prepare_ep_inputs(
       topk_weights,
-      w2_bias,
       ep_shard_idx,
       local_num_experts=local_num_experts,
       cfg=cfg,
   )
+
+  # TP shards each produce a partial w2 output that is summed, so each adds an
+  # equal share of w2_bias. This avoids lax.axis_index, which torch_tpu can't
+  # compile outside a Pallas kernel.
+  if w2_bias is not None and cfg.tp_axis is not None:
+    w2_bias = w2_bias / jax.lax.axis_size(cfg.tp_axis)
 
   # Step 2: Preprocess inputs for routing gmm.
   # If SP is used, this must be done before all-gather to reduce cost.
@@ -255,9 +256,6 @@ def routing_moe(
     Output of moe operation. [num_tokens, hidden_size] if reduce_output=True,
     else [num_shards * num_tokens, hidden_size].
   """
-  if w1_bias is not None or w2_bias is not None:
-    raise NotImplementedError("Bias is currently not supported.")
-
   resolved_plan = moe_plan_lib.ResolvedMoEPlan.create(
       moe_plan, x_dtype=hidden_states.dtype
   )
