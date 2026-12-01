@@ -424,6 +424,8 @@ SHARDS: ShardMap = {
     ),
     'experimental-routing-moe-combine': Spec(
         paths=(
+            'tokamax/_src/ops/experimental/routing_moe/test/combine/combine_aot_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/combine/combine_config_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/combine/combine_prod_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/combine/combine_unit_test.py',
         ),

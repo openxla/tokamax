@@ -113,6 +113,30 @@ class OutputReduceUnitTest(parameterized.TestCase):
     )
     self._assert_matches_reference(case_spec, jnp.bfloat16)
 
+  @parameterized.named_parameters(
+      # The default 128-token batch overflows VMEM, so it is split in two.
+      dict(
+          testcase_name="split_batches",
+          num_tokens=128,
+          top_k=4,
+          hidden_size=16384,
+      ),
+      # 2 input buffers: even a 16-token batch overflows VMEM with the default
+      # 3 input buffers, so the kernel runs 3 batches through 2 input buffers.
+      dict(
+          testcase_name="two_input_buffers",
+          num_tokens=48,
+          top_k=20,
+          hidden_size=32768,
+      ),
+  )
+  def test_shapes_over_default_batching(
+      self, num_tokens: int, top_k: int, hidden_size: int
+  ):
+    shape = helper_shapes.MoEShape("large", 512, top_k, hidden_size, 1024)
+    case_spec = helper_cases.Case("large", shape, num_tokens)
+    self._assert_matches_reference(case_spec, jnp.bfloat16)
+
   @parameterized.parameters(jnp.bfloat16, jnp.float8_e4m3fn)
   def test_ragged_sum(self, in_dtype: jax.typing.DTypeLike):
     """Each shard reduces only its picks, so the shard outputs sum to all."""

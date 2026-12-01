@@ -17,9 +17,6 @@
 
 import dataclasses
 import functools
-import json
-import math
-from typing import Self
 
 import jax
 from jax import lax
@@ -27,10 +24,12 @@ from jax.experimental import hijax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.combine import config
+from tokamax._src.ops.experimental.routing_moe.combine import plan as plan_lib
+from tokamax._src.ops.experimental.routing_moe.combine import spec as spec_lib
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
-from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
 
 
 @dataclasses.dataclass(frozen=True)
@@ -57,233 +56,25 @@ class TokenWeights:
     return self.smem[self.pos + 2 + k]
 
 
-@dataclasses.dataclass(frozen=True)
-class Config:
-  """Static configuration for the output_reduce kernel."""
-
-  num_tokens: int
-  topk: int
-  chunks: int
-  hidden_size: int
-  num_batches: int
-  tokens_per_batch: int
-  tpu_info: extended_tpu_info.ExtendedTpuInfo
-  in_dtype: jnp.dtype
-  out_dtype: jnp.dtype
-  acc_dtype: jnp.dtype = jnp.bfloat16.dtype
-  is_quantized: bool = False
-  max_tokens_per_batch: int = 128
-  tile: int = 16
-  # Input VMEM buffers (and matching output buffers): batch b is reduced from
-  # buffer b % num_input_buffers while batch b + num_input_buffers - 1 is
-  # fetched into its own buffer.
-  num_input_buffers: int = 3
-
-  @property
-  def in_packing(self) -> int:
-    return layout_util.get_packing(self.in_dtype)
-
-  @property
-  def acc_packing(self) -> int:
-    return layout_util.get_packing(self.acc_dtype)
-
-  @property
-  def quant_scale_offset(self) -> int:
-    return self.hidden_size // (self.in_packing * self.lanes)
-
-  @property
-  def acc_chunks(self) -> int:
-    return self.hidden_size // (self.acc_packing * self.lanes)
-
-  @property
-  def lanes(self) -> int:
-    return self.tpu_info.num_lanes
-
-  @classmethod
-  def create(
-      cls,
-      *,
-      rows: arg.ActivationWrapper[jax.Array],
-      weights: jax.Array,
-      out_dtype: jax.typing.DTypeLike,
-      acc_dtype: jax.typing.DTypeLike,
-      tpu_info: extended_tpu_info.ExtendedTpuInfo,
-  ) -> Self:
-    """Derives batching parameters and validates SMEM capacity."""
-    spec = rows.spec
-    chunks = spec.num_physical_chunks
-    quant = spec.quant
-    num_tokens, topk = weights.shape
-    out_dtype = jnp.dtype(out_dtype)
-    acc_dtype = jnp.dtype(acc_dtype)
-    if acc_dtype != jnp.bfloat16:
-      raise NotImplementedError(
-          f"Only bfloat16 acc_dtype is supported, got {acc_dtype}."
-      )
-    if num_tokens <= cls.max_tokens_per_batch:
-      tokens_per_batch = pl.cdiv(num_tokens, cls.tile) * cls.tile
-    else:
-      tokens_per_batch = math.gcd(num_tokens, cls.max_tokens_per_batch)
-      if tokens_per_batch % cls.tile != 0:
-        tokens_per_batch = cls.max_tokens_per_batch
-    num_batches = pl.cdiv(num_tokens, tokens_per_batch)
-    cfg = cls(
-        num_tokens=num_tokens,
-        topk=topk,
-        chunks=chunks,
-        hidden_size=spec.col_size,
-        num_batches=num_batches,
-        tokens_per_batch=tokens_per_batch,
-        tpu_info=tpu_info,
-        out_dtype=out_dtype,
-        in_dtype=spec.dtype,
-        acc_dtype=acc_dtype,
-        is_quantized=quant is not None,
-    )
-    if cfg.smem_allocation >= cfg.smem_threshold:
-      raise ValueError(
-          "Total number of SMEM allocation must be less than"
-          f" {cfg.smem_threshold} to avoid OOM. Got {cfg.smem_allocation}"
-      )
-
-    if spec.dtype not in (jnp.bfloat16, jnp.float8_e4m3fn):
-      raise ValueError(
-          f"rows dtype must be bfloat16 or float8_e4m3fn, got {spec.dtype}"
-      )
-    if weights.ndim != 2:
-      raise ValueError(f"weights must be 2D [T, K], got {weights.shape}")
-
-    if spec.row_size != num_tokens * topk:
-      raise ValueError(
-          f"weights must be [T, K] with T * K == {spec.row_size}, got"
-          f" {weights.shape}"
-      )
-    if quant is not None and not isinstance(
-        quant, spec_lib.LaneStridedQuantSpec
-    ):
-      raise NotImplementedError(
-          f"Only LaneStridedQuantSpec is supported. Got {quant}"
-      )
-    return cfg
-
-  @property
-  def pad_tokens(self) -> int:
-    return self.num_batches * self.tokens_per_batch - self.num_tokens
-
-  @property
-  def stride(self) -> int:
-    return layout_util.to_bank_conflict_aware_stride(
-        self.acc_chunks,
-        bank_size=self.tpu_info.num_vmem_banks,
-        num_steps=self.tpu_info.num_sublanes,
-    )
-
-  @property
-  def num_topk_weights_buffers(self) -> int:
-    # `num_input_buffers` batches [b .. b + num_input_buffers - 1] hold live
-    # top-k weights in SMEM while 1 extra buffer prefetches the weights of
-    # batch b + num_input_buffers from HBM.
-    return self.num_input_buffers + 1
-
-  @property
-  def topk_weights_record_size(self) -> int:
-    # Words per token: [k_lo, span, w[topk]], see `TokenWeights`.
-    return 2 + self.topk
-
-  @property
-  def topk_weights_size(self) -> int:
-    # Words per batch: `tokens_per_batch` records, padded to a lane multiple.
-    words = self.tokens_per_batch * self.topk_weights_record_size
-    return pl.cdiv(words, self.lanes) * self.lanes
-
-  @property
-  def topk_weights_pad(self) -> int:
-    words = self.tokens_per_batch * self.topk_weights_record_size
-    return self.topk_weights_size - words
-
-  @property
-  def smem_threshold(self) -> int:
-    return self.tpu_info.smem_budget_bytes
-
-  @property
-  def smem_allocation(self) -> int:
-    topk_weights_words = self.num_topk_weights_buffers * self.topk_weights_size
-    num_rows_fetched_words = self.num_input_buffers
-    return (topk_weights_words + num_rows_fetched_words) * 4
-
-  @property
-  def kernel_name(self) -> str:
-    return (
-        f"output_reduce-t_{self.num_tokens}_k_{self.topk}-h_{self.hidden_size}"
-    )
-
-  @property
-  def kernel_metadata(self) -> dict[str, str]:
-    """The JSON-serialized config metadata for XProf."""
-
-    def to_json(obj: object) -> object:
-      if isinstance(obj, extended_tpu_info.ExtendedTpuInfo):
-        return str(obj.chip_version)
-      if dataclasses.is_dataclass(obj):
-        return vars(obj)
-      return str(obj)
-
-    return {"xprof_metadata": json.dumps(self, default=to_json)}
-
-  def scratch_types(self) -> dict[str, pl.MemoryRef]:
-    """Scratch buffers of `_kernel`, keyed by its parameter names."""
-    return dict(
-        input_buffer=pltpu.VMEM(
-            (
-                self.num_input_buffers,
-                self.tokens_per_batch,
-                self.topk,
-                self.chunks,
-                self.in_packing,
-                self.lanes,
-            ),
-            self.in_dtype,
-        ),
-        out_buffer=pltpu.VMEM(
-            (self.num_input_buffers, self.tokens_per_batch, self.hidden_size),
-            self.out_dtype,
-        ),
-        relayout_buffer=pltpu.VMEM(
-            (self.tokens_per_batch, self.stride, self.acc_packing, self.lanes),
-            self.acc_dtype,
-        ),
-        topk_weights_smem=pltpu.SMEM(
-            (self.num_topk_weights_buffers * self.topk_weights_size,),
-            jnp.int32,
-        ),
-        num_rows_fetched_smem=pltpu.SMEM((self.num_input_buffers,), jnp.int32),
-        input_sems=pltpu.SemaphoreType.DMA((self.num_input_buffers,)),
-        out_sems=pltpu.SemaphoreType.DMA((self.num_input_buffers,)),
-        topk_weights_sems=pltpu.SemaphoreType.DMA((
-            self.num_topk_weights_buffers,
-        )),
-    )
-
-
 def _reduce_token(
     input_rows: hijax.TransformedRef,
     token_weights: TokenWeights,
     token: int,
     *,
-    cfg: Config,
+    cfg: config.Config,
 ) -> jax.Array:
   """Weighted sum across a token's top-k picks, as packed bf16 words."""
   acc = None
   input_rows_u32 = input_rows.bitcast(jnp.uint32).reshape(
-      cfg.tokens_per_batch, cfg.topk, -1, cfg.lanes
+      cfg.plan.tokens_per_batch, cfg.spec.topk, -1, cfg.lanes
   )
-  for k in range(cfg.topk):
+  for k in range(cfg.spec.topk):
     row_u32 = input_rows_u32[token, k]
     weight = jnp.broadcast_to(
         token_weights.weight(k), (cfg.acc_chunks, cfg.lanes)
     )
-    weight = pltpu.bitcast(weight, cfg.acc_dtype)
-    if cfg.is_quantized:
+    weight = pltpu.bitcast(weight, cfg.plan.acc_dtype)
+    if cfg.spec.is_quantized:
       row_u32, scale_u32 = jnp.split(row_u32, [cfg.quant_scale_offset], axis=0)
       scale_f32 = pltpu.bitcast(scale_u32, jnp.float32)
       scale_u32 = pltpu.pack_elementwise(
@@ -291,10 +82,12 @@ def _reduce_token(
       )
       scale = pltpu.bitcast(
           jnp.broadcast_to(scale_u32, (cfg.acc_chunks, cfg.lanes)),
-          cfg.acc_dtype,
+          cfg.plan.acc_dtype,
       )
       weight = jnp.where(weight != 0, weight * scale, 0)
-    input_row = pltpu.bitcast(row_u32, cfg.in_dtype).astype(cfg.acc_dtype)
+    input_row = pltpu.bitcast(row_u32, cfg.spec.in_dtype).astype(
+        cfg.plan.acc_dtype
+    )
     weighted_row = input_row * weight
     weighted_row = jnp.where(weight != 0, weighted_row, 0)
     acc = weighted_row if acc is None else acc + weighted_row
@@ -315,14 +108,18 @@ def _kernel(
     out_sems: hijax.TransformedRef,
     topk_weights_sems: hijax.TransformedRef,
     *,
-    cfg: Config,
+    cfg: config.Config,
 ) -> None:
-  """Reduces batch b from input_buffer[b % 3] while batch b + 2 is fetched."""
+  """Reduces batch b from its input buffer while a later batch is fetched."""
+  # With n = cfg.plan.num_input_buffers, batch b is reduced from
+  # input_buffer[b % n] while batch b + n - 1 is fetched.
   input_buffer = pltpu.annotate(input_buffer, no_hazard_no_deps=True)
   out_buffer = pltpu.annotate(out_buffer, no_hazard_no_deps=True)
-  rows = rows_hbm.reshape(-1, cfg.topk, cfg.chunks, cfg.in_packing, cfg.lanes)
+  rows = rows_hbm.reshape(
+      -1, cfg.spec.topk, cfg.spec.chunks, cfg.in_packing, cfg.lanes
+  )
   input_buffer_flat = input_buffer.reshape(
-      cfg.num_input_buffers, -1, cfg.chunks, cfg.in_packing, cfg.lanes
+      cfg.plan.num_input_buffers, -1, cfg.spec.chunks, cfg.in_packing, cfg.lanes
   )
 
   def fetch_topk_weights(
@@ -366,7 +163,7 @@ def _kernel(
     token_weights = token_weights_at(weights_slot, token)
     k_lo, span = token_weights.k_lo, token_weights.span
     pltpu.make_async_copy(
-        rows.at[batch * cfg.tokens_per_batch + token, pl.ds(k_lo, span)],
+        rows.at[batch * cfg.plan.tokens_per_batch + token, pl.ds(k_lo, span)],
         input_buffer.at[input_slot, token, pl.ds(k_lo, span)],
         input_sems.at[input_slot],
     ).start()
@@ -374,12 +171,12 @@ def _kernel(
 
   # Prologue: Prefetch top-k weights for the first `num_input_buffers`
   # batches and rows for the first `num_input_buffers - 1` batches.
-  for b in range(cfg.num_input_buffers):
+  for b in range(cfg.plan.num_input_buffers):
     fetch_topk_weights(b, b)
-  for b in range(cfg.num_input_buffers - 1):
+  for b in range(cfg.plan.num_input_buffers - 1):
     wait_topk_weights(b)
     num_rows_fetched = 0
-    for token in range(cfg.tokens_per_batch):
+    for token in range(cfg.plan.tokens_per_batch):
       num_rows_fetched += fetch_token_rows(b, b, b, token)
     num_rows_fetched_smem[b] = num_rows_fetched
 
@@ -388,18 +185,18 @@ def _kernel(
     # Step 1: Compute the VMEM buffer and SMEM ring slots of the current batch,
     # the batch whose rows are fetched this iteration, and the batch whose
     # top-k weights are prefetched this iteration.
-    num_input_buffers_u32 = jnp.uint32(cfg.num_input_buffers)
+    num_input_buffers_u32 = jnp.uint32(cfg.plan.num_input_buffers)
     num_weights_buffers_u32 = jnp.uint32(cfg.num_topk_weights_buffers)
     input_slot = lax.rem(batch.astype(jnp.uint32), num_input_buffers_u32)
     weights_slot = lax.rem(batch.astype(jnp.uint32), num_weights_buffers_u32)
-    fetch_batch = batch + cfg.num_input_buffers - 1
+    fetch_batch = batch + cfg.plan.num_input_buffers - 1
     fetch_input_slot = lax.rem(
         fetch_batch.astype(jnp.uint32), num_input_buffers_u32
     )
     fetch_weights_slot = lax.rem(
         fetch_batch.astype(jnp.uint32), num_weights_buffers_u32
     )
-    prefetch_batch = batch + cfg.num_input_buffers
+    prefetch_batch = batch + cfg.plan.num_input_buffers
     prefetch_weights_slot = lax.rem(
         prefetch_batch.astype(jnp.uint32), num_weights_buffers_u32
     )
@@ -418,7 +215,7 @@ def _kernel(
     ]
     pltpu.make_async_copy(fetched, fetched, input_sems.at[input_slot]).wait()
     out_wait_rows = jnp.where(
-        batch >= cfg.num_input_buffers, cfg.tokens_per_batch, 0
+        batch >= cfg.plan.num_input_buffers, cfg.plan.tokens_per_batch, 0
     )
     pltpu.make_async_copy(
         out_buffer.at[input_slot, pl.ds(0, out_wait_rows)],
@@ -429,14 +226,18 @@ def _kernel(
     # Step 3: Reduce top-k picks for token pairs while issuing the fetch
     # batch's row DMAs, and pack transposed token pairs into relayout_buffer.
     input_rows = input_buffer.at[input_slot].reshape(
-        cfg.tokens_per_batch, cfg.topk, cfg.chunks, cfg.in_packing, cfg.lanes
+        cfg.plan.tokens_per_batch,
+        cfg.spec.topk,
+        cfg.spec.chunks,
+        cfg.in_packing,
+        cfg.lanes,
     )
     out_rows = out_buffer.at[input_slot]
     num_rows_fetched = 0
     relayout_buffer_u32 = relayout_buffer.bitcast(jnp.uint32).reshape(
-        cfg.tokens_per_batch, -1, cfg.lanes
+        cfg.plan.tokens_per_batch, -1, cfg.lanes
     )
-    for token in range(cfg.tokens_per_batch):
+    for token in range(cfg.plan.tokens_per_batch):
       acc = _reduce_token(
           input_rows, token_weights_at(weights_slot, token), token, cfg=cfg
       )
@@ -450,29 +251,35 @@ def _kernel(
     # Step 4: Unpack transposed chunks from relayout_buffer into the output
     # VMEM buffer, one 128-lane output column block at a time.
     relayout_vreg = layout_util.load_compact_to_large(
-        relayout_buffer, cfg.hidden_size
+        relayout_buffer, cfg.spec.hidden_size
     )
-    out_rows[...] = relayout_vreg.astype(cfg.out_dtype)
+    out_rows[...] = relayout_vreg.astype(cfg.spec.out_dtype)
 
     # Step 5: Start async output DMA from VMEM to HBM.
     pltpu.make_async_copy(
         out_buffer.at[input_slot],
-        out_hbm.at[pl.ds(batch * cfg.tokens_per_batch, cfg.tokens_per_batch)],
+        out_hbm.at[
+            pl.ds(
+                batch * cfg.plan.tokens_per_batch, cfg.plan.tokens_per_batch
+            )
+        ],
         out_sems.at[input_slot],
     ).start()
 
   # Epilogue: Drain remaining output buffers.
-  first_undrained = max(0, cfg.num_batches - cfg.num_input_buffers)
+  first_undrained = max(0, cfg.num_batches - cfg.plan.num_input_buffers)
   for b in range(first_undrained, cfg.num_batches):
-    out_slot = b % cfg.num_input_buffers
+    out_slot = b % cfg.plan.num_input_buffers
     pltpu.make_async_copy(
         out_buffer.at[out_slot],
-        out_hbm.at[pl.ds(b * cfg.tokens_per_batch, cfg.tokens_per_batch)],
+        out_hbm.at[
+            pl.ds(b * cfg.plan.tokens_per_batch, cfg.plan.tokens_per_batch)
+        ],
         out_sems.at[out_slot],
     ).wait()
 
 
-@jax.jit(static_argnames=("num_local_experts", "out_dtype", "acc_dtype"))
+@jax.jit(static_argnames=("num_local_experts", "out_dtype", "plan"))
 def output_reduce_unpack(
     rows: arg.ActivationWrapper[jax.Array],
     weights: jax.Array,
@@ -481,18 +288,29 @@ def output_reduce_unpack(
     num_local_experts: int | None = None,
     *,
     out_dtype: jax.typing.DTypeLike = jnp.bfloat16,
-    acc_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    plan: plan_lib.OutputReducePlan | None = None,
 ) -> jax.Array:
   """Reduces top-k rows and unpacks from compact 4D to large 2D layout."""
-  cfg = Config.create(
-      rows=rows,
-      weights=weights,
-      out_dtype=out_dtype,
-      acc_dtype=acc_dtype,
-      tpu_info=extended_tpu_info.ExtendedTpuInfo.current(),
+  if weights.ndim != 2:
+    raise ValueError(f"weights must be 2D [T, K], got {weights.shape}")
+  num_tokens, topk = weights.shape
+  spec = spec_lib.OutputReduceSpec(
+      rows=rows.spec,
+      num_tokens=num_tokens,
+      topk=topk,
+      out_dtype=jnp.dtype(out_dtype),
   )
+  tpu_info = extended_tpu_info.ExtendedTpuInfo.current()
+  resolved_plan = plan_lib.ResolvedOutputReducePlan.create(
+      plan, spec=spec, tpu_info=tpu_info
+  )
+  cfg = config.Config.create(spec=spec, plan=resolved_plan, tpu_info=tpu_info)
 
   if topk_indices is not None:
+    if topk_indices.dtype != jnp.int32:
+      raise ValueError(
+          f"topk_indices.dtype must be int32. Got {topk_indices.dtype}"
+      )
     if topk_indices.shape != weights.shape:
       raise ValueError(
           f"topk_indices.shape {topk_indices.shape} must match weights.shape"
@@ -511,15 +329,15 @@ def output_reduce_unpack(
 
   # Pad tokens to whole batches, plus the `num_input_buffers - 1` batches the
   # kernel's prologue fetches past the last one; zero weights copy nothing.
-  prologue_tokens = (cfg.num_input_buffers - 1) * cfg.tokens_per_batch
+  prologue_tokens = (cfg.plan.num_input_buffers - 1) * cfg.plan.tokens_per_batch
   pad_tokens = cfg.pad_tokens + prologue_tokens
   w_padded = jnp.pad(weights, ((0, pad_tokens), (0, 0)))
 
   # For each token, find the first and last non-zero pick [k_lo, k_hi] so
   # fetch_token_rows can issue a single contiguous DMA of length `span`.
   valid = w_padded != 0
-  k_idx = jnp.arange(cfg.topk, dtype=jnp.int32)
-  k_lo = jnp.min(jnp.where(valid, k_idx, cfg.topk), axis=1)
+  k_idx = jnp.arange(cfg.spec.topk, dtype=jnp.int32)
+  k_lo = jnp.min(jnp.where(valid, k_idx, cfg.spec.topk), axis=1)
   k_hi = jnp.max(jnp.where(valid, k_idx, -1), axis=1)
   span = jnp.maximum(k_hi - k_lo + 1, 0)
   k_lo = jnp.where(span > 0, k_lo, 0)
@@ -534,7 +352,7 @@ def output_reduce_unpack(
   w_i32 = (w16 << 16) | w16
   # One `TokenWeights` record per token, [k_lo, span, w[0..topk)], grouped
   # into per-batch blocks streamed HBM -> SMEM (see Config.topk_weights_size).
-  num_weights_batches = cfg.num_batches + cfg.num_input_buffers - 1
+  num_weights_batches = cfg.num_batches + cfg.plan.num_input_buffers - 1
   topk_weights = jnp.concatenate(
       [k_lo[:, None], span[:, None], w_i32], axis=1
   ).reshape(num_weights_batches, -1)
@@ -545,16 +363,16 @@ def output_reduce_unpack(
   out = pl.kernel(
       functools.partial(_kernel, cfg=cfg),
       out_type=jax.ShapeDtypeStruct(
-          (cfg.num_batches * cfg.tokens_per_batch, cfg.hidden_size),
-          cfg.out_dtype,
+          (cfg.num_batches * cfg.plan.tokens_per_batch, cfg.spec.hidden_size),
+          cfg.spec.out_dtype,
       ),
       mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=1),
       scratch_types=cfg.scratch_types(),
       compiler_params=pltpu.CompilerParams(
           disable_bounds_checks=True,
-          vmem_limit_bytes=cfg.tpu_info.vmem_budget_bytes,
+          vmem_limit_bytes=cfg.plan.vmem_limit_bytes,
       ),
       name=cfg.kernel_name,
       metadata=cfg.kernel_metadata,
   )(topk_weights, rows.data)
-  return out[: cfg.num_tokens]
+  return out[: cfg.spec.num_tokens]
