@@ -24,6 +24,7 @@ from jax.sharding import Mesh
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 import numpy as np
+from tokamax._src import numerics
 from tokamax._src.ops.experimental.routing_moe.adaptor import api
 from tokamax._src.ops.experimental.routing_moe.adaptor import arg_specs
 from tokamax._src.ops.experimental.routing_moe.adaptor import pallas_mosaic_tpu
@@ -91,6 +92,23 @@ def _to_numpy(
         multihost_utils.process_allgather(arr, tiled=True), dtype=dtype
     )
   return None
+
+
+def _concretize_spec_leaf(leaf, concrete_mesh: Mesh):
+  """Replaces `AbstractMesh` on spec leaves with `concrete_mesh`."""
+  if isinstance(leaf, jax.sharding.AbstractMesh):
+    return concrete_mesh
+  if isinstance(leaf, numerics.ArrayInitializer) and isinstance(
+      leaf.sharding, jax.NamedSharding
+  ):
+    return leaf.with_sharding(NamedSharding(concrete_mesh, leaf.sharding.spec))
+  if isinstance(leaf, jax.ShapeDtypeStruct) and isinstance(
+      leaf.sharding, jax.NamedSharding
+  ):
+    return leaf.update(
+        sharding=NamedSharding(concrete_mesh, leaf.sharding.spec)
+    )
+  return leaf
 
 
 class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
@@ -389,6 +407,44 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
 
     self.assertEqual(out.shape, ref.shape)
     self._assert_rel_l2_close(out, ref, 0.02)
+
+  def test_arg_spec_matches_reference(self):
+    spec = next(
+        s
+        for s in arg_specs.ARG_SPECS
+        if s.project == "qwen3.5_397b" and s.name == "decode_32"
+    )
+    spec_args = dict(spec.args)
+    abstract_mesh = spec_args["mesh"]
+    ep = abstract_mesh.size
+    has_fp8 = any(
+        jnp.dtype(spec_args[key].dtype) == _FP8 for key in ("w1", "w2")
+    )
+    _skip_unless_supported(self, min_devices=ep, require_fp8=has_fp8)
+
+    concrete_mesh = Mesh(
+        np.asarray(jax.devices()[:ep]),
+        axis_names=abstract_mesh.axis_names,
+    )
+    concrete_args = jax.tree.map(
+        lambda leaf: _concretize_spec_leaf(leaf, concrete_mesh),
+        spec_args,
+        is_leaf=lambda x: isinstance(
+            x,
+            (
+                jax.sharding.AbstractMesh,
+                jax.ShapeDtypeStruct,
+                numerics.ArrayInitializer,
+            ),
+        ),
+    )
+    concrete_args = numerics.random_initialize(concrete_args)
+
+    out = api.routing_moe(**concrete_args, implementation="mosaic_tpu")
+    ref = reference.routing_moe_reference(**concrete_args)
+
+    self.assertEqual(out.shape, ref.shape)
+    self._assert_rel_l2_close(out, ref, 0.06 if has_fp8 else 0.02)
 
 
 class HostTest(parameterized.TestCase):
