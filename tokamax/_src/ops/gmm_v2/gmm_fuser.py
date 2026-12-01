@@ -370,11 +370,12 @@ class TgmmFusionSpec:
       *,
       lhs: jax.Array | fuser_adapter.InputFusion,
       rhs: jax.Array | fuser_adapter.InputFusion,
+      lhs_scale: jax.Array | None,
       rhs_scale: jax.Array | None,
       cfgs: gmm_v2.GmmConfigs,
       raw_out_type: jax.ShapeDtypeStruct,
   ) -> tuple[
-      jax.Array | tgmm_v2.PrologueRefs,
+      tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array],
       tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array],
       gmm_v2.OutFusionInputRefs,
       jax.ShapeDtypeStruct,
@@ -385,12 +386,13 @@ class TgmmFusionSpec:
     Args:
       lhs: Left-hand side array or `fuser.Fusion` object.
       rhs: Right-hand side array or `fuser.Fusion` object.
+      lhs_scale: Optional per-channel scale for `lhs`, or None if unscaled.
       rhs_scale: Optional per-channel scale for `rhs`, or None if unscaled.
       cfgs: Resolved `GmmConfigs` for the TGMM kernel invocation.
       raw_out_type: Unfused output shape and dtype before any epilogue fusion.
 
     Returns:
-      A 5-tuple `(lhs_in, rhs_operand, out_fusion_input_values, out_init,
+      A 5-tuple `(lhs_operand, rhs_operand, out_fusion_input_values, out_init,
       spec_transform_fn)`.
 
     Raises:
@@ -419,11 +421,13 @@ class TgmmFusionSpec:
           self.lhs_fusion
       )
       assert lhs_fn is not None and lhs_values_type is not None
-      lhs_in: jax.Array | tgmm_v2.PrologueRefs = lhs_values
+      lhs_operand: (
+          tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array]
+      ) = tgmm_v2.FusedOperandRef(values=lhs_values, scale=lhs_scale)
     else:
       assert not isinstance(lhs, fuser.Fusion)
       lhs_fn = lhs_values_type = None
-      lhs_in = lhs
+      lhs_operand = tgmm_v2.OperandRef(value=lhs, scale=lhs_scale)
 
     if self.rhs_fusion is not None:
       rhs_fn, rhs_values, rhs_values_type = fuser_adapter.unpack_input_fusion(
@@ -465,18 +469,20 @@ class TgmmFusionSpec:
 
     def spec_transform_fn(
         *,
-        lhs_ref: jax.Array | tgmm_v2.PrologueRefs,
+        lhs_ref: (
+            tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array]
+        ),
         rhs_ref: (
             tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array]
         ),
-        lhs_spec: pl.BlockSpec,
+        lhs_spec: tgmm_v2.OperandSpec,
         rhs_spec: tgmm_v2.OperandSpec,
         out_specs: pl.BlockSpec,
         cfgs: gmm_v2.GmmConfigs,
     ) -> tuple[
-        jax.Array | tgmm_v2.PrologueRefs,
         tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array],
-        pl.BlockSpec | tgmm_v2.PrologueSpecs,
+        tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array],
+        tgmm_v2.OperandSpec | tgmm_v2.FusedOperandSpec,
         tgmm_v2.OperandSpec | tgmm_v2.FusedOperandSpec,
         gmm_v2.OutFusionInputSpecs,
         pl.BlockSpec,
@@ -486,19 +492,28 @@ class TgmmFusionSpec:
     ]:
       if lhs_fn is not None:
         assert lhs_values_type is not None
-        assert isinstance(lhs_ref, tuple)
-        pulled_lhs_fn, pulled_lhs_specs = fuser_adapter.pull_input_spec(
-            lhs_fn, _to_2d_bounded_spec(lhs_spec), lhs_values_type, grid_len=3
+        assert isinstance(lhs_ref, tgmm_v2.FusedOperandRef)
+        pulled_lhs_fn, lhs_val_spec = fuser_adapter.pull_input_spec(
+            lhs_fn,
+            _to_2d_bounded_spec(lhs_spec.value),
+            lhs_values_type,
+            grid_len=3,
         )
-        k_lhs_spec: pl.BlockSpec | tgmm_v2.PrologueSpecs = pulled_lhs_specs
-        k_lhs_in: jax.Array | tgmm_v2.PrologueRefs = lhs_ref
+        k_lhs_spec: tgmm_v2.OperandSpec | tgmm_v2.FusedOperandSpec = (
+            tgmm_v2.FusedOperandRef(values=lhs_val_spec, scale=lhs_spec.scale)
+        )
+        k_lhs_operand: (
+            tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array]
+        ) = lhs_ref
       else:
-        assert not isinstance(lhs_ref, tuple)
+        assert isinstance(lhs_ref, tgmm_v2.OperandRef)
         pulled_lhs_fn = None
         k_lhs_spec = lhs_spec
-        k_lhs_in = lhs_ref.reshape(
-            -1, cfgs.dims.size_lhs_sublane, lhs_ref.shape[-1]
+        lhs_value = lhs_ref.value
+        lhs_in = lhs_value.reshape(
+            -1, cfgs.dims.size_lhs_sublane, lhs_value.shape[-1]
         )
+        k_lhs_operand = tgmm_v2.OperandRef(value=lhs_in, scale=lhs_ref.scale)
 
       if rhs_fn is not None:
         assert rhs_values_type is not None
@@ -541,7 +556,7 @@ class TgmmFusionSpec:
         out_fusion_input_specs: gmm_v2.OutFusionInputSpecs = ()
 
       return (
-          k_lhs_in,
+          k_lhs_operand,
           k_rhs_operand,
           k_lhs_spec,
           k_rhs_spec,
@@ -553,7 +568,7 @@ class TgmmFusionSpec:
       )
 
     return (
-        lhs_in,
+        lhs_operand,
         rhs_operand,
         out_fusion_input_values,
         out_init,
@@ -772,6 +787,7 @@ def _run_tgmm_v2_fusible(
     preferred_element_type: jax.typing.DTypeLike | None = None,
     acc_dtype: jax.typing.DTypeLike | None = None,
     out_fusions: fuser_adapter.OutputFusion | None = None,
+    transpose_out: bool = False,
 ) -> jax.Array:
   """Runs unwrapped `tgmm_v2` with an optional `TgmmFusionSpec`."""
   lhs = _unwrap_trivial_input_fusion(lhs)
@@ -782,9 +798,13 @@ def _run_tgmm_v2_fusible(
       or isinstance(rhs, fuser.Fusion)
       or out_fusions is not None
   ):
+    lhs_fusion = lhs if isinstance(lhs, fuser.Fusion) else None
+    rhs_fusion = rhs if isinstance(rhs, fuser.Fusion) else None
+    if transpose_out:
+      lhs_fusion, rhs_fusion = rhs_fusion, lhs_fusion
     fusion_spec = TgmmFusionSpec(
-        lhs_fusion=lhs if isinstance(lhs, fuser.Fusion) else None,
-        rhs_fusion=rhs if isinstance(rhs, fuser.Fusion) else None,
+        lhs_fusion=lhs_fusion,
+        rhs_fusion=rhs_fusion,
         out_fusions=out_fusions,
     )
   return inspect.unwrap(tgmm_v2.tgmm_v2)(
@@ -801,6 +821,7 @@ def _run_tgmm_v2_fusible(
       preferred_element_type=preferred_element_type,
       acc_dtype=acc_dtype,
       fusion_spec=fusion_spec,
+      transpose_out=transpose_out,
   )
 
 
@@ -821,6 +842,7 @@ def tgmm_v2_fusible(
     preferred_element_type: jax.typing.DTypeLike | None = None,
     acc_dtype: jax.typing.DTypeLike | None = None,
     out_fusions: fuser_adapter.OutputFusion | None = None,
+    transpose_out: bool = False,
 ) -> jax.Array:
   """Fusible TGMM v2 entrypoint for `@fuser.fuse` / `@op_fusion.fuse` callers.
 
@@ -842,6 +864,7 @@ def tgmm_v2_fusible(
     preferred_element_type: Optional output element dtype.
     acc_dtype: Optional accumulator dtype.
     out_fusions: Optional output epilogue fusion from `pallas.fuser`, or None.
+    transpose_out: Whether to emit `(lhs.T @ rhs).swapaxes(1, 2)` directly.
 
   Returns:
     The TGMM output `jax.Array` (with any prologue/epilogue fusions applied).
@@ -865,6 +888,7 @@ def tgmm_v2_fusible(
         preferred_element_type=preferred_element_type,
         acc_dtype=acc_dtype,
         out_fusions=out_fusions,
+        transpose_out=transpose_out,
     )
 
   def _fusible(
@@ -890,6 +914,7 @@ def tgmm_v2_fusible(
         preferred_element_type=preferred_element_type,
         acc_dtype=acc_dtype,
         out_fusions=out_fusions_f,
+        transpose_out=transpose_out,
     )
 
   return fuser.fusible(_fusible)(
