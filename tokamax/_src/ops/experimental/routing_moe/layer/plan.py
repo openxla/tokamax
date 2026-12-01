@@ -26,6 +26,7 @@ from typing import Self
 import jax
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format
+from tokamax._src.ops.experimental.routing_moe.route import kernel as route_kernel
 
 
 @dataclass_util.require_none_default
@@ -39,6 +40,8 @@ class RoutingMoEPlan:
   gather_format: out_format.ActivationFormat | None = None
   # Output format of routing_gmm fed into output_reduce_unpack.
   scatter_format: out_format.ActivationFormat | None = None
+  # Execution plan for the routing sort and tile-metadata subkernel.
+  route_plan: route_kernel.RoutePlan | None = None
 
 
 @dataclass_util.resolves_from(RoutingMoEPlan)
@@ -49,6 +52,7 @@ class ResolvedMoEPlan:
   remote_scatter: bool
   gather_format: out_format.ResolvedActivationFormat
   scatter_format: out_format.ResolvedActivationFormat
+  route_plan: route_kernel.RoutePlan
 
   @classmethod
   def create(
@@ -78,9 +82,13 @@ class ResolvedMoEPlan:
             block_col_size=out_format.tile_size
         ),
     )
+    route_plan = (
+        route_kernel.RoutePlan() if plan.route_plan is None else plan.route_plan
+    )
 
     return cls(
         remote_scatter=remote_scatter,
         gather_format=gather_format,
         scatter_format=scatter_format,
+        route_plan=route_plan,
     )

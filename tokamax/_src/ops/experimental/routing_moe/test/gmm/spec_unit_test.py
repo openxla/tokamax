@@ -61,12 +61,17 @@ def _make_spec(
       x=x,
       w=w,
       w2=w2,
-      gather=spec.RoutingSpec(num_indices=routed_rows, remote_axis=None),
-      scatter=spec.RoutingSpec(num_indices=routed_rows, remote_axis=None),
+      gather=spec.RoutingSpec(
+          num_indices=routed_rows, remote_axis=None, pad_size=0
+      ),
+      scatter=spec.RoutingSpec(
+          num_indices=routed_rows, remote_axis=None, pad_size=0
+      ),
       num_global_groups=num_experts,
       fuse_act="silu" if with_down else None,
       size_ep=1,
       size_row_group=routed_rows,
+      precomputed_metadata=False,
   )
 
 
@@ -95,7 +100,7 @@ class RoutingGmmSpecTest(absltest.TestCase):
     scatter_only = dataclasses.replace(
         routed,
         gather=None,
-        scatter=spec.RoutingSpec(num_indices=8, remote_axis=None),
+        scatter=spec.RoutingSpec(num_indices=8, remote_axis=None, pad_size=0),
     )
     self.assertTrue(scatter_only.has_routed_io)
     direct = dataclasses.replace(routed, gather=None, scatter=None)
@@ -110,7 +115,7 @@ class RoutingGmmSpecTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "requires a remote scatter"):
       dataclasses.replace(base, size_ep=2)
 
-    bad_scatter = spec.RoutingSpec(num_indices=79, remote_axis=None)
+    bad_scatter = spec.RoutingSpec(num_indices=79, remote_axis=None, pad_size=0)
     with self.assertRaisesRegex(ValueError, "scatter must map every computed"):
       dataclasses.replace(base, scatter=bad_scatter)
 

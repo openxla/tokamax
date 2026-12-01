@@ -158,9 +158,10 @@ class RoutingWrapper[T]:
   def __post_init__(self) -> None:
     if not isinstance(self.indices, jax.Array):
       return
-    if self.indices.ndim != 1 or self.indices.shape[0] != self.spec.num_indices:
+    expected = self.spec.physical_num_indices
+    if self.indices.ndim != 1 or self.indices.shape[0] != expected:
       raise ValueError(
-          f"Routing indices must be 1D of length {self.spec.num_indices}. Got"
+          f"Routing indices must be 1D of length {expected}. Got"
           f" shape {self.indices.shape}."
       )
     if self.indices.dtype != jnp.int32:
@@ -171,12 +172,83 @@ class RoutingWrapper[T]:
   @classmethod
   def create(
       cls,
-      indices: jax.Array,  # [num_indices]
+      indices: jax.Array,  # [num_indices + pad_size]
       *,
       remote_axis: str | None = None,
+      pad_size: int = 0,
   ) -> Self:
     """Builds a routing wrapper whose spec is derived from indices."""
+    num_indices = indices.shape[0] - pad_size
     routing_spec = spec_lib.RoutingSpec(
-        num_indices=indices.shape[0], remote_axis=remote_axis
+        num_indices=num_indices,
+        remote_axis=remote_axis,
+        pad_size=pad_size,
     )
     return cls(indices=indices, spec=routing_spec)
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class TileMetadataWrapper[T]:
+  """Pre-computed GMM tile schedule tables paired with their static spec."""
+
+  gm_id_to_group_id: T
+  gm_id_to_m_offset: T
+  gm_id_to_num_rows: T
+  num_gm: T
+  spec: spec_lib.TileMetadataSpec = dataclasses.field(
+      metadata=dict(static=True)
+  )
+
+  def __post_init__(self) -> None:
+    if not isinstance(self.gm_id_to_group_id, jax.Array):
+      return
+    expected_shape = (self.spec.max_num_gm,)
+    for name, arr in (
+        ("gm_id_to_group_id", self.gm_id_to_group_id),
+        ("gm_id_to_m_offset", self.gm_id_to_m_offset),
+        ("gm_id_to_num_rows", self.gm_id_to_num_rows),
+    ):
+      if not isinstance(arr, jax.Array):
+        raise ValueError(f"{name} must be a jax.Array.")
+      if arr.shape != expected_shape:
+        raise ValueError(
+            f"{name} must have shape {expected_shape}. Got {arr.shape}."
+        )
+      if arr.dtype != jnp.int32:
+        raise ValueError(f"{name} must be int32. Got {arr.dtype}.")
+    if not isinstance(self.num_gm, jax.Array):
+      raise ValueError("num_gm must be a jax.Array.")
+    if self.num_gm.shape != (1,) or self.num_gm.dtype != jnp.int32:
+      raise ValueError(
+          f"num_gm must have shape (1,) and dtype int32. Got"
+          f" shape={self.num_gm.shape}, dtype={self.num_gm.dtype}."
+      )
+
+  @classmethod
+  def create(
+      cls,
+      *,
+      gm_id_to_group_id: T,
+      gm_id_to_m_offset: T,
+      gm_id_to_num_rows: T,
+      num_gm: T,
+      num_rows: int,
+      num_global_groups: int,
+      size_local_groups: int,
+      tile_m: int,
+  ) -> Self:
+    """Builds a tile-metadata wrapper paired with its validated spec."""
+    metadata_spec = spec_lib.TileMetadataSpec(
+        num_rows=num_rows,
+        num_global_groups=num_global_groups,
+        size_local_groups=size_local_groups,
+        tile_m=tile_m,
+    )
+    return cls(
+        gm_id_to_group_id=gm_id_to_group_id,
+        gm_id_to_m_offset=gm_id_to_m_offset,
+        gm_id_to_num_rows=gm_id_to_num_rows,
+        num_gm=num_gm,
+        spec=metadata_spec,
+    )

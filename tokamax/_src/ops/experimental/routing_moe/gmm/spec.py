@@ -95,6 +95,8 @@ class RoutingGmmSpec:
   size_ep: int
   # Length of the `row_group` input, 0 when it is not given.
   size_row_group: int
+  # True when tile schedule tables are pre-computed outside the GMM kernel.
+  precomputed_metadata: bool
 
   def __post_init__(self) -> None:
     if self.x.col_size != self.w.in_size:
