@@ -64,6 +64,9 @@ routing_moe/
 ├── pack/
 │   └── kernel.py: Handles large -> compact layout transformation.
 └── test/
+    ├── ast/
+    │   ├── ast_test_lib.py: Shared source discovery and AST helpers.
+    │   └── *_unit_test.py: Repo-wide static AST invariant checks.
     ├── helper/
     │   ├── helper_shapes.py: Static model configs (dims, experts, top-k).
     │   ├── helper_cases.py: Serving-time cases (model config + token/shard).

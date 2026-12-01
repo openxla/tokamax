@@ -241,6 +241,15 @@ class RoutingGmmConfig:
   out: ActivationConfig
   tpu_info: extended_tpu_info.ExtendedTpuInfo
 
+  def __post_init__(self) -> None:
+    self._validate_dtypes()
+    self._validate_out()
+    self._validate_tiling()
+    self._validate_buffers()
+    plan_lib.check_smem(
+        plan_lib.smem_estimate(self.spec, self.plan), self.tpu_info
+    )
+
   @classmethod
   def create(
       cls,
@@ -251,9 +260,6 @@ class RoutingGmmConfig:
       tpu_info: extended_tpu_info.ExtendedTpuInfo,
   ) -> Self:
     """Assembles the config and validates the plan against specs and HW."""
-    if spec.x.quant is not None:
-      # TODO: Load pre-computed scales in compute.
-      raise NotImplementedError("Pre-quantized x is not supported yet.")
     if spec.w2 is not None and (
         spec.w2.dtype != spec.w.dtype
         or type(spec.w2.quant) is not type(spec.w.quant)
@@ -283,7 +289,7 @@ class RoutingGmmConfig:
       )
     out_spec = _resolve_out_spec(spec=spec, plan=plan, out_format=out_format)
 
-    cfg = cls(
+    return cls(
         spec=spec,
         plan=plan,
         x=ActivationConfig(
@@ -300,14 +306,12 @@ class RoutingGmmConfig:
         ),
         tpu_info=tpu_info,
     )
-    cfg._validate_dtypes()
-    cfg._validate_out()
-    cfg._validate_tiling()
-    cfg._validate_buffers()
-    return cfg
 
   def _validate_dtypes(self) -> None:
     """Validates precision and quantization invariants."""
+    if self.spec.x.quant is not None:
+      # TODO: Load pre-computed scales in compute.
+      raise NotImplementedError("Pre-quantized x is not supported yet.")
     w, w2 = self.spec.w, self.spec.w2
     if (w2 is None) != (self.plan.w2_matmul_dtype is None):
       raise ValueError("w2 and plan.w2_matmul_dtype must be set together.")

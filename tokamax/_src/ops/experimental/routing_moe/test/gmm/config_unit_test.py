@@ -775,5 +775,57 @@ class IndexWindowTest(parameterized.TestCase):
     )
 
 
+class PostInitValidationTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="num_xo_buffers_too_small",
+          plan_updates=dict(num_xo_buffers=2),
+          exc=ValueError,
+          expected_regex="activation buffer counts must be at least 3",
+      ),
+      dict(
+          testcase_name="bucket_base_exceeds_tile_m",
+          plan_updates=dict(bucket_base=16, tile_m=8),
+          exc=ValueError,
+          expected_regex="bucket_base",
+      ),
+      dict(
+          testcase_name="unsupported_acc_dtype",
+          plan_updates=dict(acc_dtype=jnp.dtype(jnp.float16)),
+          exc=ValueError,
+          expected_regex="acc_dtype must be bfloat16 or float32",
+      ),
+      dict(
+          testcase_name="smem_overflow",
+          plan_updates=dict(num_xo_buffers=10_000, smem_indices=False),
+          exc=ValueError,
+          expected_regex="SMEM allocations",
+      ),
+  )
+  def test_replace_plan_validates_in_post_init(
+      self,
+      plan_updates: dict[str, Any],
+      exc: type[Exception],
+      expected_regex: str,
+  ):
+    cfg = _make_config(8, gmm_plan.RoutingGmmPlan(prefetched_x=False))
+    bad_plan = dataclasses.replace(cfg.plan, **plan_updates)
+    with self.assertRaisesRegex(exc, expected_regex):
+      dataclasses.replace(cfg, plan=bad_plan)
+
+  def test_replace_prequantized_x_validates_in_post_init(self):
+    cfg = _make_config(8)
+    quant_x = dataclasses.replace(
+        cfg.spec.x,
+        quant=spec.SubchannelQuantSpec(
+            block_size=256, is_replicated_scale=False
+        ),
+    )
+    bad_spec = dataclasses.replace(cfg.spec, x=quant_x)
+    with self.assertRaisesRegex(NotImplementedError, "Pre-quantized x"):
+      dataclasses.replace(cfg, spec=bad_spec)
+
+
 if __name__ == "__main__":
   absltest.main()

@@ -301,13 +301,31 @@ class ResolvedGmmPlan:
         tile_m=tiling.tile_m,
         num_w_buffers=tiling.num_w_buffers,
     )
-    resolved = cls(
+    num_xo_buffers = tiling.num_xo_buffers
+    if spec.w2 is None or fuse_up_and_down:
+      num_xo_buffers = _grow_num_xo_buffers(
+          plan,
+          tiling=tiling,
+          matmul_dtype=matmul_dtype,
+          w2_matmul_dtype=w2_matmul_dtype,
+          acc_dtype=acc_dtype,
+          num_stash_buffers=num_stash_buffers,
+          stash_dtype=stash_dtype,
+          fuse_up_and_down=fuse_up_and_down,
+          live_group_walk=live_group_walk,
+          smem_indices=smem_indices,
+          spec=spec,
+          out_format=out_format,
+          vmem_limit_bytes=effective_vmem_limit_bytes,
+          tpu_info=tpu_info,
+      )
+    return cls(
         tile_m=tiling.tile_m,
         tile_k=tiling.tile_k,
         tile_k2=tiling.tile_k2,
         tile_n=tiling.tile_n,
         bucket_base=tiling.bucket_base,
-        num_xo_buffers=tiling.num_xo_buffers,
+        num_xo_buffers=num_xo_buffers,
         num_w_buffers=tiling.num_w_buffers,
         num_stash_buffers=num_stash_buffers,
         acc_dtype=acc_dtype,
@@ -322,18 +340,6 @@ class ResolvedGmmPlan:
         weight_lookahead=weight_lookahead,
         prefetched_x=prefetched_x,
     )
-    if spec.w2 is None or fuse_up_and_down:
-      num_xo_buffers = _grow_num_xo_buffers(
-          plan,
-          resolved=resolved,
-          spec=spec,
-          out_format=out_format,
-          vmem_limit_bytes=effective_vmem_limit_bytes,
-          tpu_info=tpu_info,
-      )
-      resolved = dataclasses.replace(resolved, num_xo_buffers=num_xo_buffers)
-      check_smem(smem_estimate(spec, resolved), tpu_info)
-    return resolved
 
 
 def check_smem(
@@ -1046,7 +1052,7 @@ def _matmul_vmem_bytes(
 
 
 # SMEM is estimated from the spec and plan by smem_estimate, and checked
-# against smem_budget_bytes in ResolvedGmmPlan.create.
+# against smem_budget_bytes in RoutingGmmConfig.__post_init__.
 def _vmem_estimate(
     *,
     x: tensor_spec.ActivationSpec,
@@ -1339,7 +1345,15 @@ def _grow_num_w_buffers(
 def _grow_num_xo_buffers(
     plan: RoutingGmmPlan,
     *,
-    resolved: ResolvedGmmPlan,
+    tiling: Tiling,
+    matmul_dtype: jnp.dtype,
+    w2_matmul_dtype: jnp.dtype | None,
+    acc_dtype: jnp.dtype,
+    num_stash_buffers: int | None,
+    stash_dtype: jnp.dtype | None,
+    fuse_up_and_down: bool,
+    live_group_walk: bool,
+    smem_indices: bool,
     spec: gmm_spec_lib.RoutingGmmSpec,
     out_format: out_format_lib.ResolvedActivationFormat,
     vmem_limit_bytes: int,
@@ -1347,19 +1361,19 @@ def _grow_num_xo_buffers(
 ) -> int:
   """Grows activation buffer count into spare VMEM on remote-scatter prefill."""
   if plan.num_xo_buffers is not None:
-    return resolved.num_xo_buffers
+    return tiling.num_xo_buffers
   remote_scatter = (
       spec.scatter is not None and spec.scatter.remote_axis is not None
   )
   if not remote_scatter:
-    return resolved.num_xo_buffers
+    return tiling.num_xo_buffers
   # Keep compact pre-v8 VMEM chips and sub-lane-width small-batch tilings
   # (where weight DMA dominates small activation gathers/scatters) at the
   # baseline buffer count unless explicitly requested via num_xo_buffers.
   if tpu_info.generation < 8:
-    return resolved.num_xo_buffers
-  if resolved.tile_m < tpu_info.num_lanes:
-    return resolved.num_xo_buffers
+    return tiling.num_xo_buffers
+  if tiling.tile_m < tpu_info.num_lanes:
+    return tiling.num_xo_buffers
 
   # Wait to grow xo buffers until tiling and w buffers are fixed so deeper
   # buffering never shrinks tile_m or triggers k2 slicing. Cap buffers at half
@@ -1369,47 +1383,53 @@ def _grow_num_xo_buffers(
   # TODO: Derive the default cap of 16 analytically from remote
   # scatter latency and Mosaic pipeline overhead.
   max_num_xo_buffers = plan.max_num_xo_buffers or 16
-  expected_dense_tiles = spec.size_out_m // (spec.size_ep * resolved.tile_m)
+  expected_dense_tiles = spec.size_out_m // (spec.size_ep * tiling.tile_m)
   max_buffers = min(max_num_xo_buffers, expected_dense_tiles // 2)
-  if resolved.num_xo_buffers >= max_buffers:
-    return resolved.num_xo_buffers
+  if tiling.num_xo_buffers >= max_buffers:
+    return tiling.num_xo_buffers
 
   smem_budget = tpu_info.smem_budget_bytes
-  w2 = spec.w2 if resolved.fuse_up_and_down else None
+  w2 = spec.w2 if fuse_up_and_down else None
+  tile_m_idx = pl.cdiv(tiling.tile_m, tpu_info.num_lanes) * tpu_info.num_lanes
 
-  def fits(candidate: ResolvedGmmPlan) -> bool:
+  def fits(num_xo_buffers: int) -> bool:
     vmem = _vmem_estimate(
         x=spec.x,
         w=spec.w,
         w2=w2,
         is_fused_act=spec.is_fused_act,
-        matmul_dtype=candidate.matmul_dtype,
-        w2_matmul_dtype=candidate.w2_matmul_dtype,
-        acc_dtype=candidate.acc_dtype,
+        matmul_dtype=matmul_dtype,
+        w2_matmul_dtype=w2_matmul_dtype,
+        acc_dtype=acc_dtype,
         out_dtype=out_format.dtype,
         out_quant=out_format.quant,
-        tile_m=candidate.tile_m,
-        tile_k=candidate.tile_k,
-        tile_k2=candidate.tile_k2,
-        tile_n=candidate.tile_n,
-        num_xo_buffers=candidate.num_xo_buffers,
-        num_w_buffers=candidate.num_w_buffers,
-        num_stash_buffers=candidate.num_stash_buffers,
-        stash_dtype=candidate.stash_dtype,
+        tile_m=tiling.tile_m,
+        tile_k=tiling.tile_k,
+        tile_k2=tiling.tile_k2,
+        tile_n=tiling.tile_n,
+        num_xo_buffers=num_xo_buffers,
+        num_w_buffers=tiling.num_w_buffers,
+        num_stash_buffers=num_stash_buffers,
+        stash_dtype=stash_dtype,
         tpu_info=tpu_info,
     )
     if vmem > vmem_limit_bytes:
       return False
-    return sum(smem_estimate(spec, candidate).values()) <= smem_budget
-
-  while resolved.num_xo_buffers < max_buffers:
-    candidate = dataclasses.replace(
-        resolved, num_xo_buffers=resolved.num_xo_buffers + 1
+    # Matches `ResolvedGmmPlan.{num_idx_buffers,idx_buffer_size}`.
+    smem_allocs = _estimate_smem_allocations(
+        spec,
+        live_group_walk=live_group_walk,
+        tile_m=tiling.tile_m,
+        smem_indices=smem_indices,
+        num_idx_buffers=2,
+        idx_buffer_size=tile_m_idx * (max(num_xo_buffers, 3) + 1),
     )
-    if not fits(candidate):
-      break
-    resolved = candidate
-  return resolved.num_xo_buffers
+    return sum(smem_allocs.values()) <= smem_budget
+
+  num_xo_buffers = tiling.num_xo_buffers
+  while num_xo_buffers < max_buffers and fits(num_xo_buffers + 1):
+    num_xo_buffers += 1
+  return num_xo_buffers
 
 
 def calculate_tiling(
