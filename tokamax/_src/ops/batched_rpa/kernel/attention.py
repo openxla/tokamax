@@ -76,9 +76,86 @@ def build_qk_mask(
   return masks
 
 
+def _qk_dot(
+    q_part: jax.Array,
+    kv_part: jax.Array,
+    *,
+    is_seq_along_lane: bool,
+) -> jax.Array:
+  """Computes batched `Q @ K^T` in float32 for either KV tile orientation."""
+  b, k_heads, tq, dim = q_part.shape
+  if is_seq_along_lane:
+    s = kv_part.shape[-1]
+    kv_mat = kv_part.reshape(-1, dim, s)
+    contract_rhs = [1]
+  else:
+    s = kv_part.shape[-2]
+    kv_mat = kv_part.reshape(-1, s, dim)
+    contract_rhs = [2]
+  return lax.dot(
+      q_part.reshape(-1, tq, dim),
+      kv_mat,
+      dimension_numbers=(([2], contract_rhs), ([0], [0])),
+      preferred_element_type=jnp.float32,
+  ).reshape(b, k_heads, tq, s)
+
+
+def _compute_qk_logits(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array | None,
+    *,
+    cfgs: configs.RpaConfigs,
+    k_scale: jax.Array | float | None = None,
+    v_scale: jax.Array | float | None = None,
+) -> jax.Array:
+  """Computes `QK^T` logits in `softmax_dtype` for Subspace or standard RPA."""
+  softmax_dtype = cfgs.layout.softmax_dtype
+  is_seq_along_lane = cfgs.is_seq_along_lane
+
+  if cfgs.serve.subspace_k_rot_dim is not None:
+    if v is None:
+      raise ValueError("`v` must be provided when `subspace_k_rot_dim` is set.")
+    rot_dim = cfgs.serve.subspace_k_rot_dim
+    q_rot = q[..., :rot_dim]
+    q_nope = q[..., rot_dim:]
+    if is_seq_along_lane:
+      v_nope = v[:, :, rot_dim:, :]
+      qk_rot = _qk_dot(q_rot, k, is_seq_along_lane=True)
+      # SEQ_ALONG_LANE quantizes K_rot to FP8 alongside V.
+      if k_scale is not None:
+        qk_rot *= k_scale
+      qk_nope = _qk_dot(q_nope, v_nope, is_seq_along_lane=True)
+    else:
+      # HEAD_ALONG_SUBLANE packs K_rot unquantized as BF16, so k_scale is not
+      # applied to qk_rot.
+      v_nope = v[:, :, :, rot_dim:]
+      qk_rot = _qk_dot(q_rot.astype(k.dtype), k, is_seq_along_lane=False)
+      qk_nope = _qk_dot(q_nope, v_nope, is_seq_along_lane=False)
+    if v_scale is not None:
+      qk_nope *= v_scale
+    qk = (qk_rot + qk_nope) * cfgs.model.sm_scale
+    return qk.astype(softmax_dtype)
+
+  if cfgs.serve.scale_q is not None:
+    q = q / cfgs.serve.scale_q
+    if jnp.issubdtype(k.dtype, jnp.floating):
+      dtype_info = jnp.finfo(k.dtype)
+      q = jnp.clip(q, min=float(dtype_info.min), max=float(dtype_info.max))
+    q = q.astype(k.dtype)
+
+  qk = _qk_dot(q, k, is_seq_along_lane=is_seq_along_lane)
+  qk *= cfgs.model.sm_scale
+  if cfgs.serve.scale_q is not None:
+    qk *= cfgs.serve.scale_q
+  if k_scale is not None:
+    qk *= k_scale
+  return qk.astype(softmax_dtype)
+
+
 def qk_softmax_step(
     q: jax.Array,  # [B, H_kv, TQ, D]
-    k: jax.Array,  # [B, H_kv, D, S] (SEQ) or [B, H_kv, S, D] (HEAD)
+    k: jax.Array,  # [B, H_kv, D_k, S] (SEQ) or [B, H_kv, S, D_k] (HEAD)
     m_prev: jax.Array,  # [H_kv, TQ, 128]
     l_prev: jax.Array,  # [H_kv, TQ, 128]
     is_last_k: Sequence[jax.Array | bool],
@@ -86,6 +163,8 @@ def qk_softmax_step(
     custom_mask: Sequence[jax.Array],
     cfgs: configs.RpaConfigs,
     k_scale: jax.Array | float | None = None,
+    v: jax.Array | None = None,
+    v_scale: jax.Array | float | None = None,
     attention_sink: jax.Array | None = None,
 ) -> tuple[
     jax.Array,
@@ -95,42 +174,30 @@ def qk_softmax_step(
     jax.Array,
     jax.Array,
 ]:
-  """Computes `QK^T`, applies masking/scaling, and advances online `(m, l)`."""
-  b, k_heads, tq, h_size = q.shape
+  """Computes `QK^T`, applies masking/scaling, and advances online `(m, l)`.
+
+  Args:
+    q: Query tile `[B, H_kv, TQ, D]`.
+    k: Key tile `[B, H_kv, D_k, S]` (`SEQ_ALONG_LANE`) or `[B, H_kv, S, D_k]`
+      (`HEAD_ALONG_SUBLANE`).
+    m_prev: Running softmax max `[H_kv, TQ, 128]`.
+    l_prev: Running softmax normalizer `[H_kv, TQ, 128]`.
+    is_last_k: Per-batch flags indicating the final KV tile for a query block.
+    custom_mask: Per-batch boolean attention masks.
+    cfgs: RPA kernel configuration.
+    k_scale: Optional key quantization scale, or `None` if unscaled.
+    v: Value tile used for unrotated key channels in Subspace-RPA mode, or
+      `None` when Subspace-RPA is disabled.
+    v_scale: Optional value quantization scale applied to `qk_nope` in
+      Subspace-RPA mode, or `None` if unscaled.
+    attention_sink: Optional sink logits `[H_kv, TQ, 128]`, or `None` if unused.
+
+  Returns:
+    Tuple `(p, alpha_list, m_next, l_next, m_prev, l_prev)` with attention
+    probabilities and updated online softmax statistics.
+  """
   softmax_dtype = cfgs.layout.softmax_dtype
-
-  if cfgs.serve.scale_q is not None:
-    q = q / cfgs.serve.scale_q
-    if jnp.issubdtype(k.dtype, jnp.floating):
-      dtype_info = jnp.finfo(k.dtype)
-      q = jnp.clip(q, min=float(dtype_info.min), max=float(dtype_info.max))
-    q = q.astype(k.dtype)
-
-  if cfgs.is_seq_along_lane:
-    s = k.shape[-1]
-    qk = lax.dot(
-        q.reshape(-1, tq, h_size),
-        k.reshape(-1, h_size, s),
-        dimension_numbers=(([2], [1]), ([0], [0])),
-        preferred_element_type=jnp.float32,
-    )
-  else:
-    s = k.shape[-2]
-    qk = lax.dot(
-        q.reshape(-1, tq, h_size),
-        k.reshape(-1, s, h_size),
-        dimension_numbers=(([2], [2]), ([0], [0])),
-        preferred_element_type=jnp.float32,
-    )
-  qk = qk.reshape(b, k_heads, tq, s)
-
-  qk *= cfgs.model.sm_scale
-  if cfgs.serve.scale_q is not None:
-    qk *= cfgs.serve.scale_q
-  if k_scale is not None:
-    qk *= k_scale
-
-  qk = qk.astype(softmax_dtype)
+  qk = _compute_qk_logits(q, k, v, cfgs=cfgs, k_scale=k_scale, v_scale=v_scale)
   if cfgs.model.soft_cap is not None:
     qk = cfgs.model.soft_cap * jnp.tanh(qk / cfgs.model.soft_cap)
 

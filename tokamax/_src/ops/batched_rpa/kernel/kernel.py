@@ -90,6 +90,8 @@ def _attend_subchunks(
             custom_mask=custom_mask,
             cfgs=cfgs,
             k_scale=k_scale,
+            v=v,
+            v_scale=v_scale,
             attention_sink=sink_val,
         )
     )
@@ -295,6 +297,8 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
   """Returns the XProf/Percale kernel name for `cfgs`."""
   serve = cfgs.serve
   name = f"RPA{cfgs.mode.symbol}-{serve.kv_layout.symbol}-p{serve.page_size}"
+  if serve.subspace_k_rot_dim is not None:
+    name += f"-sub{serve.subspace_k_rot_dim}"
   name += f"-b{cfgs.batch_size}-q{cfgs.bq_sz}-k{cfgs.bkv_sz}"
   if cfgs.model.sliding_window:
     name += f"-sw{cfgs.model.sliding_window}"

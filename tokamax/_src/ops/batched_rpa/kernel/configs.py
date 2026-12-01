@@ -134,6 +134,161 @@ def num_lane_folds_in_head_dim(
   return fold
 
 
+def get_subspace_aligned_kv_head_dim(
+    head_dim: int,
+    subspace_k_rot_dim: int,
+    kv_layout: KVLayout,
+    kv_packing: int,
+    num_lanes: int,
+    num_sublanes: int,
+) -> int:
+  """Aligned KV head dim for Subspace-RPA (one packed slot per KV head)."""
+  if kv_layout == KVLayout.SEQ_ALONG_LANE:
+    return utils.align_to(
+        subspace_k_rot_dim + head_dim, num_sublanes * kv_packing
+    )
+  return utils.align_to(
+      pl.cdiv(head_dim + 2 * subspace_k_rot_dim, kv_packing),
+      num_lanes,
+  )
+
+
+def _validate_subspace_head_dim(
+    *,
+    head_dim: int,
+    subspace_k_rot_dim: int,
+    kv_dtype: jnp.dtype,
+    kv_layout: KVLayout,
+    num_lanes: int | None,
+    num_sublanes: int | None,
+) -> None:
+  """Validates Subspace-RPA head-dimension and HEAD_ALONG_SUBLANE packing."""
+  if subspace_k_rot_dim >= head_dim:
+    raise NotImplementedError(
+        "Subspace-RPA requires subspace_k_rot_dim < head_dim, got"
+        f" {subspace_k_rot_dim=} and {head_dim=}."
+    )
+  if (
+      kv_layout != KVLayout.HEAD_ALONG_SUBLANE
+      or num_lanes is None
+      or num_sublanes is None
+  ):
+    return
+  kv_packing = utils.get_dtype_packing(kv_dtype)
+  aligned_dim = get_subspace_aligned_kv_head_dim(
+      head_dim,
+      subspace_k_rot_dim,
+      kv_layout,
+      kv_packing,
+      num_lanes,
+      num_sublanes,
+  )
+  compute_head_dim = utils.align_to(head_dim, num_lanes)
+  if compute_head_dim > 2 * aligned_dim or subspace_k_rot_dim > aligned_dim:
+    raise NotImplementedError(
+        "HEAD_ALONG_SUBLANE Subspace-RPA requires"
+        " compute_head_dim <= 2 * aligned_kv_head_dim and"
+        f" subspace_k_rot_dim <= aligned_kv_head_dim, got {head_dim=},"
+        f" {subspace_k_rot_dim=}, aligned_kv_head_dim={aligned_dim}."
+    )
+
+
+def validate_subspace_rpa_config(
+    *,
+    subspace_k_rot_dim: int,
+    dtype_kv: jax.typing.DTypeLike,
+    kv_layout: KVLayout,
+    per_token_scale: bool | None = None,
+    scale_q: int | float | None = None,
+    cp_group_size: int | None = None,
+    head_dim: int | None = None,
+    num_lanes: int | None = None,
+    num_sublanes: int | None = None,
+) -> None:
+  """Raises NotImplementedError for unsupported Subspace-RPA configurations.
+
+  Args:
+    subspace_k_rot_dim: Width of rotated key channels.
+    dtype_kv: KV cache element dtype.
+    kv_layout: Physical KV cache layout.
+    per_token_scale: Whether per-token KV scaling is enabled, or `None` to skip
+      the check.
+    scale_q: Query quantization scale, or `None` if queries are unquantized.
+    cp_group_size: Context-parallel group size, or `None` if disabled.
+    head_dim: Full query/value head dimension, or `None` to skip width checks.
+    num_lanes: TPU lane count, or `None` to skip alignment checks.
+    num_sublanes: TPU sublane count, or `None` to skip layout checks.
+  """
+  if subspace_k_rot_dim <= 0:
+    raise NotImplementedError(
+        "Subspace-RPA requires subspace_k_rot_dim > 0, got"
+        f" {subspace_k_rot_dim=}."
+    )
+  kv_dtype = jnp.dtype(dtype_kv)
+  if not (
+      jnp.issubdtype(kv_dtype, jnp.floating)
+      and utils.get_dtype_bits(kv_dtype) == 8
+  ):
+    raise NotImplementedError(
+        "Subspace-RPA requires an 8-bit floating KV cache dtype, got"
+        f" dtype_kv={kv_dtype}."
+    )
+  if per_token_scale:
+    raise NotImplementedError(
+        f"Subspace-RPA does not support per_token_scale={per_token_scale}."
+    )
+  if scale_q is not None:
+    raise NotImplementedError(
+        f"Subspace-RPA does not support quantized queries ({scale_q=})."
+    )
+  if cp_group_size is not None:
+    raise NotImplementedError(
+        f"Subspace-RPA does not support context parallelism ({cp_group_size=})."
+    )
+  if num_lanes is not None and subspace_k_rot_dim % num_lanes != 0:
+    raise NotImplementedError(
+        f"Subspace-RPA requires subspace_k_rot_dim aligned to {num_lanes=}, got"
+        f" {subspace_k_rot_dim=}."
+    )
+  if head_dim is not None:
+    _validate_subspace_head_dim(
+        head_dim=head_dim,
+        subspace_k_rot_dim=subspace_k_rot_dim,
+        kv_dtype=kv_dtype,
+        kv_layout=kv_layout,
+        num_lanes=num_lanes,
+        num_sublanes=num_sublanes,
+    )
+
+
+def validate_subspace_kv_dtypes(
+    *,
+    k_dtype: jax.typing.DTypeLike,
+    v_dtype: jax.typing.DTypeLike,
+    dtype_kv: jax.typing.DTypeLike,
+    kv_layout: KVLayout,
+) -> None:
+  """Raises ValueError if Subspace-RPA K/V dtypes violate the layout contract."""
+  kv_dtype = jnp.dtype(dtype_kv)
+  expected_k_dtype = (
+      kv_dtype
+      if kv_layout == KVLayout.SEQ_ALONG_LANE
+      else jnp.dtype(jnp.bfloat16)
+  )
+  actual_k_dtype = jnp.dtype(k_dtype)
+  actual_v_dtype = jnp.dtype(v_dtype)
+  if actual_k_dtype != expected_k_dtype:
+    raise ValueError(
+        f"Subspace-RPA ({kv_layout}) expected k.dtype={expected_k_dtype},"
+        f" got k.dtype={actual_k_dtype}."
+    )
+  if actual_v_dtype != kv_dtype:
+    raise ValueError(
+        f"Subspace-RPA expected v.dtype={kv_dtype}, got"
+        f" v.dtype={actual_v_dtype}."
+    )
+
+
 class RpaCase(enum.StrEnum):
   """Represents the different cases for Ragged Paged Attention.
 
@@ -197,6 +352,19 @@ class ServingConfigs:
   return_lse: bool = False
   skip_kv_update: bool = False
   quantize_p: bool = False
+  # Rotated key channel width for Subspace-RPA, or None when disabled.
+  subspace_k_rot_dim: int | None = None
+
+  def __post_init__(self):
+    if self.subspace_k_rot_dim is not None:
+      validate_subspace_rpa_config(
+          subspace_k_rot_dim=self.subspace_k_rot_dim,
+          dtype_kv=self.dtype_kv,
+          kv_layout=self.kv_layout,
+          per_token_scale=self.per_token_scale,
+          scale_q=self.scale_q,
+          cp_group_size=self.cp_group_size,
+      )
 
   @property
   def matmuls_are_8bit(self) -> bool:
@@ -261,6 +429,8 @@ class LayoutConfig:
   kv_layout: KVLayout = KVLayout.HEAD_ALONG_SUBLANE
   per_token_scale: bool = False
   per_token_scale_dtype: jnp.dtype | None = None
+  # Rotated key channel width for Subspace-RPA, or None when disabled.
+  subspace_k_rot_dim: int | None = None
   _num_lanes: int | None = None
   _num_sublanes: int | None = None
 
@@ -284,6 +454,7 @@ class LayoutConfig:
         kv_layout=serve.kv_layout,
         per_token_scale=bool(serve.per_token_scale),
         per_token_scale_dtype=serve.per_token_scale_dtype,
+        subspace_k_rot_dim=serve.subspace_k_rot_dim,
         _num_lanes=num_lanes,
         _num_sublanes=num_sublanes,
     )
@@ -349,6 +520,8 @@ class LayoutConfig:
 
   @property
   def num_lane_folds_in_head_dim(self) -> int:
+    if self.subspace_k_rot_dim is not None:
+      return 1
     return num_lane_folds_in_head_dim(
         self.head_dim, self.dtype_kv, self.kv_layout, self.num_lanes
     )
@@ -363,6 +536,15 @@ class LayoutConfig:
   @property
   def storage_kv_head_dim(self) -> int:
     """Head dimension stored in HBM/VMEM (includes scale channels & fp4 pack)."""
+    if self.subspace_k_rot_dim is not None:
+      return get_subspace_aligned_kv_head_dim(
+          self.head_dim,
+          self.subspace_k_rot_dim,
+          self.kv_layout,
+          self.packing_kv,
+          self.num_lanes,
+          self.num_sublanes,
+      )
     if self.is_seq_along_lane:
       total_head_dim = self.physical_kv_head_dim + self.scale_channels
       return utils.align_to(total_head_dim, self.num_sublanes * self.packing_kv)
@@ -372,6 +554,10 @@ class LayoutConfig:
 
   @property
   def aligned_num_kv_heads_x2(self) -> int:
+    if self.subspace_k_rot_dim is not None:
+      if self.is_seq_along_lane:
+        return self.num_kv_heads
+      return self.num_kv_heads * self.packing_kv
     if self.is_seq_along_lane:
       return self.num_kv_heads * 2
     return utils.align_to(
@@ -381,16 +567,21 @@ class LayoutConfig:
 
   @property
   def kv_hbm_stride(self) -> int:
+    if self.subspace_k_rot_dim is not None:
+      return self.num_kv_heads
     if self.is_seq_along_lane:
       return self.num_kv_heads * 2
     return self.aligned_num_kv_heads_x2 // self.packing_kv
 
   @property
   def bkv_stride(self) -> int:
-    stride = pl.cdiv(
-        self.num_kv_heads * 2 * self.num_lane_folds_in_head_dim,
-        self.packing_kv,
-    )
+    if self.subspace_k_rot_dim is not None:
+      stride = self.num_kv_heads
+    else:
+      stride = pl.cdiv(
+          self.num_kv_heads * 2 * self.num_lane_folds_in_head_dim,
+          self.packing_kv,
+      )
     if utils.has_bank_conflicts(stride):
       stride += 1
     return stride
@@ -398,7 +589,7 @@ class LayoutConfig:
   @property
   def vmem_kv_heads_x2(self) -> int:
     if self.is_seq_along_lane:
-      return self.num_kv_heads * 2
+      return self.kv_hbm_stride
     return self.bkv_stride * self.packing_kv
 
   @property
@@ -465,7 +656,7 @@ class LayoutConfig:
     if self.is_seq_along_lane:
       return (
           total_num_pages,
-          self.num_kv_heads * 2,
+          self.kv_hbm_stride,
           self.storage_kv_head_dim // self.packing_kv,
           self.packing_kv,
           self.page_size,
@@ -510,7 +701,7 @@ class LayoutConfig:
     if self.is_seq_along_lane:
       return (
           batch_size,
-          self.num_kv_heads * 2,
+          self.kv_hbm_stride,
           self.storage_kv_head_dim // self.packing_kv,
           self.packing_kv,
           self.kv_vmem_lanes(bkv_sz),
@@ -727,6 +918,56 @@ class RpaConfigs:
   def acc_scratch_shape(self) -> tuple[int, ...]:
     return self.layout.acc_scratch_shape(self.block.bq_sz)
 
+  def _validate_qkv_shapes(
+      self,
+      q: jax.Array,
+      k: jax.Array,
+      v: jax.Array,
+      layout: LayoutConfig,
+  ) -> None:
+    """Validates Q/K/V shapes (and Subspace-RPA config/dtypes)."""
+    expected_kv_head_dim = layout.physical_kv_head_dim
+    if self.serve.subspace_k_rot_dim is not None:
+      validate_subspace_rpa_config(
+          subspace_k_rot_dim=self.serve.subspace_k_rot_dim,
+          dtype_kv=self.serve.dtype_kv,
+          kv_layout=self.serve.kv_layout,
+          per_token_scale=self.serve.per_token_scale,
+          scale_q=self.serve.scale_q,
+          cp_group_size=self.serve.cp_group_size,
+          head_dim=self.model.head_dim,
+          num_lanes=layout.num_lanes,
+          num_sublanes=layout.num_sublanes,
+      )
+      validate_subspace_kv_dtypes(
+          k_dtype=k.dtype,
+          v_dtype=v.dtype,
+          dtype_kv=self.serve.dtype_kv,
+          kv_layout=self.serve.kv_layout,
+      )
+      exp_k = (
+          q.shape[0],
+          self.model.num_kv_heads,
+          self.serve.subspace_k_rot_dim,
+      )
+      exp_v = (q.shape[0], self.model.num_kv_heads, expected_kv_head_dim)
+      if k.shape != exp_k or v.shape != exp_v:
+        raise ValueError(
+            f"Subspace-RPA expected k={exp_k} and v={exp_v}, got"
+            f" {k.shape=}, {v.shape=}"
+        )
+      return
+
+    if k.shape != v.shape:
+      raise ValueError(f"Expected {k.shape=} to be equal to {v.shape=}")
+    if not (k.shape[2] == v.shape[2] == expected_kv_head_dim):
+      raise ValueError(
+          "Expected number of head dimensions in K and V to be"
+          f" {expected_kv_head_dim} (matching Q shape {q.shape[2]} with"
+          f" packing for {self.serve.dtype_kv}), but got {k.shape[2]=} and"
+          f" {v.shape[2]=}"
+      )
+
   def validate_inputs(
       self,
       q: jax.Array,
@@ -746,22 +987,12 @@ class RpaConfigs:
       raise ValueError(
           f"Expected 3D array for {q.shape=}, {k.shape=}, {v.shape=}"
       )
-    if k.shape != v.shape:
-      raise ValueError(f"Expected {k.shape=} to be equal to {v.shape=}")
     if not (q.shape[0] == k.shape[0] == v.shape[0]):
       raise ValueError(
           "Expected number of sequences in Q, K, and V to be the same, but got"
           f" {q.shape[0]=}, {k.shape[0]=}, and {v.shape[0]=}"
       )
-    expected_kv_head_dim = layout.physical_kv_head_dim
-
-    if not (k.shape[2] == v.shape[2] == expected_kv_head_dim):
-      raise ValueError(
-          "Expected number of head dimensions in K and V to be"
-          f" {expected_kv_head_dim} (matching Q shape {q.shape[2]} with"
-          f" packing for {self.serve.dtype_kv}), but got {k.shape[2]=} and"
-          f" {v.shape[2]=}"
-      )
+    self._validate_qkv_shapes(q, k, v, layout)
 
     if layout.is_seq_along_lane and self.serve.page_size % 128 != 0:
       raise ValueError(

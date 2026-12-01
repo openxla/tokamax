@@ -237,6 +237,7 @@ def _compute_single_token(
         "attention_scope",
         "return_lse",
         "quantize_p",
+        "subspace_k_rot_dim",
     ),
 )
 def batched_ragged_paged_attention_reference(
@@ -271,6 +272,7 @@ def batched_ragged_paged_attention_reference(
     attention_scope: Any = None,
     return_lse: bool = False,
     quantize_p: bool = False,
+    subspace_k_rot_dim: int | None = None,
     **unused_kwargs: Any,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
   """Reference multi-head / grouped-query ragged paged attention in pure JAX.
@@ -294,6 +296,8 @@ def batched_ragged_paged_attention_reference(
     out_dtype: Desired output data type.
     q_scale: Optional query quantization scale.
     k_scale: Optional key quantization scale.
+    subspace_k_rot_dim: Optional rotated key channel width for Subspace-RPA.
+      Must be `None` (unsupported in the reference implementation).
 
   Returns:
     outputs: [total_q_tokens, num_q_heads, head_dim] attention outputs.
@@ -307,6 +311,11 @@ def batched_ragged_paged_attention_reference(
   ):
     raise NotImplementedError(
         "Per-token scale is not supported in"
+        " batched_ragged_paged_attention_reference."
+    )
+  if subspace_k_rot_dim is not None or keys.shape[2] < values.shape[2]:
+    raise NotImplementedError(
+        "Subspace-RPA is not supported in"
         " batched_ragged_paged_attention_reference."
     )
   if out_dtype is None:

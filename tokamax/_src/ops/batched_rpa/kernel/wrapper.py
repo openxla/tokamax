@@ -27,6 +27,23 @@ from tokamax._src.ops.batched_rpa.kernel import tuning
 from tokamax._src.ops.batched_rpa.kernel import utils
 
 
+def infer_subspace_k_rot_dim(keys: jax.Array, values: jax.Array) -> int | None:
+  """Returns K_rot width when keys carry only rotated channels, else None.
+
+  Compares `keys` against `values` (not `queries`) so subbyte formats like
+  packed FP4 `uint8`—where both K and V have half the width of Q—are not
+  mistaken for Subspace-RPA.
+
+  Args:
+    keys: Key tensor whose axis 2 is the stored key width.
+    values: Value tensor whose axis 2 is the stored value width.
+
+  Returns:
+    `keys.shape[2]` when it is smaller than `values.shape[2]`, else `None`.
+  """
+  return keys.shape[2] if keys.shape[2] < values.shape[2] else None
+
+
 @jax.jit(
     static_argnames=(
         "scheduler",
@@ -53,6 +70,7 @@ from tokamax._src.ops.batched_rpa.kernel import utils
         "return_lse",
         "quantize_p",
         "return_raw_output",
+        "subspace_k_rot_dim",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -98,12 +116,14 @@ def ragged_paged_attention(
     quantize_p: bool = False,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
+    subspace_k_rot_dim: int | None = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
   """Perform batched ragged paged attention.
 
   Args:
     queries: [max_num_tokens, num_q_heads, head_dim]. Output of q projection.
-    keys: [max_num_tokens, num_kv_heads, head_dim]. Output of k projection.
+    keys: [max_num_tokens, num_kv_heads, head_dim] (or `subspace_k_rot_dim` in
+      Subspace-RPA mode). Output of k projection.
     values: [max_num_tokens, num_kv_heads, head_dim]. Output of v projection.
     kv_cache: [num_pages, page_size, cdiv(num_kv_heads * 2, kv_packing),
       kv_packing, head_dim]. Stores existing kv cache data where k & vs are
@@ -162,6 +182,8 @@ def ragged_paged_attention(
       If set, queries/keys/values are only used for their shapes and dtypes.
     return_raw_output: If True, return the kernel's output in its packed
       [kv_heads, max_tokens, q_per_kv // q_packing, q_packing, d] layout.
+    subspace_k_rot_dim: Width of rotated key channels when Subspace-RPA is
+      enabled. Defaults to `infer_subspace_k_rot_dim(keys, values)`.
 
   Returns:
     out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -226,6 +248,9 @@ def ragged_paged_attention(
         f" {v_scale=} and {dynamic_v_scale=}"
     )
 
+  if subspace_k_rot_dim is None:
+    subspace_k_rot_dim = infer_subspace_k_rot_dim(keys, values)
+
   serve_cfgs = configs.ServingConfigs(
       num_seqs=max_num_seqs,
       num_page_indices=num_page_indices,
@@ -246,6 +271,7 @@ def ragged_paged_attention(
       return_lse=return_lse,
       skip_kv_update=skip_kv_update,
       quantize_p=quantize_p,
+      subspace_k_rot_dim=subspace_k_rot_dim,
   )
   layout = configs.LayoutConfig.from_configs(model_cfgs, serve_cfgs)
 
@@ -268,6 +294,7 @@ def ragged_paged_attention(
         kv_layout=kv_layout,
         page_size=page_size,
         attention_sink=attention_sink,
+        subspace_k_rot_dim=subspace_k_rot_dim,
     )
 
   default_decode, default_prefill = tuning.calculate_block_sizes(
@@ -400,12 +427,40 @@ def get_kv_cache_shape(
     chip_version: pltpu.ChipVersion = pltpu.ChipVersion.TPU_7X,
     use_per_token_scale: bool = False,
     scale_dtype: jax.typing.DTypeLike | None = None,
+    subspace_k_rot_dim: int | None = None,
 ) -> tuple[int, ...]:
-  """Return the HBM KV-cache shape for the given model and chip."""
+  """Return the HBM KV-cache shape for the given model and chip.
+
+  Args:
+    total_num_pages: Total number of KV-cache pages to allocate.
+    page_size: Number of tokens per page.
+    actual_num_kv_heads: Number of logical KV heads.
+    actual_head_dim: Logical head dimension (or halved width for packed fp4).
+    kv_dtype: KV-cache element dtype.
+    kv_layout: Physical KV-cache layout.
+    chip_version: Target TPU chip version for lane/sublane alignment.
+    use_per_token_scale: Whether per-token KV scales are stored inline.
+    scale_dtype: Dtype of per-token scales, or `None` when unused.
+    subspace_k_rot_dim: Width of rotated key channels for compact Subspace-RPA
+      storage, or `None` for the standard 2-slot-per-KV-head cache shape.
+
+  Returns:
+    5D HBM KV-cache shape tuple matching `kv_layout`.
+  """
   chip_info = pltpu.get_tpu_info_for_chip(chip_version, 1)
   # For packed fp4 (`uint8`), callers pass the already-halved `k.shape[2]`
   # dimension; `LayoutConfig.head_dim` expects the un-halved query head dim.
   kv_dtype_resolved = jnp.dtype(kv_dtype)
+  if subspace_k_rot_dim is not None:
+    configs.validate_subspace_rpa_config(
+        subspace_k_rot_dim=subspace_k_rot_dim,
+        dtype_kv=kv_dtype_resolved,
+        kv_layout=kv_layout,
+        per_token_scale=use_per_token_scale,
+        head_dim=actual_head_dim,
+        num_lanes=chip_info.num_lanes,
+        num_sublanes=chip_info.num_sublanes,
+    )
   logical_head_dim = (
       actual_head_dim * 2 if kv_dtype_resolved == jnp.uint8 else actual_head_dim
   )
@@ -422,6 +477,7 @@ def get_kv_cache_shape(
       per_token_scale_dtype=(
           None if scale_dtype is None else jnp.dtype(scale_dtype)
       ),
+      subspace_k_rot_dim=subspace_k_rot_dim,
       _num_lanes=chip_info.num_lanes,
       _num_sublanes=chip_info.num_sublanes,
   )
@@ -517,6 +573,94 @@ def unfold_kv_cache_head_dim(
   )
 
 
+def _pack_kv_seq_along_lane(
+    kv: jax.Array,
+    *,
+    aligned_kv_head_dim: int,
+    kv_packing: int,
+    align_tokens: int,
+) -> jax.Array:
+  """Pads and transposes `[T, slots, D]` KV into `[slots, D//p, p, T_pad]`."""
+  total_tokens, num_slots, head_dim = kv.shape
+  padded_total_tokens = utils.align_to(total_tokens, align_tokens)
+  return (
+      jnp.pad(
+          kv,
+          (
+              (0, padded_total_tokens - total_tokens),
+              (0, 0),
+              (0, aligned_kv_head_dim - head_dim),
+          ),
+          constant_values=0,
+      )
+      .reshape(
+          padded_total_tokens,
+          num_slots,
+          aligned_kv_head_dim // kv_packing,
+          kv_packing,
+      )
+      .transpose(1, 2, 3, 0)
+  )
+
+
+def _prepare_subspace_kv_inputs(
+    k: jax.Array,
+    v: jax.Array,
+    *,
+    layout: configs.LayoutConfig,
+    kv_dtype: jnp.dtype,
+    k_scale: jax.Array | None,
+    v_scale: jax.Array | None,
+    kv_layout: configs.KVLayout,
+    page_size: int,
+    subspace_k_rot_dim: int,
+) -> jax.Array:
+  """Validates and packs Subspace-RPA `(K_rot, V)` into kernel HBM layout."""
+  total_q_tokens, actual_num_kv_heads, actual_kv_head_dim = v.shape
+  configs.validate_subspace_rpa_config(
+      subspace_k_rot_dim=subspace_k_rot_dim,
+      dtype_kv=kv_dtype,
+      kv_layout=kv_layout,
+      per_token_scale=k_scale is not None or v_scale is not None,
+      head_dim=actual_kv_head_dim,
+      num_lanes=layout.num_lanes,
+      num_sublanes=layout.num_sublanes,
+  )
+  configs.validate_subspace_kv_dtypes(
+      k_dtype=k.dtype,
+      v_dtype=v.dtype,
+      dtype_kv=kv_dtype,
+      kv_layout=kv_layout,
+  )
+  expected_k_shape = (total_q_tokens, actual_num_kv_heads, subspace_k_rot_dim)
+  if k.shape != expected_k_shape:
+    raise ValueError(
+        f"Subspace-RPA expected k.shape={expected_k_shape}, got {k.shape=}."
+    )
+  aligned_kv_head_dim = layout.storage_kv_head_dim
+  if layout.is_seq_along_lane:
+    return _pack_kv_seq_along_lane(
+        jnp.concatenate([k, v], axis=-1),
+        aligned_kv_head_dim=aligned_kv_head_dim,
+        kv_packing=layout.packing_kv,
+        align_tokens=max(layout.num_lanes, page_size),
+    )
+  v_pad = jnp.pad(
+      v,
+      ((0, 0), (0, 0), (0, 2 * aligned_kv_head_dim - actual_kv_head_dim)),
+      constant_values=0,
+  )
+  v0 = v_pad[:, :, None, :aligned_kv_head_dim]
+  v1 = v_pad[:, :, None, aligned_kv_head_dim : 2 * aligned_kv_head_dim]
+  k_pad = jnp.pad(
+      k,
+      ((0, 0), (0, 0), (0, aligned_kv_head_dim - subspace_k_rot_dim)),
+      constant_values=0,
+  )
+  k_bytes = jax.lax.bitcast_convert_type(k_pad, kv_dtype).swapaxes(-1, -2)
+  return jnp.concatenate([v0, v1, k_bytes], axis=2)
+
+
 def prepare_inputs(
     q: jax.Array,
     k: jax.Array,
@@ -528,11 +672,32 @@ def prepare_inputs(
     kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
     page_size: int = 128,
     attention_sink: jax.Array | None = None,
+    subspace_k_rot_dim: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
-  """Pad and pack Q, K, V (+ optional scales/sink) into kernel HBM layouts."""
+  """Pad and pack Q, K, V (+ optional scales/sink) into kernel HBM layouts.
+
+  Args:
+    q: Query tensor `[total_q_tokens, num_q_heads, head_dim]`.
+    k: Key tensor `[total_q_tokens, num_kv_heads, k_head_dim]`.
+    v: Value tensor `[total_q_tokens, num_kv_heads, v_head_dim]`.
+    q_dtype: Query element dtype.
+    kv_dtype: KV-cache element dtype.
+    k_scale: Optional per-token key scale tensor, or `None` if unused.
+    v_scale: Optional per-token value scale tensor, or `None` if unused.
+    kv_layout: Physical KV-cache layout.
+    page_size: Number of tokens per page.
+    attention_sink: Optional `[num_q_heads]` sink logits, or `None` if unused.
+    subspace_k_rot_dim: Width of rotated key channels for Subspace-RPA, or
+      `None` to infer from `k.shape[2] < v.shape[2]` (standard K/V when equal).
+
+  Returns:
+    Tuple `(q_hbm, new_kv_hbm, attention_sink_hbm)` packed for the RPA kernel.
+  """
   total_q_tokens, actual_num_q_heads, actual_q_head_dim = q.shape
-  _, actual_num_kv_heads, actual_kv_head_dim = k.shape
+  _, actual_num_kv_heads, actual_kv_head_dim = v.shape
   has_per_token_scale = k_scale is not None and v_scale is not None
+  if subspace_k_rot_dim is None:
+    subspace_k_rot_dim = infer_subspace_k_rot_dim(k, v)
 
   layout = configs.LayoutConfig(
       num_q_heads=actual_num_q_heads,
@@ -545,6 +710,7 @@ def prepare_inputs(
       kv_layout=kv_layout,
       per_token_scale=has_per_token_scale,
       per_token_scale_dtype=k_scale.dtype if has_per_token_scale else None,
+      subspace_k_rot_dim=subspace_k_rot_dim,
   )
 
   num_q_heads_per_kv_head = layout.num_q_heads_per_kv_head
@@ -552,7 +718,6 @@ def prepare_inputs(
   kv_packing = layout.packing_kv
   aligned_num_q_heads_per_kv_head = layout.aligned_num_q_heads_per_kv_head
   aligned_q_head_dim = layout.aligned_q_head_dim
-  aligned_kv_head_dim = layout.storage_kv_head_dim
   num_lanes = layout.num_lanes
 
   # queries: (T, H, D) -> (H_kv, T, G // q_packing, q_packing, D)
@@ -582,6 +747,34 @@ def prepare_inputs(
       .swapaxes(0, 1)
   )
 
+  if attention_sink is not None:
+    attention_sink = jnp.pad(
+        attention_sink.reshape(actual_num_kv_heads, num_q_heads_per_kv_head),
+        (
+            (0, 0),
+            (0, aligned_num_q_heads_per_kv_head - num_q_heads_per_kv_head),
+        ),
+        constant_values=-jnp.inf,
+    )
+    attention_sink = jnp.broadcast_to(
+        attention_sink[..., None], (*attention_sink.shape, num_lanes)
+    )
+
+  if subspace_k_rot_dim is not None:
+    new_kv_hbm = _prepare_subspace_kv_inputs(
+        k,
+        v,
+        layout=layout,
+        kv_dtype=kv_dtype,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        kv_layout=kv_layout,
+        page_size=page_size,
+        subspace_k_rot_dim=subspace_k_rot_dim,
+    )
+    return o_hbm_alias_q_hbm, new_kv_hbm, attention_sink
+
+  aligned_kv_head_dim = layout.storage_kv_head_dim
   actual_num_kv_heads_x2 = actual_num_kv_heads * 2
   num_kv_heads_x2_aligned = layout.aligned_num_kv_heads_x2
 
@@ -602,27 +795,13 @@ def prepare_inputs(
     actual_kv_head_dim += num_scale_channels
 
   if layout.is_seq_along_lane:
-    align_tokens = max(num_lanes, page_size)
-    padded_total_tokens = utils.align_to(total_q_tokens, align_tokens)
-    new_kv_hbm = (
-        jnp.pad(
-            jnp.concatenate([k, v], axis=-1).reshape(
-                total_q_tokens, actual_num_kv_heads_x2, actual_kv_head_dim
-            ),
-            (
-                (0, padded_total_tokens - total_q_tokens),
-                (0, 0),
-                (0, aligned_kv_head_dim - actual_kv_head_dim),
-            ),
-            constant_values=0,
-        )
-        .reshape(
-            padded_total_tokens,
-            actual_num_kv_heads_x2,
-            aligned_kv_head_dim // kv_packing,
-            kv_packing,
-        )
-        .transpose(1, 2, 3, 0)
+    new_kv_hbm = _pack_kv_seq_along_lane(
+        jnp.concatenate([k, v], axis=-1).reshape(
+            total_q_tokens, actual_num_kv_heads_x2, actual_kv_head_dim
+        ),
+        aligned_kv_head_dim=aligned_kv_head_dim,
+        kv_packing=kv_packing,
+        align_tokens=max(num_lanes, page_size),
     )
   else:
     kv = jnp.concatenate([k, v], axis=-1).reshape(
@@ -655,19 +834,6 @@ def prepare_inputs(
         num_kv_heads_x2_aligned // kv_packing,
         kv_packing,
         aligned_kv_head_dim,
-    )
-
-  if attention_sink is not None:
-    attention_sink = jnp.pad(
-        attention_sink.reshape(actual_num_kv_heads, num_q_heads_per_kv_head),
-        (
-            (0, 0),
-            (0, aligned_num_q_heads_per_kv_head - num_q_heads_per_kv_head),
-        ),
-        constant_values=-jnp.inf,
-    )
-    attention_sink = jnp.broadcast_to(
-        attention_sink[..., None], (*attention_sink.shape, num_lanes)
     )
 
   return o_hbm_alias_q_hbm, new_kv_hbm, attention_sink

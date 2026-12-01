@@ -99,6 +99,18 @@ def calculate_block_sizes(
     ValueError: If no candidate tile fits within `vmem_limit_bytes`.
   """
   tpu_info = pltpu.get_tpu_info()
+  if serve_cfgs.subspace_k_rot_dim is not None:
+    configs.validate_subspace_rpa_config(
+        subspace_k_rot_dim=serve_cfgs.subspace_k_rot_dim,
+        dtype_kv=serve_cfgs.dtype_kv,
+        kv_layout=serve_cfgs.kv_layout,
+        per_token_scale=serve_cfgs.per_token_scale,
+        scale_q=serve_cfgs.scale_q,
+        cp_group_size=serve_cfgs.cp_group_size,
+        head_dim=model_cfgs.head_dim,
+        num_lanes=tpu_info.num_lanes,
+        num_sublanes=tpu_info.num_sublanes,
+    )
   if cfg is None:
     cfg = TuningConfig.from_tpu_info(tpu_info)
   layout = configs.LayoutConfig.from_configs(
