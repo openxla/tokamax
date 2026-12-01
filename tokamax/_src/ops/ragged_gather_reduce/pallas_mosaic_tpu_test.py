@@ -203,18 +203,24 @@ class PallasTpuRaggedGatherReduceTest(test_base.RaggedGatherReduceTestBase):
       (4, 255),
       # 128 valid routes in tokens [0, 32): adjacent pairs with empty tail.
       (4, 128),
+      # Genuine 129-route blocks (contiguous and far last token).
+      (4, 129),
+      (4, 128, 63),
   )
   def test_block_route_dispatch(
-      self, reduce_group_size, num_prefix_routes
+      self, reduce_group_size, num_prefix_routes, extra_token=None
   ):
     """Checks custom single-block masks across dense/pair/scatter paths."""
     num_tokens, hidden_size = 64, 1024
     x, indices, topk_weights, _ = test_base.make_inputs(
         num_tokens, reduce_group_size, hidden_size, "all", num_rows=64
     )
-    valid_rows_mask = (
-        jnp.arange(num_tokens * reduce_group_size) < num_prefix_routes
-    )
+    route_ids = jnp.arange(num_tokens * reduce_group_size)
+    valid_rows_mask = route_ids < num_prefix_routes
+    if extra_token is not None:
+      valid_rows_mask = jnp.logical_or(
+          valid_rows_mask, route_ids == extra_token * reduce_group_size
+      )
     out = pallas_mosaic_tpu_kernel.ragged_gather_reduce(
         x, indices, topk_weights, valid_rows_mask, reduce_group_size
     )
@@ -259,19 +265,18 @@ class PallasTpuRaggedGatherReduceTest(test_base.RaggedGatherReduceTestBase):
     )
     _assert_close(out, expected)
 
-  @parameterized.parameters("random", "none")
-  def test_masked_tail_and_empty_block_ignore_non_finite_x0(
-      self, valid_mode
-  ):
-    """Padded invalid slots (row 0, weight 0) must not read NaN/Inf row 0."""
+  @parameterized.parameters("random", "none", "uneven_pairs")
+  def test_masked_tail_and_empty_block_ignore_non_finite_x0(self, valid_mode):
+    """Padded invalid slots must not read NaN/Inf from row 0 or row 1."""
     num_tokens, reduce_group_size, hidden_size = 130, 8, 1024
     x, indices, topk_weights, valid_rows_mask = test_base.make_inputs(
         num_tokens, reduce_group_size, hidden_size, valid_mode, num_rows=64
     )
-    # Point valid routes away from row 0, then poison row 0 with NaN/Inf.
-    indices = jnp.maximum(indices, 1)
-    x = x.at[0, : hidden_size // 2].set(jnp.nan)
-    x = x.at[0, hidden_size // 2 :].set(jnp.inf)
+    # Point valid routes away from rows 0 and 1, then poison both with NaN/Inf
+    # (a zeroed inverted-parity slot decodes to row 1).
+    indices = jnp.maximum(indices, 2)
+    x = x.at[:2, : hidden_size // 2].set(jnp.nan)
+    x = x.at[:2, hidden_size // 2 :].set(jnp.inf)
     out = pallas_mosaic_tpu_kernel.ragged_gather_reduce(
         x, indices, topk_weights, valid_rows_mask, reduce_group_size
     )
@@ -417,6 +422,7 @@ class PallasTpuRaggedGatherReduceTest(test_base.RaggedGatherReduceTestBase):
         num_tokens, reduce_group_size
     )
     rib = pallas_mosaic_tpu_kernel.ROUTE_INDEX_BITS
+    rpb = pallas_mosaic_tpu_kernel.ROUTE_PARITY_BIT
     for b in range(num_blocks):
       t0 = b * pallas_mosaic_tpu_kernel.TOKEN_BLOCK
       t1 = min(t0 + pallas_mosaic_tpu_kernel.TOKEN_BLOCK, num_tokens)
@@ -425,14 +431,21 @@ class PallasTpuRaggedGatherReduceTest(test_base.RaggedGatherReduceTestBase):
       for t in range(t0, t1):
         for g in range(reduce_group_size):
           if valid_2d[t, g]:
-            expected_meta.append(int(idx_2d[t, g]) | ((t - t0) << rib))
+            idx = int(idx_2d[t, g])
+            expected_meta.append(
+                (idx >> 1) | ((~idx & 1) << rpb) | ((t - t0) << rib)
+            )
             expected_w.append(float(w_2d[t, g]))
       n = len(expected_meta)
       np.testing.assert_array_equal(meta_2d[b, :n], expected_meta)
       np.testing.assert_array_equal(meta_2d[b, n:], 0)
       np.testing.assert_array_equal(weights_2d[b, :n], expected_w)
       np.testing.assert_array_equal(weights_2d[b, n:], 0.0)
-      expected_count = 129 if (valid_mode == "uneven_pairs" and n == 128) else n
+      # Two-route blocks without adjacent equal pairs report a negated count.
+      two_route_count = 2 * pallas_mosaic_tpu_kernel.TOKEN_BLOCK
+      expected_count = (
+          -n if (valid_mode == "uneven_pairs" and n == two_route_count) else n
+      )
       np.testing.assert_array_equal(counts_2d[b], expected_count)
 
 
