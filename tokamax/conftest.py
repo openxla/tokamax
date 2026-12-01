@@ -22,15 +22,9 @@ from absl import flags
 import jax
 import pytest
 
-# Backward-compatibility smoke mode, set by the `compat-tests` CI job. A JAX
-# compat break -- a renamed symbol, a Mosaic lowering that changed -- fails
-# every case of the kernel it touches, so one case per test function finds it,
-# and the rest of a parameter grid only re-proves it. Each test function runs
-# until one of its cases has actually run; the remaining cases are skipped.
-#
-# Decided at run time rather than by deselecting at collection, because a
-# case can skip itself (a GPU-only dtype on TPU): that one does not count, and
-# the next case gets its turn.
+# Compat smoke mode runs at most one executed case per test function to
+# quickly catch breaking JAX changes. Evaluated dynamically so skipped cases
+# yield to the next parameterized case.
 _COMPAT_SMOKE = os.environ.get('TOKAMAX_COMPAT_SMOKE') == '1'
 
 # Test function -> node ID of the case that ran it.
@@ -40,11 +34,8 @@ _smoke_ran: dict[tuple[object, object], str] = {}
 def _smoke_key(item: pytest.Item) -> tuple[object, object]:
   """Identifies the test function a collected case was generated from.
 
-  absl's `parameterized` wraps every generated case with `functools.wraps`, so
-  unwrapping leads each case back to the one function it came from; pytest's
-  own `parametrize` reuses that function directly. Keyed by class too, because
-  a method inherited from a `*TestBase` is the same function in every subclass,
-  and each subclass tests a different implementation.
+  Unwraps functools.wraps wrappers and pairs with item.cls/module to group
+  cases.
 
   Args:
     item: A collected test case.
@@ -65,16 +56,8 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
-  # pytest calls this once per phase of each test case:
-  #   - after setup (`call.when == 'setup'`),
-  #   - after the test function runs (`call.when == 'call'`),
-  #   - after teardown (`call.when == 'teardown'`).
-  # Only the `call` phase can mark a test function as run: a case skipped in
-  # `pytest_runtest_setup` above, or one that fails in setup, never reaches it,
-  # and a case that skips itself reports `call` as skipped.
   report = yield
-  # A failure counts as having run: the case is reported, and the rest of the
-  # grid would only fail the same way.
+  # Record the test function as run only after a completed or failed call phase.
   if _COMPAT_SMOKE and call.when == 'call' and not report.skipped:
     _smoke_ran.setdefault(_smoke_key(item), item.nodeid)
   return report
