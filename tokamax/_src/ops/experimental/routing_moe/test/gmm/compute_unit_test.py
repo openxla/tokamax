@@ -46,6 +46,7 @@ def _compute_config(
           pltpu.ChipVersion.TPU_7X
       ),
       dynamic_quant=quant,
+      static_quant=None,
       w_quant=None,
   )
 
@@ -156,6 +157,125 @@ class MatmulTest(parameterized.TestCase):
         rtol=1e-1,
         atol=1e-1,
     )
+
+  @parameterized.product(
+      w_dtype=[jnp.float8_e4m3fn, jnp.int8],
+      w_q_block_size=[128, 512, 1024],
+      is_replicated_scale=[False, True],
+      has_bias=[False, True],
+  )
+  def test_prequantized_per_row(
+      self,
+      w_dtype: jnp.dtype,
+      w_q_block_size: int,
+      is_replicated_scale: bool,
+      has_bias: bool,
+  ):
+    x, w, bias = _inputs(has_bias)
+    w_q, w_scale = _quantize_w(w, w_dtype, w_q_block_size)
+    q_spec = spec.SubchannelQuantSpec(
+        block_size=_TILE_K, is_replicated_scale=is_replicated_scale
+    )
+    scales, inv_scales = quant_util.compute_scale(x, w_dtype, q_spec)
+    x_q = quant_util.quantize(x, inv_scales, w_dtype)
+    scales_f32 = scales.astype(jnp.float32)
+    if is_replicated_scale:
+      packed_scales = [jnp.broadcast_to(scales_f32, (_TILE_M, 256))]
+    else:
+      packed_scales = [scales_f32]
+    cfg = config.ComputeConfig(
+        matmul_mode=config.MatmulMode.QUANTIZED,
+        matmul_dtype=jnp.dtype(w_dtype),
+        acc_dtype=jnp.dtype(jnp.bfloat16),
+        tpu_info=extended_tpu_info.ExtendedTpuInfo.from_chip(
+            pltpu.ChipVersion.TPU_7X
+        ),
+        dynamic_quant=None,
+        static_quant=q_spec,
+        w_quant=spec.SubchannelQuantSpec(
+            block_size=w_q_block_size, is_replicated_scale=False
+        ),
+    )
+
+    actual = compute.matmul(cfg, x_q, w_q, w_scale, bias, packed_scales)
+
+    self.assertEqual(actual.dtype, cfg.acc_dtype)
+    np.testing.assert_allclose(
+        actual.astype(jnp.float32),
+        _reference(x, w_q, w_scale, bias),
+        rtol=1e-1,
+        atol=1e-1,
+    )
+
+  def test_prequantized_non_dividing_w_block(self):
+    kx, kw = jax.random.split(jax.random.key(1), 2)
+    tile_k, w_q_block_size = 1536, 768
+    x = jax.random.normal(kx, (_TILE_M, tile_k), jnp.bfloat16)
+    w = jax.random.normal(kw, (tile_k, _TILE_N), jnp.float32) / tile_k**0.5
+    w_q, w_scale = _quantize_w(w, jnp.float8_e4m3fn, w_q_block_size)
+    q_spec = spec.SubchannelQuantSpec(
+        block_size=tile_k, is_replicated_scale=True
+    )
+    scales, inv_scales = quant_util.compute_scale(x, jnp.float8_e4m3fn, q_spec)
+    x_q = quant_util.quantize(x, inv_scales, jnp.float8_e4m3fn)
+    packed_scales = [
+        jnp.broadcast_to(scales.astype(jnp.float32), (_TILE_M, 256))
+    ]
+    cfg = config.ComputeConfig(
+        matmul_mode=config.MatmulMode.QUANTIZED,
+        matmul_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        acc_dtype=jnp.dtype(jnp.bfloat16),
+        tpu_info=extended_tpu_info.ExtendedTpuInfo.from_chip(
+            pltpu.ChipVersion.TPU_7X
+        ),
+        dynamic_quant=None,
+        static_quant=q_spec,
+        w_quant=spec.SubchannelQuantSpec(
+            block_size=w_q_block_size, is_replicated_scale=False
+        ),
+    )
+
+    actual = compute.matmul(cfg, x_q, w_q, w_scale, None, packed_scales)
+
+    np.testing.assert_allclose(
+        actual.astype(jnp.float32),
+        _reference(x, w_q, w_scale, None),
+        rtol=1e-1,
+        atol=1e-1,
+    )
+
+  def test_prequant_x_scale_mismatch_raises(self):
+    x, w, bias = _inputs(False)
+    w_q, w_scale = _quantize_w(w, jnp.float8_e4m3fn, 512)
+    q_spec = spec.SubchannelQuantSpec(
+        block_size=_TILE_K, is_replicated_scale=True
+    )
+    prequant_cfg = config.ComputeConfig(
+        matmul_mode=config.MatmulMode.QUANTIZED,
+        matmul_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        acc_dtype=jnp.dtype(jnp.bfloat16),
+        tpu_info=extended_tpu_info.ExtendedTpuInfo.from_chip(
+            pltpu.ChipVersion.TPU_7X
+        ),
+        dynamic_quant=None,
+        static_quant=q_spec,
+        w_quant=spec.SubchannelQuantSpec(
+            block_size=512, is_replicated_scale=False
+        ),
+    )
+    with self.assertRaisesRegex(ValueError, "x_scale must be provided"):
+      compute.matmul(prequant_cfg, x, w_q, w_scale, bias)
+
+    dyn_cfg = _compute_config(config.MatmulMode.QUANTIZED, jnp.float8_e4m3fn)
+    with self.assertRaisesRegex(ValueError, "x_scale cannot be provided"):
+      compute.matmul(
+          dyn_cfg,
+          x,
+          w_q,
+          w_scale,
+          bias,
+          [jnp.ones((_TILE_M, 1), dtype=jnp.float32)],
+      )
 
 
 if __name__ == "__main__":

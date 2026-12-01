@@ -34,6 +34,10 @@ _UNIT_SHARDINGS = (
     helper_cases.MoESharding(tp=2),
     helper_cases.MoESharding(ep=2, tp=2),
 )
+_FP8_GATHER_FORMAT = out_format.ActivationFormat(
+    dtype=jnp.float8_e4m3fn,
+    quant=out_format.auto_quant,
+)
 _FP8_SCATTER_FORMAT = out_format.ActivationFormat(
     dtype=jnp.float8_e4m3fn,
     quant=out_format.auto_quant,
@@ -151,6 +155,15 @@ class MoEUnitTest(MoETestCase):
         remote_scatter=True, scatter_format=scatter_format
     )
     self.check_matches_reference(helper_shapes.BASIC, layout, moe_plan=moe_plan)
+
+  @parameterized.product(sharding=_UNIT_SHARDINGS, use_sp=[True, False])
+  def test_fp8_gather(self, sharding: helper_cases.MoESharding, use_sp: bool):
+    shape = dataclasses.replace(
+        helper_shapes.BASIC, w_dtype=jnp.dtype(jnp.float8_e4m3fn)
+    )
+    layout = moe_test_lib.WeightLayout(sharding, use_sp=use_sp)
+    moe_plan = moe_plan_lib.RoutingMoEPlan(gather_format=_FP8_GATHER_FORMAT)
+    self.check_matches_reference(shape, layout, moe_plan=moe_plan)
 
   @parameterized.product(sharding=_UNIT_SHARDINGS, use_sp=[True, False])
   def test_fp8_scatter(self, sharding: helper_cases.MoESharding, use_sp: bool):

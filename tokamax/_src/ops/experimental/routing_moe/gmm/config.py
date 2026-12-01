@@ -101,19 +101,88 @@ class ComputeConfig:
   acc_dtype: jnp.dtype
   tpu_info: extended_tpu_info.ExtendedTpuInfo
   dynamic_quant: tensor_spec.SubchannelQuantSpec | None
+  static_quant: tensor_spec.SubchannelQuantSpec | None
   w_quant: tensor_spec.WeightQuantSpec | None
+
+  @property
+  def lhs_quant(self) -> tensor_spec.SubchannelQuantSpec | None:
+    if self.dynamic_quant is not None:
+      return self.dynamic_quant
+    return self.static_quant
 
 
 def _make_compute_config(
     x_dtype: jnp.dtype,
     matmul_dtype: jnp.dtype,
     *,
+    x_quant: tensor_spec.QuantSpec | None = None,
     w: tensor_spec.WeightSpec,
     acc_dtype: jnp.dtype,
     block_size: int | None,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> ComputeConfig:
   """Builds the `ComputeConfig` for one projection from its LHS dtype."""
+  if x_quant is not None:
+    if not isinstance(x_quant, tensor_spec.SubchannelQuantSpec):
+      raise NotImplementedError(
+          "Only Subchannel pre-quantization is supported for x."
+      )
+    if not isinstance(w.quant, tensor_spec.SubchannelQuantSpec):
+      raise NotImplementedError(
+          "Pre-quantized x requires SubchannelQuantSpec weights."
+      )
+    if matmul_dtype != x_dtype:
+      raise ValueError(
+          f"matmul_dtype ({matmul_dtype}) must match pre-quantized x dtype"
+          f" ({x_dtype})."
+      )
+    both_float = jnp.issubdtype(x_dtype, jnp.floating) and jnp.issubdtype(
+        w.dtype, jnp.floating
+    )
+    both_int = jnp.issubdtype(x_dtype, jnp.integer) and jnp.issubdtype(
+        w.dtype, jnp.integer
+    )
+    if not (both_float or both_int):
+      raise ValueError(
+          f"Pre-quantized x dtype ({x_dtype}) and w dtype ({w.dtype}) must"
+          " both be floating-point or both be integer."
+      )
+    if jax.dtypes.itemsize_bits(x_dtype) != 8:
+      raise ValueError(
+          f"Pre-quantized x dtype must be 8 bits. Got {x_dtype}."
+      )
+    if not tpu_info.is_dtype_supported(
+        x_dtype
+    ) or not tpu_info.is_dtype_supported(w.dtype):
+      raise NotImplementedError(
+          f"Pre-quantized dtypes ({x_dtype}, {w.dtype}) are not supported on"
+          f" {tpu_info.chip_version}."
+      )
+    if both_float:
+      supported = tpu_info.is_matmul_supported(x_dtype, w.dtype) or (
+          extended_tpu_info.fits_in(w.dtype, x_dtype)
+          and tpu_info.is_matmul_supported(x_dtype, x_dtype)
+      )
+    else:
+      wi, xi = jnp.iinfo(w.dtype), jnp.iinfo(x_dtype)
+      supported = tpu_info.is_matmul_supported(x_dtype, w.dtype) or (
+          wi.min >= xi.min and wi.max <= xi.max
+      )
+    if not supported:
+      raise ValueError(
+          f"Pre-quantized x dtype ({x_dtype}) with w dtype ({w.dtype}) is not"
+          f" supported on {tpu_info.chip_version}."
+      )
+    return ComputeConfig(
+        matmul_mode=MatmulMode.QUANTIZED,
+        matmul_dtype=matmul_dtype,
+        acc_dtype=acc_dtype,
+        tpu_info=tpu_info,
+        dynamic_quant=None,
+        static_quant=x_quant,
+        w_quant=w.quant,
+    )
+
   match w.quant:
     case None:
       if matmul_dtype != x_dtype:
@@ -154,6 +223,7 @@ def _make_compute_config(
       acc_dtype=acc_dtype,
       tpu_info=tpu_info,
       dynamic_quant=dynamic_quant,
+      static_quant=None,
       w_quant=w.quant,
   )
 
@@ -241,6 +311,11 @@ class RoutingGmmConfig:
   out: ActivationConfig
   tpu_info: extended_tpu_info.ExtendedTpuInfo
 
+  @property
+  def inter_dtype(self) -> jnp.dtype:
+    """Unquantized activation dtype for intermediates and unquantized outputs."""
+    return plan_lib.inter_dtype(self.spec.x)
+
   def __post_init__(self) -> None:
     self._validate_dtypes()
     self._validate_out()
@@ -272,6 +347,7 @@ class RoutingGmmConfig:
     compute_cfg = _make_compute_config(
         spec.x.dtype,
         plan.matmul_dtype,
+        x_quant=spec.x.quant,
         w=spec.w,
         acc_dtype=plan.acc_dtype,
         block_size=plan.x_quant_block_size,
@@ -280,7 +356,7 @@ class RoutingGmmConfig:
     compute2_cfg = None
     if spec.w2 is not None and plan.w2_matmul_dtype is not None:
       compute2_cfg = _make_compute_config(
-          spec.x.dtype,
+          plan_lib.inter_dtype(spec.x),
           plan.w2_matmul_dtype,
           w=spec.w2,
           acc_dtype=plan.acc_dtype,
@@ -309,9 +385,8 @@ class RoutingGmmConfig:
 
   def _validate_dtypes(self) -> None:
     """Validates precision and quantization invariants."""
-    if self.spec.x.quant is not None:
-      # TODO: Load pre-computed scales in compute.
-      raise NotImplementedError("Pre-quantized x is not supported yet.")
+    if self.compute.static_quant != self.spec.x.quant:
+      raise ValueError("compute.static_quant must match spec.x.quant.")
     w, w2 = self.spec.w, self.spec.w2
     if (w2 is None) != (self.plan.w2_matmul_dtype is None):
       raise ValueError("w2 and plan.w2_matmul_dtype must be set together.")
@@ -331,7 +406,7 @@ class RoutingGmmConfig:
     ):
       raise ValueError(
           "plan.x_quant_block_size has no effect when neither x nor the w2"
-          " input is quantized."
+          " input is dynamically quantized."
       )
     if self.plan.acc_dtype not in (jnp.bfloat16.dtype, jnp.float32.dtype):
       raise ValueError(
@@ -375,22 +450,28 @@ class RoutingGmmConfig:
       assert self.plan.w2_matmul_dtype is not None
       _validate_block_scaled_weight(self.spec.w2, self.plan.w2_matmul_dtype)
 
+  def _validate_unquantized_out(
+      self, out_spec: tensor_spec.ActivationSpec
+  ) -> None:
+    """Validates unquantized output dtype and stash overrides."""
+    if out_spec.dtype != self.inter_dtype:
+      raise NotImplementedError(
+          "Unquantized output dtype conversion is not supported yet."
+      )
+    if self.plan.num_stash_buffers is not None:
+      raise ValueError(
+          "plan.num_stash_buffers has no effect when output is not quantized."
+      )
+    if self.plan.stash_dtype is not None:
+      raise ValueError(
+          "plan.stash_dtype has no effect when output is not quantized."
+      )
+
   def _validate_out(self) -> None:
     """Validates output dtype, quantization, and chunk alignment."""
     out_spec = self.out.spec
     if out_spec.quant is None:
-      if out_spec.dtype != self.x.spec.dtype:
-        raise NotImplementedError(
-            "Unquantized output dtype conversion is not supported yet."
-        )
-      if self.plan.num_stash_buffers is not None:
-        raise ValueError(
-            "plan.num_stash_buffers has no effect when output is not quantized."
-        )
-      if self.plan.stash_dtype is not None:
-        raise ValueError(
-            "plan.stash_dtype has no effect when output is not quantized."
-        )
+      self._validate_unquantized_out(out_spec)
       return
 
     if self.spec.scatter is None:

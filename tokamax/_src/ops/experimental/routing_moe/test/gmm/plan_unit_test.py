@@ -43,6 +43,23 @@ def _tpu_info() -> extended_tpu_info.ExtendedTpuInfo:
   return extended_tpu_info.ExtendedTpuInfo.from_chip(pltpu.ChipVersion.TPU_7X)
 
 
+def _make_x_spec(
+    rows: int, cols: int, *, prequantized: bool
+) -> spec.ActivationSpec:
+  if prequantized:
+    return spec.ActivationSpec(
+        row_size=rows,
+        col_size=cols,
+        dtype=jnp.dtype(jnp.float8_e4m3fn),
+        quant=spec.SubchannelQuantSpec(
+            block_size=cols, is_replicated_scale=True
+        ),
+    )
+  return spec.ActivationSpec(
+      row_size=rows, col_size=cols, dtype=jnp.dtype(jnp.bfloat16), quant=None
+  )
+
+
 def _make_spec(
     num_tokens: int,
     *,
@@ -75,13 +92,10 @@ def _make_spec(
   routed_rows = (
       num_tokens * top_k if size_out_m_override is None else size_out_m_override
   )
-  x = spec.ActivationSpec(
-      row_size=num_tokens if with_gather else routed_rows,
-      col_size=size_k,
-      dtype=jnp.dtype(jnp.float8_e4m3fn if prequantized_x else jnp.bfloat16),
-      quant=spec.LaneStridedQuantSpec(block_col_size=size_k)
-      if prequantized_x
-      else None,
+  x = _make_x_spec(
+      num_tokens if with_gather else routed_rows,
+      size_k,
+      prequantized=prequantized_x,
   )
   w_dtype = (
       w_dtype
@@ -161,7 +175,7 @@ def _resolve(
   )
   resolved_out_format = out_format_lib.ResolvedActivationFormat.create(
       out_format,
-      default_dtype=gmm_spec.x.dtype,
+      default_dtype=gmm_plan.inter_dtype(gmm_spec.x),
       default_quant=out_format_lib.ResolvedLaneStrided(
           block_col_size=out_format_lib.tile_size
       ),
@@ -398,18 +412,29 @@ class TileMTest(parameterized.TestCase):
         _resolve(8, oversized, tpu_info=tpu_info).vmem_limit_bytes, expected
     )
 
-  def test_vmem_limit_reserves_prefetched_x_headroom(self):
+  @parameterized.parameters(False, True)
+  def test_vmem_limit_reserves_prefetched_x_headroom(
+      self, prequantized_x: bool
+  ):
     tpu_info = _tpu_info()
     budget = tpu_info.vmem_budget_bytes
-    x = _make_spec(9).x
+    x = _make_spec(9, prequantized_x=prequantized_x).x
     sublanes = tpu_info.num_sublanes
     padded_m = ((x.row_size + sublanes - 1) // sublanes) * sublanes
     x_bytes = padded_m * x.num_physical_chunks * 4 * tpu_info.num_lanes
     expected = (budget - 2 * x_bytes) & ~4095
-    self.assertEqual(_resolve(9, tpu_info=tpu_info).vmem_limit_bytes, expected)
     self.assertEqual(
         _resolve(
-            9, gmm_plan.RoutingGmmPlan(prefetched_x=False), tpu_info=tpu_info
+            9, prequantized_x=prequantized_x, tpu_info=tpu_info
+        ).vmem_limit_bytes,
+        expected,
+    )
+    self.assertEqual(
+        _resolve(
+            9,
+            gmm_plan.RoutingGmmPlan(prefetched_x=False),
+            prequantized_x=prequantized_x,
+            tpu_info=tpu_info,
         ).vmem_limit_bytes,
         budget,
     )
@@ -418,6 +443,7 @@ class TileMTest(parameterized.TestCase):
         _resolve(
             9,
             gmm_plan.RoutingGmmPlan(vmem_limit_bytes=explicit_limit),
+            prequantized_x=prequantized_x,
             tpu_info=tpu_info,
         ).vmem_limit_bytes,
         explicit_limit,
@@ -1362,6 +1388,37 @@ class VmemEstimateTest(parameterized.TestCase):
         + size_k * size_n * bytes_per_bf16,
     )
 
+  def test_vmem_estimate_prequantized_x_skips_w_dequant(self):
+    num_w_buffers = 3
+
+    def estimate(num_w_q_blocks: int) -> int:
+      gmm_spec = _make_spec(
+          8, num_w_q_blocks=num_w_q_blocks, prequantized_x=True
+      )
+      return gmm_plan._vmem_estimate(
+          x=gmm_spec.x,
+          w=gmm_spec.w,
+          matmul_dtype=gmm_spec.x.dtype,
+          acc_dtype=jnp.dtype(jnp.bfloat16),
+          out_dtype=jnp.dtype(jnp.bfloat16),
+          tile_m=128,
+          tile_k=gmm_spec.size_k,
+          tile_n=gmm_spec.size_out_n,
+          num_xo_buffers=2,
+          num_w_buffers=num_w_buffers,
+          tpu_info=_tpu_info(),
+      )
+
+    # 128-wide w blocks are below MXU width, but pre-quantized x runs a
+    # quantized matmul and scales afterward instead of dequantizing w.
+    gmm_spec = _make_spec(8, prequantized_x=True)
+    size_n = gmm_spec.size_out_n
+    bytes_per_f32 = 4
+    self.assertEqual(
+        estimate(20) - estimate(1),
+        num_w_buffers * 19 * size_n * bytes_per_f32,
+    )
+
   @parameterized.named_parameters(
       dict(testcase_name="single", with_down=False),
       dict(testcase_name="up_down", with_down=True),
@@ -1785,6 +1842,13 @@ class PrefetchedXTest(parameterized.TestCase):
       dict(testcase_name="decode_1", num_tokens=1, routed=True, expected=True),
       dict(testcase_name="decode_8", num_tokens=8, routed=True, expected=True),
       dict(
+          testcase_name="decode_8_prequantized",
+          num_tokens=8,
+          routed=True,
+          prequantized_x=True,
+          expected=True,
+      ),
+      dict(
           testcase_name="at_threshold",
           num_tokens=16,
           routed=True,
@@ -1804,9 +1868,18 @@ class PrefetchedXTest(parameterized.TestCase):
       ),
   )
   def test_prefetched_x_default(
-      self, num_tokens: int, routed: bool, expected: bool
+      self,
+      num_tokens: int,
+      routed: bool,
+      expected: bool,
+      prequantized_x: bool = False,
   ) -> None:
-    self.assertEqual(_resolve(num_tokens, routed=routed).prefetched_x, expected)
+    self.assertEqual(
+        _resolve(
+            num_tokens, routed=routed, prequantized_x=prequantized_x
+        ).prefetched_x,
+        expected,
+    )
 
   def test_prefetched_x_disabled_when_smem_indices_disabled(self) -> None:
     custom_plan = gmm_plan.RoutingGmmPlan(smem_indices=False)
@@ -1836,12 +1909,6 @@ class PrefetchedXTest(parameterized.TestCase):
           num_tokens=8,
       ),
       dict(
-          testcase_name="prequantized_x",
-          custom_plan=gmm_plan.RoutingGmmPlan(prefetched_x=True),
-          num_tokens=8,
-          prequantized_x=True,
-      ),
-      dict(
           testcase_name="tiled_k",
           custom_plan=gmm_plan.RoutingGmmPlan(prefetched_x=True, tile_k=1024),
           num_tokens=8,
@@ -1858,14 +1925,12 @@ class PrefetchedXTest(parameterized.TestCase):
       custom_plan: gmm_plan.RoutingGmmPlan,
       num_tokens: int,
       routed: bool = True,
-      prequantized_x: bool = False,
       size_out_m_override: int | None = None,
   ) -> None:
     with self.assertRaisesRegex(ValueError, r"prefetched_x=True requires"):
       _resolve(
           num_tokens,
           custom_plan,
-          prequantized_x=prequantized_x,
           routed=routed,
           size_out_m_override=size_out_m_override,
       )

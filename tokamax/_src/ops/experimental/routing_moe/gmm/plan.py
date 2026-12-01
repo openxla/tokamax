@@ -143,7 +143,7 @@ def _resolve_prefetched_x(
   can_prefetch_x = (
       has_local_gather
       and smem_indices
-      and x.quant is None
+      and not isinstance(x.quant, tensor_spec.LaneStridedQuantSpec)
       and x.row_size > 0
       and (plan.tile_k is None or plan.tile_k == spec.size_k)
   )
@@ -151,7 +151,7 @@ def _resolve_prefetched_x(
     if plan.prefetched_x and not can_prefetch_x:
       raise ValueError(
           "prefetched_x=True requires local gather, smem_indices=True,"
-          " unquantized non-empty x, and untiled K."
+          " non-empty x without LaneStrided quantization, and untiled K."
       )
     return plan.prefetched_x
   return can_prefetch_x and x.row_size <= 2 * tpu_info.num_sublanes
@@ -196,6 +196,11 @@ class ResolvedGmmPlan:
   smem_indices: bool
   weight_lookahead: bool
   prefetched_x: bool
+
+  @property
+  def w_tile_n(self) -> int:
+    """Output tile width of the `w` projection."""
+    return self.tile_n if self.tile_k2 is None else self.tile_k2
 
   @property
   def bucket_rows(self) -> list[int]:
@@ -294,6 +299,13 @@ class ResolvedGmmPlan:
         matmul_dtype=matmul_dtype,
         tile_m=tiling.tile_m,
         tpu_info=tpu_info,
+    )
+    x_quant_block_size = _default_x_quant_block_size(
+        x_quant_block_size,
+        enabled=fuse_up_and_down,
+        lhs_dtype=inter_dtype(spec.x),
+        matmul_dtype=w2_matmul_dtype,
+        w=spec.w2,
     )
     weight_lookahead = _resolve_weight_lookahead(
         plan,
@@ -545,9 +557,14 @@ def dequantizes_w_before_matmul(
     matmul_dtype: jnp.dtype,
     w: tensor_spec.WeightSpec,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
+    is_prequant: bool = False,
 ) -> bool:
   """Returns whether w is dequantized in VMEM before the matmul."""
-  return matmul_dtype == x_dtype and _w_has_small_quant_block(w, tpu_info)
+  return (
+      not is_prequant
+      and matmul_dtype == x_dtype
+      and _w_has_small_quant_block(w, tpu_info)
+  )
 
 
 def _resolve_matmul_dtype(
@@ -577,6 +594,33 @@ def _resolve_matmul_dtype(
       return matmul_dtype
 
 
+def inter_dtype(x: tensor_spec.ActivationSpec) -> jnp.dtype:
+  """Returns the unquantized activation dtype for intermediates and outputs."""
+  return jnp.bfloat16.dtype if x.quant is not None else x.dtype
+
+
+def _default_x_quant_block_size(
+    x_quant_block_size: int | None,
+    *,
+    enabled: bool,
+    lhs_dtype: jnp.dtype,
+    matmul_dtype: jnp.dtype | None,
+    w: tensor_spec.WeightSpec | None,
+) -> int | None:
+  """Defaults `x_quant_block_size` to 512 when an unquantized LHS narrows."""
+  if (
+      enabled
+      and x_quant_block_size is None
+      and w is not None
+      and matmul_dtype is not None
+      and matmul_dtype != lhs_dtype
+      and not isinstance(w.quant, tensor_spec.BlockScaledQuantSpec)
+  ):
+    # TODO: Choose different block size based on HW.
+    return 512
+  return x_quant_block_size
+
+
 def _resolve_dtypes(
     plan: RoutingGmmPlan,
     *,
@@ -585,6 +629,23 @@ def _resolve_dtypes(
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> tuple[jnp.dtype, jnp.dtype, int | None]:
   """Resolves execution dtypes and `x` quantization block size."""
+  match x.quant:
+    case tensor_spec.LaneStridedQuantSpec():
+      raise NotImplementedError("LaneStrided pre-quantized x is not supported.")
+    case tensor_spec.SubchannelQuantSpec(block_size=block_size) if (
+        block_size != x.col_size
+    ):
+      raise NotImplementedError(
+          "Only per-row pre-quantized x (block_size == col_size) is supported."
+          f" Got block_size={block_size}, col_size={x.col_size}."
+      )
+  if x.quant is not None:
+    if w.quant is None:
+      raise NotImplementedError("Pre-quantized x requires a quantized w.")
+    if isinstance(w.quant, tensor_spec.BlockScaledQuantSpec):
+      raise NotImplementedError(
+          "Pre-quantized x is not supported with BlockScaledQuantSpec."
+      )
   x_quant_block_size = plan.x_quant_block_size
   if (
       isinstance(w.quant, tensor_spec.BlockScaledQuantSpec)
@@ -596,13 +657,13 @@ def _resolve_dtypes(
     )
 
   matmul_dtype = _resolve_matmul_dtype(plan, x=x, w=w, tpu_info=tpu_info)
-  if (
-      x_quant_block_size is None
-      and matmul_dtype != x.dtype
-      and not isinstance(w.quant, tensor_spec.BlockScaledQuantSpec)
-  ):
-    # TODO: Choose different block size based on HW.
-    x_quant_block_size = 512
+  x_quant_block_size = _default_x_quant_block_size(
+      x_quant_block_size,
+      enabled=x.quant is None,
+      lhs_dtype=x.dtype,
+      matmul_dtype=matmul_dtype,
+      w=w,
+  )
 
   acc_dtype = (
       jnp.bfloat16.dtype
@@ -685,13 +746,14 @@ def _resolve_w2_matmul_dtype(
   # more on VPU than feeding it directly to a hardware mixed-precision MXU,
   # provided w2's quantization block is at least mxu_column_size (narrower
   # blocks would dequantize the full w2 weight tensor before matmul).
+  act_dtype = inter_dtype(x)
   if (
       isinstance(w2.quant, tensor_spec.SubchannelQuantSpec)
       and w2.quant.block_size >= tpu_info.mxu_column_size
       and tile_m <= 2 * tpu_info.num_sublanes
-      and tpu_info.is_matmul_supported(x.dtype, w2.dtype)
+      and tpu_info.is_matmul_supported(act_dtype, w2.dtype)
   ):
-    return x.dtype
+    return act_dtype
   return matmul_dtype
 
 
@@ -1012,6 +1074,7 @@ def _matmul_vmem_bytes(
     num_w_buffers: int,
     num_w_refs: int,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
+    is_prequant: bool = False,
 ) -> int:
   """Estimates VMEM bytes for one matmul's weights, scales, and accumulators."""
   w_bits = jax.dtypes.itemsize_bits(weight.dtype)
@@ -1045,7 +1108,11 @@ def _matmul_vmem_bytes(
           tile_m, k_tile, weight.dtype
       )
   elif dequantizes_w_before_matmul(
-      x_dtype=x_dtype, matmul_dtype=lhs_dtype, w=weight, tpu_info=tpu_info
+      x_dtype=x_dtype,
+      matmul_dtype=lhs_dtype,
+      w=weight,
+      tpu_info=tpu_info,
+      is_prequant=is_prequant,
   ):
     acc_vmem += num_w_refs * k_tile * n_tile * lhs_bits // 8
   return w_vmem + scale_vmem + bias_vmem + acc_vmem
@@ -1076,6 +1143,7 @@ def _vmem_estimate(
 ) -> int:
   """Estimates VMEM usage in bytes for routing GMM."""
   acc_bits = jax.dtypes.itemsize_bits(acc_dtype)
+  act_dtype = inter_dtype(x)
 
   # Chunk size equals the bytes of a single sublane.
   chunk_bytes = tpu_info.sublane_bytes
@@ -1117,13 +1185,14 @@ def _vmem_estimate(
       num_w_buffers=num_w_buffers,
       num_w_refs=num_w1_refs,
       tpu_info=tpu_info,
+      is_prequant=x.quant is not None,
   )
   if w2 is not None:
     assert tile_k2 is not None
     w2_lhs_dtype = matmul_dtype if w2_matmul_dtype is None else w2_matmul_dtype
     matmul_vmem += _matmul_vmem_bytes(
         w2,
-        x_dtype=x.dtype,
+        x_dtype=act_dtype,
         lhs_dtype=w2_lhs_dtype,
         acc_bits=acc_bits,
         tile_m=tile_m,
@@ -1132,8 +1201,9 @@ def _vmem_estimate(
         num_w_buffers=num_w_buffers,
         num_w_refs=1,
         tpu_info=tpu_info,
+        is_prequant=False,
     )
-    matmul_vmem += tile_m * tile_k2 * jax.dtypes.itemsize_bits(x.dtype) // 8
+    matmul_vmem += tile_m * tile_k2 * jax.dtypes.itemsize_bits(act_dtype) // 8
     if tile_k2 < w2.in_size:
       # Output accumulator kept across k2 slices (PipelineAllocs.out_acc).
       matmul_vmem += tile_m * tile_n * acc_bits // 8
@@ -1480,16 +1550,17 @@ def calculate_tiling(
 
   # Size w's output tile against size_k2 when w2 is present, or size_out_n when
   # w is the only weight.
+  act_dtype = inter_dtype(x)
   if spec.size_k2 is None:
     w_out_n = spec.size_out_n
     w_plan_tile_n = plan.tile_n
-    w_out_dtype = x.dtype if out_dtype is None else out_dtype
+    w_out_dtype = act_dtype if out_dtype is None else out_dtype
     w_out_quant = out_quant
     w_num_stash_buffers, w_stash_dtype = num_stash_buffers, stash_dtype
   else:
     w_out_n = spec.size_k2
     w_plan_tile_n = plan.tile_k2
-    w_out_dtype = x.dtype
+    w_out_dtype = act_dtype
     w_out_quant = None
     w_num_stash_buffers, w_stash_dtype = None, None
 

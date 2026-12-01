@@ -112,6 +112,22 @@ def _prepare_kernel_args(
   return metadata_in, metadata_scratch, inputs, out
 
 
+def _unfused_plans(
+    custom_plan: plan.RoutingGmmPlan | None,
+    x_spec: tensor_spec.ActivationSpec,
+) -> tuple[plan.RoutingGmmPlan | None, plan.RoutingGmmPlan | None]:
+  """Returns per-projection custom plans for unfused gate/up and down."""
+  if custom_plan is None:
+    return None, None
+  w1_plan = custom_plan
+  if x_spec.quant is not None:
+    # Dynamic-quant block size only applies to the down projection here.
+    w1_plan = dataclasses.replace(custom_plan, x_quant_block_size=None)
+  # The w2 call reads the gathered `gmm1_res`, so `prefetched_x` is skipped.
+  w2_plan = dataclasses.replace(custom_plan, prefetched_x=None)
+  return w1_plan, w2_plan
+
+
 @jax.jit(static_argnames=("fuse_act", "out_format", "custom_plan"))
 def routing_gmm(
     x: arg.ActivationWrapper[jax.Array],
@@ -140,12 +156,16 @@ def routing_gmm(
     scatter: Optional output row-index map. Writes contiguously when None.
     fuse_act: Optional gated activation applied after the w projection.
     out_format: Optional target output format. Defaults to unquantized
-      x.spec.dtype when None.
+      `bfloat16` when `x` is pre-quantized, or `x.spec.dtype` otherwise.
     custom_plan: Optional execution plan overriding heuristic defaults.
 
   Returns:
     Output activation in compact layout.
   """
+  if x.scale is not None:
+    raise NotImplementedError(
+        "Separate x.scale is not supported; pass scales inline in x.data."
+    )
   gather_spec = None if gather is None else gather.spec
   scatter_spec = None if scatter is None else scatter.spec
   w2_spec = None if w2 is None else w2.spec
@@ -168,7 +188,7 @@ def routing_gmm(
   )
   resolved_out_format = out_format_lib.ResolvedActivationFormat.create(
       out_format,
-      default_dtype=x.spec.dtype,
+      default_dtype=plan.inter_dtype(x.spec),
       default_quant=out_format_lib.ResolvedLaneStrided(
           block_col_size=out_format_lib.tile_size
       ),
@@ -184,6 +204,7 @@ def routing_gmm(
     # override custom plan as we need to respect user's custom plan.
     # TODO: Figure out a better way to handle this. Maybe simply
     # raise error if up down fusion is not possible.
+    w1_plan, w2_plan = _unfused_plans(custom_plan, x.spec)
     gmm1_res = routing_gmm(
         x=x,
         w=w,
@@ -192,13 +213,7 @@ def routing_gmm(
         group_offset=group_offset,
         gather=gather,
         fuse_act=fuse_act,
-        custom_plan=custom_plan,
-    )
-    # The w2 call reads the gathered `gmm1_res`, so `prefetched_x` is skipped.
-    w2_plan = (
-        None
-        if custom_plan is None
-        else dataclasses.replace(custom_plan, prefetched_x=None)
+        custom_plan=w1_plan,
     )
     return routing_gmm(
         x=gmm1_res,

@@ -137,6 +137,22 @@ class ContiguousFusedWeightRef[T](SingleWeightRef[T]):
     return layout_util.large_interleave_lane(b_gate, b_up)
 
 
+def _read_compact_scale_chunk(
+    vmem_ref: hijax.TransformedRef,
+    *,
+    num_logical_chunks: int,
+    num_scale_chunks: int,
+    lanes: int,
+) -> jax.Array:
+  """Loads the trailing `[rows, lanes]` f32 scale chunk from VMEM."""
+  assert (
+      num_scale_chunks == 1
+  ), f"Expected 1 scale chunk for per-row quant, got {num_scale_chunks}."
+  stride = vmem_ref.shape[1]
+  words = vmem_ref.bitcast(jnp.uint32).reshape(-1, lanes)
+  return pltpu.bitcast(words[num_logical_chunks::stride], jnp.float32)
+
+
 class _BypassBufferedRef(pltpu.BufferedRef):
 
   # NOTE: This is extremely hacky and only here until JAX version update
@@ -207,7 +223,7 @@ class RoutingBufferedRef(_BypassBufferedRef):
       self,
       vmem_ref: hijax.TransformedRef,
       grid_indices: GridIndices,
-  ) -> jax.Array:
+  ) -> tuple[jax.Array, list[jax.Array] | None]:
     """Loads the input tile at `grid_indices` from VMEM into the large layout.
 
     Args:
@@ -215,11 +231,33 @@ class RoutingBufferedRef(_BypassBufferedRef):
       grid_indices: Grid coordinates `(n_id, gm_id, k2_id, k1_id)` of the tile.
 
     Returns:
-      The loaded activation tile in `[rows, tile_k]` large layout.
+      A tuple `(act, act_scales)` with `act` in `[rows, tile_k]` large layout
+      and optional split/broadcast static quantization scales `act_scales`.
     """
     del grid_indices
     assert self.is_input
-    return layout_util.load_compact_to_large(vmem_ref, self.cfg.plan.tile_k)
+    act = layout_util.load_compact_to_large(vmem_ref, self.cfg.plan.tile_k)
+    if self.cfg.compute.static_quant is None:
+      return act, None
+    assert self.cfg.num_k == 1
+    quant = self.act_cfg.spec.quant
+    assert isinstance(quant, spec_lib.SubchannelQuantSpec)
+    raw_scale = _read_compact_scale_chunk(
+        vmem_ref,
+        num_logical_chunks=self.act_cfg.spec.num_logical_chunks,
+        num_scale_chunks=self.act_cfg.spec.num_scale_chunks,
+        lanes=self.cfg.tpu_info.num_lanes,
+    )
+    n_tile = self.cfg.plan.w_tile_n * (2 if self.cfg.spec.is_fused_act else 1)
+    num_split = pl.cdiv(self.cfg.plan.tile_k, quant.block_size)
+    act_scales = layout_util.split_along_lane(
+        raw_scale,
+        num_split,
+        is_replicated=quant.is_replicated_scale,
+        broadcast_size=min(n_tile, self.cfg.tpu_info.mxu_column_size),
+        lanesize=self.cfg.tpu_info.num_lanes,
+    )
+    return act, act_scales
 
   def write_vmem(
       self,
@@ -605,7 +643,9 @@ class BranchlessBufferedRef(RoutingBufferedRef):
       act_cfg: config.ActivationConfig,
       **kwargs: Any,
   ) -> Self:
-    assert act_cfg.spec.quant is None
+    assert act_cfg.spec.quant is None or isinstance(
+        act_cfg.spec.quant, spec_lib.SubchannelQuantSpec
+    )
     bref = super().input(
         *args, cfg=cfg, act_cfg=act_cfg, quant_stash=None, **kwargs
     )
@@ -1376,12 +1416,11 @@ class PipelineAllocs:
     pipeline_index_maps = PipelineIndexMaps(metadata_ref, cfg)
     pipeline_block_specs = PipelineBlockSpecs(cfg, pipeline_index_maps)
 
-    w_tile_n = cfg.plan.tile_n if cfg.plan.tile_k2 is None else cfg.plan.tile_k2
     w_bref = _make_weight_bref(
         in_hbm_ref.w,
         cfg.spec.w,
         cfg.plan.tile_k,
-        w_tile_n,
+        cfg.plan.w_tile_n,
         block_specs=pipeline_block_specs,
         cfg=cfg,
         fuse_act=cfg.spec.is_fused_act,

@@ -195,7 +195,6 @@ def store_compact_chunk(
   flat[start : start + words.shape[0] * stride : stride] = words
 
 
-# TODO: add split_along_lane that mirrors this function.
 def concat_along_lane(vregs: list[jax.Array], lanesize: int = 128) -> jax.Array:
   """Concat list of [rows, 1] along lane dimension."""
   num_blocks = len(vregs)
@@ -214,4 +213,54 @@ def concat_along_lane(vregs: list[jax.Array], lanesize: int = 128) -> jax.Array:
       new_chunk = jnp.where(lane_iota == lane, bcast_chunk, new_chunk)
     new_chunks.append(new_chunk)
   return jnp.concat(new_chunks, axis=-1)
+
+
+def split_along_lane(
+    vreg: jax.Array,
+    num_split: int,
+    *,
+    is_replicated: bool,
+    broadcast_size: int,
+    lanesize: int,
+) -> list[jax.Array]:
+  """Splits a lane-packed array into `num_split` arrays along lanes.
+
+  Args:
+    vreg: Lane-packed array of shape `[rows, num_chunks * lanesize]`.
+    num_split: Number of elements to extract from `vreg`.
+    is_replicated: Whether `vreg`'s single scale is already replicated across
+      all lanes in its first chunk, skipping cross-lane reduction when
+      `broadcast_size >= lanesize`.
+    broadcast_size: Target width along axis 1 for each split output.
+    lanesize: Hardware lane width.
+
+  Returns:
+    List of `num_split` arrays each broadcast to `[rows, broadcast_size]`.
+  """
+  rows, cols = vreg.shape
+  assert cols % lanesize == 0
+  assert 0 < num_split <= cols
+  assert broadcast_size >= 1
+
+  if is_replicated and broadcast_size >= lanesize:
+    assert num_split == 1
+    chunk = vreg[:, :lanesize]
+    num_chunks = (broadcast_size + lanesize - 1) // lanesize
+    return [jnp.concatenate([chunk] * num_chunks, axis=1)[:, :broadcast_size]]
+
+  uint_dtype = get_uint_dtype(vreg.dtype.itemsize)
+  lane_iota = jax.lax.broadcasted_iota(uint_dtype, (rows, lanesize), 1)
+  zero = jnp.zeros((), dtype=vreg.dtype)
+  chunks = jnp.split(vreg, cols // lanesize, axis=-1)
+  splits = [
+      jnp.sum(
+          jnp.where(lane_iota == (b % lanesize), chunks[b // lanesize], zero),
+          axis=1,
+          keepdims=True,
+      )
+      for b in range(num_split)
+  ]
+  if broadcast_size == 1:
+    return splits
+  return [jnp.broadcast_to(s, (rows, broadcast_size)) for s in splits]
 

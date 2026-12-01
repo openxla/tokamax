@@ -67,6 +67,9 @@ class ResolvedMoEPlan:
     gather_format = out_format.ResolvedActivationFormat.create(
         plan.gather_format,
         default_dtype=x_dtype,
+        default_quant=out_format.ResolvedSubchannel(
+            block_size=out_format.tile_size
+        ),
     )
     scatter_format = out_format.ResolvedActivationFormat.create(
         plan.scatter_format,

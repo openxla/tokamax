@@ -24,7 +24,7 @@ import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
 
 
-def _fits_in(src: jnp.dtype, dst: jnp.dtype) -> bool:
+def fits_in(src: jnp.dtype, dst: jnp.dtype) -> bool:
   """Returns whether every value of floating-point `src` is exact in `dst`."""
   s, d = jnp.finfo(src), jnp.finfo(dst)
   return (
@@ -202,7 +202,7 @@ class ExtendedTpuInfo:
     for dtype in (jnp.float8_e4m3fn, jnp.float8_e4m3b11fnuz):
       dtype = jnp.dtype(dtype)
       if self.is_matmul_supported(dtype, w_dtype) or (
-          _fits_in(w_dtype, dtype) and self.is_matmul_supported(dtype, dtype)
+          fits_in(w_dtype, dtype) and self.is_matmul_supported(dtype, dtype)
       ):
         return dtype
     return None

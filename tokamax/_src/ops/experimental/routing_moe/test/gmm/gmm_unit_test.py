@@ -24,6 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import out_format
+from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.test.gmm import gmm_test_lib
@@ -1341,6 +1342,131 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     self.assertNotEmpty(rows)
     self.assertGreater(np.count_nonzero(actual), 0)
     np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="streaming_single",
+          num_tokens=128,
+          with_w2=False,
+          fuse_up_and_down=False,
+          routed=True,
+          prefetched_x=False,
+      ),
+      dict(
+          testcase_name="direct_single",
+          num_tokens=64,
+          with_w2=False,
+          fuse_up_and_down=False,
+          routed=False,
+          prefetched_x=False,
+      ),
+      dict(
+          testcase_name="prefetched_fused_decode",
+          num_tokens=8,
+          with_w2=True,
+          fuse_up_and_down=True,
+          routed=True,
+          prefetched_x=True,
+      ),
+      dict(
+          testcase_name="streaming_fused_prefill",
+          num_tokens=128,
+          with_w2=True,
+          fuse_up_and_down=True,
+          routed=True,
+          prefetched_x=False,
+      ),
+      dict(
+          testcase_name="streaming_unfused",
+          num_tokens=64,
+          with_w2=True,
+          fuse_up_and_down=False,
+          routed=True,
+          prefetched_x=False,
+          x_quant_block_size=512,
+      ),
+      dict(
+          testcase_name="streaming_single_int8",
+          num_tokens=128,
+          with_w2=False,
+          fuse_up_and_down=False,
+          routed=True,
+          prefetched_x=False,
+          x_dtype=jnp.int8,
+      ),
+  )
+  def test_per_row_prequantized_x_matches_dynamic_quant(
+      self,
+      num_tokens: int,
+      with_w2: bool,
+      fuse_up_and_down: bool,
+      routed: bool,
+      prefetched_x: bool,
+      x_quant_block_size: int | None = None,
+      x_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
+  ) -> None:
+    hidden_size = 1024
+    x_dtype = jnp.dtype(x_dtype)
+    shape = helper_shapes.MoEShape(
+        "prequant_x",
+        num_experts=16,
+        top_k=4,
+        hidden_size=hidden_size,
+        intermediate_size=512,
+        w_dtype=x_dtype,
+    )
+    case = gmm_test_lib.GmmCase.make_case(
+        helper_cases.Case(f"prequant_{num_tokens}", shape, num_tokens),
+        quant_w1=True,
+        quant_w2=with_w2,
+    )
+    routing = case.routing
+    x_raw = case.x if routed else case.x_sorted
+    x_prequant = helper_reference.xla_input_pack(
+        x_raw,
+        out_dtype=x_dtype,
+        quant=spec.SubchannelQuantSpec(
+            block_size=hidden_size, is_replicated_scale=True
+        ),
+    )
+    x_bf16 = case.x_compact if routed else case.x_sorted_compact
+    kwargs = dict(
+        w2=case.w2 if with_w2 else None,
+        gather=routing.gather if routed else None,
+        scatter=routing.scatter if routed else None,
+        fuse_act="silu",
+        **routing.kernel_kwargs,
+    )
+    actual_out = kernel.routing_gmm(
+        x_prequant,
+        case.w1,
+        custom_plan=gmm_plan.RoutingGmmPlan(
+            prefetched_x=prefetched_x,
+            x_quant_block_size=x_quant_block_size,
+            fuse_up_and_down=fuse_up_and_down if with_w2 else None,
+        ),
+        **kwargs,
+    )
+    # Dynamic quantization with one block per row quantizes `x` the same way.
+    expected_out = kernel.routing_gmm(
+        x_bf16,
+        case.w1,
+        custom_plan=gmm_plan.RoutingGmmPlan(
+            prefetched_x=prefetched_x,
+            x_quant_block_size=hidden_size,
+            fuse_up_and_down=fuse_up_and_down if with_w2 else None,
+        ),
+        **kwargs,
+    )
+    rows = (
+        np.asarray(routing.scattered_rows)
+        if routed
+        else slice(routing.row_start, routing.row_end)
+    )
+    actual = np.asarray(gmm_test_lib.to_large_layout(actual_out)[rows])
+    expected = np.asarray(gmm_test_lib.to_large_layout(expected_out)[rows])
+    self.assertGreater(np.count_nonzero(actual), 0)
+    self.assertLess(_rel_diff(actual, expected), 5e-2)
 
 
 class RemoteRoutingGmmUnitTest(parameterized.TestCase):

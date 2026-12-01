@@ -94,6 +94,12 @@ class MoEAotUnitTest(parameterized.TestCase):
               ),
           ),
           out_format.ResolvedActivationFormat(
+              dtype=jnp.float8_e4m3fn.dtype,
+              quant=out_format.ResolvedSubchannel(
+                  block_size=out_format.tile_size
+              ),
+          ),
+          out_format.ResolvedActivationFormat(
               dtype=jnp.float32.dtype, quant=None
           ),
       ],
