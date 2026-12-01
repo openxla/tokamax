@@ -179,23 +179,9 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
     )
     q_seq_len = q.shape[-2]
     kv_seq_len = k.shape[-2]
-    mask_shape = (q_seq_len * q_seq_shards, kv_seq_len)
-
-    if isinstance(mask, mask_lib.Mask):
-      splash_mask = mask
-    elif isinstance(mask, base.Mask):
-      if mask.bool_mask is not None and mask.is_causal:
-        splash_mask = mask.as_array(q_seq_len, kv_seq_len)
-      elif mask.bool_mask is not None:
-        splash_mask = mask.bool_mask
-      elif mask.is_causal:
-        splash_mask = mask_lib.CausalMask(
-            shape=mask_shape, offset=mask.offset, shard_count=q_seq_shards
-        )
-      else:
-        splash_mask = mask_lib.FullMask(mask_shape)
-    else:
-      splash_mask = mask
+    splash_mask = base.resolve_splash_mask(
+        mask, q_seq_len, kv_seq_len, q_seq_shards
+    )
 
     if is_mqa and k.ndim == q.ndim:
       k_in = jnp.squeeze(k, axis=-3)

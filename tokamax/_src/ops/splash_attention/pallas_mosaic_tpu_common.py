@@ -56,6 +56,8 @@ def is_causal_zero_offset(mask: Any) -> bool:
       and mask.is_causal
       and mask.offset == 0
       and mask.bool_mask is None
+      and mask.window_size is None
+      and mask.chunk_size is None
   )
 
 
