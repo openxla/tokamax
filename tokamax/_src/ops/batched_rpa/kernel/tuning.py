@@ -51,23 +51,14 @@ class TuningConfig:
 
   @classmethod
   def from_tpu_info(cls, tpu_info: pltpu.TpuInfo) -> "TuningConfig":
-    """Derives accumulator budget and balanced VMEM bandwidth from `tpu_info`."""
+    """Derives accumulator budget and VMEM bandwidth from `tpu_info`."""
     # Pre-v7 `TpuInfo` leaves `num_accumulators` unset (0); default to 128/MXU.
     accum_per_mxu = tpu_info.num_accumulators or 128
     vregs_per_accum = max(1, tpu_info.mxu_column_size // tpu_info.num_lanes)
     max_q_chunk_qk_vregs = tpu_info.num_mxus * accum_per_mxu * vregs_per_accum
 
-    # `TpuInfo` omits VMEM bandwidth; use the rate needed to stream A (bf16) +
-    # B (bf16) + C (f32) = 8*N^2 bytes for one [N, N] MXU matmul (2*N^3 FLOPs,
-    # N = mxu_column_size) at `bf16_ops_per_second` without stalling.
-    mxu_in_bits = utils.get_dtype_bits(jnp.bfloat16)
-    mxu_acc_bits = utils.get_dtype_bits(jnp.float32)
-    tile_bytes_per_mac = (2 * mxu_in_bits + mxu_acc_bits) // 8
-    vmem_bw = (
-        (tile_bytes_per_mac / 2.0)
-        * tpu_info.bf16_ops_per_second
-        / tpu_info.mxu_column_size
-    )
+    # `TpuInfo` omits VMEM bandwidth; approximate it at 5x HBM bandwidth.
+    vmem_bw = 5.0 * tpu_info.mem_bw_bytes_per_second
 
     return cls(
         max_q_chunk_qk_vregs=max_q_chunk_qk_vregs,
@@ -224,7 +215,9 @@ def _make_candidate(
         bq_sz=bq_sz, bq_c_sz=bq_sz, bkv_sz=bkv_sz, batch_size=batch_size
     )
 
-  bq_c_sz = bq_sz // 2
+  # Pipeline overlap needs >= 4 chunks when possible so `qk`/softmax and `pv`
+  # fill the steady state instead of stalling on the first chunk's softmax.
+  bq_c_sz = max(min_bqc, bq_sz // 4)
   while bq_c_sz > min_bqc:
     block = configs.BlockSizes(
         bq_sz=bq_sz, bq_c_sz=bq_c_sz, bkv_sz=bkv_sz, batch_size=batch_size
@@ -354,12 +347,20 @@ def estimate_runtime_seconds(
   hbm_bw = tpu_info.mem_bw_bytes_per_second
 
   # 1. Schedule geometry: decode visits all `n_k` KV tiles per sequence; causal
-  # prefill visits the upper-triangular `[n_q, n_k]` staircase, where query tile
-  # `i` (`1..n_q`) reads `~(i / n_q) * kv_len` KV tokens (`(n_q + 1) / 2` sum).
+  # prefill visits the full cached prefix (`kv_len - q_len`) plus the
+  # upper-triangular staircase over the trailing `min(q_len, kv_len)` tokens.
   n_q = pl.cdiv(q_len, block.bq_sz)
   n_k = pl.cdiv(kv_len, block.bkv_sz)
-  tiles_per_seq = n_k if is_decode else pl.cdiv(n_q * n_k + max(n_q, n_k), 2)
-  kv_per_seq = kv_len if is_decode else (n_q + 1) * kv_len // 2
+  if is_decode:
+    tiles_per_seq, kv_per_seq = n_k, kv_len
+  else:
+    prefix_kv = max(0, kv_len - q_len)
+    tri_kv = min(q_len, kv_len)
+    n_k_q = pl.cdiv(tri_kv, block.bkv_sz)
+    tiles_per_seq = n_q * (n_k - n_k_q) + pl.cdiv(
+        n_q * n_k_q + max(n_q, n_k_q), 2
+    )
+    kv_per_seq = n_q * prefix_kv + (n_q + 1) * tri_kv // 2
   if model_cfgs.sliding_window is not None:
     # A query block of `bq_sz` with window `W` spans `W + bq_sz - 1` KV tokens,
     # straddling `(bkv_sz + span - 1) / bkv_sz` unaligned `bkv_sz` blocks.
