@@ -23,9 +23,15 @@ output value, shape, dtype, or sharding of MoE.
 
 import dataclasses
 from typing import Self
+
 import jax
+import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
+from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format
+from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
+from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 
 
 @dataclass_util.require_none_default
@@ -39,9 +45,63 @@ class RoutingMoEPlan:
   gather_format: out_format.ActivationFormat | None = None
   # Output format of routing_gmm fed into output_reduce_unpack.
   scatter_format: out_format.ActivationFormat | None = None
+  # Minimum per-shard tokens to auto-enable quantized activation all-gather.
+  quant_gather_min_local_tokens: int | None = None
+
+  def __post_init__(self) -> None:
+    if (
+        self.quant_gather_min_local_tokens is not None
+        and self.quant_gather_min_local_tokens < 0
+    ):
+      raise ValueError(
+          "quant_gather_min_local_tokens must be non-negative, got"
+          f" {self.quant_gather_min_local_tokens}."
+      )
 
 
-@dataclass_util.resolves_from(RoutingMoEPlan)
+def _should_use_quant_gather(
+    plan: RoutingMoEPlan,
+    *,
+    x_dtype: jnp.dtype,
+    local_num_tokens: int | None,
+    w1_spec: tensor_spec.WeightSpec | None,
+    num_gather_shards: int,
+    gmm_plan: gmm_plan_lib.RoutingGmmPlan | None,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo | None,
+) -> jnp.dtype | None:
+  """Returns quantized `gather_format` dtype when auto-enabled, else None."""
+  min_local_tokens = (
+      256
+      if plan.quant_gather_min_local_tokens is None
+      else plan.quant_gather_min_local_tokens
+  )
+  if (
+      tpu_info is None
+      or w1_spec is None
+      or num_gather_shards <= 1
+      or local_num_tokens is None
+      or local_num_tokens < min_local_tokens
+      or x_dtype != jnp.bfloat16
+  ):
+    return None
+
+  gather_dtype = gmm_plan_lib.preferred_prequant_x_dtype(
+      gmm_plan, x_dtype=x_dtype, w=w1_spec, tpu_info=tpu_info
+  )
+  fp8_dtype = jnp.dtype(jnp.float8_e4m3fn)
+  # pack.input_pack currently quantizes only to float8_e4m3fn.
+  if gather_dtype != fp8_dtype:
+    return None
+  chunk_cols = layout_util.get_packing(fp8_dtype) * tpu_info.num_lanes
+  if w1_spec.in_size % chunk_cols != 0:
+    return None
+  return fp8_dtype
+
+
+@dataclass_util.resolves_from(
+    RoutingMoEPlan,
+    dropped=("quant_gather_min_local_tokens",),
+)
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class ResolvedMoEPlan:
   """Plan with None fields from user-provided plan resolved by heuristic."""
@@ -56,16 +116,56 @@ class ResolvedMoEPlan:
       plan: RoutingMoEPlan | None,
       *,
       x_dtype: jax.typing.DTypeLike,
+      local_num_tokens: int | None = None,
+      w1_spec: tensor_spec.WeightSpec | None = None,
+      num_gather_shards: int = 1,
+      gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
+      tpu_info: extended_tpu_info.ExtendedTpuInfo | None = None,
   ) -> Self:
-    """Resolves unset plan fields into concrete execution parameters."""
+    """Resolves unset plan fields into concrete execution parameters.
+
+    Args:
+      plan: Optional user-provided plan; `None` uses default heuristics.
+      x_dtype: Input activation dtype.
+      local_num_tokens: Per-shard token count, or `None` to disable auto quant
+        gather.
+      w1_spec: Gate/up weight spec, or `None` to disable auto quant gather.
+      num_gather_shards: Number of shards participating in activation
+        all-gather (`1` when inputs are already replicated).
+      gmm_plan: Optional GMM plan override, or `None` to use default GMM
+        planning heuristics.
+      tpu_info: Target TPU hardware info, or `None` to disable auto quant
+        gather.
+
+    Returns:
+      Resolved plan with concrete formats and execution flags.
+    """
     if plan is None:
       plan = RoutingMoEPlan()
 
     remote_scatter = plan.remote_scatter
     if remote_scatter is None:
       remote_scatter = False
+    raw_gather_format = plan.gather_format
+    if (
+        raw_gather_format is None or raw_gather_format.dtype is None
+    ) and (
+        gather_dtype := _should_use_quant_gather(
+            plan,
+            x_dtype=jnp.dtype(x_dtype),
+            local_num_tokens=local_num_tokens,
+            w1_spec=w1_spec,
+            num_gather_shards=num_gather_shards,
+            gmm_plan=gmm_plan,
+            tpu_info=tpu_info,
+        )
+    ) is not None:
+      raw_gather_format = out_format.ActivationFormat(
+          dtype=gather_dtype,
+          quant=out_format.auto_quant,
+      )
     gather_format = out_format.ResolvedActivationFormat.create(
-        plan.gather_format,
+        raw_gather_format,
         default_dtype=x_dtype,
         default_quant=out_format.ResolvedSubchannel(
             block_size=out_format.tile_size

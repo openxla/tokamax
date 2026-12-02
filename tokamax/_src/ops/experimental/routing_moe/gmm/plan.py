@@ -567,31 +567,89 @@ def dequantizes_w_before_matmul(
   )
 
 
-def _resolve_matmul_dtype(
-    plan: RoutingGmmPlan,
+def preferred_matmul_x_dtype(
+    plan: RoutingGmmPlan | None,
     *,
-    x: tensor_spec.ActivationSpec,
+    x_dtype: jax.typing.DTypeLike,
     w: tensor_spec.WeightSpec,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
-) -> jnp.dtype:
-  """Resolves the MXU activation dtype for `x @ w`."""
-  if plan.matmul_dtype is not None:
+    x_quant: tensor_spec.QuantSpec | None = None,
+) -> jnp.dtype | None:
+  """Returns the MXU LHS dtype `routing_gmm` uses for `(x_dtype, x_quant, w)`.
+
+  Args:
+    plan: Optional GMM plan override, or `None` to use defaults.
+    x_dtype: Input activation dtype.
+    w: Target weight specification.
+    tpu_info: Target TPU hardware info.
+    x_quant: Optional quantization spec already applied to activations, or
+      `None` if activations are unquantized.
+
+  Returns:
+    The MXU activation dtype `routing_gmm` uses, or `None` when `w` uses
+    subchannel quantization without a supported quantized activation dtype on
+    `tpu_info`.
+  """
+  resolved_x_dtype = jnp.dtype(x_dtype)
+  if plan is not None and plan.matmul_dtype is not None:
     return jnp.dtype(plan.matmul_dtype)
-  if w.quant is None or x.quant is not None:
-    return x.dtype
+  if w.quant is None or x_quant is not None:
+    return resolved_x_dtype
   match w.quant:
     case tensor_spec.BlockScaledQuantSpec():
       return w.dtype
     case tensor_spec.SubchannelQuantSpec():
       if _w_has_small_quant_block(w, tpu_info):
-        return x.dtype
-      matmul_dtype = tpu_info.preferred_quantized_matmul_dtype(w.dtype)
-      if matmul_dtype is None:
-        raise NotImplementedError(
-            f"No supported fp8 activation dtype for {w.dtype} weights on"
-            f" {tpu_info.chip_version}"
-        )
-      return matmul_dtype
+        return resolved_x_dtype
+      return tpu_info.preferred_quantized_matmul_dtype(w.dtype)
+
+
+def preferred_prequant_x_dtype(
+    plan: RoutingGmmPlan | None,
+    *,
+    x_dtype: jax.typing.DTypeLike,
+    w: tensor_spec.WeightSpec | None,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> jnp.dtype | None:
+  """Returns the pre-quantized `x` dtype `routing_gmm` benefits from for `w`.
+
+  Args:
+    plan: Optional GMM plan override, or `None` to use defaults. Setting
+      `x_quant_block_size` or a non-narrowing `matmul_dtype` disables
+      pre-quantization.
+    x_dtype: Unquantized input activation dtype.
+    w: Target weight specification, or `None` if unavailable.
+    tpu_info: Target TPU hardware info.
+
+  Returns:
+    The quantized activation dtype to pre-quantize `x` into, or `None` when
+    pre-quantization is disabled or unsupported.
+  """
+  if (
+      w is None
+      or (plan is not None and plan.x_quant_block_size is not None)
+      or not isinstance(w.quant, tensor_spec.SubchannelQuantSpec)
+  ):
+    return None
+  matmul_dtype = preferred_matmul_x_dtype(
+      plan, x_dtype=x_dtype, w=w, tpu_info=tpu_info
+  )
+  if (
+      matmul_dtype is None
+      or matmul_dtype == jnp.dtype(x_dtype)
+      or jax.dtypes.itemsize_bits(matmul_dtype) != 8
+      or tpu_info.preferred_quantized_matmul_dtype(w.dtype) is None
+  ):
+    return None
+  both_float = jnp.issubdtype(matmul_dtype, jnp.floating) and jnp.issubdtype(
+      w.dtype, jnp.floating
+  )
+  both_int = jnp.issubdtype(matmul_dtype, jnp.integer) and jnp.issubdtype(
+      w.dtype, jnp.integer
+  )
+  if not (both_float or both_int):
+    return None
+  return matmul_dtype
 
 
 def inter_dtype(x: tensor_spec.ActivationSpec) -> jnp.dtype:
@@ -656,7 +714,14 @@ def _resolve_dtypes(
         f" {tpu_info.chip_version}."
     )
 
-  matmul_dtype = _resolve_matmul_dtype(plan, x=x, w=w, tpu_info=tpu_info)
+  matmul_dtype = preferred_matmul_x_dtype(
+      plan, x_dtype=x.dtype, w=w, tpu_info=tpu_info, x_quant=x.quant
+  )
+  if matmul_dtype is None:
+    raise NotImplementedError(
+        f"No supported fp8 activation dtype for {w.dtype} weights on"
+        f" {tpu_info.chip_version}"
+    )
   x_quant_block_size = _default_x_quant_block_size(
       x_quant_block_size,
       enabled=x.quant is None,

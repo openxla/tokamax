@@ -538,7 +538,7 @@ def input_pack(
       x=x,
       out_format=out_format,
       plan=plan,
-      tpu_info=extended_tpu_info.ExtendedTpuInfo.current(),
+      tpu_info=extended_tpu_info.get_extended_tpu_info(),
   )
   # TODO: Remove this padding and use `pl.pad_ref` in
   # `_input_pack_kernel` once the minimum JAX version is >= 0.12.1.

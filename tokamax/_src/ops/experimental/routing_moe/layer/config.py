@@ -204,7 +204,6 @@ class RoutingMoEConfig:
   @property
   def gmm_in_format(self) -> out_format.ResolvedActivationFormat:
     """The ResolvedActivationFormat produced by input_pack for routing_gmm."""
-    # TODO: Add support for gather quantization.
     return self.plan.gather_format
 
   @property

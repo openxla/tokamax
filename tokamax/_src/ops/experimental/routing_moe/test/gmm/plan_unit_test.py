@@ -1933,6 +1933,251 @@ class PrefetchedXTest(parameterized.TestCase):
           size_out_m_override=size_out_m_override,
       )
 
+_SUBCHANNEL_512 = spec.SubchannelQuantSpec(
+    block_size=512, is_replicated_scale=False
+)
+_SUBCHANNEL_64 = spec.SubchannelQuantSpec(
+    block_size=64, is_replicated_scale=False
+)
+_BLOCK_SCALED = spec.BlockScaledQuantSpec(scale_rows=32)
+
+
+class PreferredMatmulXDtypeTest(parameterized.TestCase):
+  """Checks preferred MXU and pre-quantization activation dtype helpers."""
+
+  def _make_w(
+      self,
+      dtype: jax.typing.DTypeLike,
+      quant: spec.WeightQuantSpec | None,
+  ) -> spec.WeightSpec:
+    return spec.WeightSpec(
+        group_size=8,
+        in_size=1024,
+        out_size=512,
+        dtype=jnp.dtype(dtype),
+        quant=quant,
+        has_bias=False,
+        fused_gate_up=True,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="fp8_e4m3fn",
+          w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="fp8_e5m2",
+          w_dtype=jnp.float8_e5m2,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="fp4",
+          w_dtype=jnp.float4_e2m1fn,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="int8",
+          w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.int8,
+      ),
+      dict(
+          testcase_name="v6e_fp8_fnuz",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.float8_e4m3b11fnuz,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3b11fnuz,
+      ),
+      dict(
+          testcase_name="v6e_fp8_e4m3fn_unsupported",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_512,
+          expected=None,
+      ),
+      dict(
+          testcase_name="unquantized",
+          w_dtype=jnp.bfloat16,
+          w_quant=None,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="prequantized_x_keeps_x_dtype",
+          x_dtype=jnp.float8_e4m3fn,
+          x_quant=_SUBCHANNEL_512,
+          w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="block_scaled_uses_w_dtype",
+          w_dtype=jnp.float8_e5m2,
+          w_quant=_BLOCK_SCALED,
+          expected=jnp.float8_e5m2,
+      ),
+      dict(
+          testcase_name="small_block_keeps_x_dtype",
+          w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_64,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="explicit_matmul_dtype_overrides_small_block",
+          matmul_dtype=jnp.float8_e4m3fn,
+          w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_64,
+          expected=jnp.float8_e4m3fn,
+      ),
+  )
+  def test_preferred_matmul_x_dtype(
+      self,
+      *,
+      x_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+      x_quant: spec.QuantSpec | None = None,
+      w_dtype: jax.typing.DTypeLike,
+      w_quant: spec.WeightQuantSpec | None,
+      chip: pltpu.ChipVersion = pltpu.ChipVersion.TPU_8I,
+      matmul_dtype: jax.typing.DTypeLike | None = None,
+      expected: jax.typing.DTypeLike | None,
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    plan = (
+        None
+        if matmul_dtype is None
+        else gmm_plan.RoutingGmmPlan(matmul_dtype=matmul_dtype)
+    )
+    actual = gmm_plan.preferred_matmul_x_dtype(
+        plan,
+        x_dtype=x_dtype,
+        x_quant=x_quant,
+        w=self._make_w(w_dtype, w_quant),
+        tpu_info=tpu_info,
+    )
+    expected_dtype = None if expected is None else jnp.dtype(expected)
+    self.assertEqual(actual, expected_dtype)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="fp8_e4m3fn",
+          w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="fp8_e5m2",
+          w_dtype=jnp.float8_e5m2,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="fp4",
+          w_dtype=jnp.float4_e2m1fn,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="int8",
+          w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.int8,
+      ),
+      dict(
+          testcase_name="v6e_fp8_fnuz",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.float8_e4m3b11fnuz,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3b11fnuz,
+      ),
+      dict(
+          testcase_name="v6e_fp8_e4m3fn",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_512,
+          expected=None,
+      ),
+      dict(
+          testcase_name="missing_w",
+          w_dtype=None,
+          w_quant=None,
+          expected=None,
+      ),
+      dict(
+          testcase_name="unquantized",
+          w_dtype=jnp.bfloat16,
+          w_quant=None,
+          expected=None,
+      ),
+      dict(
+          testcase_name="block_scaled",
+          w_dtype=jnp.float8_e4m3fn,
+          w_quant=_BLOCK_SCALED,
+          expected=None,
+      ),
+      dict(
+          testcase_name="small_block",
+          w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_64,
+          expected=None,
+      ),
+      dict(
+          testcase_name="small_block_explicit_fp8_override",
+          matmul_dtype=jnp.float8_e4m3fn,
+          w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_64,
+          expected=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="matmul_dtype_bf16_override",
+          matmul_dtype=jnp.bfloat16,
+          w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_512,
+          expected=None,
+      ),
+      dict(
+          testcase_name="matmul_dtype_kind_mismatch",
+          matmul_dtype=jnp.float8_e4m3fn,
+          w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=None,
+      ),
+      dict(
+          testcase_name="x_quant_block_size_override",
+          x_quant_block_size=512,
+          w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_512,
+          expected=None,
+      ),
+  )
+  def test_preferred_prequant_x_dtype(
+      self,
+      *,
+      x_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+      w_dtype: jax.typing.DTypeLike | None,
+      w_quant: spec.WeightQuantSpec | None,
+      chip: pltpu.ChipVersion = pltpu.ChipVersion.TPU_8I,
+      matmul_dtype: jax.typing.DTypeLike | None = None,
+      x_quant_block_size: int | None = None,
+      expected: jax.typing.DTypeLike | None,
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    if matmul_dtype is None and x_quant_block_size is None:
+      plan = None
+    else:
+      plan = gmm_plan.RoutingGmmPlan(
+          matmul_dtype=matmul_dtype,
+          x_quant_block_size=x_quant_block_size,
+      )
+    w = None if w_dtype is None else self._make_w(w_dtype, w_quant)
+    actual = gmm_plan.preferred_prequant_x_dtype(
+        plan, x_dtype=x_dtype, w=w, tpu_info=tpu_info
+    )
+    expected_dtype = None if expected is None else jnp.dtype(expected)
+    self.assertEqual(actual, expected_dtype)
+
 
 if __name__ == "__main__":
   absltest.main()

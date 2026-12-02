@@ -70,7 +70,7 @@ def _skip_unless_supported(
   """Skips `test_case` unless TPU backend, arch, and device count match."""
   if jax.default_backend() != "tpu":
     test_case.skipTest("Routing MoE requires TPU.")
-  if require_fp8 and extended_tpu_info.ExtendedTpuInfo.current().generation < 7:
+  if require_fp8 and extended_tpu_info.get_extended_tpu_info().generation < 7:
     test_case.skipTest(
         "FP8 weights require TPU generation >= 7 (kernel limitation)."
     )
@@ -255,7 +255,7 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
     )
     ref = reference.routing_moe_reference(**args, activation="silu")
 
-    if extended_tpu_info.ExtendedTpuInfo.current().generation < 7:
+    if extended_tpu_info.get_extended_tpu_info(mesh=mesh).generation < 7:
       with self.assertRaises(NotImplementedError):
         api.routing_moe(
             **args,

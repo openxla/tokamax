@@ -15,12 +15,37 @@
 """Unit tests for the routing MoE layer planner."""
 
 from absl.testing import absltest
+from absl.testing import parameterized
+import jax
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
+from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
+from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan
 
 
-class MoEPlanTest(absltest.TestCase):
+_DEFAULT_SUBCHANNEL = tensor_spec.SubchannelQuantSpec(
+    block_size=512, is_replicated_scale=False
+)
+
+
+def _tpu_info(
+    chip: pltpu.ChipVersion = pltpu.ChipVersion.TPU_8I,
+) -> extended_tpu_info.ExtendedTpuInfo:
+  return extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+
+
+_FP8_GATHER = out_format_lib.ResolvedActivationFormat(
+    dtype=jnp.dtype(jnp.float8_e4m3fn),
+    quant=out_format_lib.ResolvedSubchannel(
+        block_size=out_format_lib.tile_size
+    ),
+)
+
+
+class MoEPlanTest(parameterized.TestCase):
 
   def test_resolved_moe_plan_populates_formats(self):
     resolved = moe_plan.ResolvedMoEPlan.create(
@@ -57,13 +82,235 @@ class MoEPlanTest(absltest.TestCase):
     )
     self.assertEqual(
         resolved_quant_gather.gather_format,
-        out_format_lib.ResolvedActivationFormat(
-            dtype=jnp.dtype(jnp.float8_e4m3fn),
-            quant=out_format_lib.ResolvedSubchannel(
-                block_size=out_format_lib.tile_size
-            ),
-        ),
+        _FP8_GATHER,
     )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="tpu_8i_boundary_tokens",
+          local_num_tokens=256,
+          expected_fp8=True,
+      ),
+      dict(
+          testcase_name="tpu_7x_subchannel_w",
+          chip=pltpu.ChipVersion.TPU_7X,
+          w1_quant=tensor_spec.SubchannelQuantSpec(
+              block_size=512, is_replicated_scale=False
+          ),
+          expected_fp8=True,
+      ),
+      dict(
+          testcase_name="fp8_e5m2_weights",
+          w1_dtype=jnp.float8_e5m2,
+          expected_fp8=True,
+      ),
+      dict(
+          testcase_name="fp4_weights",
+          w1_dtype=jnp.float4_e2m1fn,
+          expected_fp8=True,
+      ),
+      dict(
+          testcase_name="matmul_dtype_fp8_override",
+          matmul_dtype=jnp.float8_e4m3fn,
+          expected_fp8=True,
+      ),
+      dict(
+          testcase_name="empty_activation_format_delegates",
+          gather_format=out_format_lib.ActivationFormat(),
+          expected_fp8=True,
+      ),
+      dict(
+          testcase_name="custom_min_tokens_enables_fp8",
+          local_num_tokens=128,
+          quant_gather_min_local_tokens=128,
+          expected_fp8=True,
+      ),
+      dict(
+          testcase_name="custom_min_tokens_disables_fp8",
+          local_num_tokens=512,
+          quant_gather_min_local_tokens=1024,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="float32_input",
+          x_dtype=jnp.float32,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="matmul_dtype_bf16_override",
+          matmul_dtype=jnp.bfloat16,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="x_quant_block_size_override",
+          x_quant_block_size=512,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="below_token_threshold",
+          local_num_tokens=255,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="decode_batch",
+          local_num_tokens=16,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="single_gather_shard",
+          num_gather_shards=1,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="unquantized_weights",
+          w1_dtype=jnp.bfloat16,
+          w1_quant=None,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="mxfp8_block_scaled_weights",
+          w1_quant=tensor_spec.BlockScaledQuantSpec(scale_rows=32),
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="int8_weights",
+          w1_dtype=jnp.int8,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="small_weight_quant_block",
+          w1_quant=tensor_spec.SubchannelQuantSpec(
+              block_size=64, is_replicated_scale=False
+          ),
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="small_weight_quant_block_fp8_override",
+          w1_quant=tensor_spec.SubchannelQuantSpec(
+              block_size=64, is_replicated_scale=False
+          ),
+          matmul_dtype=jnp.float8_e4m3fn,
+          expected_fp8=True,
+      ),
+      dict(
+          testcase_name="unaligned_hidden_size",
+          hidden_size=768,
+          w1_quant=tensor_spec.SubchannelQuantSpec(
+              block_size=256, is_replicated_scale=False
+          ),
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="already_fp8_input",
+          x_dtype=jnp.float8_e4m3fn,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="v6e_unsupported_fp8_mxu",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="v6e_fp8_fnuz_weights",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w1_dtype=jnp.float8_e4m3b11fnuz,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="missing_tpu_info",
+          chip=None,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="missing_w1_spec",
+          w1_dtype=None,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="unknown_local_num_tokens",
+          local_num_tokens=None,
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="explicit_bf16_override",
+          gather_format=out_format_lib.ActivationFormat(dtype=jnp.bfloat16),
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="explicit_unquantized_fp8_override",
+          gather_format=out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn
+          ),
+          expected_fp8=False,
+          expected_dtype=jnp.float8_e4m3fn,
+      ),
+  )
+  def test_auto_fp8_gather_format(
+      self,
+      *,
+      x_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+      hidden_size: int = 4096,
+      local_num_tokens: int | None = 512,
+      w1_dtype: jax.typing.DTypeLike | None = jnp.float8_e4m3fn,
+      w1_quant: tensor_spec.WeightQuantSpec | None = _DEFAULT_SUBCHANNEL,
+      num_gather_shards: int = 8,
+      matmul_dtype: jax.typing.DTypeLike | None = None,
+      x_quant_block_size: int | None = None,
+      chip: pltpu.ChipVersion | None = pltpu.ChipVersion.TPU_8I,
+      gather_format: out_format_lib.ActivationFormat | None = None,
+      quant_gather_min_local_tokens: int | None = None,
+      expected_fp8: bool,
+      expected_dtype: jax.typing.DTypeLike | None = None,
+  ):
+    if gather_format is None and quant_gather_min_local_tokens is None:
+      plan = None
+    else:
+      plan = moe_plan.RoutingMoEPlan(
+          gather_format=gather_format,
+          quant_gather_min_local_tokens=quant_gather_min_local_tokens,
+      )
+    if matmul_dtype is None and x_quant_block_size is None:
+      resolved_gmm_plan = None
+    else:
+      resolved_gmm_plan = gmm_plan.RoutingGmmPlan(
+          matmul_dtype=matmul_dtype,
+          x_quant_block_size=x_quant_block_size,
+      )
+    if w1_dtype is None:
+      w1_spec = None
+    else:
+      w1_spec = tensor_spec.WeightSpec(
+          group_size=64,
+          in_size=hidden_size,
+          out_size=1024,
+          dtype=jnp.dtype(w1_dtype),
+          quant=w1_quant,
+          has_bias=False,
+          fused_gate_up=True,
+      )
+    resolved = moe_plan.ResolvedMoEPlan.create(
+        plan,
+        x_dtype=x_dtype,
+        local_num_tokens=local_num_tokens,
+        w1_spec=w1_spec,
+        num_gather_shards=num_gather_shards,
+        gmm_plan=resolved_gmm_plan,
+        tpu_info=None if chip is None else _tpu_info(chip),
+    )
+    if expected_fp8:
+      expected = _FP8_GATHER
+    else:
+      resolved_dtype = x_dtype if expected_dtype is None else expected_dtype
+      expected = out_format_lib.ResolvedActivationFormat(
+          dtype=jnp.dtype(resolved_dtype), quant=None
+      )
+    self.assertEqual(resolved.gather_format, expected)
+
+  def test_invalid_quant_gather_min_local_tokens_raises(self):
+    with self.assertRaisesRegex(
+        ValueError, "quant_gather_min_local_tokens must be non-negative"
+    ):
+      moe_plan.RoutingMoEPlan(quant_gather_min_local_tokens=-1)
 
 
 if __name__ == "__main__":

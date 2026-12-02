@@ -171,7 +171,7 @@ def routing_gmm(
   w2_spec = None if w2 is None else w2.spec
 
   # Step 1: Build problem spec, resolve format and plan, and assemble config.
-  tpu_info = extended_tpu_info.ExtendedTpuInfo.current()
+  tpu_info = extended_tpu_info.get_extended_tpu_info()
   size_ep = 1
   if scatter_spec is not None and scatter_spec.remote_axis is not None:
     size_ep = jax.lax.axis_size(scatter_spec.remote_axis)

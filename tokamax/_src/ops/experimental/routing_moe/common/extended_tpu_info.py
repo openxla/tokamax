@@ -19,6 +19,7 @@ import dataclasses
 from typing import Self
 
 import jax
+from jax import sharding
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
@@ -44,11 +45,6 @@ class ExtendedTpuInfo:
   """
 
   tpu_info: pltpu.TpuInfo
-
-  @classmethod
-  def current(cls) -> Self:
-    """Returns `ExtendedTpuInfo` for the active TPU device or abstract mesh."""
-    return cls(pltpu.get_tpu_info())
 
   @classmethod
   def from_chip(
@@ -203,3 +199,24 @@ class ExtendedTpuInfo:
       ):
         return dtype
     return None
+
+
+def get_extended_tpu_info(
+    mesh: sharding.Mesh | sharding.AbstractMesh | None = None,
+) -> ExtendedTpuInfo:
+  """Returns `ExtendedTpuInfo` for the active TPU device or `mesh`.
+
+  Args:
+    mesh: Optional mesh whose `abstract_device` is used when no abstract device
+      is currently active.
+  """
+  if (
+      mesh is not None
+      and sharding.get_abstract_mesh().abstract_device is None
+      and (abstract_device := mesh.abstract_mesh.abstract_device) is not None
+  ):
+    with sharding.use_abstract_mesh(
+        sharding.AbstractMesh((), (), abstract_device=abstract_device)
+    ):
+      return ExtendedTpuInfo(pltpu.get_tpu_info())
+  return ExtendedTpuInfo(pltpu.get_tpu_info())

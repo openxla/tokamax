@@ -25,6 +25,8 @@ from jax import sharding
 from jax.experimental import mesh_utils
 from jax.experimental import topologies
 import jax.numpy as jnp
+from tokamax._src import config as config_lib
+from tokamax._src.ops.experimental.routing_moe.adaptor import pallas_mosaic_tpu
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.common import spec
@@ -176,6 +178,172 @@ class MoEAotUnitTest(parameterized.TestCase):
     self.assertNotIn("kReshape", opcodes, msg=hlo_text)
     self.assertNotIn("kTranspose", opcodes, msg=hlo_text)
     self.assertNotIn("kCopy", non_root_opcodes, msg=hlo_text)
+
+  def _make_ep_aot_inputs(
+      self,
+      *,
+      topology_name: str,
+      local_num_tokens: int,
+  ) -> tuple[
+      sharding.Mesh,
+      sharding.NamedSharding,
+      jax.ShapeDtypeStruct,
+      jax.ShapeDtypeStruct,
+      jax.ShapeDtypeStruct,
+      jax.ShapeDtypeStruct,
+      jax.ShapeDtypeStruct,
+      jax.ShapeDtypeStruct,
+      jax.ShapeDtypeStruct,
+  ]:
+    topo = topologies.get_topology_desc(topology_name, platform="tpu")
+    num_ep = len(topo.devices)
+    mesh = sharding.Mesh(
+        mesh_utils.create_device_mesh((num_ep,), topo.devices),
+        ("ep",),
+        (sharding.AxisType.Auto,),
+    )
+    global_tokens = local_num_tokens * num_ep
+    num_experts, topk, hidden, inter = num_ep * 2, 2, 512, 256
+    ep_sharding = sharding.NamedSharding(mesh, sharding.PartitionSpec("ep"))
+    w_sharding = sharding.NamedSharding(
+        mesh, sharding.PartitionSpec("ep", None, None)
+    )
+    scale_sharding = sharding.NamedSharding(
+        mesh, sharding.PartitionSpec("ep", None, None, None)
+    )
+
+    hidden_states = jax.ShapeDtypeStruct(
+        (global_tokens, hidden), jnp.bfloat16, sharding=ep_sharding
+    )
+    topk_weights = jax.ShapeDtypeStruct(
+        (global_tokens, topk), jnp.float32, sharding=ep_sharding
+    )
+    topk_indices = jax.ShapeDtypeStruct(
+        (global_tokens, topk), jnp.int32, sharding=ep_sharding
+    )
+    w1 = jax.ShapeDtypeStruct(
+        (num_experts, hidden, inter * 2), jnp.float8_e4m3fn, sharding=w_sharding
+    )
+    w2 = jax.ShapeDtypeStruct(
+        (num_experts, inter, hidden), jnp.float8_e4m3fn, sharding=w_sharding
+    )
+    w1_scale = jax.ShapeDtypeStruct(
+        (num_experts, 1, 1, inter * 2), jnp.float32, sharding=scale_sharding
+    )
+    w2_scale = jax.ShapeDtypeStruct(
+        (num_experts, 1, 1, hidden), jnp.float32, sharding=scale_sharding
+    )
+    return (
+        mesh,
+        ep_sharding,
+        hidden_states,
+        topk_weights,
+        topk_indices,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="prefill_auto_fp8_gather",
+          local_num_tokens=256,
+          expected_hlo_dtype="f8e4m3fn",
+      ),
+      dict(
+          testcase_name="decode_stays_bf16_gather",
+          local_num_tokens=64,
+          expected_hlo_dtype="bf16",
+      ),
+  )
+  def test_routing_moe_auto_fp8_gather_aot(
+      self,
+      *,
+      local_num_tokens: int,
+      expected_hlo_dtype: str,
+  ):
+    (
+        mesh,
+        _,
+        hidden_states,
+        topk_weights,
+        topk_indices,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+    ) = self._make_ep_aot_inputs(
+        topology_name="tpu7x=2x2x1", local_num_tokens=local_num_tokens
+    )
+
+    lowered = modular.routing_moe.lower(
+        hidden_states,
+        topk_weights,
+        topk_indices,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        None,
+        None,
+        mesh=mesh,
+        activation="silu",
+        tp_axis=None,
+        ep_axis="ep",
+        use_sp=True,
+    )
+    hlo_text = lowered.as_text("hlo")
+    all_gather_lines = [
+        line for line in hlo_text.splitlines() if "all-gather(" in line
+    ]
+    self.assertTrue(
+        any(f"{expected_hlo_dtype}[" in line for line in all_gather_lines),
+        msg="\n".join(all_gather_lines) or hlo_text,
+    )
+
+  def test_mosaic_tpu_fp8_rejects_v6e_mesh_aot(self):
+    (
+        mesh,
+        ep_sharding,
+        hidden_states,
+        topk_weights,
+        topk_indices,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+    ) = self._make_ep_aot_inputs(
+        topology_name="v6e=2x2", local_num_tokens=128
+    )
+    mosaic_op = pallas_mosaic_tpu.PallasMosaicTpuRoutingMoe()
+    fn = jax.jit(
+        lambda x, tw, ti, w1_arg, w2_arg, w1s, w2s: mosaic_op(
+            hidden_states=x,
+            topk_weights=tw,
+            topk_indices=ti,
+            w1=w1_arg,
+            w2=w2_arg,
+            w1_scale=w1s,
+            w2_scale=w2s,
+            mesh=mesh,
+            ep_axis="ep",
+            use_sp=True,
+        ),
+        out_shardings=ep_sharding,
+    )
+    with config_lib.cross_compile(True), self.assertRaisesRegex(
+        NotImplementedError, "generation >= 7 for FP8"
+    ):
+      fn.lower(
+          hidden_states,
+          topk_weights,
+          topk_indices,
+          w1,
+          w2,
+          w1_scale,
+          w2_scale,
+      )
 
 
 if __name__ == "__main__":

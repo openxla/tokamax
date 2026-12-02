@@ -300,7 +300,7 @@ def output_reduce_unpack(
       topk=topk,
       out_dtype=jnp.dtype(out_dtype),
   )
-  tpu_info = extended_tpu_info.ExtendedTpuInfo.current()
+  tpu_info = extended_tpu_info.get_extended_tpu_info()
   resolved_plan = plan_lib.ResolvedOutputReducePlan.create(
       plan, spec=spec, tpu_info=tpu_info
   )

@@ -240,7 +240,7 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
           gmm_spec=gmm_spec,
           out_format=out_format,
           custom_plan=custom_plan,
-          tpu_info=extended_tpu_info.ExtendedTpuInfo.current(),
+          tpu_info=extended_tpu_info.get_extended_tpu_info(),
       )
 
       def _run(x_in, w_in, w2_in, routing_in, offset_in):

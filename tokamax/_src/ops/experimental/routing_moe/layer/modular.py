@@ -17,12 +17,14 @@
 
 import dataclasses
 import functools
+import math
 
 import jax
 from jax import numpy as jnp
 from jax import sharding
 from tokamax._src.ops.experimental.routing_moe.combine import kernel as combine
 from tokamax._src.ops.experimental.routing_moe.common import arg
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel as gmm
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import config
@@ -256,8 +258,23 @@ def routing_moe(
     Output of moe operation. [num_tokens, hidden_size] if reduce_output=True,
     else [num_shards * num_tokens, hidden_size].
   """
+  num_gather_shards = 1
+  if use_sp:
+    reduction_axis = tuple(ax for ax in (ep_axis, tp_axis) if ax is not None)
+    num_gather_shards = math.prod(
+        mesh.shape.get(ax, 1) for ax in reduction_axis
+    )
+  w1_spec = arg.SingleWeightWrapper.create(
+      w1, w1_scale, w1_bias, fused_gate_up=True
+  ).spec
   resolved_plan = moe_plan_lib.ResolvedMoEPlan.create(
-      moe_plan, x_dtype=hidden_states.dtype
+      moe_plan,
+      x_dtype=hidden_states.dtype,
+      local_num_tokens=hidden_states.shape[0] // num_gather_shards,
+      w1_spec=w1_spec,
+      num_gather_shards=num_gather_shards,
+      gmm_plan=gmm_plan,
+      tpu_info=extended_tpu_info.get_extended_tpu_info(mesh=mesh),
   )
   cfg = config.RoutingMoEConfig.create(
       tp_axis=tp_axis,

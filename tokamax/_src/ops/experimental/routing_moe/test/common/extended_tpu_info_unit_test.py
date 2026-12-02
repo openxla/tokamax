@@ -15,10 +15,12 @@
 """Unit tests for extended_tpu_info."""
 
 import dataclasses
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax import sharding
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
@@ -182,6 +184,34 @@ class ExtendedTpuInfoTest(parameterized.TestCase):
     info_gen9 = extended_tpu_info.ExtendedTpuInfo(raw_gen9)
     self.assertEqual(info_gen9.get_sublane_tiling(jnp.bfloat16), 16)
     self.assertEqual(info_gen9.get_sublane_tiling(jnp.float8_e4m3fn), 32)
+
+  def test_get_extended_tpu_info_with_mesh(self):
+    tpu7x = sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=1, platform="tpu"
+    )
+    mesh_7x = sharding.AbstractMesh((4,), ("ep",), abstract_device=tpu7x)
+    info = extended_tpu_info.get_extended_tpu_info(mesh=mesh_7x)
+    self.assertEqual(info.chip_version, pltpu.ChipVersion.TPU_7X)
+
+    # Active abstract mesh without an abstract_device falls back to `mesh`.
+    deviceless_mesh = sharding.AbstractMesh((8,), ("ep",))
+    with sharding.use_abstract_mesh(deviceless_mesh):
+      resolved = extended_tpu_info.get_extended_tpu_info(mesh=mesh_7x)
+    self.assertEqual(resolved.chip_version, pltpu.ChipVersion.TPU_7X)
+
+    # Already inside an active abstract mesh with an abstract_device: keeps the
+    # active mesh context without raising a mesh-size mismatch error.
+    v6e = sharding.AbstractDevice(
+        device_kind="TPU v6e", num_cores=1, platform="tpu"
+    )
+    outer_mesh = sharding.AbstractMesh((8,), ("ep",), abstract_device=v6e)
+    with sharding.use_abstract_mesh(outer_mesh):
+      nested = extended_tpu_info.get_extended_tpu_info(mesh=mesh_7x)
+    self.assertEqual(nested.chip_version, pltpu.ChipVersion.TPU_V6E)
+
+    concrete_mesh = mock.Mock(spec=sharding.Mesh, abstract_mesh=mesh_7x)
+    concrete_info = extended_tpu_info.get_extended_tpu_info(mesh=concrete_mesh)
+    self.assertEqual(concrete_info.chip_version, pltpu.ChipVersion.TPU_7X)
 
 
 if __name__ == "__main__":
