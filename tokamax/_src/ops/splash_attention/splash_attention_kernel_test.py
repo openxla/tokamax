@@ -2928,6 +2928,37 @@ class SplashAttentionDropoutTest(test_utils.SplashAttentionTestCase):
       self.assertTrue(jnp.isfinite(g).all())
       self.assertLess(_rel_l2(g, r), 1e-2)
 
+  def test_sinks_grad_preserves_dtype(self):
+    seq_len, num_heads, head_dim = 128, 4, 128
+    k1, k2, k3, k4 = random.split(random.key(0), 4)
+    q = random.uniform(k1, (num_heads, seq_len, head_dim), dtype=jnp.bfloat16)
+    k = random.uniform(k2, (num_heads, seq_len, head_dim), dtype=jnp.bfloat16)
+    v = random.uniform(k3, (num_heads, seq_len, head_dim), dtype=jnp.bfloat16)
+    sinks = random.uniform(k4, (num_heads,), dtype=jnp.float32)
+    mask = mask_lib.CausalMask(shape=(seq_len, seq_len))
+    config = splash.SplashConfig(
+        block_q=128,
+        block_kv=128,
+        block_kv_compute=128,
+        block_q_dkv=128,
+        block_kv_dkv=128,
+        block_kv_dkv_compute=128,
+        interpret=self.INTERPRET,
+    )
+    attn = splash.make_splash_mha_single_device(mask, config=config)
+
+    # Second cotangent path (sinks * 0.0) exercises JAX add_tangents dtype.
+    def loss_fn(q_, k_, v_, sinks_):
+      out = attn(q_, k_, v_, sinks=sinks_)
+      return jnp.sum(out.astype(jnp.float32)) + jnp.sum(sinks_ * 0.0)
+
+    dq, dk, dv, dsinks = jax.grad(loss_fn, argnums=(0, 1, 2, 3))(q, k, v, sinks)
+    self.assertEqual(dsinks.dtype, jnp.float32)
+    self.assertTrue(jnp.isfinite(dsinks).all())
+    self.assertEqual(dq.dtype, jnp.bfloat16)
+    self.assertEqual(dk.dtype, jnp.bfloat16)
+    self.assertEqual(dv.dtype, jnp.bfloat16)
+
 
 if __name__ == "__main__":
   absltest.main()

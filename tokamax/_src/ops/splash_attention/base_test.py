@@ -762,6 +762,25 @@ class SplashAttentionBaseTest(parameterized.TestCase):
     self.assertIsNotNone(bound_mask.bool_mask)
     np.testing.assert_array_equal(np.asarray(bound_mask.bool_mask), mask[:, :])
 
+  def test_reference_vjp_sinks_preserves_dtype(self):
+    seq_len, num_heads, head_dim = 64, 4, 32
+    key = jax.random.PRNGKey(0)
+    k1, k2, k3, k4, k5 = jax.random.split(key, 5)
+    shape = (num_heads, seq_len, head_dim)
+    q = jax.random.normal(k1, shape, dtype=jnp.bfloat16)
+    k = jax.random.normal(k2, shape, dtype=jnp.bfloat16)
+    v = jax.random.normal(k3, shape, dtype=jnp.bfloat16)
+    sinks = jax.random.normal(k4, (num_heads,), dtype=jnp.float32)
+    do = jax.random.normal(k5, shape, dtype=jnp.bfloat16)
+    mask = np.tril(np.ones((seq_len, seq_len), dtype=np.bool_))
+    o, stats = base.attention_reference(
+        q, k, v, mask, sinks=sinks, is_mqa=False, save_residuals=True
+    )
+    _, _, _, dsinks = base.attention_reference_vjp(
+        do, q, k, v, mask, None, sinks, o, stats["logsumexp"], is_mqa=False
+    )
+    self.assertEqual(dsinks.dtype, jnp.float32)
+
 
 if __name__ == "__main__":
   absltest.main()
