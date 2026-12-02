@@ -91,6 +91,30 @@ class IndexWindow:
   ring_size: int
 
 
+def _check_lhs_not_narrower(lhs_dtype: jnp.dtype, w_dtype: jnp.dtype) -> None:
+  if jax.dtypes.itemsize_bits(lhs_dtype) < jax.dtypes.itemsize_bits(w_dtype):
+    raise ValueError(
+        f"matmul_dtype ({lhs_dtype}) must not be narrower than w dtype"
+        f" ({w_dtype})."
+    )
+
+
+def _is_prequantized_matmul_supported(
+    x_dtype: jnp.dtype,
+    w_dtype: jnp.dtype,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> bool:
+  """Returns whether `tpu_info` supports pre-quantized `x_dtype @ w_dtype`."""
+  if tpu_info.is_matmul_supported(x_dtype, w_dtype):
+    return True
+  if jnp.issubdtype(x_dtype, jnp.floating):
+    return extended_tpu_info.fits_in(
+        w_dtype, x_dtype
+    ) and tpu_info.is_matmul_supported(x_dtype, x_dtype)
+  wi, xi = jnp.iinfo(w_dtype), jnp.iinfo(x_dtype)
+  return wi.min >= xi.min and wi.max <= xi.max
+
+
 @dataclass_util.require_no_default
 @dataclasses.dataclass(frozen=True)
 class ComputeConfig:
@@ -98,17 +122,75 @@ class ComputeConfig:
 
   matmul_mode: MatmulMode
   matmul_dtype: jnp.dtype
+  w_dtype: jnp.dtype
   acc_dtype: jnp.dtype
   tpu_info: extended_tpu_info.ExtendedTpuInfo
   dynamic_quant: tensor_spec.SubchannelQuantSpec | None
   static_quant: tensor_spec.SubchannelQuantSpec | None
   w_quant: tensor_spec.WeightQuantSpec | None
 
+  def __post_init__(self) -> None:
+    if self.acc_dtype not in (jnp.bfloat16.dtype, jnp.float32.dtype):
+      raise ValueError(
+          f"acc_dtype must be bfloat16 or float32. Got {self.acc_dtype}."
+      )
+    if self.dynamic_quant is not None and self.static_quant is not None:
+      raise ValueError("dynamic_quant and static_quant cannot both be set.")
+    if self.static_quant is not None:
+      self._validate_static_quant()
+    _check_lhs_not_narrower(self.matmul_dtype, self.w_dtype)
+
   @property
   def lhs_quant(self) -> tensor_spec.SubchannelQuantSpec | None:
     if self.dynamic_quant is not None:
       return self.dynamic_quant
     return self.static_quant
+
+  def _validate_static_quant(self) -> None:
+    """Validates pre-quantized LHS and weight quantization invariants."""
+    assert self.static_quant is not None
+    if self.matmul_mode != MatmulMode.QUANTIZED:
+      raise ValueError(
+          "static_quant requires MatmulMode.QUANTIZED. Got"
+          f" {self.matmul_mode}."
+      )
+    if not isinstance(self.w_quant, tensor_spec.SubchannelQuantSpec):
+      raise NotImplementedError(
+          "Pre-quantized x requires SubchannelQuantSpec weights."
+      )
+    if self.static_quant.block_size % self.tpu_info.num_lanes != 0:
+      raise ValueError(
+          f"Pre-quantized x block_size ({self.static_quant.block_size}) must be"
+          f" a multiple of num_lanes ({self.tpu_info.num_lanes})."
+      )
+    x_dtype, w_dtype = self.matmul_dtype, self.w_dtype
+    both_float = jnp.issubdtype(x_dtype, jnp.floating) and jnp.issubdtype(
+        w_dtype, jnp.floating
+    )
+    both_int = jnp.issubdtype(x_dtype, jnp.integer) and jnp.issubdtype(
+        w_dtype, jnp.integer
+    )
+    if not (both_float or both_int):
+      raise ValueError(
+          f"Pre-quantized x dtype ({x_dtype}) and w dtype ({w_dtype}) must"
+          " both be floating-point or both be integer."
+      )
+    if jax.dtypes.itemsize_bits(x_dtype) != 8:
+      raise ValueError(
+          f"Pre-quantized x dtype must be 8 bits. Got {x_dtype}."
+      )
+    if not self.tpu_info.is_dtype_supported(
+        x_dtype
+    ) or not self.tpu_info.is_dtype_supported(w_dtype):
+      raise NotImplementedError(
+          f"Pre-quantized dtypes ({x_dtype}, {w_dtype}) are not supported on"
+          f" {self.tpu_info.chip_version}."
+      )
+    if not _is_prequantized_matmul_supported(x_dtype, w_dtype, self.tpu_info):
+      raise ValueError(
+          f"Pre-quantized x dtype ({x_dtype}) with w dtype ({w_dtype}) is not"
+          f" supported on {self.tpu_info.chip_version}."
+      )
 
 
 def _make_compute_config(
@@ -127,55 +209,15 @@ def _make_compute_config(
       raise NotImplementedError(
           "Only Subchannel pre-quantization is supported for x."
       )
-    if not isinstance(w.quant, tensor_spec.SubchannelQuantSpec):
-      raise NotImplementedError(
-          "Pre-quantized x requires SubchannelQuantSpec weights."
-      )
     if matmul_dtype != x_dtype:
       raise ValueError(
           f"matmul_dtype ({matmul_dtype}) must match pre-quantized x dtype"
           f" ({x_dtype})."
       )
-    both_float = jnp.issubdtype(x_dtype, jnp.floating) and jnp.issubdtype(
-        w.dtype, jnp.floating
-    )
-    both_int = jnp.issubdtype(x_dtype, jnp.integer) and jnp.issubdtype(
-        w.dtype, jnp.integer
-    )
-    if not (both_float or both_int):
-      raise ValueError(
-          f"Pre-quantized x dtype ({x_dtype}) and w dtype ({w.dtype}) must"
-          " both be floating-point or both be integer."
-      )
-    if jax.dtypes.itemsize_bits(x_dtype) != 8:
-      raise ValueError(
-          f"Pre-quantized x dtype must be 8 bits. Got {x_dtype}."
-      )
-    if not tpu_info.is_dtype_supported(
-        x_dtype
-    ) or not tpu_info.is_dtype_supported(w.dtype):
-      raise NotImplementedError(
-          f"Pre-quantized dtypes ({x_dtype}, {w.dtype}) are not supported on"
-          f" {tpu_info.chip_version}."
-      )
-    if both_float:
-      supported = tpu_info.is_matmul_supported(x_dtype, w.dtype) or (
-          extended_tpu_info.fits_in(w.dtype, x_dtype)
-          and tpu_info.is_matmul_supported(x_dtype, x_dtype)
-      )
-    else:
-      wi, xi = jnp.iinfo(w.dtype), jnp.iinfo(x_dtype)
-      supported = tpu_info.is_matmul_supported(x_dtype, w.dtype) or (
-          wi.min >= xi.min and wi.max <= xi.max
-      )
-    if not supported:
-      raise ValueError(
-          f"Pre-quantized x dtype ({x_dtype}) with w dtype ({w.dtype}) is not"
-          f" supported on {tpu_info.chip_version}."
-      )
     return ComputeConfig(
         matmul_mode=MatmulMode.QUANTIZED,
         matmul_dtype=matmul_dtype,
+        w_dtype=w.dtype,
         acc_dtype=acc_dtype,
         tpu_info=tpu_info,
         dynamic_quant=None,
@@ -220,20 +262,13 @@ def _make_compute_config(
   return ComputeConfig(
       matmul_mode=matmul_mode,
       matmul_dtype=matmul_dtype,
+      w_dtype=w.dtype,
       acc_dtype=acc_dtype,
       tpu_info=tpu_info,
       dynamic_quant=dynamic_quant,
       static_quant=None,
       w_quant=w.quant,
   )
-
-
-def _check_lhs_not_narrower(lhs_dtype: jnp.dtype, w_dtype: jnp.dtype) -> None:
-  if jax.dtypes.itemsize_bits(lhs_dtype) < jax.dtypes.itemsize_bits(w_dtype):
-    raise ValueError(
-        f"matmul_dtype ({lhs_dtype}) must not be narrower than w dtype"
-        f" ({w_dtype})."
-    )
 
 
 def _validate_block_scaled_weight(
@@ -387,6 +422,7 @@ class RoutingGmmConfig:
     """Validates precision and quantization invariants."""
     if self.compute.static_quant != self.spec.x.quant:
       raise ValueError("compute.static_quant must match spec.x.quant.")
+    self._validate_prequantized_x()
     w, w2 = self.spec.w, self.spec.w2
     if (w2 is None) != (self.plan.w2_matmul_dtype is None):
       raise ValueError("w2 and plan.w2_matmul_dtype must be set together.")
@@ -415,6 +451,34 @@ class RoutingGmmConfig:
     _check_lhs_not_narrower(self.plan.matmul_dtype, w.dtype)
     if w2 is not None and self.plan.w2_matmul_dtype is not None:
       _check_lhs_not_narrower(self.plan.w2_matmul_dtype, w2.dtype)
+
+  def _validate_prequantized_x(self) -> None:
+    """Validates pre-quantized `x` against weight shape and plan dtypes."""
+    x_quant = self.compute.static_quant
+    if x_quant is None:
+      return
+    w = self.spec.w
+    if not isinstance(w.quant, tensor_spec.SubchannelQuantSpec):
+      raise NotImplementedError(
+          "Pre-quantized x requires SubchannelQuantSpec weights."
+      )
+    if self.plan.matmul_dtype != self.spec.x.dtype:
+      raise ValueError(
+          f"matmul_dtype ({self.plan.matmul_dtype}) must match pre-quantized x"
+          f" dtype ({self.spec.x.dtype})."
+      )
+    if x_quant.is_replicated_scale and x_quant.block_size < w.in_size:
+      raise ValueError(
+          "is_replicated_scale=True requires a single block covering the"
+          f" full row ({w.in_size}). Got block_size={x_quant.block_size}."
+      )
+    if w.quant.block_size < w.in_size:
+      block_sizes = (x_quant.block_size, w.quant.block_size)
+      if max(block_sizes) % min(block_sizes) != 0:
+        raise ValueError(
+            f"Pre-quantized x block_size ({x_quant.block_size}) and w"
+            f" block_size ({w.quant.block_size}) must divide one another."
+        )
 
   def _validate_block_scaled_dtypes(self) -> None:
     """Validates block-scaled precision and chip invariants."""

@@ -687,16 +687,8 @@ def _resolve_dtypes(
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> tuple[jnp.dtype, jnp.dtype, int | None]:
   """Resolves execution dtypes and `x` quantization block size."""
-  match x.quant:
-    case tensor_spec.LaneStridedQuantSpec():
-      raise NotImplementedError("LaneStrided pre-quantized x is not supported.")
-    case tensor_spec.SubchannelQuantSpec(block_size=block_size) if (
-        block_size != x.col_size
-    ):
-      raise NotImplementedError(
-          "Only per-row pre-quantized x (block_size == col_size) is supported."
-          f" Got block_size={block_size}, col_size={x.col_size}."
-      )
+  if isinstance(x.quant, tensor_spec.LaneStridedQuantSpec):
+    raise NotImplementedError("LaneStrided pre-quantized x is not supported.")
   if x.quant is not None:
     if w.quant is None:
       raise NotImplementedError("Pre-quantized x requires a quantized w.")

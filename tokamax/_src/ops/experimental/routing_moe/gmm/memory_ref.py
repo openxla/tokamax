@@ -137,20 +137,21 @@ class ContiguousFusedWeightRef[T](SingleWeightRef[T]):
     return layout_util.large_interleave_lane(b_gate, b_up)
 
 
-def _read_compact_scale_chunk(
+def _read_compact_scale_chunks(
     vmem_ref: hijax.TransformedRef,
     *,
     num_logical_chunks: int,
     num_scale_chunks: int,
     lanes: int,
 ) -> jax.Array:
-  """Loads the trailing `[rows, lanes]` f32 scale chunk from VMEM."""
-  assert (
-      num_scale_chunks == 1
-  ), f"Expected 1 scale chunk for per-row quant, got {num_scale_chunks}."
+  """Loads the trailing `[rows, num_scale_chunks * lanes]` f32 scale chunks."""
   stride = vmem_ref.shape[1]
   words = vmem_ref.bitcast(jnp.uint32).reshape(-1, lanes)
-  return pltpu.bitcast(words[num_logical_chunks::stride], jnp.float32)
+  chunks = [
+      pltpu.bitcast(words[num_logical_chunks + i :: stride], jnp.float32)
+      for i in range(num_scale_chunks)
+  ]
+  return jnp.concat(chunks, axis=-1)
 
 
 @jax.tree_util.register_dataclass
@@ -231,7 +232,7 @@ class RoutingBufferedRef(pltpu.BufferedRef):
     assert self.cfg.num_k == 1
     quant = self.act_cfg.spec.quant
     assert isinstance(quant, spec_lib.SubchannelQuantSpec)
-    raw_scale = _read_compact_scale_chunk(
+    raw_scale = _read_compact_scale_chunks(
         vmem_ref,
         num_logical_chunks=self.act_cfg.spec.num_logical_chunks,
         num_scale_chunks=self.act_cfg.spec.num_scale_chunks,
