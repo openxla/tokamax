@@ -343,9 +343,6 @@ class OutSpecAndValidationTest(parameterized.TestCase):
   def _block_scaled_fixture(self):
     if not block_scaled.is_available():
       self.skipTest("Block-scaled matmul is not available in this build.")
-    chip_8t = getattr(pltpu.ChipVersion, "TPU_8T", None)
-    if chip_8t is None:
-      self.skipTest("TPU_8T is not available in this JAX version.")
     x = spec.ActivationSpec(
         row_size=16,
         col_size=1024,
@@ -379,7 +376,9 @@ class OutSpecAndValidationTest(parameterized.TestCase):
             block_col_size=out_format_lib.tile_size
         ),
     )
-    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(chip_8t)
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
     plan_8t = gmm_plan.ResolvedGmmPlan.create(
         None, spec=gmm_spec, out_format=resolved_fmt, tpu_info=tpu_8t
     )

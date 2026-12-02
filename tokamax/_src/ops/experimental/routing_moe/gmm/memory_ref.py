@@ -153,20 +153,9 @@ def _read_compact_scale_chunk(
   return pltpu.bitcast(words[num_logical_chunks::stride], jnp.float32)
 
 
-class _BypassBufferedRef(pltpu.BufferedRef):
-
-  # NOTE: This is extremely hacky and only here until JAX version update
-  # arrives which WILL eliminate the need for this hack.
-  # TODO: Remove this after JAX version update.
-  def __post_init__(self) -> None:
-    # pallas doesn't allow you to set buffer_count > 2 for output refs, so
-    # we override to bypass this check.
-    pass
-
-
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class RoutingBufferedRef(_BypassBufferedRef):
+class RoutingBufferedRef(pltpu.BufferedRef):
   """Shared interface for routed activation BufferedRef instances.
 
   Attributes:
@@ -205,7 +194,7 @@ class RoutingBufferedRef(_BypassBufferedRef):
       act_cfg: config.ActivationConfig,
       **kwargs: Any,
   ) -> Self:
-    standard_ref = _BypassBufferedRef.create(
+    standard_ref = pltpu.BufferedRef.create(
         spec, dtype_or_type, buffer_type, buffer_count, grid_rank, *args
     )
     return cls(
@@ -1061,9 +1050,6 @@ class PipelineIndexMaps:
 class PipelineBlockSpecs:
   """Factory for routing GMM pipeline BlockSpecs.
 
-  Both DMA paths locate a tile through these index maps, while buffer sizing
-  is decided here alone.
-
   Attributes:
     cfg: Static configuration for the routing GMM kernel.
     index_map_provider: Provider for grid-to-tile index mapping functions.
@@ -1100,9 +1086,6 @@ class PipelineBlockSpecs:
         block_shape=block_shape,
         index_map=index_map,
         memory_space=pltpu.VMEM,
-        # TODO: This is redundant in later JAX versions, remove this
-        # after JAX version update.
-        pipeline_mode=pl.Buffered(buffer_count=self.cfg.plan.num_xo_buffers),
     )
 
   def get_x_spec(self) -> pl.BlockSpec:
@@ -1135,12 +1118,6 @@ class PipelineBlockSpecs:
         block_shape=block_shape,
         index_map=self._weight_index_map(is_w2=is_w2),
         memory_space=pltpu.VMEM,
-        # TODO: This is redundant in later JAX versions, remove this
-        # after JAX version update.
-        pipeline_mode=pl.Buffered(
-            buffer_count=self.cfg.plan.num_w_buffers,
-            use_lookahead=self.cfg.plan.weight_lookahead,
-        ),
     )
 
   def get_scale_spec(
@@ -1179,12 +1156,6 @@ class PipelineBlockSpecs:
         block_shape=block_shape,
         index_map=index_map,
         memory_space=pltpu.VMEM,
-        # TODO: This is redundant in later JAX versions, remove this
-        # after JAX version update.
-        pipeline_mode=pl.Buffered(
-            buffer_count=self.cfg.plan.num_w_buffers,
-            use_lookahead=self.cfg.plan.weight_lookahead,
-        ),
     )
 
   def get_bias_spec(
@@ -1204,12 +1175,6 @@ class PipelineBlockSpecs:
             self.index_map_provider.bias_index, is_w2=is_w2
         ),
         memory_space=pltpu.VMEM,
-        # TODO: This is redundant in later JAX versions, remove this
-        # after JAX version update.
-        pipeline_mode=pl.Buffered(
-            buffer_count=self.cfg.plan.num_w_buffers,
-            use_lookahead=self.cfg.plan.weight_lookahead,
-        ),
     )
 
   def get_index_spec(self) -> pl.BlockSpec:
@@ -1223,9 +1188,6 @@ class PipelineBlockSpecs:
         block_shape=block_shape,
         index_map=self.index_map_provider.idx_index,
         memory_space=pltpu.SMEM,
-        # TODO: This is redundant in later JAX versions, remove this
-        # after JAX version update.
-        pipeline_mode=pl.Buffered(buffer_count=self.cfg.plan.num_idx_buffers),
     )
 
 

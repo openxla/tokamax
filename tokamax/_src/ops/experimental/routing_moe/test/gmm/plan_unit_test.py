@@ -1228,10 +1228,9 @@ class SmemIndicesTest(parameterized.TestCase):
       )
 
   def test_block_scaled_tpu_8t_plan_and_smem(self):
-    chip_8t = getattr(pltpu.ChipVersion, "TPU_8T", None)
-    if chip_8t is None:
-      self.skipTest("TPU_8T is not available in this JAX version.")
-    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(chip_8t)
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
     bs_spec, resolved_fmt = self._block_scaled_spec_and_fmt()
     resolved = gmm_plan.ResolvedGmmPlan.create(
         None, spec=bs_spec, out_format=resolved_fmt, tpu_info=tpu_8t
@@ -1253,10 +1252,9 @@ class SmemIndicesTest(parameterized.TestCase):
   def test_block_scaled_mixed_w2_quant_disables_fusion(self):
     if not block_scaled.is_available():
       self.skipTest("Block-scaled matmul is not available in this build.")
-    chip_8t = getattr(pltpu.ChipVersion, "TPU_8T", None)
-    if chip_8t is None:
-      self.skipTest("TPU_8T is not available in this JAX version.")
-    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(chip_8t)
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
     base = _make_spec(8, with_down=True)
     mixed_spec = dataclasses.replace(
         base,

@@ -162,10 +162,7 @@ class ExtendedTpuInfo:
   @property
   def supports_block_scaled(self) -> bool:
     """Whether this chip supports hardware block-scaled matmul."""
-    tpu_8t = getattr(pltpu.ChipVersion, "TPU_8T", None)
-    return (tpu_8t is not None and self.chip_version == tpu_8t) or (
-        self.generation > 8
-    )
+    return self.chip_version == pltpu.ChipVersion.TPU_8T or self.generation > 8
 
   def is_dtype_supported(self, dtype: jax.typing.DTypeLike) -> bool:
     """Returns whether this chip has hardware support for `dtype`."""

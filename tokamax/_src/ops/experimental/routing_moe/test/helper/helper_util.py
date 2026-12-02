@@ -22,7 +22,6 @@ from absl import logging
 from absl.testing import absltest
 import jax
 from jax.experimental import topologies
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src import benchmarking
@@ -57,12 +56,6 @@ def skip_unless_supported(
   block_scaled_case = case is not None and case.shape.w_block_scaled
   if block_scaled_case and not block_scaled.is_available():
     test_case.skipTest("Block-scaled matmul is not available in OSS.")
-  if (
-      block_scaled_case
-      and topology
-      and getattr(pltpu.ChipVersion, "TPU_8T", None) is None
-  ):
-    test_case.skipTest("TPU_8T is not available in this JAX version.")
   tpu_info, device_count = _tpu_info_and_device_count(test_case, topology)
   if tpu_info.generation < 6:
     test_case.skipTest("Only validated on TPU generation >= 6.")

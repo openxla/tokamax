@@ -24,28 +24,18 @@ import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 
 
-def _chip_or_skip(
-    test_case: absltest.TestCase, chip_name: str
-) -> pltpu.ChipVersion:
-  chip = getattr(pltpu.ChipVersion, chip_name, None)
-  if chip is None:
-    test_case.skipTest(f"{chip_name} is not available in this JAX version.")
-  return chip
-
-
 class ExtendedTpuInfoTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
-      ("v5p_overlay_reserve", "TPU_V5P", 64 * 1024),
-      ("v6e_overlay_reserve", "TPU_V6E", 64 * 1024),
-      ("tpu_7x_overlay_reserve", "TPU_7X", 64 * 1024),
-      ("tpu_8i_sc_spmem_reserve", "TPU_8I", 2 * 1024 * 1024),
-      ("tpu_8t_sc_spmem_reserve", "TPU_8T", 8 * 1024 * 1024),
+      ("v5p_overlay_reserve", pltpu.ChipVersion.TPU_V5P, 64 * 1024),
+      ("v6e_overlay_reserve", pltpu.ChipVersion.TPU_V6E, 64 * 1024),
+      ("tpu_7x_overlay_reserve", pltpu.ChipVersion.TPU_7X, 64 * 1024),
+      ("tpu_8i_sc_spmem_reserve", pltpu.ChipVersion.TPU_8I, 2 * 1024 * 1024),
+      ("tpu_8t_sc_spmem_reserve", pltpu.ChipVersion.TPU_8T, 8 * 1024 * 1024),
   )
   def test_vmem_budget_reserves_xla_headroom(
-      self, chip_name: str, expected_reserve: int
+      self, chip: pltpu.ChipVersion, expected_reserve: int
   ):
-    chip = _chip_or_skip(self, chip_name)
     info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
     self.assertEqual(info.vmem_reserved_bytes, expected_reserve)
     self.assertEqual(
@@ -53,9 +43,9 @@ class ExtendedTpuInfoTest(parameterized.TestCase):
     )
 
   def test_vmem_reserve_without_sparse_core_on_gen_ge_8(self):
-    chip_8i = _chip_or_skip(self, "TPU_8I")
     raw = dataclasses.replace(
-        pltpu.get_tpu_info_for_chip(chip_8i, 1), sparse_core=None
+        pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_8I, 1),
+        sparse_core=None,
     )
     info = extended_tpu_info.ExtendedTpuInfo(raw)
     self.assertEqual(info.vmem_reserved_bytes, 0)
@@ -66,13 +56,12 @@ class ExtendedTpuInfoTest(parameterized.TestCase):
     self.assertEqual(info.smem_budget_bytes, 596_377)
 
   @parameterized.named_parameters(
-      ("v6e", "TPU_V6E", False),
-      ("tpu_7x", "TPU_7X", False),
-      ("tpu_8i", "TPU_8I", False),
-      ("tpu_8t", "TPU_8T", True),
+      ("v6e", pltpu.ChipVersion.TPU_V6E, False),
+      ("tpu_7x", pltpu.ChipVersion.TPU_7X, False),
+      ("tpu_8i", pltpu.ChipVersion.TPU_8I, False),
+      ("tpu_8t", pltpu.ChipVersion.TPU_8T, True),
   )
-  def test_supports_block_scaled(self, chip_name: str, expected: bool):
-    chip = _chip_or_skip(self, chip_name)
+  def test_supports_block_scaled(self, chip: pltpu.ChipVersion, expected: bool):
     info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
     self.assertEqual(info.supports_block_scaled, expected)
 
@@ -84,44 +73,92 @@ class ExtendedTpuInfoTest(parameterized.TestCase):
     self.assertTrue(info.supports_block_scaled)
 
   @parameterized.named_parameters(
-      ("v5p_fp4_unsupported", "TPU_V5P", jnp.float4_e2m1fn, False),
-      ("v6e_fp4_unsupported", "TPU_V6E", jnp.float4_e2m1fn, False),
-      ("tpu_7x_fp4_supported", "TPU_7X", jnp.float4_e2m1fn, True),
-      ("tpu_8i_fp4_supported", "TPU_8I", jnp.float4_e2m1fn, True),
-      ("tpu_8t_fp4_supported", "TPU_8T", jnp.float4_e2m1fn, True),
-      ("v6e_fp8_e4m3fn", "TPU_V6E", jnp.float8_e4m3fn, True),
-      ("v6e_int8", "TPU_V6E", jnp.int8, True),
-      ("v6e_bf16", "TPU_V6E", jnp.bfloat16, True),
+      (
+          "v5p_fp4_unsupported",
+          pltpu.ChipVersion.TPU_V5P,
+          jnp.float4_e2m1fn,
+          False,
+      ),
+      (
+          "v6e_fp4_unsupported",
+          pltpu.ChipVersion.TPU_V6E,
+          jnp.float4_e2m1fn,
+          False,
+      ),
+      (
+          "tpu_7x_fp4_supported",
+          pltpu.ChipVersion.TPU_7X,
+          jnp.float4_e2m1fn,
+          True,
+      ),
+      (
+          "tpu_8i_fp4_supported",
+          pltpu.ChipVersion.TPU_8I,
+          jnp.float4_e2m1fn,
+          True,
+      ),
+      (
+          "tpu_8t_fp4_supported",
+          pltpu.ChipVersion.TPU_8T,
+          jnp.float4_e2m1fn,
+          True,
+      ),
+      ("v6e_fp8_e4m3fn", pltpu.ChipVersion.TPU_V6E, jnp.float8_e4m3fn, True),
+      ("v6e_int8", pltpu.ChipVersion.TPU_V6E, jnp.int8, True),
+      ("v6e_bf16", pltpu.ChipVersion.TPU_V6E, jnp.bfloat16, True),
   )
   def test_is_dtype_supported(
-      self, chip_name: str, dtype: jax.typing.DTypeLike, expected: bool
+      self, chip: pltpu.ChipVersion, dtype: jax.typing.DTypeLike, expected: bool
   ):
-    chip = _chip_or_skip(self, chip_name)
     info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
     self.assertEqual(info.is_dtype_supported(dtype), expected)
 
   @parameterized.named_parameters(
       (
           "v6e_fp8_fnuz",
-          "TPU_V6E",
+          pltpu.ChipVersion.TPU_V6E,
           jnp.float8_e4m3b11fnuz,
           jnp.float8_e4m3b11fnuz,
       ),
-      ("v6e_fp8_e4m3fn_unsupported", "TPU_V6E", jnp.float8_e4m3fn, None),
-      ("v6e_fp4_unsupported", "TPU_V6E", jnp.float4_e2m1fn, None),
-      ("v6e_int8", "TPU_V6E", jnp.int8, jnp.int8),
-      ("tpu_7x_fp8_e4m3fn", "TPU_7X", jnp.float8_e4m3fn, jnp.float8_e4m3fn),
-      ("tpu_7x_fp8_e5m2", "TPU_7X", jnp.float8_e5m2, jnp.float8_e4m3fn),
-      ("tpu_7x_fp4_upcasts", "TPU_7X", jnp.float4_e2m1fn, jnp.float8_e4m3fn),
-      ("tpu_7x_int8", "TPU_7X", jnp.int8, jnp.int8),
+      (
+          "v6e_fp8_e4m3fn_unsupported",
+          pltpu.ChipVersion.TPU_V6E,
+          jnp.float8_e4m3fn,
+          None,
+      ),
+      (
+          "v6e_fp4_unsupported",
+          pltpu.ChipVersion.TPU_V6E,
+          jnp.float4_e2m1fn,
+          None,
+      ),
+      ("v6e_int8", pltpu.ChipVersion.TPU_V6E, jnp.int8, jnp.int8),
+      (
+          "tpu_7x_fp8_e4m3fn",
+          pltpu.ChipVersion.TPU_7X,
+          jnp.float8_e4m3fn,
+          jnp.float8_e4m3fn,
+      ),
+      (
+          "tpu_7x_fp8_e5m2",
+          pltpu.ChipVersion.TPU_7X,
+          jnp.float8_e5m2,
+          jnp.float8_e4m3fn,
+      ),
+      (
+          "tpu_7x_fp4_upcasts",
+          pltpu.ChipVersion.TPU_7X,
+          jnp.float4_e2m1fn,
+          jnp.float8_e4m3fn,
+      ),
+      ("tpu_7x_int8", pltpu.ChipVersion.TPU_7X, jnp.int8, jnp.int8),
   )
   def test_preferred_quantized_matmul_dtype(
       self,
-      chip_name: str,
+      chip: pltpu.ChipVersion,
       w_dtype: jax.typing.DTypeLike,
       expected: jax.typing.DTypeLike | None,
   ):
-    chip = _chip_or_skip(self, chip_name)
     info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
     expected_dtype = None if expected is None else jnp.dtype(expected)
     self.assertEqual(
