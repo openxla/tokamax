@@ -399,17 +399,13 @@ def flash_attention_kernel(
           schedule_barrier_arrive_and_wait(predicate=wg == 1)
 
         def compute_s_max(s):
-          if jax.__version_info__ >= (0, 12, 0):
-            max_ilp = block_q // 16
-            if block_q * block_kv <= 4096 and bias_gmem is None:
-              max_ilp *= 2
-            return plgpu.max(s, axis=1, accumulator_ilp=max_ilp)
-          return s.max(axis=1)
+          max_ilp = block_q // 16
+          if block_q * block_kv <= 4096 and bias_gmem is None:
+            max_ilp *= 2
+          return plgpu.max(s, axis=1, accumulator_ilp=max_ilp)
 
         def compute_p_sum(p):
-          if jax.__version_info__ >= (0, 12, 0):
-            return plgpu.sum(p, axis=1, accumulator_ilp=(block_q // 16) * 2)
-          return p.sum(axis=1)
+          return plgpu.sum(p, axis=1, accumulator_ilp=(block_q // 16) * 2)
 
         def compute_needs_rescale(m_scale_old, m_new):
           if rescale_threshold == 1.0:

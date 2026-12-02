@@ -43,24 +43,13 @@ class Config:
     h_block_size: The block size for the hidden dimension.
     v_block_size: The block size for the vocabulary dimension.
     buffer_count: The buffer count configuration for input/output buffering. Can
-      be an integer or a tuple of (input_buffer_count, output_buffer_count). On
-      JAX versions without separate input/output buffering support, gradient
-      input_output buffers are single-buffered (buffer_count=1).
+      be an integer or a tuple of (input_buffer_count, output_buffer_count).
   """
 
   b_block_size: int = 1024
   h_block_size: int = 512
   v_block_size: int = 2048
   buffer_count: tuple[int, int] | int = (2, 2)
-
-
-# Separate (in, out) input_output buffering was added to Pallas TPU
-# emit_pipeline in jax-ml/jax@c7dadc8 (first released in JAX 0.12.0).
-# Older JAX shares the N slots between prefetch and async write-back, which
-# races for N > 1, so only buffer_count=1 is safe there.
-_HAS_SEPARATE_INPUT_OUTPUT_BUFFERING: bool = hasattr(
-    pltpu.BufferedRef, "in_buffer_count"
-)
 
 
 def _safe_input_output_buffer_count(
@@ -103,34 +92,6 @@ def _safe_input_output_buffer_count(
   ):
     return requested
   return (min(in_count, revisit_distance), 1)
-
-
-def _input_output_buffer_count(
-    requested: tuple[int, int] | int,
-    revisit_distance: int | None,
-) -> tuple[int, int] | int:
-  """Returns a safe buffer count, falling back to 1 on older JAX versions.
-
-  On JAX builds without separate input/output buffering (released JAX
-  <= 0.11.2), an input_output BufferedRef with buffer_count=N > 1 rotates
-  prefetch and asynchronous write-back through the same N VMEM slots, so
-  prefetching the next block can overwrite a slot whose previous write-back is
-  still in flight. Single buffering (synchronous write-back) is the only safe
-  choice there, so return 1. Otherwise, delegate to
-  _safe_input_output_buffer_count.
-
-  Args:
-    requested: Requested buffer count, either an (in, out) pair or single int.
-    revisit_distance: Steps between successive visits to the same HBM block, or
-      None if visited once, or 1 if visited on consecutive steps.
-
-  Returns:
-    1 if separate input/output buffering is unsupported; otherwise, the result
-    of _safe_input_output_buffer_count(requested, revisit_distance).
-  """
-  if not _HAS_SEPARATE_INPUT_OUTPUT_BUFFERING:
-    return 1
-  return _safe_input_output_buffer_count(requested, revisit_distance)
 
 
 def _calculate_grad_bytes_per_elem(
@@ -1138,9 +1099,7 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
     b_block_size: Block size for batch dimension.
     h_block_size: Block size for hidden dimension.
     v_block_size: Block size for vocabulary dimension.
-    buffer_count: The buffer count configuration for input/output buffering. On
-      JAX versions without separate input/output buffering support, gradient
-      input_output buffers are single-buffered (buffer_count=1).
+    buffer_count: The buffer count configuration for input/output buffering.
 
   Returns:
     A tuple of (x_grad, w_grad).
@@ -1304,10 +1263,10 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
     w_grad_revisit = (
         None if num_b_blocks == 1 else num_v_blocks_per_core * num_h_blocks
     )
-    x_grad_buffer_count = _input_output_buffer_count(
+    x_grad_buffer_count = _safe_input_output_buffer_count(
         buffer_count, x_grad_revisit
     )
-    w_grad_buffer_count = _input_output_buffer_count(
+    w_grad_buffer_count = _safe_input_output_buffer_count(
         buffer_count, w_grad_revisit
     )
     inner_allocs = [
@@ -1604,9 +1563,7 @@ def linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
     reduction: The reduction method for the cross entropy loss. Can be set to
       "sum", "mean" or "none" explicitly.
     preferred_element_type: Preferred element type for computation.
-    buffer_count: The buffer count configuration for input/output buffering. On
-      JAX versions without separate input/output buffering support, gradient
-      input_output buffers are single-buffered (buffer_count=1).
+    buffer_count: The buffer count configuration for input/output buffering.
 
   Returns:
     The tuple of gradient of the loss with respect to x and w.

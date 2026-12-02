@@ -23,20 +23,6 @@ import jax.numpy as jnp
 from tokamax._src.ops.batched_rpa.kernel import memory_ref
 
 
-def _in_buffer_count(bref: memory_ref.BypassRef) -> int:
-  try:
-    return bref.in_buffer_count
-  except AttributeError:
-    return bref.buffer_count
-
-
-def _out_buffer_count(bref: memory_ref.BypassRef) -> int:
-  try:
-    return bref.out_buffer_count
-  except AttributeError:
-    return bref.buffer_count
-
-
 def _rem(val: int | jax.Array, n: int) -> int | jax.Array:
   """Computes remainder modulo `n` for Python ints and JAX arrays/tracers."""
   if isinstance(val, int):
@@ -81,11 +67,11 @@ def run_manual_triple_buffer(
       pairs are issued, so the remaining initialization overlaps with both
       in-flight prologue DMAs.
   """
-  in_slots = _in_buffer_count(q_bref)
-  out_slots = _out_buffer_count(o_bref)
-  assert (in_slots, _in_buffer_count(kv_bref), out_slots) == (3, 3, 2)
+  in_slots = q_bref.in_buffer_count
+  out_slots = o_bref.out_buffer_count
+  assert (in_slots, kv_bref.in_buffer_count, out_slots) == (3, 3, 2)
   if lse_bref is not None:
-    assert _out_buffer_count(lse_bref) == out_slots
+    assert lse_bref.out_buffer_count == out_slots
 
   for bref in (q_bref, kv_bref, o_bref, lse_bref):
     if bref is not None:
