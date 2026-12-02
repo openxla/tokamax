@@ -19,6 +19,7 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import chex
 import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import fuser
@@ -770,6 +771,64 @@ class BoundArgumentsTest(parameterized.TestCase):
     bound_args = hlo_utils.get_bound_args(jax.jit(f).lower(x))
     [actual_vjp_ba] = [ba for ba in bound_args if ba.op == vjp_op]
     self.assertEqual(derived_vjp_spec, dict(actual_vjp_ba.arguments))
+
+  def test_residual_checkpoint_name(self):
+    base_op = attn_base.DotProductAttention(
+        vjp=attn_base.DotProductAttentionVjp()
+    )
+    op_named = base_op.replace(residual_checkpoint_name="context")
+    self.assertEqual(op_named._cache_key_op(), base_op._cache_key_op())
+    self.assertNotEqual(op_named, base_op)
+
+    q = jnp.ones((2, 16, 4, 8), jnp.float32)
+    k = jnp.ones((2, 16, 4, 8), jnp.float32)
+    v = jnp.ones((2, 16, 4, 8), jnp.float32)
+    remat_saved = jax.checkpoint(
+        op_named,
+        policy=jax.checkpoint_policies.save_only_these_names("context"),
+    )
+    remat_other = jax.checkpoint(
+        op_named,
+        policy=jax.checkpoint_policies.save_only_these_names("other"),
+    )
+
+    saved_shapes = [
+        x.shape
+        for x in jax.tree.leaves(jax.vjp(remat_saved, q, k, v)[1])
+        if isinstance(x, jax.Array)
+    ]
+    other_shapes = [
+        x.shape
+        for x in jax.tree.leaves(jax.vjp(remat_other, q, k, v)[1])
+        if isinstance(x, jax.Array)
+    ]
+    self.assertIn((2, 4, 16), saved_shapes)
+    self.assertNotIn((2, 4, 16), other_shapes)
+    self.assertGreater(len(saved_shapes), len(other_shapes))
+    self.assertGreater(saved_shapes.count(q.shape), other_shapes.count(q.shape))
+
+    grads = jax.grad(
+        lambda q, k, v: jnp.sum(remat_saved(q, k, v)), argnums=(0, 1, 2)
+    )(q, k, v)
+    ref_grads = jax.grad(
+        lambda q, k, v: jnp.sum(base_op(q, k, v)), argnums=(0, 1, 2)
+    )(q, k, v)
+    chex.assert_trees_all_close(grads, ref_grads, atol=1e-5)
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "`residual_checkpoint_name` requires `vjp`"
+    ):
+      _FakeOp(residual_checkpoint_name="context")(
+          jnp.ones((2, 2)), jnp.ones((2, 2))
+      )
+
+    # HLO metadata strips `vjp=None` and must also clear
+    # `residual_checkpoint_name` so deserialized ops remain callable.
+    bound_args = hlo_utils.get_bound_args(jax.jit(op_named).lower(q, k, v))
+    [deserialized_ba] = [
+        ba for ba in bound_args if isinstance(ba.op, type(op_named))
+    ]
+    self.assertIsNone(deserialized_ba.op.residual_checkpoint_name)
 
 
 if __name__ == "__main__":

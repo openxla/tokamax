@@ -174,6 +174,10 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
   # ('heuristics', 'autotune', or 'error'). When `None`, defers to the global
   # config (which defaults to 'heuristics').
   autotuning_cache_miss_fallback: AutotuningCacheMissFallback | None = None
+  # Optional `jax.ad_checkpoint.checkpoint_name` tag applied to array leaves of
+  # the forward output and VJP residuals. When `None`, no checkpoint name is
+  # applied and `optimize_remat=True` is used on `custom_vjp`.
+  residual_checkpoint_name: str | None = None
   # VJP function for the op. `vjp` will be passed the residuals and the output
   # of the op, the output gradients, then all arguments passed to the op.
   # The VJP function must return a tuple of gradients for each positional
@@ -227,6 +231,11 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
           raise NotImplementedError(f"Not supported on {device.device_kind}.")
 
     if fuser_adapter.in_op_fusion_context():
+      if self.residual_checkpoint_name is not None:
+        raise NotImplementedError(
+            "`residual_checkpoint_name` is not supported inside"
+            " `@op_fusion.fuse`."
+        )
       if type(self)._fusible_fwd is Op._fusible_fwd:
         raise NotImplementedError(
             f"{type(self).__name__} does not support kernel fusion"
@@ -287,7 +296,12 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
     def f(*arrays):
       return fwd(*arrays, fwd_res=False)[0]
 
+    checkpoint_name = self.residual_checkpoint_name
     if self.vjp is None:
+      if checkpoint_name is not None:
+        raise NotImplementedError(
+            "`residual_checkpoint_name` requires `vjp` to be set."
+        )
       if not self.supports_batched_args_capture:
         return f(*arrays)
 
@@ -304,6 +318,16 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
 
       def fwd_vjp(*arrays):
         ret, (out, residuals) = fwd(*arrays, fwd_res=True)
+        if checkpoint_name is not None:
+
+          def tag(x):
+            if is_array(x):
+              return jax.ad_checkpoint.checkpoint_name(x, name=checkpoint_name)
+            return x
+
+          out = jax.tree.map(tag, out)
+          residuals = jax.tree.map(tag, residuals)
+          ret = (out, residuals) if return_residuals else out
         args, kwargs = args_tree.unflatten(merge(arrays, other))
         kwargs["return_residuals"] = True
         full_residuals = Residuals(args, kwargs, out, residuals)
@@ -348,7 +372,7 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
         return list(filter(is_array, jax.tree.leaves((dargs, grads_ba.kwargs))))
 
     f = jax.custom_vjp(f)
-    f.defvjp(fwd_vjp, bwd, optimize_remat=True)
+    f.defvjp(fwd_vjp, bwd, optimize_remat=checkpoint_name is None)
     return f(*arrays)
 
   def bind(
@@ -374,6 +398,7 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
         vjp=None,
         bypass_device_check=False,
         autotuning_cache_miss_fallback=None,
+        residual_checkpoint_name=None,
     )
 
   def get_autotuning_cache(
@@ -529,7 +554,9 @@ class BoundArguments[C, K: Hashable]:
   def _tokamax_metadata(
       self, config: C
   ) -> contextlib.AbstractContextManager[None]:
-    json_op = self.op.replace(config=config, vjp=None)
+    json_op = self.op.replace(
+        config=config, vjp=None, residual_checkpoint_name=None
+    )
     json_ba = BoundArguments(json_op, _abstractify(dict(self.arguments)))
     return _tokamax_metadata(
         str(BOUND_ARGS_ADAPTER.dump_json(json_ba), "utf-8")
