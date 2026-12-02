@@ -15,6 +15,7 @@
 """Tests for Batched RPA Pallas Mosaic TPU operator."""
 
 import os
+from unittest import mock
 
 _LIBTPU_FLAG = "--xla_tpu_use_dynamic_smem_negotiation=true"
 if _LIBTPU_FLAG not in os.environ.get("LIBTPU_INIT_ARGS", ""):
@@ -141,6 +142,78 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
 
     self.assertEqual(pallas_out.shape, ref_out.shape)
     chex.assert_trees_all_close(pallas_out, ref_out, atol=0.15, rtol=0.15)
+
+  def test_uncached_run_uses_tuning_calculate_block_sizes(self):
+    seq_lens = [256, 256, 256]
+    q_lens = [1, 1, 128]
+    page_size = 128
+    num_seqs = len(seq_lens)
+    total_q_tokens = sum(q_lens)
+    pages_per_seq = max((sl + page_size - 1) // page_size for sl in seq_lens)
+    total_pages = num_seqs * pages_per_seq
+
+    cu_q_lens = jnp.array([0, 1, 2, 130], dtype=jnp.int32)
+    kv_lens = jnp.array(seq_lens, dtype=jnp.int32)
+    page_indices = jnp.arange(total_pages, dtype=jnp.int32)
+    distribution = jnp.array([2, 3, 3], dtype=jnp.int32)
+
+    k1, k2, k3, k4 = jax.random.split(jax.random.key(0), 4)
+    queries = jax.random.normal(
+        k1, (total_q_tokens, 4, 128), dtype=jnp.bfloat16
+    )
+    keys = jax.random.normal(k2, (total_q_tokens, 2, 128), dtype=jnp.bfloat16)
+    values = jax.random.normal(
+        k3, (total_q_tokens, 2, 128), dtype=jnp.bfloat16
+    )
+    kv_cache = jax.random.normal(
+        k4, (total_pages, page_size, 2, 2, 128), dtype=jnp.bfloat16
+    )
+
+    op_pallas = pallas_mosaic_tpu.PallasTpuBatchedRpa()
+    calculated: list[
+        tuple[wrapper.configs.BlockSizes, wrapper.configs.BlockSizes]
+    ] = []
+    orig_calc = wrapper.tuning.calculate_block_sizes
+
+    def spy_calc(*args, **kwargs):
+      block_sizes = orig_calc(*args, **kwargs)
+      calculated.append(block_sizes)
+      return block_sizes
+
+    with (
+        mock.patch.object(op_pallas, "get_autotuning_cache", return_value={}),
+        mock.patch.object(
+            wrapper,
+            "ragged_paged_attention",
+            wraps=wrapper.ragged_paged_attention,
+        ) as mock_rpa,
+        mock.patch.object(
+            wrapper.tuning, "calculate_block_sizes", side_effect=spy_calc
+        ),
+        mock.patch.object(
+            wrapper.configs, "RpaConfigs", wraps=wrapper.configs.RpaConfigs
+        ) as mock_rpa_cfgs,
+    ):
+      out, _ = op_pallas(
+          queries=queries,
+          keys=keys,
+          values=values,
+          kv_cache=kv_cache,
+          kv_lens=kv_lens,
+          page_indices=page_indices,
+          cu_q_lens=cu_q_lens,
+          distribution=distribution,
+      )
+      out.block_until_ready()
+
+    mock_rpa.assert_called_once()
+    self.assertIsNone(mock_rpa.call_args.kwargs["decode_block_sizes"])
+    self.assertIsNone(mock_rpa.call_args.kwargs["prefill_block_sizes"])
+    self.assertLen(calculated, 1)
+    expected_decode, expected_prefill = calculated[0]
+    used_blocks = [call.kwargs["block"] for call in mock_rpa_cfgs.call_args_list]
+    self.assertIn(expected_decode, used_blocks)
+    self.assertIn(expected_prefill, used_blocks)
 
   def test_pallas_attention_sink_and_decode_query_size(self):
     seq_lens = [128, 128]
@@ -415,6 +488,48 @@ class PallasMosaicTpuSchedulerContractTest(parameterized.TestCase):
     self.assertEqual(type(scheduler).__name__, "StripedCacheScheduler")
     self.assertEqual(len(extra_scalars), 1)
     self.assertEqual(extra_scalars[0].shape, (1,))
+
+
+class PallasMosaicTpuConfigTest(parameterized.TestCase):
+
+  def test_default_heuristics_config_leaves_block_sizes_none(self):
+    op_pallas = pallas_mosaic_tpu.PallasTpuBatchedRpa()
+    cfg = op_pallas._get_heuristics_config(None)  # pyrefly: ignore[bad-argument-type]
+    self.assertEqual(cfg, pallas_mosaic_tpu.Config())
+    self.assertIsNone(cfg.prefill_bq_sz)
+    self.assertIsNone(cfg.prefill_bq_c_sz)
+    self.assertIsNone(cfg.bkv_sz)
+    self.assertIsNone(cfg.decode_batch_size)
+    self.assertIsNone(cfg.prefill_batch_size)
+
+  def test_config_rejects_prefill_bq_c_sz_gt_prefill_bq_sz(self):
+    with self.assertRaises(ValueError):
+      pallas_mosaic_tpu.Config(
+          prefill_bq_sz=64,
+          prefill_bq_c_sz=128,
+          bkv_sz=512,
+          decode_batch_size=8,
+          prefill_batch_size=2,
+      )
+
+  @parameterized.parameters(
+      dict(bkv_sz=256),
+      dict(
+          prefill_bq_sz=128,
+          prefill_bq_c_sz=64,
+          bkv_sz=512,
+          decode_batch_size=8,
+      ),
+      dict(
+          prefill_bq_sz=128,
+          prefill_bq_c_sz=64,
+          decode_batch_size=8,
+          prefill_batch_size=2,
+      ),
+  )
+  def test_config_rejects_mixed_none_and_int_fields(self, **kwargs):
+    with self.assertRaisesRegex(ValueError, "either all None or all set"):
+      pallas_mosaic_tpu.Config(**kwargs)
 
 
 if __name__ == "__main__":

@@ -339,6 +339,30 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
     torch.testing.assert_close(out, expected_out)
     torch.testing.assert_close(kv, expected_kv)
 
+  def test_deconstruct_and_reconstruct_config(self):
+    op_pallas = torch_pallas_mosaic_tpu.PallasMosaicTpuBatchedRpa
+    self.assertIsNone(op_pallas.deconstruct_config(None))
+
+    default_cfg = jax_pallas_mosaic_tpu.Config()
+    self.assertEqual(
+        op_pallas.deconstruct_config(default_cfg), (0, 0, 0, 0, 0, 0)
+    )
+    self.assertEqual(
+        op_pallas.reconstruct_config((0, 0, 0, 0, 0, 0)), default_cfg
+    )
+
+    explicit_cfg = jax_pallas_mosaic_tpu.Config(
+        prefill_bq_sz=128,
+        prefill_bq_c_sz=64,
+        bkv_sz=512,
+        decode_batch_size=8,
+        prefill_batch_size=2,
+        kv_layout="SEQ_ALONG_LANE",
+    )
+    deconstructed = op_pallas.deconstruct_config(explicit_cfg)
+    self.assertEqual(deconstructed, (128, 64, 512, 8, 2, 1))
+    self.assertEqual(op_pallas.reconstruct_config(deconstructed), explicit_cfg)
+
 
 if __name__ == "__main__":
   absltest.main()
