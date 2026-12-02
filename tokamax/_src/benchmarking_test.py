@@ -427,7 +427,9 @@ class BenchmarkingTest(parameterized.TestCase):
     f, x = benchmarking.standardize_function(
         lambda a: a + 1.0, jnp.ones((8, 8))
     )
-    with mock.patch.object(benchmarking, 'get_kernel_stats_tool', None):
+    with mock.patch.object(
+        benchmarking, '_get_kernel_stats_tool', return_value=None
+    ):
       with self.assertRaisesRegex(ImportError, 'requires the xprof package'):
         with benchmarking.XprofProfileSession(hermetic=True):
           pass
@@ -441,7 +443,9 @@ class BenchmarkingTest(parameterized.TestCase):
   def test_missing_xprof_default_method(self):
     f, x = benchmarking.standardize_function(lambda: jnp.ones((8, 8)))
     run = benchmarking.compile_benchmark(f, x)
-    with mock.patch.object(benchmarking, 'get_kernel_stats_tool', None):
+    with mock.patch.object(
+        benchmarking, '_get_kernel_stats_tool', return_value=None
+    ):
       with self.subTest('cpu_defaults_to_wallclock'):
         with mock.patch.object(jax, 'default_backend', return_value='cpu'):
           bench = run(x, iterations=2, method=None)
