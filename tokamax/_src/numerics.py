@@ -256,17 +256,7 @@ def _init_array(
   """Initializes a `ShapeDtypeStruct` on host (small) or device (large)."""
   x = _as_vmap_shape(x)
   dtype = jnp.dtype(x.dtype)
-  try:
-    sharding = x.sharding
-  except AttributeError:
-    sharding = None
-  if sharding is None:
-    out_sharding = None
-  else:
-    try:
-      out_sharding = x.format
-    except AttributeError:
-      out_sharding = None
+  out_sharding = None if x.sharding is None else x.format
 
   if jnp.issubdtype(dtype, jnp.floating):
     dtype_ = _promote_float_dtype(dtype)
@@ -316,8 +306,6 @@ def _init_qarray(rng: np.random.Generator, qarray: qwix.QArray) -> qwix.QArray:
   abstract_qvalue = isinstance(qarray.qvalue, jax.ShapeDtypeStruct)
   abstract_scale = isinstance(qarray.scale, jax.ShapeDtypeStruct)
 
-  if not abstract_qvalue and not abstract_scale:
-    return qarray
   if not (abstract_qvalue and abstract_scale):
     raise ValueError(
         '`QArray` values and scales must both be abstract or both concrete.'
@@ -343,12 +331,10 @@ def _init_qarray(rng: np.random.Generator, qarray: qwix.QArray) -> qwix.QArray:
 def _init_leaf(rng: np.random.Generator, leaf: Any) -> Any:
   """Initializes a single abstract array leaf with layout and sharding."""
   if isinstance(leaf, ArrayInitializer):
-    sharding = getattr(leaf, 'sharding', None)
-    if sharding is None:
+    if leaf.sharding is None:
       out_sharding = None
     else:
-      fmt = getattr(leaf, 'format', None)
-      out_sharding = fmt if fmt is not None else sharding
+      out_sharding = leaf.format if leaf.format is not None else leaf.sharding
     arr = leaf(rng)
     if isinstance(arr, jax.Array) and out_sharding is None:
       return arr
