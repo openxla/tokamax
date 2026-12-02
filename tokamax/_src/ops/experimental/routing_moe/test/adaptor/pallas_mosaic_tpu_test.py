@@ -19,16 +19,17 @@ from absl.testing import parameterized
 import jax
 from jax import lax
 from jax.experimental import multihost_utils
-import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 from jax.sharding import Mesh
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 import numpy as np
+from tokamax._src import numerics
 from tokamax._src.ops.experimental.routing_moe.adaptor import api
 from tokamax._src.ops.experimental.routing_moe.adaptor import arg_specs
 from tokamax._src.ops.experimental.routing_moe.adaptor import pallas_mosaic_tpu
 from tokamax._src.ops.experimental.routing_moe.adaptor import reference
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 
 _EP = 8
 _AXIS = "d"
@@ -69,7 +70,7 @@ def _skip_unless_supported(
   """Skips `test_case` unless TPU backend, arch, and device count match."""
   if jax.default_backend() != "tpu":
     test_case.skipTest("Routing MoE requires TPU.")
-  if require_fp8 and pltpu.get_tpu_info().generation < 7:
+  if require_fp8 and extended_tpu_info.ExtendedTpuInfo.current().generation < 7:
     test_case.skipTest(
         "FP8 weights require TPU generation >= 7 (kernel limitation)."
     )
@@ -91,6 +92,23 @@ def _to_numpy(
         multihost_utils.process_allgather(arr, tiled=True), dtype=dtype
     )
   return None
+
+
+def _concretize_spec_leaf(leaf, concrete_mesh: Mesh):
+  """Replaces `AbstractMesh` on spec leaves with `concrete_mesh`."""
+  if isinstance(leaf, jax.sharding.AbstractMesh):
+    return concrete_mesh
+  if isinstance(leaf, numerics.ArrayInitializer) and isinstance(
+      leaf.sharding, jax.NamedSharding
+  ):
+    return leaf.with_sharding(NamedSharding(concrete_mesh, leaf.sharding.spec))
+  if isinstance(leaf, jax.ShapeDtypeStruct) and isinstance(
+      leaf.sharding, jax.NamedSharding
+  ):
+    return leaf.update(
+        sharding=NamedSharding(concrete_mesh, leaf.sharding.spec)
+    )
+  return leaf
 
 
 class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
@@ -196,7 +214,7 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
     self.assertEqual(out.shape, ref.shape)
     self._assert_rel_l2_close(out, ref, 0.06 if quantized else 0.02)
 
-  def test_bias_rejects_mosaic_and_falls_back_to_xla(self):
+  def test_bias_matches_reference(self):
     mesh = self._make_mesh(1)
     args = self._inputs(
         mesh=mesh,
@@ -209,23 +227,6 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
     k_b1, k_b2 = jax.random.split(jax.random.PRNGKey(99), 2)
     w1_bias = jax.random.normal(k_b1, (16, 1, 512), jnp.bfloat16) / 10
     w2_bias = jax.random.normal(k_b2, (16, 1, 256), jnp.bfloat16) / 10
-    moe_op = pallas_mosaic_tpu.PallasMosaicTpuRoutingMoe()
-    with self.assertRaisesRegex(NotImplementedError, "Bias"):
-      moe_op(
-          **args,
-          w1_bias=w1_bias,
-          mesh=mesh,
-          ep_axis=_AXIS,
-      )
-    with self.assertRaisesRegex(NotImplementedError, "Bias"):
-      api.routing_moe(
-          **args,
-          w1_bias=w1_bias,
-          mesh=mesh,
-          ep_axis=_AXIS,
-          implementation="mosaic_tpu",
-      )
-
     out = api.routing_moe(
         **args,
         w1_bias=w1_bias,
@@ -233,7 +234,7 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
         mesh=mesh,
         ep_axis=_AXIS,
         use_sp=True,
-        implementation=("mosaic_tpu", "xla"),
+        implementation="mosaic_tpu",
     )
     ref = reference.routing_moe_reference(
         **args,
@@ -254,7 +255,7 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
     )
     ref = reference.routing_moe_reference(**args, activation="silu")
 
-    if pltpu.get_tpu_info().generation < 7:
+    if extended_tpu_info.ExtendedTpuInfo.current().generation < 7:
       with self.assertRaises(NotImplementedError):
         api.routing_moe(
             **args,
@@ -390,6 +391,44 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
     self.assertEqual(out.shape, ref.shape)
     self._assert_rel_l2_close(out, ref, 0.02)
 
+  def test_arg_spec_matches_reference(self):
+    spec = next(
+        s
+        for s in arg_specs.ARG_SPECS
+        if s.project == "qwen3.5_397b" and s.name == "decode_32"
+    )
+    spec_args = dict(spec.args)
+    abstract_mesh = spec_args["mesh"]
+    ep = abstract_mesh.size
+    has_fp8 = any(
+        jnp.dtype(spec_args[key].dtype) == _FP8 for key in ("w1", "w2")
+    )
+    _skip_unless_supported(self, min_devices=ep, require_fp8=has_fp8)
+
+    concrete_mesh = Mesh(
+        np.asarray(jax.devices()[:ep]),
+        axis_names=abstract_mesh.axis_names,
+    )
+    concrete_args = jax.tree.map(
+        lambda leaf: _concretize_spec_leaf(leaf, concrete_mesh),
+        spec_args,
+        is_leaf=lambda x: isinstance(
+            x,
+            (
+                jax.sharding.AbstractMesh,
+                jax.ShapeDtypeStruct,
+                numerics.ArrayInitializer,
+            ),
+        ),
+    )
+    concrete_args = numerics.random_initialize(concrete_args)
+
+    out = api.routing_moe(**concrete_args, implementation="mosaic_tpu")
+    ref = reference.routing_moe_reference(**concrete_args)
+
+    self.assertEqual(out.shape, ref.shape)
+    self._assert_rel_l2_close(out, ref, 0.06 if has_fp8 else 0.02)
+
 
 class HostTest(parameterized.TestCase):
   """Host-only tests for the routing MoE op."""
@@ -415,7 +454,6 @@ class HostTest(parameterized.TestCase):
     self.assertFalse(
         pallas_mosaic_tpu.PallasMosaicTpuRoutingMoe().supported_on(device)
     )
-    self.assertIsNone(pallas_mosaic_tpu._tpu_generation())
 
   def test_is_fp8_weight(self):
     self.assertTrue(

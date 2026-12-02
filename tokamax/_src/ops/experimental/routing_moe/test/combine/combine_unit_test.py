@@ -22,8 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.routing_moe.combine import kernel
-from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
-from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
+from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.test.combine import combine_test_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -46,6 +45,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
       *,
       in_dtype: jax.typing.DTypeLike = jnp.bfloat16,
   ) -> None:
+    helper_util.check_reference_hbm(case_spec)
     case = combine_test_lib.ReduceCase.make_case(
         case_spec, in_dtype=in_dtype, seed=42
     )
@@ -113,6 +113,30 @@ class OutputReduceUnitTest(parameterized.TestCase):
     )
     self._assert_matches_reference(case_spec, jnp.bfloat16)
 
+  @parameterized.named_parameters(
+      # The default 128-token batch overflows VMEM, so it is split in two.
+      dict(
+          testcase_name="split_batches",
+          num_tokens=128,
+          top_k=4,
+          hidden_size=16384,
+      ),
+      # 2 input buffers: even a 16-token batch overflows VMEM with the default
+      # 3 input buffers, so the kernel runs 3 batches through 2 input buffers.
+      dict(
+          testcase_name="two_input_buffers",
+          num_tokens=48,
+          top_k=20,
+          hidden_size=32768,
+      ),
+  )
+  def test_shapes_over_default_batching(
+      self, num_tokens: int, top_k: int, hidden_size: int
+  ):
+    shape = helper_shapes.MoEShape("large", 512, top_k, hidden_size, 1024)
+    case_spec = helper_cases.Case("large", shape, num_tokens)
+    self._assert_matches_reference(case_spec, jnp.bfloat16)
+
   @parameterized.parameters(jnp.bfloat16, jnp.float8_e4m3fn)
   def test_ragged_sum(self, in_dtype: jax.typing.DTypeLike):
     """Each shard reduces only its picks, so the shard outputs sum to all."""
@@ -142,7 +166,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
             case.rows, in_dtype, valid=valid
         )
       else:
-        rows_shard = pack.input_pack(
+        rows_shard = helper_reference.xla_input_pack(
             jnp.where(valid[:, None], case.rows, jnp.nan)
         )
       out_shard = kernel.output_reduce_unpack(
@@ -166,7 +190,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
     """Zero weights produce zeros without reading the (NaN) rows."""
     num_tokens, top_k, hidden_size = 256, 10, 2048
     if jnp.dtype(in_dtype) == jnp.bfloat16:
-      rows_nan = pack.input_pack(
+      rows_nan = helper_reference.xla_input_pack(
           jnp.full(
               (num_tokens * top_k, hidden_size), jnp.nan, dtype=jnp.bfloat16
           )
@@ -185,7 +209,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
 
   def test_unsupported_rows_dtype_raises(self):
     num_tokens, top_k, hidden_size = 16, 4, 512
-    rows_i8 = pack.input_pack(
+    rows_i8 = helper_reference.xla_input_pack(
         jnp.zeros((num_tokens * top_k, hidden_size), dtype=jnp.int8)
     )
     weights = jnp.ones((num_tokens, top_k), dtype=jnp.float32)
@@ -193,14 +217,17 @@ class OutputReduceUnitTest(parameterized.TestCase):
       kernel.output_reduce_unpack(rows_i8, weights)
 
   def test_non_strided_activation_quant_raises(self):
-    spec = spec_lib.ActivationSpec(
-        row_size=16,
-        col_size=512,
-        dtype=jnp.dtype(jnp.float8_e4m3fn),
-        quant=spec_lib.SubchannelQuantSpec(block_size=512),
+    num_tokens, top_k, hidden_size = 16, 4, 512
+    rows = helper_reference.xla_input_pack(
+        jnp.zeros((num_tokens * top_k, hidden_size), dtype=jnp.bfloat16),
+        out_dtype=jnp.float8_e4m3fn,
+        quant=spec.SubchannelQuantSpec(
+            block_size=hidden_size, is_replicated_scale=True
+        ),
     )
+    weights = jnp.ones((num_tokens, top_k), dtype=jnp.float32)
     with self.assertRaisesRegex(NotImplementedError, "LaneStridedQuantSpec"):
-      _ = spec.quant_col_size
+      kernel.output_reduce_unpack(rows, weights)
 
 
 if __name__ == "__main__":

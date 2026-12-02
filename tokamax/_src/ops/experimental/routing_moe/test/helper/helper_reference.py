@@ -18,8 +18,81 @@ import jax
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
+from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
+
+
+def _pad_last(x: jax.Array, align: int, mode: str = "constant") -> jax.Array:
+  """Pads a 2D array's last axis to a multiple of `align`."""
+  padded = (x.shape[-1] + align - 1) // align * align
+  return jnp.pad(x, ((0, 0), (0, padded - x.shape[-1])), mode=mode)
+
+
+def _quantize_and_get_scales(
+    grouped: jax.Array, dtype: jnp.dtype
+) -> tuple[jax.Array, jax.Array]:
+  """Quantizes `grouped` along its last axis and returns `(q, scales)`."""
+  if jnp.issubdtype(dtype, jnp.floating):
+    dtype_max = float(jnp.finfo(dtype).max)
+  else:
+    dtype_max = float(jnp.iinfo(dtype).max)
+
+  scales = jnp.max(jnp.abs(grouped), axis=-1, keepdims=True) / dtype_max
+  q = (grouped / jnp.where(scales == 0, 1.0, scales)).astype(dtype)
+
+  return q, scales[..., 0]
+
+
+def _quantize_activation(
+    x: jax.Array,
+    dtype: jnp.dtype,
+    quant: spec_lib.QuantSpec,
+) -> tuple[jax.Array, jax.Array]:
+  """Quantizes 2D `x` into `(q_x, f32[rows, scale_chunks, 128])`."""
+  rows, cols = x.shape
+  lanes = 128
+  x_f32 = x.astype(jnp.float32)
+  match quant:
+    case spec_lib.SubchannelQuantSpec(block_size=block_size):
+      grouped = _pad_last(x_f32, block_size).reshape(rows, -1, block_size)
+      q, scales = _quantize_and_get_scales(grouped, dtype)
+      scales = _pad_last(scales, lanes, mode="edge")
+    case spec_lib.LaneStridedQuantSpec():
+      grouped = x_f32.reshape(rows, -1, lanes).swapaxes(1, 2)
+      q, scales = _quantize_and_get_scales(grouped, dtype)
+      q = q.swapaxes(1, 2)
+
+  q_x = q.reshape(rows, -1)[:, :cols]
+  scales = scales.reshape(rows, -1, lanes)
+  return q_x, scales
+
+
+@jax.jit(static_argnames=("out_dtype", "quant"))
+def xla_input_pack(
+    x: jax.Array,
+    *,
+    out_dtype: jax.typing.DTypeLike | None = None,
+    quant: spec_lib.QuantSpec | None = None,
+) -> arg.ActivationWrapper[jax.Array]:
+  """Relayouts 2D `x` to 4D compact layout in pure XLA."""
+  rows, cols = x.shape
+  dtype = x.dtype if out_dtype is None else jnp.dtype(out_dtype)
+  out_spec = spec_lib.ActivationSpec(rows, cols, dtype, quant)
+  if quant is None:
+    out = x.astype(dtype).reshape(out_spec.physical_compact_shape)
+    return arg.ActivationWrapper(data=out, scale=None, spec=out_spec)
+
+  q_x, scales = _quantize_activation(x, dtype, quant)
+  payload_u32 = jax.lax.bitcast_convert_type(
+      q_x.reshape(out_spec.logical_compact_shape).swapaxes(-2, -1), jnp.uint32
+  )
+  scales_u32 = jax.lax.bitcast_convert_type(
+      scales.astype(jnp.float32), jnp.uint32
+  )
+  out_u32 = jnp.concatenate([payload_u32, scales_u32], axis=1)
+  out = jax.lax.bitcast_convert_type(out_u32, dtype).swapaxes(-2, -1)
+  return arg.ActivationWrapper(data=out, scale=None, spec=out_spec)
 
 
 def topk_reduce(

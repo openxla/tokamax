@@ -370,17 +370,20 @@ SHARDS: ShardMap = {
     # MoE GMM unit tests, split from the layer tests to run in parallel.
     'experimental-routing-moe-gmm-unit': Spec(
         paths=(
+            'tokamax/_src/ops/experimental/routing_moe/test/ast/dataclass_create_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/ast/module_scope_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/common/dataclass_util_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/common/layout_util_unit_test.py',
-            'tokamax/_src/ops/experimental/routing_moe/test/common/module_scope_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/common/out_format_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/common/quant_util_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/config_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_aot_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_block_scaled_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/metadata_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/plan_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/spec_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/helper/helper_hlo_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/helper/helper_inputs_unit_test.py',
         ),
         minutes=12,
@@ -412,6 +415,7 @@ SHARDS: ShardMap = {
     'experimental-routing-moe-layer-unit': Spec(
         paths=(
             'tokamax/_src/ops/experimental/routing_moe/test/layer/modular_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/layer/moe_aot_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/moe_block_scaled_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/moe_config_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/moe_plan_unit_test.py',
@@ -421,6 +425,8 @@ SHARDS: ShardMap = {
     ),
     'experimental-routing-moe-combine': Spec(
         paths=(
+            'tokamax/_src/ops/experimental/routing_moe/test/combine/combine_aot_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/combine/combine_config_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/combine/combine_prod_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/combine/combine_unit_test.py',
         ),
@@ -428,6 +434,8 @@ SHARDS: ShardMap = {
     ),
     'experimental-routing-moe-pack': Spec(
         paths=(
+            'tokamax/_src/ops/experimental/routing_moe/test/pack/pack_aot_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/pack/pack_prod_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/pack/pack_unit_test.py',
         ),
         minutes=8,
@@ -777,6 +785,7 @@ SHARDS: ShardMap = {
             'tokamax/_src/pydantic_test.py',
             'tokamax/_src/shape_test.py',
             'tokamax/_src/test_utils_test.py',
+            'tokamax/ops/experimental/tpu_test.py',
         ),
         minutes=1,
         compat_minutes=1,

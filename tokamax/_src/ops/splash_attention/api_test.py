@@ -107,6 +107,15 @@ class SplashAttentionApiTest(parameterized.TestCase):
       lambda q_len, kv_len: mask_lib.ChunkedCausalMask(
           shape=(q_len, kv_len), chunk_size=64
       ),
+      lambda q_len, kv_len: mask_lib.LocalMask(
+          shape=(q_len, kv_len), window_size=(32, 0), offset=0
+      ),
+      lambda q_len, kv_len: (
+          mask_lib.CausalMask(shape=(q_len, kv_len))
+          & mask_lib.LocalMask(
+              shape=(q_len, kv_len), window_size=(32, 32), offset=0
+          )
+      ),
   )
   def test_masks(self, mask_fn):
     q_len, kv_len, head_dim = 128, 128, 64

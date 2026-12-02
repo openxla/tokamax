@@ -38,7 +38,10 @@ from tokamax._src import utils
 
 xprof_session, profile_data = None, None  # stubs for internal benchmarking
 
-from xprof.cli.tools import get_kernel_stats_tool
+try:
+  from xprof.cli.tools import get_kernel_stats_tool  # pylint: disable=g-import-not-at-top
+except ImportError:
+  get_kernel_stats_tool = None
 
 type BenchmarkMode = Literal['forward', 'forward_res', 'vjp', 'forward_and_vjp']
 # Timer functions return the time delta in ms and a dictionary of metadata.
@@ -107,6 +110,13 @@ def _safe_reset_jax_profiler_state() -> None:
     pass
 
 
+def _check_xprof_available() -> None:
+  if get_kernel_stats_tool is None:
+    raise ImportError(
+        'XProf benchmarking requires the xprof package to be installed.'
+    )
+
+
 class XprofProfileSession(contextlib.AbstractContextManager):
   """XProf context manager for profiling XLA Ops.
 
@@ -143,7 +153,7 @@ class XprofProfileSession(contextlib.AbstractContextManager):
       **xprof_session_kwargs: Additional keyword arguments to pass to
         `xprof_session.start_session`.
     """
-
+    _check_xprof_available()
     if jax.default_backend() == 'cpu':
       raise ValueError('Profiling XLA:CPU is not currently supported.')
 
@@ -353,6 +363,8 @@ class XprofProfileSession(contextlib.AbstractContextManager):
     """Pre-computes Disjoint Interval Union timings for this session."""
     if self._profile is None:
       return
+    _check_xprof_available()
+    assert get_kernel_stats_tool is not None
 
     trace_matchers = None if (re := self._event_filter_regex) is None else (re,)
 
@@ -514,6 +526,8 @@ def xprof_timer[T](
     event_filter_regex: str | None = None,
     use_jax_profiler: bool = False,
 ) -> Timer:
+  _check_xprof_available()
+
   def timer(return_metadata):
     jax.block_until_ready(f(args))  # Warmup.
     with XprofProfileSession(
@@ -637,6 +651,7 @@ def compile_benchmark[T](
       if platform != 'gpu':
         raise ValueError('CUPTI profiling is only supported on GPU.')
     elif method in ('hermetic_xprof', 'xprof'):
+      _check_xprof_available()
       if platform not in ('gpu', 'tpu'):
         raise ValueError('XProf profiling is only supported on GPU or TPU.')
 

@@ -44,20 +44,18 @@ IMPLEMENTATIONS: Final[immutabledict.immutabledict[str, base.RoutingMoe]] = (
 )
 del _IMPLEMENTATIONS
 
-_MESH_IMPLEMENTATIONS: Final[frozenset[str]] = frozenset({"mosaic_tpu"})
-
 
 def _resolve_implementation(
     impl: Implementation | Callable[..., jax.Array],
-) -> tuple[Callable[..., jax.Array], bool]:
+) -> Callable[..., jax.Array]:
   if isinstance(impl, str):
     if impl not in IMPLEMENTATIONS:
       raise ValueError(
           f"Unknown implementation: {impl}. You may need to add a dependency"
           " on the corresponding backend."
       )
-    return IMPLEMENTATIONS[impl], impl in _MESH_IMPLEMENTATIONS
-  return impl, isinstance(impl, base.RoutingMoe)
+    return IMPLEMENTATIONS[impl]
+  return impl
 
 
 def routing_moe(
@@ -121,7 +119,7 @@ def routing_moe(
   elif not implementation:
     raise ValueError("`implementation` must not be an empty sequence.")
 
-  base_kwargs: dict[str, Any] = dict(
+  kwargs: dict[str, Any] = dict(
       hidden_states=hidden_states,
       topk_weights=topk_weights,
       topk_indices=topk_indices,
@@ -131,6 +129,7 @@ def routing_moe(
       w2_scale=w2_scale,
       w1_bias=w1_bias,
       w2_bias=w2_bias,
+      mesh=mesh,
       activation=activation,
       tp_axis=tp_axis,
       ep_axis=ep_axis,
@@ -140,12 +139,7 @@ def routing_moe(
 
   errors = []
   for impl in implementation:
-    op_impl, accepts_mesh = _resolve_implementation(impl)
-    kwargs = (
-        {**base_kwargs, "mesh": mesh}
-        if mesh is not None and accepts_mesh
-        else base_kwargs
-    )
+    op_impl = _resolve_implementation(impl)
     try:
       return op_impl(**kwargs)
     except NotImplementedError as e:

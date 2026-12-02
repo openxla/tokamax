@@ -21,6 +21,7 @@ import jax
 from jax import sharding
 import jax.numpy as jnp
 import numpy as np
+from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.test.gmm import gmm_test_lib
@@ -34,6 +35,24 @@ P = sharding.PartitionSpec
 NamedSharding = sharding.NamedSharding
 
 jax.config.parse_flags_with_absl()
+
+
+_PROD_CASES_BY_NAME = {c.name: c for c in helper_cases.PROD_CASES}
+# One decode and one prefill fp8 sub-channel case per model, which pre-quantized
+# x needs, including tp8 shardings.
+_PREQUANT_PROD_CASES = tuple(
+    _PROD_CASES_BY_NAME[name]
+    for name in (
+        "qwen_38_flash_next_8_ep1_tp4",
+        "qwen_38_flash_next_16384_ep1_tp4",
+        "qwen_35_397b_8_ep8_tp1",
+        "qwen_35_397b_8192_ep1_tp8",
+        "qwen_coder_480b_64_ep8_tp1_load1.67x",
+        "qwen_coder_480b_8192_ep1_tp8_load1.67x",
+        "mistral_3_large_32768_ep1_tp8_load1.67x",
+        "glm_5_3_8_ep8_tp1",
+    )
+)
 
 
 class RoutingGmmProdTest(parameterized.TestCase):
@@ -127,6 +146,48 @@ class RoutingGmmProdTest(parameterized.TestCase):
         ),
         actual_rows=routing.scattered_rows,
         expected_rows=routing.sorted_rows,
+    )
+
+  @parameterized.product(case_spec=_PREQUANT_PROD_CASES)
+  def test_prequantized_x_gather_gmm_gmm_scatter(
+      self, case_spec: helper_cases.Case
+  ):
+    """Times fused gather-gmm-gmm-scatter on bf16 vs per-row pre-quantized x."""
+    case = gmm_test_lib.GmmCase.make_case(case_spec, fused_up_and_down=True)
+    routing = case.routing
+    kwargs = dict(
+        w2=case.w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        **routing.kernel_kwargs,
+    )
+    bf16_x = helper_util.Timed.create(
+        kernel.routing_gmm, case.x_compact, case.w1, **kwargs
+    )
+    x_quant = spec.SubchannelQuantSpec(
+        block_size=case.x.shape[1], is_replicated_scale=True
+    )
+    prequant_x = helper_util.Timed.create(
+        kernel.routing_gmm,
+        helper_reference.xla_input_pack(
+            case.x, out_dtype=jnp.float8_e4m3fn, quant=x_quant
+        ),
+        case.w1,
+        **kwargs,
+    )
+    rows = routing.scattered_rows
+    out = prequant_x.fn(prequant_x.args)
+    actual = np.asarray(gmm_test_lib.to_large_layout(out)[rows], np.float32)
+    out = bf16_x.fn(bf16_x.args)
+    expected = np.asarray(gmm_test_lib.to_large_layout(out)[rows], np.float32)
+    # Per-row fp8 x differs from the default x quantization, so only check
+    # that the results stay close.
+    rel_diff = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
+    self.assertLess(rel_diff, 0.1)
+    logging.info("bf16_x: %.1f us %s", bf16_x.latency_us(), bf16_x.trace())
+    logging.info(
+        "prequant_x: %.1f us %s", prequant_x.latency_us(), prequant_x.trace()
     )
 
   @parameterized.product(case_spec=helper_cases.PROD_CASES)
@@ -238,7 +299,7 @@ class RemoteRoutingGmmProdTest(parameterized.TestCase):
 
   @parameterized.product(
       num_tokens=[1280, 2560, 5120, 10240],
-      out_dtype=[None, gmm_test_lib.FP8],
+      out_dtype=[None, jnp.float8_e4m3fn],
   )
   def test_remote_vs_local_scatter(
       self, num_tokens: int, out_dtype: jax.typing.DTypeLike | None

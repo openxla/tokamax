@@ -21,21 +21,19 @@ assignments are restricted to zero-field frozen dataclass unit sentinels (e.g.,
 """
 
 import ast
-import pathlib
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from tokamax._src.ops.experimental.routing_moe.test.ast import ast_test_lib
 
 
 def _is_frozen_dataclass_decorator(node: ast.expr) -> bool:
   """Returns whether `node` is a `@dataclass(..., frozen=True)` call."""
-  if not isinstance(node, ast.Call) or node.args:
-    return False
-  func = node.func
-  is_dataclass = (
-      isinstance(func, ast.Name) and func.id == "dataclass"
-  ) or (isinstance(func, ast.Attribute) and func.attr == "dataclass")
-  if not is_dataclass:
+  if (
+      not isinstance(node, ast.Call)
+      or node.args
+      or not ast_test_lib.is_dataclass_decorator(node)
+  ):
     return False
   return any(
       kw.arg == "frozen"
@@ -112,8 +110,9 @@ def find_module_scope_violations(source: str) -> list[tuple[int, str]]:
         and _is_unit_sentinel(stmt.value, unit_types)
     ):
       continue
-    segment = ast.get_source_segment(source, stmt) or ""
-    first_line = segment.splitlines()[0] if segment else type(stmt).__name__
+    first_line = ast_test_lib.first_source_line(
+        source, stmt, fallback=type(stmt).__name__
+    )
     violations.append((stmt.lineno, first_line))
   return violations
 
@@ -121,34 +120,10 @@ def find_module_scope_violations(source: str) -> list[tuple[int, str]]:
 class ModuleScopeTest(parameterized.TestCase):
 
   def test_routing_moe_modules_have_no_disallowed_globals(self):
-    # Use `.absolute()` rather than `.resolve()` because test runfiles symlink
-    # leaf files into a flat CAS directory outside the package tree.
-    routing_moe_dir = pathlib.Path(__file__).absolute().parents[2]
-    packages = ("combine", "common", "gmm", "layer", "pack")
-    # `adaptor/` follows Tokamax op-framework conventions (e.g. IMPLEMENTATIONS,
-    # ARG_SPECS, conditional backend imports).
-    unexpected_dirs = sorted(
-        p.name
-        for p in routing_moe_dir.iterdir()
-        if p.is_dir()
-        and p.name not in (*packages, "adaptor", "test", "__pycache__")
-        and any(p.glob("*.py"))
-    )
-    self.assertEmpty(
-        unexpected_dirs,
-        msg=(
-            f"Add {unexpected_dirs} `:py_srcs` to `module_scope_unit_test`"
-            " data and `packages`."
-        ),
-    )
-
     violations: list[str] = []
-    for pkg in packages:
-      py_files = sorted((routing_moe_dir / pkg).glob("*.py"))
-      self.assertNotEmpty(py_files, msg=f"No .py files staged for {pkg}/.")
-      for path in py_files:
-        for lineno, line in find_module_scope_violations(path.read_text()):
-          violations.append(f"{pkg}/{path.name}:{lineno}: {line}")
+    for rel_path, source in ast_test_lib.load_routing_moe_sources(self):
+      for lineno, line in find_module_scope_violations(source):
+        violations.append(f"{rel_path}:{lineno}: {line}")
 
     self.assertEmpty(
         violations,

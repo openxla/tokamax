@@ -34,6 +34,7 @@ def _matmuls(
     act: jax.Array,
     in_ref: memory_ref.PipelineInputs,
     *,
+    act_scale: list[jax.Array] | None = None,
     act_dtype: jnp.dtype,
     cfg: config.RoutingGmmConfig,
     is_last_k2_step: bool,
@@ -42,7 +43,9 @@ def _matmuls(
   weight = in_ref.w.get_weight()
   weight_scale = in_ref.w.get_scale() if cfg.spec.w.has_scale else None
   weight_bias = in_ref.w.get_bias() if cfg.spec.w.has_bias else None
-  act = compute.matmul(cfg.compute, act, weight, weight_scale, weight_bias)
+  act = compute.matmul(
+      cfg.compute, act, weight, weight_scale, weight_bias, act_scale
+  )
   act = compute.apply_act_fn(act, cfg.spec.fuse_act)
   if cfg.spec.w2 is None:
     return act
@@ -126,13 +129,14 @@ def _inner_pipeline(
       x_bref.branchless_copy_in(x_hbm_ref, _at(num_xo_buffers - 1))
 
     # Step 3: Read input from VMEM.
-    act = x_bref.read_vmem(x_ref.at[:bucket_m], _at(0))
+    act, act_scale = x_bref.read_vmem(x_ref.at[:bucket_m], _at(0))
 
     # Step 4: Perform computation.
     act = _matmuls(
         act,
         in_ref,
-        act_dtype=x_ref.dtype,
+        act_scale=act_scale,
+        act_dtype=cfg.inter_dtype,
         cfg=cfg,
         is_last_k2_step=is_last_k2_step,
     )

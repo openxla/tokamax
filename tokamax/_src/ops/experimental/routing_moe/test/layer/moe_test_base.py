@@ -34,6 +34,10 @@ _UNIT_SHARDINGS = (
     helper_cases.MoESharding(tp=2),
     helper_cases.MoESharding(ep=2, tp=2),
 )
+_FP8_GATHER_FORMAT = out_format.ActivationFormat(
+    dtype=jnp.float8_e4m3fn,
+    quant=out_format.auto_quant,
+)
 _FP8_SCATTER_FORMAT = out_format.ActivationFormat(
     dtype=jnp.float8_e4m3fn,
     quant=out_format.auto_quant,
@@ -153,6 +157,15 @@ class MoEUnitTest(MoETestCase):
     self.check_matches_reference(helper_shapes.BASIC, layout, moe_plan=moe_plan)
 
   @parameterized.product(sharding=_UNIT_SHARDINGS, use_sp=[True, False])
+  def test_fp8_gather(self, sharding: helper_cases.MoESharding, use_sp: bool):
+    shape = dataclasses.replace(
+        helper_shapes.BASIC, w_dtype=jnp.dtype(jnp.float8_e4m3fn)
+    )
+    layout = moe_test_lib.WeightLayout(sharding, use_sp=use_sp)
+    moe_plan = moe_plan_lib.RoutingMoEPlan(gather_format=_FP8_GATHER_FORMAT)
+    self.check_matches_reference(shape, layout, moe_plan=moe_plan)
+
+  @parameterized.product(sharding=_UNIT_SHARDINGS, use_sp=[True, False])
   def test_fp8_scatter(self, sharding: helper_cases.MoESharding, use_sp: bool):
     layout = moe_test_lib.WeightLayout(sharding, use_sp=use_sp)
     moe_plan = moe_plan_lib.RoutingMoEPlan(scatter_format=_FP8_SCATTER_FORMAT)
@@ -167,13 +180,31 @@ class MoEUnitTest(MoETestCase):
         helper_shapes.BASIC, layout, reduce_output=False
     )
 
-  @parameterized.product(sharding=_UNIT_SHARDINGS, use_sp=[True, False])
+  @parameterized.product(
+      sharding=_UNIT_SHARDINGS,
+      use_sp=[True, False],
+      reduce_output=[True, False],
+  )
   def test_shared_expert(
-      self, sharding: helper_cases.MoESharding, use_sp: bool
+      self,
+      sharding: helper_cases.MoESharding,
+      use_sp: bool,
+      reduce_output: bool,
   ):
+    """Checks the shared expert, replicated under SP and TP-sharded otherwise."""
     shape = dataclasses.replace(helper_shapes.BASIC, has_shared_expert=True)
     layout = moe_test_lib.WeightLayout(sharding, use_sp=use_sp)
-    self.check_matches_reference(shape, layout, reduce_output=False)
+    self.check_matches_reference(shape, layout, reduce_output=reduce_output)
+
+  @parameterized.product(use_sp=[True, False])
+  def test_shared_expert_remote_scatter(self, use_sp: bool):
+    """Checks the shared expert combined with EP remote scatter."""
+    shape = dataclasses.replace(helper_shapes.BASIC, has_shared_expert=True)
+    layout = moe_test_lib.WeightLayout(
+        helper_cases.MoESharding(ep=2), use_sp=use_sp
+    )
+    moe_plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=True)
+    self.check_matches_reference(shape, layout, moe_plan=moe_plan)
 
   def test_unreduced_output_with_remote_scatter_raises(self):
     with self.assertRaisesRegex(
@@ -215,3 +246,19 @@ class MoEUnitTest(MoETestCase):
         helper_shapes.BASIC, renormalize=False, has_bias=True
     )
     self.check_matches_reference(shape)
+
+  @parameterized.product(sharding=_UNIT_SHARDINGS)
+  def test_bias_sharded(self, sharding: helper_cases.MoESharding):
+    shape = dataclasses.replace(
+        helper_shapes.BASIC, renormalize=False, has_bias=True
+    )
+    layout = moe_test_lib.WeightLayout(sharding)
+    self.check_matches_reference(shape, layout)
+
+  def test_bias_remote_scatter(self):
+    shape = dataclasses.replace(
+        helper_shapes.BASIC, renormalize=False, has_bias=True
+    )
+    layout = moe_test_lib.WeightLayout(helper_cases.MoESharding(ep=2))
+    moe_plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=True)
+    self.check_matches_reference(shape, layout, moe_plan=moe_plan)

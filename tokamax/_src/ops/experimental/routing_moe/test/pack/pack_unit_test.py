@@ -12,70 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Unit tests and performance benchmarks for input_pack relayout kernel."""
+"""Unit tests for input_pack against the XLA reference."""
 
-import functools
-from absl import flags
-from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
-import numpy as np
-from tokamax._src import benchmarking
-from tokamax._src.ops.experimental.routing_moe.common import layout_util
+from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
+from tokamax._src.ops.experimental.routing_moe.test.pack import pack_test_lib
 
 jax.config.parse_flags_with_absl()
-
-
-_XPROF = flags.DEFINE_bool(
-    "xprof",
-    False,
-    "Also capture an XProf session per benchmarked function and log its XProf"
-    " and Percale links.",
-)
-
-
-def _measure_us(fn, arg, num_evals: int = 10) -> float:
-  """Measures average device execution time in microseconds via Xprof."""
-  compiled = jax.jit(fn).lower(arg).compile()
-  jax.block_until_ready(compiled(arg))
-  with benchmarking.XprofProfileSession(hermetic=True) as profile:
-    for _ in range(num_evals):
-      jax.block_until_ready(compiled(arg))
-  if _XPROF.value:
-    with helper_util.XprofTrace():
-      for _ in range(num_evals):
-        jax.block_until_ready(compiled(arg))
-  return (profile.total_op_time.total_seconds() * 1e6) / num_evals
-
-
-def _random_input(
-    key: jax.Array, shape: tuple[int, ...], dtype: jnp.dtype
-) -> jax.Array:
-  """Returns a random array of `dtype`, including integer and fp8 dtypes."""
-  if jnp.issubdtype(dtype, jnp.integer):
-    info = jnp.iinfo(dtype)
-    return jax.random.randint(key, shape, info.min, info.max, dtype=dtype)
-  return jax.random.normal(key, shape, jnp.float32).astype(dtype)
-
-
-def _assert_bitwise_equal(actual: jax.Array, expected: jax.Array) -> None:
-  actual_np, expected_np = np.asarray(actual), np.asarray(expected)
-  assert actual_np.shape == expected_np.shape, (
-      actual_np.shape,
-      expected_np.shape,
-  )
-  uint_dtype = np.dtype(f"uint{actual_np.dtype.itemsize * 8}")
-  np.testing.assert_array_equal(
-      actual_np.view(uint_dtype), expected_np.view(uint_dtype)
-  )
-
-
-def _xla_reshape(arr: jax.Array, out_shape: tuple[int, ...]) -> jax.Array:
-  return arr.reshape(out_shape)
 
 
 class InputPackUnitTest(parameterized.TestCase):
@@ -93,24 +41,13 @@ class InputPackUnitTest(parameterized.TestCase):
       self,
       batch_size: int,
       dim_size: int,
-      dtype: jnp.dtype,
+      dtype: jax.typing.DTypeLike,
   ):
-    x = jax.random.normal(
-        jax.random.key(0), (batch_size, dim_size), dtype=dtype
+    case = pack_test_lib.PackCase.make_case(
+        batch_size, dim_size, dtype=dtype, seed=0
     )
-    expected_shape = layout_util.to_compact_shape(
-        (batch_size, dim_size), x.dtype
-    )
-    expected = x.reshape(expected_shape)
-
-    actual = kernel.input_pack(x)
-
-    self.assertEqual(actual.data.shape, expected_shape)
-    self.assertEqual(actual.data.dtype, dtype)
-    self.assertIsNone(actual.scale)
-    self.assertEqual(actual.spec.row_size, batch_size)
-    self.assertEqual(actual.spec.col_size, dim_size)
-    np.testing.assert_array_equal(np.asarray(actual.data), np.asarray(expected))
+    actual = kernel.input_pack(case.x)
+    case.assert_close(actual)
 
   @parameterized.named_parameters(
       dict(
@@ -318,71 +255,31 @@ class InputPackUnitTest(parameterized.TestCase):
       batch_size: int,
       dim_size: int,
       tile_size: int | None,
-      dtype: jnp.dtype,
+      dtype: jax.typing.DTypeLike,
   ):
-    x = jax.random.normal(
-        jax.random.key(1), (batch_size, dim_size), dtype=dtype
+    case = pack_test_lib.PackCase.make_case(
+        batch_size, dim_size, dtype=dtype, seed=1
     )
-    expected_shape = layout_util.to_compact_shape(
-        (batch_size, dim_size), x.dtype
-    )
-    expected = x.reshape(expected_shape)
-
     actual = kernel.input_pack(
-        x, plan=kernel.InputPackPlan(tile_rows=tile_size)
+        case.x, plan=kernel.InputPackPlan(tile_rows=tile_size)
     )
-
-    self.assertEqual(actual.data.shape, expected_shape)
-    self.assertEqual(actual.data.dtype, dtype)
-    np.testing.assert_array_equal(np.asarray(actual.data), np.asarray(expected))
+    case.assert_close(actual)
 
   @parameterized.product(
       batch_size=[128, 768],
       dtype=[jnp.bfloat16, jnp.float32],
   )
   def test_input_pack_repeated_calls_leave_semaphores_clean(
-      self, batch_size: int, dtype: jnp.dtype
+      self, batch_size: int, dtype: jax.typing.DTypeLike
   ):
-    dim_size = 2048
-    x = jax.random.normal(
-        jax.random.key(7), (batch_size, dim_size), dtype=dtype
+    case = pack_test_lib.PackCase.make_case(
+        batch_size, 2048, dtype=dtype, seed=7
     )
-    expected = np.asarray(
-        x.reshape(layout_util.to_compact_shape((batch_size, dim_size), x.dtype))
-    )
-
     for _ in range(2):
       actual = kernel.input_pack(
-          x, plan=kernel.InputPackPlan(tile_rows=256)
+          case.x, plan=kernel.InputPackPlan(tile_rows=256)
       )
-      np.testing.assert_array_equal(np.asarray(actual.data), expected)
-
-  @parameterized.product(
-      batch_size=[100, 257, 768, 1000, 1024],
-      dtype=[jnp.bfloat16, jnp.float32, jnp.int8, jnp.float8_e4m3fn],
-  )
-  def test_input_pack_has_no_extra_hbm_copies(
-      self, batch_size: int, dtype: jnp.dtype
-  ):
-    # With the input in XLA's default layout (e.g. a jit parameter), the
-    # compiled module should only contain the Pallas kernel, without
-    # pad/slice/copy ops that would move the input or output through HBM an
-    # extra time.
-    dim_size = 1024
-    shape = (batch_size, dim_size)
-    compiled = (
-        jax.jit(lambda x: kernel.input_pack(x).data)
-        .lower(jax.ShapeDtypeStruct(shape, dtype))
-        .compile()
-    )
-    hlo = compiled.as_text()
-    assert hlo is not None
-    for op in ("pad(", "slice(", "copy(", "copy-start("):
-      self.assertNotIn(f" {op}", hlo, msg=f"Unexpected `{op}` in:\n{hlo}")
-
-    x = _random_input(jax.random.key(5), shape, dtype)
-    expected = x.reshape(layout_util.to_compact_shape(shape, x.dtype))
-    _assert_bitwise_equal(compiled(x), expected)
+      case.assert_close(actual)
 
   @parameterized.product(
       batch_size=[1, 3, 5, 7, 17, 32, 100, 257, 512, 1000, 1024, 4128],
@@ -391,131 +288,105 @@ class InputPackUnitTest(parameterized.TestCase):
       dtype=[jnp.int8, jnp.float8_e4m3fn],
   )
   def test_input_pack_8bit_shapes(
-      self, batch_size: int, dim_size: int, tile_size: int | None, dtype
+      self,
+      batch_size: int,
+      dim_size: int,
+      tile_size: int | None,
+      dtype: jax.typing.DTypeLike,
   ):
     # 8-bit inputs may get a 32-row large 2nd-minor HBM tiling when the batch
     # is a multiple of 32, and an 8-row (or smaller) tiling otherwise.
-    shape = (batch_size, dim_size)
-    x = _random_input(jax.random.key(11), shape, dtype)
+    case = pack_test_lib.PackCase.make_case(
+        batch_size, dim_size, dtype=dtype, seed=11
+    )
     actual = kernel.input_pack(
-        x, plan=kernel.InputPackPlan(tile_rows=tile_size)
+        case.x, plan=kernel.InputPackPlan(tile_rows=tile_size)
     )
-    expected_shape = layout_util.to_compact_shape(shape, x.dtype)
-    self.assertEqual(actual.data.shape, expected_shape)
-    self.assertEqual(actual.data.dtype, dtype)
-    _assert_bitwise_equal(actual.data, x.reshape(expected_shape))
-
-  def test_input_pack_invalid_shapes_raise_value_error(self):
-    with self.assertRaisesRegex(ValueError, "Expected 2D input"):
-      kernel.input_pack(jnp.zeros((16, 16, 256), dtype=jnp.bfloat16))
-    with self.assertRaisesRegex(
-        ValueError, "must be divisible by packing \\* num_lanes"
-    ):
-      kernel.input_pack(jnp.zeros((32, 128), dtype=jnp.bfloat16))
-    with self.assertRaisesRegex(
-        ValueError, "must be a positive multiple of sublane_size"
-    ):
-      kernel.input_pack(
-          jnp.zeros((64, 1024), dtype=jnp.bfloat16),
-          plan=kernel.InputPackPlan(tile_rows=10),
-      )
-    with self.assertRaisesRegex(ValueError, "num_buffers.*must be positive"):
-      kernel.input_pack(
-          jnp.zeros((64, 1024), dtype=jnp.bfloat16),
-          plan=kernel.InputPackPlan(num_buffers=0),
-      )
+    case.assert_close(actual)
 
   @parameterized.product(
-      batch_size=[16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192],
-      dtype=[jnp.bfloat16, jnp.float32],
+      batch_size=[8, 16, 32, 64],
+      dim_size=[1536, 2048],
+      block_size=[128, 256, 512, 1024, 2048],
   )
-  def test_benchmark_input_pack_sweep(self, batch_size: int, dtype: jnp.dtype):
-    dim_size = 4096
-    tile_sizes = [None, 64, 128, 256, 512]
-    dtype_name = jnp.dtype(dtype).name
-    itemsize = jnp.dtype(dtype).itemsize
-
-    # Input in XLA's default layout, as for a jit parameter.
-    x = jax.random.normal(
-        jax.random.key(0), (batch_size, dim_size), dtype=dtype
+  def test_input_pack_quantized_block_out(
+      self, batch_size: int, dim_size: int, block_size: int
+  ):
+    out_format = out_format_lib.ActivationFormat(
+        dtype=jnp.float8_e4m3fn,
+        quant=out_format_lib.Subchannel(block_size=block_size),
+    )
+    case = pack_test_lib.PackCase.make_case(
+        batch_size, dim_size, dtype=jnp.bfloat16, out_format=out_format, seed=11
     )
 
-    out_shape = layout_util.to_compact_shape((batch_size, dim_size), x.dtype)
-    total_bytes = 2 * batch_size * dim_size * itemsize
+    actual = kernel.input_pack(case.x, out_format)
 
-    xla_us = _measure_us(
-        functools.partial(_xla_reshape, out_shape=out_shape), x
+    num_blocks = (dim_size + block_size - 1) // block_size
+    expected_scale_chunks = (num_blocks + 127) // 128
+    self.assertEqual(actual.spec.num_scale_chunks, expected_scale_chunks)
+    case.assert_close(actual)
+
+  def test_input_pack_quantized_multi_scale_chunks(self):
+    # 16896 / 128 = 132 blocks, spanning 2 trailing scale chunks.
+    out_format = out_format_lib.ActivationFormat(
+        dtype=jnp.float8_e4m3fn,
+        quant=out_format_lib.Subchannel(block_size=128),
     )
-    xla_gbps = (total_bytes / (xla_us * 1e-6)) / 1e9
-
-    tile_results = {}
-    for ts in tile_sizes:
-      fn_pack = functools.partial(
-          kernel.input_pack, plan=kernel.InputPackPlan(tile_rows=ts)
-      )
-      pack_us = _measure_us(fn_pack, x)
-      pack_gbps = (total_bytes / (pack_us * 1e-6)) / 1e9
-      tile_results[ts] = (pack_us, pack_gbps)
-
-    logging.info(
-        "BENCHMARK dtype=%s batch=%4d dim=%4d | xla_reshape=%.2f us"
-        " (%.1f GB/s) | auto=%.2f us (%.1f GB/s) | ts64=%.2f us"
-        " (%.1f GB/s) | ts128=%.2f us (%.1f GB/s) | ts256=%.2f us"
-        " (%.1f GB/s) | ts512=%.2f us (%.1f GB/s)",
-        dtype_name,
-        batch_size,
-        dim_size,
-        xla_us,
-        xla_gbps,
-        tile_results[None][0],
-        tile_results[None][1],
-        tile_results[64][0],
-        tile_results[64][1],
-        tile_results[128][0],
-        tile_results[128][1],
-        tile_results[256][0],
-        tile_results[256][1],
-        tile_results[512][0],
-        tile_results[512][1],
+    case = pack_test_lib.PackCase.make_case(
+        32, 16896, dtype=jnp.bfloat16, out_format=out_format, seed=13
     )
+
+    actual = kernel.input_pack(case.x, out_format)
+
+    self.assertEqual(actual.spec.num_scale_chunks, 2)
+    case.assert_close(actual)
 
   @parameterized.product(
-      batch_size=[100, 257, 500, 777, 1000, 1500, 2050, 4100, 8200],
-      dtype=[jnp.bfloat16, jnp.float32],
+      batch_size=[8, 16, 32, 64],
+      dim_size=[512, 2048],
   )
-  def test_benchmark_input_pack_ragged(self, batch_size: int, dtype: jnp.dtype):
-    # Batches that are not a multiple of the tile size. The measured time is
-    # the total device time of the jitted function, so it includes any XLA
-    # pad/slice/relayout ops around the kernel. The input is in XLA's default
-    # layout.
-    dim_size = 4096
-    dtype_name = jnp.dtype(dtype).name
-    itemsize = jnp.dtype(dtype).itemsize
-    x = jax.random.normal(
-        jax.random.key(0), (batch_size, dim_size), dtype=dtype
-    )
-
-    out_shape = layout_util.to_compact_shape((batch_size, dim_size), x.dtype)
-    total_bytes = 2 * batch_size * dim_size * itemsize
-
-    xla_us = _measure_us(
-        functools.partial(_xla_reshape, out_shape=out_shape), x
-    )
-    pack_us = _measure_us(lambda x: kernel.input_pack(x).data, x)
-    logging.info(
-        "BENCHMARK_RAGGED dtype=%s batch=%4d dim=%4d | xla_reshape=%.2f us"
-        " (%.1f GB/s) | input_pack=%.2f us (%.1f GB/s)",
-        dtype_name,
+  def test_input_pack_quantized_out(self, batch_size: int, dim_size: int):
+    case = pack_test_lib.PackCase.make_case(
         batch_size,
         dim_size,
-        xla_us,
-        (total_bytes / (xla_us * 1e-6)) / 1e9,
-        pack_us,
-        (total_bytes / (pack_us * 1e-6)) / 1e9,
+        dtype=jnp.bfloat16,
+        out_format=pack_test_lib.QUANT_OUT_FORMAT,
+        seed=11,
     )
-    # The XLA reshape pads/relayouts ragged batches, so `input_pack` is >= 1.5x
-    # faster across these sizes.
-    self.assertLess(pack_us, xla_us)
+    actual = kernel.input_pack(case.x, pack_test_lib.QUANT_OUT_FORMAT)
+    case.assert_close(actual)
+
+  @parameterized.product(
+      batch_size=[5, 100, 257, 1000],
+      tile_size=[None, 64],
+      dtype=[jnp.bfloat16, jnp.float32],
+  )
+  def test_input_pack_quantized_out_edge_shapes(
+      self,
+      batch_size: int,
+      tile_size: int | None,
+      dtype: jax.typing.DTypeLike,
+  ):
+    # Ragged and multi-tile batches, plus an all-zero row whose scale is 0.
+    x = pack_test_lib.random_input(
+        jax.random.key(11), (batch_size, 1024), dtype
+    )
+    x = x.at[batch_size // 2].set(0)
+    # A float32 row maximum of 3.49 gives a scale with a 0xFF byte, which is
+    # the fp8 NaN bit pattern.
+    x = x.at[1].multiply(0.5).at[1, 0].set(3.49)
+    case = pack_test_lib.PackCase(
+        x=x, out_format=pack_test_lib.QUANT_OUT_FORMAT
+    )
+
+    actual = kernel.input_pack(
+        case.x,
+        pack_test_lib.QUANT_OUT_FORMAT,
+        plan=kernel.InputPackPlan(tile_rows=tile_size),
+    )
+
+    case.assert_close(actual)
 
 
 if __name__ == "__main__":

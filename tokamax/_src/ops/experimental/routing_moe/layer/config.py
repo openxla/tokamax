@@ -87,6 +87,21 @@ class RoutingMoEConfig:
   w1_scale_shape: tuple[int, ...] | None
   w2_scale_shape: tuple[int, ...] | None
 
+  def __post_init__(self) -> None:
+    if self.plan.remote_scatter:
+      if self.ep_axis is None:
+        raise ValueError("remote_scatter requires ep_axis.")
+      if self.tp_axis is not None:
+        raise NotImplementedError(
+            "remote_scatter with hybrid parallelism is not yet supported."
+        )
+      if not self.reduce_output:
+        raise ValueError(
+            "remote_scatter cannot be True when reduce_output is False."
+        )
+    _ = self.w1_scale_pspec
+    _ = self.w2_scale_pspec
+
   @classmethod
   def create(
       cls,
@@ -111,17 +126,6 @@ class RoutingMoEConfig:
       raise ValueError(
           f"{ep_axis=} is provided but it is not present at {mesh.shape=}"
       )
-    if plan.remote_scatter:
-      if ep_axis is None:
-        raise ValueError("remote_scatter requires ep_axis.")
-      if tp_axis is not None:
-        raise NotImplementedError(
-            "remote_scatter with hybrid parallelism is not yet supported."
-        )
-      if not reduce_output:
-        raise ValueError(
-            "remote_scatter cannot be True when reduce_output is False."
-        )
 
     if ep_axis is not None and tp_axis is not None:
       # Supporting (TP, EP) is possible but number of potential use cases is too
@@ -135,7 +139,7 @@ class RoutingMoEConfig:
             f" tp_axis. Currently {ep_axis_idx=} and {tp_axis_idx=}"
         )
 
-    cfg = cls(
+    return cls(
         tp_axis=tp_axis,
         ep_axis=ep_axis,
         use_sp=use_sp,
@@ -145,9 +149,6 @@ class RoutingMoEConfig:
         w1_scale_shape=w1_scale_shape,
         w2_scale_shape=w2_scale_shape,
     )
-    _ = cfg.w1_scale_pspec
-    _ = cfg.w2_scale_pspec
-    return cfg
 
   @property
   def reduction_axis(self) -> tuple[str, ...]:

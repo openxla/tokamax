@@ -25,12 +25,13 @@ import numpy as np
 import pydantic
 from tokamax._src import jaxtyping
 from tokamax._src.ops import op
-from tokamax._src.ops.splash_attention import splash_attention_mask_info as mask_info_lib
 from tokamax._src.ops.splash_attention import base
+from tokamax._src.ops.splash_attention import pallas_mosaic_tpu_common as common
 from tokamax._src.ops.splash_attention import splash_attention_kernel
 from tokamax._src.ops.splash_attention import splash_attention_mask as mask_lib
+from tokamax._src.ops.splash_attention import splash_attention_mask_info as mask_info_lib
 
-NUM_LANES: Final[int] = 128
+NUM_LANES: Final[int] = common.NUM_LANES
 LOG2E = splash_attention_kernel.LOG2E
 
 
@@ -178,23 +179,9 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
     )
     q_seq_len = q.shape[-2]
     kv_seq_len = k.shape[-2]
-    mask_shape = (q_seq_len * q_seq_shards, kv_seq_len)
-
-    if isinstance(mask, mask_lib.Mask):
-      splash_mask = mask
-    elif isinstance(mask, base.Mask):
-      if mask.bool_mask is not None and mask.is_causal:
-        splash_mask = mask.as_array(q_seq_len, kv_seq_len)
-      elif mask.bool_mask is not None:
-        splash_mask = mask.bool_mask
-      elif mask.is_causal:
-        splash_mask = mask_lib.CausalMask(
-            shape=mask_shape, offset=mask.offset, shard_count=q_seq_shards
-        )
-      else:
-        splash_mask = mask_lib.FullMask(mask_shape)
-    else:
-      splash_mask = mask
+    splash_mask = base.resolve_splash_mask(
+        mask, q_seq_len, kv_seq_len, q_seq_shards
+    )
 
     if is_mqa and k.ndim == q.ndim:
       k_in = jnp.squeeze(k, axis=-3)
@@ -347,31 +334,52 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
   def _get_heuristics_config(self, ba: op.BoundArguments) -> Config:
     q = ba.arguments["q"]
     k = ba.arguments["k"]
-    is_mqa = ba.arguments.get("is_mqa", False)
+    v = ba.arguments["v"]
+    mask = ba.arguments.get("mask")
     dropout_rate = ba.arguments.get("dropout_rate", 0.0)
-    q_seq_len = q.shape[-2]
     kv_seq_len = k.shape[-2]
 
-    # Use larger block sizes for longer sequences if possible
-    block_q_dkv = 128
-    if q_seq_len >= 1024 and q_seq_len % 1024 == 0:
-      block_q_dkv = 1024
+    tpu_gen = common.tpu_generation()
+    row_bytes = common.max_row_bytes(q, v)
+    block_q_dkv, block_kv_dkv, block_kv_dkv_compute = common.vjp_compute_tiles(
+        q, k, v, mask, dropout_rate
+    )
 
-    block_kv_dkv = 128
-    block_kv_dkv_compute = 128
-    if kv_seq_len >= 1024 and kv_seq_len % 1024 == 0:
-      block_kv_dkv = 1024
-      block_kv_dkv_compute = 512
+    is_causal = common.is_causal_zero_offset(mask)
+    can_diag_band_skip = (
+        is_causal and dropout_rate == 0.0 and block_q_dkv == block_kv_dkv
+    )
 
-    dropout_block_q = block_q_dkv if dropout_rate > 0.0 else None
-    dropout_block_kv = block_kv_dkv_compute if dropout_rate > 0.0 else None
+    qk_diag_skip = False
+    qk_diag_grid = 2
+    diag_band_skip = False
+
+    if (
+        tpu_gen >= 7
+        and can_diag_band_skip
+        and block_kv_dkv % (2 * NUM_LANES) == 0
+        and (row_bytes <= 256 or kv_seq_len <= 8192)
+    ):
+      block_kv_dkv_compute = block_kv_dkv
+      qk_diag_skip = True
+      diag_band_skip = True
+      qk_diag_grid = 4 if block_kv_dkv_compute % (4 * NUM_LANES) == 0 else 2
+    else:
+      if (
+          is_causal
+          and block_q_dkv == block_kv_dkv == block_kv_dkv_compute
+          and block_kv_dkv_compute % (2 * NUM_LANES) == 0
+      ):
+        qk_diag_skip = True
+        diag_band_skip = dropout_rate == 0.0
+        qk_diag_grid = 4 if block_kv_dkv_compute % (4 * NUM_LANES) == 0 else 2
+
+    dropout_block_q, dropout_block_kv = common.dropout_block_sizes(
+        q, k, v, mask, dropout_rate
+    )
 
     kv_steps = kv_seq_len // block_kv_dkv
-
-    # Similar heuristic is used in the splash attention kernel
-    dq_reduction_steps = None
-    if kv_steps > 3:
-      dq_reduction_steps = 3
+    dq_reduction_steps = 3 if kv_steps > 3 else None
 
     return Config(
         block_q_dkv=block_q_dkv,
@@ -381,6 +389,9 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
         dropout_block_kv=dropout_block_kv,
         use_base2_exp=True,
         dq_reduction_steps=dq_reduction_steps,
+        qk_diag_skip=qk_diag_skip,
+        qk_diag_grid=qk_diag_grid,
+        diag_band_skip=diag_band_skip,
     )
 
   @override
@@ -393,16 +404,7 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
     q_seq_len = q.shape[-2]
     kv_seq_len = k.shape[-2]
 
-    is_causal = False
-    if isinstance(mask, mask_lib.CausalMask) and mask.offset == 0:
-      is_causal = True
-    elif (
-        isinstance(mask, base.Mask)
-        and mask.is_causal
-        and mask.offset == 0
-        and mask.bool_mask is None
-    ):
-      is_causal = True
+    is_causal = common.is_causal_zero_offset(mask)
 
     tiles = [128, 256, 512, 1024, 2048]
     # TODO: Unify forward and VJP autotuning so that they use the

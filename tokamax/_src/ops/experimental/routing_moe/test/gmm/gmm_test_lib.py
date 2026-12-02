@@ -25,13 +25,12 @@ from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
-from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 
 P = sharding.PartitionSpec
-FP8 = jnp.float8_e4m3fn
 
 
 def _local_weight(
@@ -83,12 +82,12 @@ class GmmCase:
   @property
   def x_compact(self) -> arg.ActivationWrapper[jax.Array]:
     """`x` in the compact layout."""
-    return pack.input_pack(self.x)
+    return helper_reference.xla_input_pack(self.x)
 
   @property
   def x_sorted_compact(self) -> arg.ActivationWrapper[jax.Array]:
     """`x_sorted` in the compact layout."""
-    return pack.input_pack(self.x_sorted)
+    return helper_reference.xla_input_pack(self.x_sorted)
 
   @classmethod
   def make_case(
@@ -102,9 +101,19 @@ class GmmCase:
       balanced_ep: int | None = None,
       has_bias: bool = False,
       fused_up_and_down: bool = False,
+      weight_only: bool = False,
   ) -> Self:
     """Builds the layer inputs of `case` for the shard at `group_offset`."""
-    helper_util.check_gmm_supported(case, fused_up_and_down=fused_up_and_down)
+    effective_w_dtype = case.shape.w_dtype or (
+        jnp.float8_e4m3fn if (quant_w1 or quant_w2) else None
+    )
+    helper_util.check_gmm_supported(
+        case,
+        fused_up_and_down=fused_up_and_down,
+        w_dtype=effective_w_dtype,
+        weight_only=weight_only,
+    )
+    helper_util.check_reference_hbm(case)
     shape = dataclasses.replace(
         case.shape, intermediate_size=case.local_intermediate_size
     )

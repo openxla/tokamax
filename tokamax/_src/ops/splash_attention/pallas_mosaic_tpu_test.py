@@ -31,6 +31,12 @@ PallasTpuSplash = pallas_mosaic_tpu.PallasMosaicTpuSplashAttention
 ReferenceSplash = base.SplashAttention
 
 
+def _abstract_array(
+    shape: tuple[int, ...], dtype: jax.typing.DTypeLike
+) -> jax.Array:
+  return typing.cast(jax.Array, jax.ShapeDtypeStruct(shape, dtype))
+
+
 class PallasMosaicTpuSplashAttentionTest(parameterized.TestCase):
 
   def setUp(self):
@@ -113,6 +119,8 @@ class PallasMosaicTpuSplashAttentionTest(parameterized.TestCase):
       (4, 2, 128, 128, 64, False, 30.0),
       (4, 2, 128, 256, 64, False),
       (4, 2, 256, 128, 64, False),
+      (4, 2, 384, 384, 64, False),
+      (4, 2, 768, 768, 64, False),
   )
   def test_pallas_mosaic_tpu_vs_reference(
       self,
@@ -568,6 +576,26 @@ class PallasMosaicTpuSplashAttentionTest(parameterized.TestCase):
     chex.assert_trees_all_close(dq, dq_base, atol=1e-3)
     chex.assert_trees_all_close(dk, dk_base, atol=1e-3)
     chex.assert_trees_all_close(dv, dv_base, atol=1e-4)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="local",
+          mask_fn=lambda seq_len: mask_lib.LocalMask(
+              shape=(seq_len, seq_len), window_size=(64, 0), offset=0
+          ),
+      ),
+      dict(
+          testcase_name="chunked_causal",
+          mask_fn=lambda seq_len: mask_lib.ChunkedCausalMask(
+              shape=(seq_len, seq_len), chunk_size=128
+          ),
+      ),
+  )
+  def test_static_splash_masks(self, mask_fn):
+    num_heads, seq_len, head_dim = 4, 256, 64
+    q_s = jax.ShapeDtypeStruct((num_heads, seq_len, head_dim), jnp.float32)
+    q, k, v, do = numerics.random_initialize((q_s, q_s, q_s, q_s), seed=22)
+    self._test_attention(q, k, v, do, mask=mask_fn(seq_len))
 
 
 if __name__ == "__main__":

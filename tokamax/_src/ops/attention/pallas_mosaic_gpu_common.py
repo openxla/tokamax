@@ -14,6 +14,7 @@
 # ==============================================================================
 """Common utilities for Mosaic GPU attention implementations."""
 
+import functools
 from typing import Annotated, Any
 
 import jax
@@ -401,6 +402,30 @@ def unpack_bool_bits_tmem_native(a):
 
   return unpack_booleans(a)
 
+
+def warp_any(x: jax.Array, layout: Any) -> jax.Array:
+  """Returns a per-warp boolean indicating if any element in `x` is True."""
+  per_warp_type = plgpu.ShapeDtypeStruct((), jnp.bool_, plgpu.Layout.WG_SPLAT)  # pyrefly: ignore[bad-argument-type]
+
+  @plgpu.inline_mgpu(arg_types=(layout,), return_type=per_warp_type)
+  def _warp_any(_, x_fa):
+    regs_flat = x_fa.registers.flat
+    thread_val = functools.reduce(arith.ori, regs_flat)
+    if isinstance(thread_val.type, ir.VectorType):
+      vec_len = ir.VectorType(thread_val.type).shape[0]
+      if vec_len == 1:
+        thread_val = vector.extract(thread_val, [], [0])
+      else:
+        elems = [vector.extract(thread_val, [], [i]) for i in range(vec_len)]
+        thread_val = functools.reduce(arith.ori, elems)
+    i32 = ir.IntegerType.get_signless(32)
+    mask = arith.constant(i32, 0xFFFFFFFF)
+    warp_val = nvvm.vote_sync(mask, thread_val, "any")
+    return mgpu.FragmentedArray.splat(warp_val, (), is_signed=False)
+
+  return _warp_any(x)
+
+
 def safe_downcast(
     arr: jax.Array, target_dtype: jax.typing.DTypeLike
 ) -> jax.Array:
@@ -409,6 +434,26 @@ def safe_downcast(
     return arr
   finfo = jnp.finfo(target_dtype)
   return jnp.clip(arr, finfo.min, finfo.max).astype(target_dtype)
+
+
+def ptxas_schedule_barrier():
+  """Prevents ptxas from reordering barriers or WGMMA waits across this point."""
+  per_wg_bool = plgpu.ShapeDtypeStruct((), jnp.bool_, plgpu.Layout.WG_SPLAT)  # pyrefly: ignore[bad-argument-type]
+
+  @plgpu.inline_mgpu(return_type=per_wg_bool)
+  def _never(_):
+    i32 = ir.IntegerType.get_signless(32)
+    ctaid = mgpu.utils.inline_ptx(
+        "mov.u32 $0, %ctaid.x;", result_types=i32, has_side_effects=True
+    )
+    pred = arith.cmpi(arith.CmpIPredicate.eq, ctaid, arith.constant(i32, -1))
+    return mgpu.FragmentedArray.splat(pred, (), is_signed=False)
+
+  @plgpu.inline_mgpu()
+  def _wg_sync(_):
+    mgpu.warpgroup_barrier()
+
+  jax.lax.while_loop(lambda _: _never(), lambda _: _wg_sync(), None)
 
 
 @plgpu.inline_mgpu()

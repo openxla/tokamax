@@ -15,6 +15,7 @@
 
 """Modular MoE entry point accepting pre-computed top-k weights and indices."""
 
+import dataclasses
 import functools
 
 import jax
@@ -31,18 +32,16 @@ from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
 
 def _prepare_ep_inputs(
     topk_weights: jax.Array,
-    w2_bias: jax.Array | None,
     ep_shard_idx: jax.Array | None,
     *,
     local_num_experts: int,
     cfg: config.RoutingMoEConfig,
-) -> tuple[int, jax.Array, jax.Array | None, jax.Array]:
+) -> tuple[int, jax.Array, jax.Array]:
   """Derives global expert count, shard group offset, and EP-local inputs."""
   if cfg.ep_axis is None:
     return (
         local_num_experts,
         jnp.array([0], dtype=jnp.int32),
-        w2_bias,
         topk_weights,
     )
 
@@ -53,8 +52,6 @@ def _prepare_ep_inputs(
   elif not jnp.isscalar(ep_shard_idx):
     ep_shard_idx = ep_shard_idx[0]
   group_offset = jnp.array([ep_shard_idx * local_num_experts], dtype=jnp.int32)
-  if w2_bias is not None:
-    w2_bias = jnp.where(ep_shard_idx == 0, w2_bias, 0)
   if cfg.plan.remote_scatter and not cfg.use_sp:
     num_local_tokens = topk_weights.shape[0] // num_ep_shards
     topk_weights = jax.lax.dynamic_slice_in_dim(
@@ -63,7 +60,26 @@ def _prepare_ep_inputs(
         num_local_tokens,
         axis=0,
     )
-  return global_num_experts, group_offset, w2_bias, topk_weights
+  return global_num_experts, group_offset, topk_weights
+
+
+def _all_gather_activation(
+    x_compact: arg.ActivationWrapper[jax.Array], axis_name: tuple[str, ...]
+) -> arg.ActivationWrapper[jax.Array]:
+  """Perform all-gather with zero-cost compact <-> large layout conversion."""
+  x_shape = x_compact.data.shape
+  # Because XLA all-gather only supports large layout, we need to perform
+  # reshape into large layout first. But since large layout with last dim
+  # of 128 has the same data arrangement as compact layout, the reshape is free.
+  x_large = jax.lax.all_gather(
+      x_compact.data.reshape(-1, x_shape[-1]),
+      axis_name=axis_name,
+      axis=0,
+      tiled=True,
+  )
+  x_new = x_large.reshape(-1, *x_shape[1:])
+  spec_new = dataclasses.replace(x_compact.spec, row_size=x_new.shape[0])
+  return arg.ActivationWrapper(data=x_new, scale=None, spec=spec_new)
 
 
 def _routing_moe_local(
@@ -86,17 +102,26 @@ def _routing_moe_local(
   local_num_experts = w1.shape[0]
   topk = topk_indices.shape[-1]
 
-  # Step 1: Book keep sharding related logictics.
-  global_num_experts, group_offset, w2_bias, topk_weights = _prepare_ep_inputs(
+  # Step 1: Bookkeep sharding related logistics.
+  global_num_experts, group_offset, topk_weights = _prepare_ep_inputs(
       topk_weights,
-      w2_bias,
       ep_shard_idx,
       local_num_experts=local_num_experts,
       cfg=cfg,
   )
 
+  # TP shards each produce a partial w2 output that is summed, so each adds an
+  # equal share of w2_bias. This avoids lax.axis_index, which torch_tpu can't
+  # compile outside a Pallas kernel.
+  if w2_bias is not None and cfg.tp_axis is not None:
+    w2_bias = w2_bias / jax.lax.axis_size(cfg.tp_axis)
+
+  # Step 2: Preprocess inputs for routing gmm.
+  # If SP is used, this must be done before all-gather to reduce cost.
+  x_compact = pack.input_pack(x, cfg.gmm_in_format)
+
   if cfg.use_sp:
-    # Step 2: If input is not replicated (SP), perform all-gather.
+    # Step 3: If input is not replicated (SP), perform all-gather.
     if not cfg.plan.remote_scatter:
       topk_weights = jax.lax.all_gather(
           topk_weights, axis_name=cfg.reduction_axis, axis=0, tiled=True
@@ -104,14 +129,7 @@ def _routing_moe_local(
     topk_indices = jax.lax.all_gather(
         topk_indices, axis_name=cfg.reduction_axis, axis=0, tiled=True
     )
-    x = jax.lax.all_gather(x, axis_name=cfg.reduction_axis, axis=0, tiled=True)
-
-  # Step 3: Preprocess inputs for routing gmm.
-  # NOTE: all-gather only supports large layout. Therefore, performing
-  # repacking triggers both input and output relayout. Thus, we need to perform
-  # repacking after all-gather.
-  # TODO: Support all-gather with compact layout.
-  x_compact = pack.input_pack(x, cfg.gmm_in_format)
+    x_compact = _all_gather_activation(x_compact, axis_name=cfg.reduction_axis)
 
   # Step 4: Sort indices and compute expert group sizes.
   # NOTE: Unlike topk, index sorting has to be done after all-gather to ensure
@@ -238,9 +256,6 @@ def routing_moe(
     Output of moe operation. [num_tokens, hidden_size] if reduce_output=True,
     else [num_shards * num_tokens, hidden_size].
   """
-  if w1_bias is not None or w2_bias is not None:
-    raise NotImplementedError("Bias is currently not supported.")
-
   resolved_plan = moe_plan_lib.ResolvedMoEPlan.create(
       moe_plan, x_dtype=hidden_states.dtype
   )

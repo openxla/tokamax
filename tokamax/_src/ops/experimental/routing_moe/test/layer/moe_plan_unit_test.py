@@ -47,6 +47,23 @@ class MoEPlanTest(absltest.TestCase):
             ),
         ),
     )
+    resolved_quant_gather = moe_plan.ResolvedMoEPlan.create(
+        moe_plan.RoutingMoEPlan(
+            gather_format=out_format_lib.ActivationFormat(
+                dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
+            )
+        ),
+        x_dtype=jnp.bfloat16,
+    )
+    self.assertEqual(
+        resolved_quant_gather.gather_format,
+        out_format_lib.ResolvedActivationFormat(
+            dtype=jnp.dtype(jnp.float8_e4m3fn),
+            quant=out_format_lib.ResolvedSubchannel(
+                block_size=out_format_lib.tile_size
+            ),
+        ),
+    )
 
 
 if __name__ == "__main__":

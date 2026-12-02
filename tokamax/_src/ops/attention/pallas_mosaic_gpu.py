@@ -89,6 +89,11 @@ class PallasMosaicGpuFlashAttention(base.DotProductAttention[Config, Key]):
       vjp_ = vjp.PallasMosaicGpuFlashAttentionVjp()
       object.__setattr__(self, "vjp", vjp_)
 
+    if self.rescale_threshold <= 0.0:
+      raise ValueError(
+          f"rescale_threshold must be positive, got {self.rescale_threshold}."
+      )
+
   @jaxtyping.jaxtyped
   @override
   def _fwd(

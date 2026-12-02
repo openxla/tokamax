@@ -14,6 +14,9 @@
 # ==============================================================================
 """Unit tests for RoutingMoEConfig."""
 
+import dataclasses
+from typing import Any
+
 from absl.testing import absltest
 from absl.testing import parameterized
 from jax import sharding
@@ -164,6 +167,48 @@ class RoutingMoEConfigTest(parameterized.TestCase):
         NotImplementedError, "ep_axis comes before tp_axis"
     ):
       _make_config(axis_names=("tp", "ep"))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="bad_w1_scale_rank",
+          updates=dict(w1_scale_shape=(4, 256)),
+          exc=ValueError,
+          expected_regex="Expected w1_scale to have rank 3 or 4",
+      ),
+      dict(
+          testcase_name="bad_w2_scale_rank",
+          updates=dict(w2_scale_shape=(4, 1, 1, 1, 512)),
+          exc=ValueError,
+          expected_regex="Expected w2_scale to have rank 3 or 4",
+      ),
+      dict(
+          testcase_name="remote_scatter_without_ep",
+          updates=dict(ep_axis=None),
+          exc=ValueError,
+          expected_regex="remote_scatter requires ep_axis",
+      ),
+      dict(
+          testcase_name="remote_scatter_with_tp",
+          updates=dict(tp_axis="tp"),
+          exc=NotImplementedError,
+          expected_regex="remote_scatter with hybrid parallelism",
+      ),
+      dict(
+          testcase_name="remote_scatter_without_reduce_output",
+          updates=dict(reduce_output=False),
+          exc=ValueError,
+          expected_regex="remote_scatter cannot be True when reduce_output",
+      ),
+  )
+  def test_replace_validates_in_post_init(
+      self,
+      updates: dict[str, Any],
+      exc: type[Exception],
+      expected_regex: str,
+  ):
+    cfg = _make_config(tp_axis=None, remote_scatter=True)
+    with self.assertRaisesRegex(exc, expected_regex):
+      dataclasses.replace(cfg, **updates)
 
 
 if __name__ == "__main__":

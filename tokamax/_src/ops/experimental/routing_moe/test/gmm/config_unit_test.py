@@ -19,19 +19,23 @@ from typing import Any, cast
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import jax
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src import block_scaled
+from tokamax._src.ops.experimental.routing_moe.common import arg
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config as gmm_config
+from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import memory_ref
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
 
 
-def _tpu_info() -> pltpu.TpuInfo:
-  return pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+def _tpu_info() -> extended_tpu_info.ExtendedTpuInfo:
+  return extended_tpu_info.ExtendedTpuInfo.from_chip(pltpu.ChipVersion.TPU_7X)
 
 
 def _make_config(
@@ -50,25 +54,24 @@ def _make_config(
 ) -> gmm_config.RoutingGmmConfig:
   """Builds a RoutingGmmConfig for a 512-expert, top-`top_k` MoE layer."""
   num_experts, ep_size, size_k = 512, 4, 2560
-  w_q_block_size = (
-      w_q_block_size
-      if w_q_block_size is not None
-      else size_k
-  )
+  w_q_block_size = w_q_block_size if w_q_block_size is not None else size_k
   x = spec.ActivationSpec(
       row_size=num_tokens,
       col_size=size_k,
       dtype=jnp.dtype(jnp.bfloat16),
       quant=None,
   )
+  w_quant = None
+  if quantize_w:
+    w_quant = spec.SubchannelQuantSpec(
+        block_size=w_q_block_size, is_replicated_scale=False
+    )
   w = spec.WeightSpec(
       group_size=num_experts // ep_size,
       in_size=size_k,
       out_size=size_n,
       dtype=jnp.dtype(jnp.float8_e4m3fn if quantize_w else jnp.bfloat16),
-      quant=spec.SubchannelQuantSpec(block_size=w_q_block_size)
-      if quantize_w
-      else None,
+      quant=w_quant,
       has_bias=False,
       fused_gate_up=fuse_act is not None,
   )
@@ -80,9 +83,7 @@ def _make_config(
         in_size=size_n // 2,
         out_size=size_k,
         dtype=jnp.dtype(jnp.float8_e4m3fn if quantize_w else jnp.bfloat16),
-        quant=spec.SubchannelQuantSpec(block_size=w_q_block_size)
-        if quantize_w
-        else None,
+        quant=w_quant,
         has_bias=False,
         fused_gate_up=False,
     )
@@ -342,9 +343,6 @@ class OutSpecAndValidationTest(parameterized.TestCase):
   def _block_scaled_fixture(self):
     if not block_scaled.is_available():
       self.skipTest("Block-scaled matmul is not available in this build.")
-    chip_8t = getattr(pltpu.ChipVersion, "TPU_8T", None)
-    if chip_8t is None:
-      self.skipTest("TPU_8T is not available in this JAX version.")
     x = spec.ActivationSpec(
         row_size=16,
         col_size=1024,
@@ -378,7 +376,9 @@ class OutSpecAndValidationTest(parameterized.TestCase):
             block_col_size=out_format_lib.tile_size
         ),
     )
-    tpu_8t = pltpu.get_tpu_info_for_chip(chip_8t, 1)
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
     plan_8t = gmm_plan.ResolvedGmmPlan.create(
         None, spec=gmm_spec, out_format=resolved_fmt, tpu_info=tpu_8t
     )
@@ -451,7 +451,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
           spec=gmm_spec,
           out_format=resolved_fmt,
           plan=plan_8t,
-          tpu_info=pltpu.get_tpu_info_for_chip(bad_chip, 1),
+          tpu_info=extended_tpu_info.ExtendedTpuInfo.from_chip(bad_chip),
       )
 
   @parameterized.named_parameters(
@@ -500,7 +500,9 @@ class OutSpecAndValidationTest(parameterized.TestCase):
       dict(testcase_name="w2_unquantized", w2_quant=None),
       dict(
           testcase_name="w2_subchannel",
-          w2_quant=spec.SubchannelQuantSpec(block_size=512),
+          w2_quant=spec.SubchannelQuantSpec(
+              block_size=512, is_replicated_scale=False
+          ),
       ),
   )
   def test_block_scaled_config_rejects_mismatched_w2_quant(
@@ -606,9 +608,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         has_bias=False,
         fused_gate_up=False,
     )
-    bad_w2_spec = dataclasses.replace(
-        gmm_spec, w=w1, w2=w2, fuse_act="silu"
-    )
+    bad_w2_spec = dataclasses.replace(gmm_spec, w=w1, w2=w2, fuse_act="silu")
     bad_w2_plan = gmm_plan.ResolvedGmmPlan.create(
         None, spec=bad_w2_spec, out_format=resolved_fmt, tpu_info=tpu_8t
     )
@@ -741,6 +741,18 @@ class OutSpecAndValidationTest(parameterized.TestCase):
       block_specs.get_scale_spec(w_spec, tile_k=1024, tile_n=256)
 
 
+class PrefetchedXConfigTest(parameterized.TestCase):
+
+  def test_prefetched_x_places_input_in_vmem(self):
+    vmem_cfg = _make_config(8, gmm_plan.RoutingGmmPlan(prefetched_x=True))
+    self.assertEqual(vmem_cfg.x.mode, gmm_config.RoutingMode.LOCAL)
+    self.assertEqual(vmem_cfg.x.memory_space, pltpu.VMEM)
+
+    local_cfg = _make_config(8, gmm_plan.RoutingGmmPlan(prefetched_x=False))
+    self.assertEqual(local_cfg.x.mode, gmm_config.RoutingMode.LOCAL)
+    self.assertEqual(local_cfg.x.memory_space, pltpu.HBM)
+
+
 class IndexWindowTest(parameterized.TestCase):
 
   def test_smem_indices_window_is_whole_table(self):
@@ -763,6 +775,357 @@ class IndexWindowTest(parameterized.TestCase):
             ring_size=cfg.plan.idx_ring_size,
         ),
     )
+
+
+class PostInitValidationTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="num_xo_buffers_too_small",
+          plan_updates=dict(num_xo_buffers=2),
+          exc=ValueError,
+          expected_regex="activation buffer counts must be at least 3",
+      ),
+      dict(
+          testcase_name="bucket_base_exceeds_tile_m",
+          plan_updates=dict(bucket_base=16, tile_m=8),
+          exc=ValueError,
+          expected_regex="bucket_base",
+      ),
+      dict(
+          testcase_name="unsupported_acc_dtype",
+          plan_updates=dict(acc_dtype=jnp.dtype(jnp.float16)),
+          exc=ValueError,
+          expected_regex="acc_dtype must be bfloat16 or float32",
+      ),
+      dict(
+          testcase_name="smem_overflow",
+          plan_updates=dict(num_xo_buffers=10_000, smem_indices=False),
+          exc=ValueError,
+          expected_regex="SMEM allocations",
+      ),
+  )
+  def test_replace_plan_validates_in_post_init(
+      self,
+      plan_updates: dict[str, Any],
+      exc: type[Exception],
+      expected_regex: str,
+  ):
+    cfg = _make_config(8, gmm_plan.RoutingGmmPlan(prefetched_x=False))
+    bad_plan = dataclasses.replace(cfg.plan, **plan_updates)
+    with self.assertRaisesRegex(exc, expected_regex):
+      dataclasses.replace(cfg, plan=bad_plan)
+
+  def test_replace_prequantized_x_validates_in_post_init(self):
+    cfg = _make_config(8)
+    quant_x = dataclasses.replace(
+        cfg.spec.x,
+        quant=spec.SubchannelQuantSpec(
+            block_size=256, is_replicated_scale=False
+        ),
+    )
+    bad_spec = dataclasses.replace(cfg.spec, x=quant_x)
+    with self.assertRaisesRegex(ValueError, "compute.static_quant"):
+      dataclasses.replace(cfg, spec=bad_spec)
+
+
+# One scale per row of the 2560-wide pre-quantized x.
+_PER_ROW_X_QUANT = spec.SubchannelQuantSpec(
+    block_size=2560, is_replicated_scale=True
+)
+
+
+class PrequantizedXConfigTest(parameterized.TestCase):
+
+  def _make_prequant_spec(
+      self,
+      num_tokens: int,
+      *,
+      with_w2: bool = False,
+      w_quantized: bool = True,
+      x_quant: spec.QuantSpec | None = _PER_ROW_X_QUANT,
+  ) -> gmm_spec_lib.RoutingGmmSpec:
+    x = spec.ActivationSpec(
+        row_size=num_tokens,
+        col_size=2560,
+        dtype=jnp.dtype(jnp.float8_e4m3fn),
+        quant=x_quant,
+    )
+    w_dtype = jnp.dtype(jnp.float8_e4m3fn if w_quantized else jnp.bfloat16)
+    w_quant = (
+        spec.SubchannelQuantSpec(block_size=2560, is_replicated_scale=False)
+        if w_quantized
+        else None
+    )
+    w = spec.WeightSpec(
+        group_size=128,
+        in_size=2560,
+        out_size=2048,
+        dtype=w_dtype,
+        quant=w_quant,
+        has_bias=False,
+        fused_gate_up=with_w2,
+    )
+    w2 = None
+    if with_w2:
+      w2_quant = (
+          spec.SubchannelQuantSpec(block_size=1024, is_replicated_scale=False)
+          if w_quantized
+          else None
+      )
+      w2 = spec.WeightSpec(
+          group_size=128,
+          in_size=1024,
+          out_size=2560,
+          dtype=w_dtype,
+          quant=w2_quant,
+          has_bias=False,
+          fused_gate_up=False,
+      )
+    routed = num_tokens * 10
+    return gmm_spec_lib.RoutingGmmSpec(
+        x=x,
+        w=w,
+        w2=w2,
+        gather=spec.RoutingSpec(num_indices=routed, remote_axis=None),
+        scatter=spec.RoutingSpec(num_indices=routed, remote_axis=None),
+        num_global_groups=512,
+        fuse_act="silu" if with_w2 else None,
+        size_ep=1,
+        size_row_group=routed,
+    )
+
+  def test_prequant_config_single_and_fused_w2(self):
+    tpu = _tpu_info()
+    out_fmt = out_format_lib.ResolvedActivationFormat.create(
+        None,
+        default_dtype=jnp.bfloat16,
+        default_quant=out_format_lib.ResolvedLaneStrided(
+            block_col_size=out_format_lib.tile_size
+        ),
+    )
+
+    single_spec = self._make_prequant_spec(64)
+    single_plan = gmm_plan.ResolvedGmmPlan.create(
+        None, spec=single_spec, out_format=out_fmt, tpu_info=tpu
+    )
+    single_cfg = gmm_config.RoutingGmmConfig.create(
+        spec=single_spec, out_format=out_fmt, plan=single_plan, tpu_info=tpu
+    )
+    self.assertEqual(
+        single_cfg.compute.matmul_mode, gmm_config.MatmulMode.QUANTIZED
+    )
+    self.assertIsNone(single_cfg.compute.dynamic_quant)
+    self.assertEqual(single_cfg.compute.static_quant, _PER_ROW_X_QUANT)
+    self.assertEqual(single_cfg.inter_dtype, jnp.dtype(jnp.bfloat16))
+    self.assertEqual(single_cfg.out.spec.dtype, jnp.dtype(jnp.bfloat16))
+
+    decode_spec = self._make_prequant_spec(8, with_w2=True)
+    decode_plan = gmm_plan.ResolvedGmmPlan.create(
+        None, spec=decode_spec, out_format=out_fmt, tpu_info=tpu
+    )
+    decode_cfg = gmm_config.RoutingGmmConfig.create(
+        spec=decode_spec, out_format=out_fmt, plan=decode_plan, tpu_info=tpu
+    )
+    assert decode_cfg.compute2 is not None
+    self.assertEqual(decode_cfg.x.mode, gmm_config.RoutingMode.LOCAL)
+    self.assertEqual(decode_cfg.x.memory_space, pltpu.VMEM)
+    self.assertEqual(
+        decode_cfg.compute2.matmul_mode,
+        gmm_config.MatmulMode.WEIGHT_ONLY_SCALE_AFTER,
+    )
+    self.assertIsNone(decode_cfg.compute2.dynamic_quant)
+    self.assertIsNone(decode_cfg.compute2.static_quant)
+
+    prefill_spec = self._make_prequant_spec(128, with_w2=True)
+    prefill_plan = gmm_plan.ResolvedGmmPlan.create(
+        None, spec=prefill_spec, out_format=out_fmt, tpu_info=tpu
+    )
+    prefill_cfg = gmm_config.RoutingGmmConfig.create(
+        spec=prefill_spec, out_format=out_fmt, plan=prefill_plan, tpu_info=tpu
+    )
+    assert prefill_cfg.compute2 is not None
+    self.assertEqual(prefill_cfg.x.mode, gmm_config.RoutingMode.LOCAL)
+    self.assertEqual(prefill_cfg.x.memory_space, pltpu.HBM)
+    self.assertEqual(
+        prefill_cfg.compute2.matmul_mode, gmm_config.MatmulMode.QUANTIZED
+    )
+    self.assertEqual(
+        prefill_cfg.compute2.dynamic_quant,
+        spec.SubchannelQuantSpec(block_size=512, is_replicated_scale=False),
+    )
+
+  def test_invalid_prequant_configs_raise(self):
+    tpu = _tpu_info()
+    out_fmt = out_format_lib.ResolvedActivationFormat.create(
+        None,
+        default_dtype=jnp.bfloat16,
+        default_quant=out_format_lib.ResolvedLaneStrided(
+            block_col_size=out_format_lib.tile_size
+        ),
+    )
+    with self.assertRaisesRegex(NotImplementedError, "requires a quantized w"):
+      bad_spec = self._make_prequant_spec(16, w_quantized=False)
+      gmm_plan.ResolvedGmmPlan.create(
+          None, spec=bad_spec, out_format=out_fmt, tpu_info=tpu
+      )
+    with self.assertRaisesRegex(NotImplementedError, "BlockScaledQuantSpec"):
+      bad_spec = self._make_prequant_spec(16)
+      bad_spec = dataclasses.replace(
+          bad_spec,
+          w=dataclasses.replace(
+              bad_spec.w, quant=spec.BlockScaledQuantSpec(scale_rows=128)
+          ),
+      )
+      gmm_plan.ResolvedGmmPlan.create(
+          None, spec=bad_spec, out_format=out_fmt, tpu_info=tpu
+      )
+    with self.assertRaisesRegex(NotImplementedError, "LaneStrided"):
+      bad_spec = self._make_prequant_spec(
+          16, x_quant=spec.LaneStridedQuantSpec(block_col_size=2560)
+      )
+      gmm_plan.ResolvedGmmPlan.create(
+          None, spec=bad_spec, out_format=out_fmt, tpu_info=tpu
+      )
+    with self.assertRaisesRegex(NotImplementedError, "per-row"):
+      bad_spec = self._make_prequant_spec(
+          16,
+          x_quant=spec.SubchannelQuantSpec(
+              block_size=512, is_replicated_scale=False
+          ),
+      )
+      gmm_plan.ResolvedGmmPlan.create(
+          None, spec=bad_spec, out_format=out_fmt, tpu_info=tpu
+      )
+    with self.assertRaisesRegex(ValueError, "must match pre-quantized x dtype"):
+      good_spec = self._make_prequant_spec(16)
+      bad_plan = gmm_plan.ResolvedGmmPlan.create(
+          gmm_plan.RoutingGmmPlan(matmul_dtype=jnp.bfloat16),
+          spec=good_spec,
+          out_format=out_fmt,
+          tpu_info=tpu,
+      )
+      gmm_config.RoutingGmmConfig.create(
+          spec=good_spec, out_format=out_fmt, plan=bad_plan, tpu_info=tpu
+      )
+    for block_size in (256, 2560):
+      with self.assertRaisesRegex(ValueError, "has no effect"):
+        good_spec = self._make_prequant_spec(16)
+        bad_plan = gmm_plan.ResolvedGmmPlan.create(
+            gmm_plan.RoutingGmmPlan(x_quant_block_size=block_size),
+            spec=good_spec,
+            out_format=out_fmt,
+            tpu_info=tpu,
+        )
+        gmm_config.RoutingGmmConfig.create(
+            spec=good_spec, out_format=out_fmt, plan=bad_plan, tpu_info=tpu
+        )
+    with self.assertRaisesRegex(NotImplementedError, "output dtype conversion"):
+      good_spec = self._make_prequant_spec(16)
+      f32_fmt = out_format_lib.ResolvedActivationFormat.create(
+          out_format_lib.ActivationFormat(dtype=jnp.float32, quant=None),
+          default_dtype=jnp.bfloat16,
+          default_quant=out_format_lib.ResolvedLaneStrided(
+              block_col_size=out_format_lib.tile_size
+          ),
+      )
+      bad_plan = gmm_plan.ResolvedGmmPlan.create(
+          None, spec=good_spec, out_format=f32_fmt, tpu_info=tpu
+      )
+      gmm_config.RoutingGmmConfig.create(
+          spec=good_spec, out_format=f32_fmt, plan=bad_plan, tpu_info=tpu
+      )
+
+  def test_separate_x_scale_raises(self):
+    good_spec = self._make_prequant_spec(16)
+    x = arg.ActivationWrapper(
+        data=jnp.zeros(
+            good_spec.x.physical_compact_shape, good_spec.x.dtype
+        ),
+        scale=jnp.ones((16, 1), jnp.float32),
+        spec=good_spec.x,
+    )
+    w = arg.SingleWeightWrapper(
+        weight=jnp.zeros(good_spec.w.shape, good_spec.w.dtype),
+        scale=jnp.ones(good_spec.w.scale_shape, jnp.float32),
+        bias=None,
+        spec=good_spec.w,
+    )
+    with self.assertRaisesRegex(NotImplementedError, "Separate x.scale"):
+      kernel.routing_gmm(
+          x, w, jnp.zeros((good_spec.num_global_groups,), jnp.int32)
+      )
+
+  def test_mismatched_and_unsupported_prequant_dtypes(self):
+    tpu_7x = _tpu_info()
+    tpu_v6e = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V6E
+    )
+    out_fmt = out_format_lib.ResolvedActivationFormat.create(
+        None,
+        default_dtype=jnp.bfloat16,
+        default_quant=out_format_lib.ResolvedLaneStrided(
+            block_col_size=out_format_lib.tile_size
+        ),
+    )
+
+    def make_cfg(
+        x_dtype: jax.typing.DTypeLike,
+        w_dtype: jax.typing.DTypeLike,
+        tpu: extended_tpu_info.ExtendedTpuInfo,
+    ) -> gmm_config.RoutingGmmConfig:
+      base = self._make_prequant_spec(16)
+      spec_pair = dataclasses.replace(
+          base,
+          x=dataclasses.replace(base.x, dtype=jnp.dtype(x_dtype)),
+          w=dataclasses.replace(base.w, dtype=jnp.dtype(w_dtype)),
+      )
+      plan = gmm_plan.ResolvedGmmPlan.create(
+          None, spec=spec_pair, out_format=out_fmt, tpu_info=tpu
+      )
+      return gmm_config.RoutingGmmConfig.create(
+          spec=spec_pair, out_format=out_fmt, plan=plan, tpu_info=tpu
+      )
+
+    with self.assertRaisesRegex(
+        ValueError, "both be floating-point or both be integer"
+    ):
+      make_cfg(jnp.int8, jnp.float8_e4m3fn, tpu_7x)
+    with self.assertRaisesRegex(
+        ValueError, "both be floating-point or both be integer"
+    ):
+      make_cfg(jnp.float8_e4m3fn, jnp.int8, tpu_7x)
+    with self.assertRaisesRegex(
+        ValueError, "both be floating-point or both be integer"
+    ):
+      make_cfg(jnp.bool_, jnp.int8, tpu_7x)
+    for x_dtype, w_dtype in (
+        (jnp.bfloat16, jnp.float8_e4m3fn),
+        (jnp.int4, jnp.int4),
+    ):
+      with self.assertRaisesRegex(ValueError, "8 bits"):
+        make_cfg(x_dtype, w_dtype, tpu_7x)
+    for x_dtype, w_dtype, tpu in (
+        (jnp.float8_e4m3fn, jnp.float8_e4m3fn, tpu_v6e),
+        (jnp.float8_e4m3b11fnuz, jnp.float8_e4m3fn, tpu_v6e),
+        (jnp.int8, jnp.uint8, tpu_7x),
+        (jnp.uint8, jnp.int8, tpu_7x),
+    ):
+      with self.assertRaisesRegex(ValueError, "not supported"):
+        make_cfg(x_dtype, w_dtype, tpu)
+    with self.assertRaisesRegex(NotImplementedError, "not supported"):
+      make_cfg(jnp.float8_e4m3fn, jnp.float4_e2m1fn, tpu_v6e)
+
+    fp4_cfg = make_cfg(jnp.float8_e4m3fn, jnp.float4_e2m1fn, tpu_7x)
+    self.assertEqual(
+        fp4_cfg.compute.matmul_mode, gmm_config.MatmulMode.QUANTIZED
+    )
+    for tpu in (tpu_v6e, tpu_7x):
+      int8_cfg = make_cfg(jnp.int8, jnp.int8, tpu)
+      self.assertEqual(
+          int8_cfg.compute.matmul_mode, gmm_config.MatmulMode.QUANTIZED
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

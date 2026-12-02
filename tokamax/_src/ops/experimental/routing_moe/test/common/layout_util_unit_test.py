@@ -96,5 +96,78 @@ class CompactLayoutTest(parameterized.TestCase):
     np.testing.assert_array_equal(_as_bits(large), _as_bits(x))
 
 
+class LanePackingTest(parameterized.TestCase):
+
+  @parameterized.product(
+      num_split=[1, 5, 130],
+      broadcast_size=[1, 256],
+  )
+  def test_concat_and_split_along_lane_round_trip(
+      self, num_split: int, broadcast_size: int
+  ):
+    rows = 8
+    inputs = [
+        jax.random.normal(jax.random.key(i), (rows, 1), jnp.float32)
+        for i in range(num_split)
+    ]
+
+    def _round_trip(vals):
+      packed = layout_util.concat_along_lane(vals, lanesize=_LANES)
+      return layout_util.split_along_lane(
+          packed,
+          num_split,
+          is_replicated=False,
+          broadcast_size=broadcast_size,
+          lanesize=_LANES,
+      )
+
+    outputs = jax.jit(_round_trip)(inputs)
+    for expected, actual in zip(inputs, outputs, strict=True):
+      self.assertEqual(actual.shape, (rows, broadcast_size))
+      np.testing.assert_array_equal(
+          np.asarray(actual),
+          np.broadcast_to(np.asarray(expected), (rows, broadcast_size)),
+      )
+
+  @parameterized.parameters(1, 128, 256)
+  def test_split_along_lane_replicated(self, broadcast_size: int):
+    rows = 8
+    scale = jax.random.normal(jax.random.key(0), (rows, 1), jnp.float32)
+    packed = jnp.broadcast_to(scale, (rows, _LANES))
+    outputs = jax.jit(
+        lambda x: layout_util.split_along_lane(
+            x,
+            1,
+            is_replicated=True,
+            broadcast_size=broadcast_size,
+            lanesize=_LANES,
+        )
+    )(packed)
+    self.assertLen(outputs, 1)
+    self.assertEqual(outputs[0].shape, (rows, broadcast_size))
+    np.testing.assert_array_equal(
+        np.asarray(outputs[0]),
+        np.broadcast_to(np.asarray(scale), (rows, broadcast_size)),
+    )
+
+  def test_split_along_lane_masks_other_lanes(self):
+    rows = 8
+    scale = jax.random.normal(jax.random.key(0), (rows, 1), jnp.float32)
+    packed = jnp.full((rows, _LANES), 99.0, dtype=jnp.float32).at[:, :1].set(
+        scale
+    )
+    outputs = jax.jit(
+        lambda x: layout_util.split_along_lane(
+            x, 1, is_replicated=False, broadcast_size=256, lanesize=_LANES
+        )
+    )(packed)
+    self.assertLen(outputs, 1)
+    self.assertEqual(outputs[0].shape, (rows, 256))
+    np.testing.assert_array_equal(
+        np.asarray(outputs[0]),
+        np.broadcast_to(np.asarray(scale), (rows, 256)),
+    )
+
+
 if __name__ == "__main__":
   absltest.main()

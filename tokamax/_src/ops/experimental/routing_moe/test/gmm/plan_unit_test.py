@@ -30,6 +30,7 @@ from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import arg
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config as gmm_config
@@ -38,8 +39,25 @@ from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
 
 
-def _tpu_info() -> pltpu.TpuInfo:
-  return pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+def _tpu_info() -> extended_tpu_info.ExtendedTpuInfo:
+  return extended_tpu_info.ExtendedTpuInfo.from_chip(pltpu.ChipVersion.TPU_7X)
+
+
+def _make_x_spec(
+    rows: int, cols: int, *, prequantized: bool
+) -> spec.ActivationSpec:
+  if prequantized:
+    return spec.ActivationSpec(
+        row_size=rows,
+        col_size=cols,
+        dtype=jnp.dtype(jnp.float8_e4m3fn),
+        quant=spec.SubchannelQuantSpec(
+            block_size=cols, is_replicated_scale=True
+        ),
+    )
+  return spec.ActivationSpec(
+      row_size=rows, col_size=cols, dtype=jnp.dtype(jnp.bfloat16), quant=None
+  )
 
 
 def _make_spec(
@@ -63,18 +81,21 @@ def _make_spec(
     routed: bool = True,
     with_gather: bool = True,
     fused_gate_up: bool | None = None,
+    prequantized_x: bool = False,
+    size_out_m_override: int | None = None,
 ) -> gmm_spec_lib.RoutingGmmSpec:
   """Builds a RoutingGmmSpec, by default for a 512-expert, top-10 MoE layer."""
   if with_down:
     size_n = 2 * size_k2
   if fused_gate_up is None:
     fused_gate_up = with_down
-  routed_rows = num_tokens * top_k
-  x = spec.ActivationSpec(
-      row_size=num_tokens if with_gather else routed_rows,
-      col_size=size_k,
-      dtype=jnp.dtype(jnp.bfloat16),
-      quant=None,
+  routed_rows = (
+      num_tokens * top_k if size_out_m_override is None else size_out_m_override
+  )
+  x = _make_x_spec(
+      num_tokens if with_gather else routed_rows,
+      size_k,
+      prequantized=prequantized_x,
   )
   w_dtype = (
       w_dtype
@@ -88,7 +109,8 @@ def _make_spec(
     quant = None
     if quantized:
       quant = spec.SubchannelQuantSpec(
-          block_size=w_q_block_size or in_size // num_w_q_blocks
+          block_size=w_q_block_size or in_size // num_w_q_blocks,
+          is_replicated_scale=False,
       )
     return spec.WeightSpec(
         group_size=num_experts // ep_size,
@@ -131,10 +153,11 @@ def _resolve(
     custom_plan: gmm_plan.RoutingGmmPlan | None = None,
     *,
     quantized: bool = True,
+    prequantized_x: bool = False,
     with_down: bool = False,
     out_format: out_format_lib.ActivationFormat | None = None,
     size_n: int = 1280,
-    tpu_info: pltpu.TpuInfo | None = None,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo | None = None,
     w_dtype: jnp.dtype | None = None,
     row_group: bool = True,
     **spec_kwargs: Any,
@@ -147,11 +170,12 @@ def _resolve(
       size_n=size_n,
       w_dtype=w_dtype,
       row_group=row_group,
+      prequantized_x=prequantized_x,
       **spec_kwargs,
   )
   resolved_out_format = out_format_lib.ResolvedActivationFormat.create(
       out_format,
-      default_dtype=gmm_spec.x.dtype,
+      default_dtype=gmm_plan.inter_dtype(gmm_spec.x),
       default_quant=out_format_lib.ResolvedLaneStrided(
           block_col_size=out_format_lib.tile_size
       ),
@@ -372,15 +396,57 @@ class TileMTest(parameterized.TestCase):
   def test_default_vmem_limit_reserves_xla_headroom(
       self, chip: pltpu.ChipVersion, expected_reserve: int
   ):
-    tpu_info = pltpu.get_tpu_info_for_chip(chip, 1)
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
     expected = tpu_info.vmem_capacity_bytes - expected_reserve
-    self.assertEqual(gmm_plan.vmem_budget_bytes(tpu_info), expected)
-    self.assertEqual(_resolve(8, tpu_info=tpu_info).vmem_limit_bytes, expected)
+    self.assertEqual(tpu_info.vmem_budget_bytes, expected)
+    self.assertEqual(
+        _resolve(
+            8, gmm_plan.RoutingGmmPlan(prefetched_x=False), tpu_info=tpu_info
+        ).vmem_limit_bytes,
+        expected,
+    )
     oversized = gmm_plan.RoutingGmmPlan(
         vmem_limit_bytes=tpu_info.vmem_capacity_bytes
     )
     self.assertEqual(
         _resolve(8, oversized, tpu_info=tpu_info).vmem_limit_bytes, expected
+    )
+
+  @parameterized.parameters(False, True)
+  def test_vmem_limit_reserves_prefetched_x_headroom(
+      self, prequantized_x: bool
+  ):
+    tpu_info = _tpu_info()
+    budget = tpu_info.vmem_budget_bytes
+    x = _make_spec(9, prequantized_x=prequantized_x).x
+    sublanes = tpu_info.num_sublanes
+    padded_m = ((x.row_size + sublanes - 1) // sublanes) * sublanes
+    x_bytes = padded_m * x.num_physical_chunks * 4 * tpu_info.num_lanes
+    expected = (budget - 2 * x_bytes) & ~4095
+    self.assertEqual(
+        _resolve(
+            9, prequantized_x=prequantized_x, tpu_info=tpu_info
+        ).vmem_limit_bytes,
+        expected,
+    )
+    self.assertEqual(
+        _resolve(
+            9,
+            gmm_plan.RoutingGmmPlan(prefetched_x=False),
+            prequantized_x=prequantized_x,
+            tpu_info=tpu_info,
+        ).vmem_limit_bytes,
+        budget,
+    )
+    explicit_limit = 16 * 1024 * 1024
+    self.assertEqual(
+        _resolve(
+            9,
+            gmm_plan.RoutingGmmPlan(vmem_limit_bytes=explicit_limit),
+            prequantized_x=prequantized_x,
+            tpu_info=tpu_info,
+        ).vmem_limit_bytes,
+        explicit_limit,
     )
 
   def test_forced_fusion_steps_tile_m_down_to_fit_vmem(self):
@@ -507,11 +573,24 @@ class MatmulDtypeTest(parameterized.TestCase):
   def test_fp8_weights_without_supported_fp8_activation_raises(self):
     # TPU v6e has no matmul for float8_e4m3fn, and float8_e4m3b11fnuz cannot
     # hold every float8_e4m3fn value.
-    tpu_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_V6E, 1)
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V6E
+    )
     with self.assertRaisesRegex(
         NotImplementedError, "No supported fp8 activation dtype"
     ):
       _resolve(8, tpu_info=tpu_info, w_dtype=jnp.dtype(jnp.float8_e4m3fn))
+
+  def test_explicit_matmul_dtype_bypasses_fp8_activation_lookup(self):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V6E
+    )
+    custom_plan = gmm_plan.RoutingGmmPlan(matmul_dtype=jnp.bfloat16)
+    resolved = _resolve(
+        8, custom_plan, tpu_info=tpu_info, w_dtype=jnp.dtype(jnp.float8_e4m3fn)
+    )
+    self.assertEqual(resolved.matmul_dtype, jnp.bfloat16)
+    self.assertIsNone(resolved.x_quant_block_size)
 
   def test_small_w_blocks_keep_x_unquantized(self):
     # size_k=2560 in 20 blocks gives 128-wide blocks, below the MXU width so we
@@ -617,7 +696,10 @@ class W2MatmulDtypeTest(parameterized.TestCase):
     gmm_spec = _make_spec(8, with_down=True)
     assert gmm_spec.w2 is not None
     small_block_w2 = dataclasses.replace(
-        gmm_spec.w2, quant=spec.SubchannelQuantSpec(block_size=128)
+        gmm_spec.w2,
+        quant=spec.SubchannelQuantSpec(
+            block_size=128, is_replicated_scale=False
+        ),
     )
     gmm_spec = dataclasses.replace(gmm_spec, w2=small_block_w2)
     out_fmt = out_format_lib.ResolvedActivationFormat.create(
@@ -849,7 +931,7 @@ class SmemBudgetTest(parameterized.TestCase):
 
   def test_budget(self):
     # int(0.6 * 1 MiB) - 32 KiB = 596,377 B on TPU v7x.
-    self.assertEqual(gmm_plan.smem_budget_bytes(_tpu_info()), 596_377)
+    self.assertEqual(_tpu_info().smem_budget_bytes, 596_377)
 
   def test_smem_allocations_outside_jit_raises(self):
     cfg = _make_config(8, quantized=False)
@@ -1146,10 +1228,9 @@ class SmemIndicesTest(parameterized.TestCase):
       )
 
   def test_block_scaled_tpu_8t_plan_and_smem(self):
-    chip_8t = getattr(pltpu.ChipVersion, "TPU_8T", None)
-    if chip_8t is None:
-      self.skipTest("TPU_8T is not available in this JAX version.")
-    tpu_8t = pltpu.get_tpu_info_for_chip(chip_8t, 1)
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
     bs_spec, resolved_fmt = self._block_scaled_spec_and_fmt()
     resolved = gmm_plan.ResolvedGmmPlan.create(
         None, spec=bs_spec, out_format=resolved_fmt, tpu_info=tpu_8t
@@ -1171,10 +1252,9 @@ class SmemIndicesTest(parameterized.TestCase):
   def test_block_scaled_mixed_w2_quant_disables_fusion(self):
     if not block_scaled.is_available():
       self.skipTest("Block-scaled matmul is not available in this build.")
-    chip_8t = getattr(pltpu.ChipVersion, "TPU_8T", None)
-    if chip_8t is None:
-      self.skipTest("TPU_8T is not available in this JAX version.")
-    tpu_8t = pltpu.get_tpu_info_for_chip(chip_8t, 1)
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
     base = _make_spec(8, with_down=True)
     mixed_spec = dataclasses.replace(
         base,
@@ -1306,6 +1386,37 @@ class VmemEstimateTest(parameterized.TestCase):
         + size_k * size_n * bytes_per_bf16,
     )
 
+  def test_vmem_estimate_prequantized_x_skips_w_dequant(self):
+    num_w_buffers = 3
+
+    def estimate(num_w_q_blocks: int) -> int:
+      gmm_spec = _make_spec(
+          8, num_w_q_blocks=num_w_q_blocks, prequantized_x=True
+      )
+      return gmm_plan._vmem_estimate(
+          x=gmm_spec.x,
+          w=gmm_spec.w,
+          matmul_dtype=gmm_spec.x.dtype,
+          acc_dtype=jnp.dtype(jnp.bfloat16),
+          out_dtype=jnp.dtype(jnp.bfloat16),
+          tile_m=128,
+          tile_k=gmm_spec.size_k,
+          tile_n=gmm_spec.size_out_n,
+          num_xo_buffers=2,
+          num_w_buffers=num_w_buffers,
+          tpu_info=_tpu_info(),
+      )
+
+    # 128-wide w blocks are below MXU width, but pre-quantized x runs a
+    # quantized matmul and scales afterward instead of dequantizing w.
+    gmm_spec = _make_spec(8, prequantized_x=True)
+    size_n = gmm_spec.size_out_n
+    bytes_per_f32 = 4
+    self.assertEqual(
+        estimate(20) - estimate(1),
+        num_w_buffers * 19 * size_n * bytes_per_f32,
+    )
+
   @parameterized.named_parameters(
       dict(testcase_name="single", with_down=False),
       dict(testcase_name="up_down", with_down=True),
@@ -1418,6 +1529,409 @@ class BufferingAndLookaheadTest(parameterized.TestCase):
     self.assertEqual(
         _resolve(num_tokens, custom_plan).weight_lookahead, weight_lookahead
     )
+
+  def test_remote_scatter_prefill_grows_xo_buffers_without_shrinking_tiling(
+      self,
+  ):
+    tpu_8i = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8I
+    )
+    baseline = _resolve(
+        8192,
+        gmm_plan.RoutingGmmPlan(num_xo_buffers=3),
+        with_down=True,
+        ep_size=16,
+        top_k=8,
+        num_experts=512,
+        size_k=4096,
+        size_k2=1024,
+        tpu_info=tpu_8i,
+        remote_scatter=True,
+    )
+    grown = _resolve(
+        8192,
+        with_down=True,
+        ep_size=16,
+        top_k=8,
+        num_experts=512,
+        size_k=4096,
+        size_k2=1024,
+        tpu_info=tpu_8i,
+        remote_scatter=True,
+    )
+    self.assertGreater(grown.num_xo_buffers, 3)
+    self.assertLessEqual(grown.num_xo_buffers, 8)
+    self.assertEqual(grown.tile_m, baseline.tile_m)
+    self.assertEqual(grown.tile_k2, baseline.tile_k2)
+    self.assertEqual(grown.num_w_buffers, baseline.num_w_buffers)
+
+    # Tight VMEM budget stops growth before forcing k2 slicing or smaller tiles.
+    tight = gmm_plan.RoutingGmmPlan(
+        vmem_limit_bytes=20 * 1024 * 1024, vmem_usage_fraction=1.0
+    )
+    tight_base = _resolve(
+        8192,
+        dataclasses.replace(tight, num_xo_buffers=3),
+        with_down=True,
+        ep_size=4,
+        top_k=8,
+        tpu_info=tpu_8i,
+        remote_scatter=True,
+    )
+    tight_grown = _resolve(
+        8192,
+        tight,
+        with_down=True,
+        ep_size=4,
+        top_k=8,
+        tpu_info=tpu_8i,
+        remote_scatter=True,
+    )
+    self.assertEqual(tight_grown.tile_m, tight_base.tile_m)
+    self.assertEqual(tight_grown.tile_k2, tight_base.tile_k2)
+    self.assertEqual(tight_grown.num_w_buffers, tight_base.num_w_buffers)
+    self.assertGreater(tight_grown.num_xo_buffers, 3)
+    self.assertLess(tight_grown.num_xo_buffers, 16)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="tpu_8i_decode",
+          num_tokens=16,
+          ep_size=4,
+          top_k=10,
+          chip_version=pltpu.ChipVersion.TPU_8I,
+          remote_scatter=True,
+      ),
+      dict(
+          testcase_name="tpu_8i_small_prefill",
+          num_tokens=768,
+          ep_size=4,
+          top_k=8,
+          chip_version=pltpu.ChipVersion.TPU_8I,
+          remote_scatter=True,
+      ),
+      dict(
+          testcase_name="tpu_8i_local_scatter",
+          num_tokens=8192,
+          ep_size=4,
+          top_k=10,
+          chip_version=pltpu.ChipVersion.TPU_8I,
+          remote_scatter=False,
+      ),
+      dict(
+          testcase_name="tpu_7x_default",
+          num_tokens=8192,
+          ep_size=8,
+          top_k=10,
+          chip_version=pltpu.ChipVersion.TPU_7X,
+          remote_scatter=True,
+      ),
+  )
+  def test_cases_keeping_default_xo_buffers(
+      self,
+      num_tokens: int,
+      ep_size: int,
+      top_k: int,
+      chip_version: pltpu.ChipVersion,
+      remote_scatter: bool,
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip_version)
+    resolved = _resolve(
+        num_tokens,
+        with_down=True,
+        ep_size=ep_size,
+        top_k=top_k,
+        size_k=4096,
+        size_k2=1024,
+        tpu_info=tpu_info,
+        remote_scatter=remote_scatter,
+    )
+    self.assertEqual(resolved.num_xo_buffers, 3)
+
+  def test_tpu8_remote_scatter_grows_xo_to_default_cap(self):
+    tpu_8i = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8I
+    )
+    resolved_8i = _resolve(
+        8192,
+        with_down=True,
+        ep_size=8,
+        top_k=10,
+        size_k=4096,
+        size_k2=1024,
+        tpu_info=tpu_8i,
+        remote_scatter=True,
+    )
+    self.assertEqual(resolved_8i.num_xo_buffers, 16)
+
+  def test_max_num_xo_buffers_caps_growth_on_v8_only(self):
+    tpu_8i = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8I
+    )
+    capped = _resolve(
+        8192,
+        gmm_plan.RoutingGmmPlan(max_num_xo_buffers=6),
+        with_down=True,
+        ep_size=8,
+        top_k=10,
+        size_k=4096,
+        size_k2=1024,
+        tpu_info=tpu_8i,
+        remote_scatter=True,
+    )
+    self.assertEqual(capped.num_xo_buffers, 6)
+
+    pre_v8_with_max = _resolve(
+        8192,
+        gmm_plan.RoutingGmmPlan(max_num_xo_buffers=5),
+        with_down=False,
+        quantized=False,
+        ep_size=8,
+        top_k=10,
+        size_k=256,
+        size_n=256,
+        tpu_info=_tpu_info(),
+        remote_scatter=True,
+    )
+    self.assertEqual(pre_v8_with_max.num_xo_buffers, 3)
+
+    pre_v8_explicit = _resolve(
+        8192,
+        gmm_plan.RoutingGmmPlan(num_xo_buffers=5),
+        with_down=False,
+        quantized=False,
+        ep_size=8,
+        top_k=10,
+        size_k=256,
+        size_n=256,
+        tpu_info=_tpu_info(),
+        remote_scatter=True,
+    )
+    self.assertEqual(pre_v8_explicit.num_xo_buffers, 5)
+
+  @parameterized.parameters(0, -1)
+  def test_invalid_max_num_xo_buffers_raises(self, max_num_xo_buffers: int):
+    with self.assertRaisesRegex(ValueError, "max_num_xo_buffers"):
+      gmm_plan.RoutingGmmPlan(max_num_xo_buffers=max_num_xo_buffers)
+
+  def test_qwen38_max_remote_scatter_grows_xo_buffers(self):
+    tpu_8i = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8I
+    )
+    fp8 = jnp.dtype(jnp.float8_e4m3fn)
+    max_bf16_base = _resolve(
+        16384,
+        gmm_plan.RoutingGmmPlan(num_xo_buffers=3),
+        with_down=True,
+        ep_size=32,
+        top_k=10,
+        num_experts=512,
+        size_k=8192,
+        size_k2=2048,
+        w_dtype=fp8,
+        out_format=out_format_lib.ActivationFormat(dtype=jnp.bfloat16),
+        tpu_info=tpu_8i,
+        remote_scatter=True,
+    )
+    max_bf16 = _resolve(
+        16384,
+        with_down=True,
+        ep_size=32,
+        top_k=10,
+        num_experts=512,
+        size_k=8192,
+        size_k2=2048,
+        w_dtype=fp8,
+        out_format=out_format_lib.ActivationFormat(dtype=jnp.bfloat16),
+        tpu_info=tpu_8i,
+        remote_scatter=True,
+    )
+    self.assertEqual(max_bf16.num_xo_buffers, 7)
+    self.assertEqual(max_bf16.tile_m, max_bf16_base.tile_m)
+    self.assertEqual(max_bf16.tile_k2, max_bf16_base.tile_k2)
+    self.assertEqual(max_bf16.num_w_buffers, max_bf16_base.num_w_buffers)
+
+    max_fp8 = _resolve(
+        16384,
+        with_down=True,
+        ep_size=32,
+        top_k=10,
+        num_experts=512,
+        size_k=8192,
+        size_k2=2048,
+        w_dtype=fp8,
+        out_format=out_format_lib.ActivationFormat(
+            dtype=fp8, quant=out_format_lib.auto_quant
+        ),
+        tpu_info=tpu_8i,
+        remote_scatter=True,
+    )
+    self.assertEqual(max_fp8.num_xo_buffers, 9)
+
+    flash_bf16 = _resolve(
+        16384,
+        with_down=True,
+        ep_size=32,
+        top_k=10,
+        num_experts=512,
+        size_k=2560,
+        size_k2=768,
+        w_dtype=fp8,
+        out_format=out_format_lib.ActivationFormat(dtype=jnp.bfloat16),
+        tpu_info=tpu_8i,
+        remote_scatter=True,
+    )
+    self.assertEqual(flash_bf16.num_xo_buffers, 10)
+
+  @parameterized.parameters(3, 5)
+  def test_explicit_num_xo_buffers_is_kept(self, num_xo_buffers: int):
+    tpu_8i = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8I
+    )
+    custom_plan = gmm_plan.RoutingGmmPlan(num_xo_buffers=num_xo_buffers)
+    resolved = _resolve(
+        8192, custom_plan, with_down=True, tpu_info=tpu_8i, remote_scatter=True
+    )
+    self.assertEqual(resolved.num_xo_buffers, num_xo_buffers)
+
+  def test_xo_buffers_respect_smem_budget(self):
+    # row_group with top_k=1 and num_tokens=140000 leaves room for streamed
+    # indices only up to a modest num_xo_buffers without exceeding smem_budget.
+    tpu_8i = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8I
+    )
+    gmm_spec = _make_spec(
+        140000,
+        top_k=1,
+        ep_size=4,
+        size_k=256,
+        size_n=256,
+        quantized=False,
+        remote_scatter=True,
+    )
+    out_fmt = out_format_lib.ResolvedActivationFormat.create(
+        None, default_dtype=gmm_spec.x.dtype
+    )
+    resolved = gmm_plan.ResolvedGmmPlan.create(
+        gmm_plan.RoutingGmmPlan(live_group_walk=True, smem_indices=False),
+        spec=gmm_spec,
+        out_format=out_fmt,
+        tpu_info=tpu_8i,
+    )
+    self.assertGreater(resolved.num_xo_buffers, 3)
+    self.assertLess(resolved.num_xo_buffers, 16)
+    self.assertLessEqual(
+        sum(gmm_plan.smem_estimate(gmm_spec, resolved).values()),
+        tpu_8i.smem_budget_bytes,
+    )
+    over_smem = dataclasses.replace(
+        resolved, num_xo_buffers=resolved.num_xo_buffers + 1
+    )
+    self.assertGreater(
+        sum(gmm_plan.smem_estimate(gmm_spec, over_smem).values()),
+        tpu_8i.smem_budget_bytes,
+    )
+
+
+class PrefetchedXTest(parameterized.TestCase):
+  """Checks the prefetched_x heuristic and validation."""
+
+  @parameterized.named_parameters(
+      dict(testcase_name="decode_1", num_tokens=1, routed=True, expected=True),
+      dict(testcase_name="decode_8", num_tokens=8, routed=True, expected=True),
+      dict(
+          testcase_name="decode_8_prequantized",
+          num_tokens=8,
+          routed=True,
+          prequantized_x=True,
+          expected=True,
+      ),
+      dict(
+          testcase_name="at_threshold",
+          num_tokens=16,
+          routed=True,
+          expected=True,
+      ),
+      dict(
+          testcase_name="above_threshold",
+          num_tokens=17,
+          routed=True,
+          expected=False,
+      ),
+      dict(
+          testcase_name="direct_mode",
+          num_tokens=8,
+          routed=False,
+          expected=False,
+      ),
+  )
+  def test_prefetched_x_default(
+      self,
+      num_tokens: int,
+      routed: bool,
+      expected: bool,
+      prequantized_x: bool = False,
+  ) -> None:
+    self.assertEqual(
+        _resolve(
+            num_tokens, routed=routed, prequantized_x=prequantized_x
+        ).prefetched_x,
+        expected,
+    )
+
+  def test_prefetched_x_disabled_when_smem_indices_disabled(self) -> None:
+    custom_plan = gmm_plan.RoutingGmmPlan(smem_indices=False)
+    self.assertFalse(_resolve(8, custom_plan).prefetched_x)
+
+  @parameterized.parameters((32, True), (8, False))
+  def test_explicit_prefetched_x_is_kept(
+      self, num_tokens: int, prefetched_x: bool
+  ) -> None:
+    custom_plan = gmm_plan.RoutingGmmPlan(prefetched_x=prefetched_x)
+    self.assertEqual(
+        _resolve(num_tokens, custom_plan).prefetched_x, prefetched_x
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unrouted",
+          custom_plan=gmm_plan.RoutingGmmPlan(prefetched_x=True),
+          num_tokens=8,
+          routed=False,
+      ),
+      dict(
+          testcase_name="without_smem_indices",
+          custom_plan=gmm_plan.RoutingGmmPlan(
+              prefetched_x=True, smem_indices=False
+          ),
+          num_tokens=8,
+      ),
+      dict(
+          testcase_name="tiled_k",
+          custom_plan=gmm_plan.RoutingGmmPlan(prefetched_x=True, tile_k=1024),
+          num_tokens=8,
+      ),
+      dict(
+          testcase_name="empty_tokens",
+          custom_plan=gmm_plan.RoutingGmmPlan(prefetched_x=True),
+          num_tokens=0,
+          size_out_m_override=8,
+      ),
+  )
+  def test_invalid_prefetched_x_raises(
+      self,
+      custom_plan: gmm_plan.RoutingGmmPlan,
+      num_tokens: int,
+      routed: bool = True,
+      size_out_m_override: int | None = None,
+  ) -> None:
+    with self.assertRaisesRegex(ValueError, r"prefetched_x=True requires"):
+      _resolve(
+          num_tokens,
+          custom_plan,
+          routed=routed,
+          size_out_m_override=size_out_m_override,
+      )
 
 
 if __name__ == "__main__":

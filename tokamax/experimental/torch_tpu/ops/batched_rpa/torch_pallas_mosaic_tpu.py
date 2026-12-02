@@ -53,27 +53,36 @@ class _PallasMosaicTpuBatchedRpa(
   def deconstruct_config(  # pyrefly: ignore[bad-override]
       self, config: Config | None
   ) -> tuple[int, ...] | None:
-    """Deconstructs a Config object into a 6-int tuple for jax_op."""
+    """Deconstructs a Config into a 6-int tuple for jax_op, or None if unset.
+
+    Unset (`None`) block-size fields are encoded as `0`.
+    """
     if config is None:
       return None
     assert len(dataclasses.fields(config)) == 6, (
         f"Expected 6 fields in Config, got {len(dataclasses.fields(config))}."
     )
     return (
-        config.prefill_bq_sz,
-        config.prefill_bq_c_sz,
-        config.bkv_sz,
-        config.decode_batch_size,
-        config.prefill_batch_size,
+        0 if config.prefill_bq_sz is None else config.prefill_bq_sz,
+        0 if config.prefill_bq_c_sz is None else config.prefill_bq_c_sz,
+        0 if config.bkv_sz is None else config.bkv_sz,
+        0 if config.decode_batch_size is None else config.decode_batch_size,
+        0 if config.prefill_batch_size is None else config.prefill_batch_size,
         _KV_LAYOUTS.index(config.kv_layout.upper()),
     )
 
   @override
   def reconstruct_config(self, *config_parts: Any) -> Config:
-    """Rebuilds the deconstructed 6-int tuple back into a Config."""
+    """Rebuilds the deconstructed 6-int tuple back into a Config.
+
+    Zero-valued block-size entries are restored as `None`.
+    """
     config = config_parts[0]
     assert config is not None, "Forward config not set."
-    return Config(*config[:5], kv_layout=_KV_LAYOUTS[config[5]])
+    return Config(
+        *(None if v == 0 else v for v in config[:5]),
+        kv_layout=_KV_LAYOUTS[config[5]],
+    )
 
   @override
   def op_impl_call(

@@ -14,14 +14,7 @@
 # ==============================================================================
 """Tests for `summary.py`.
 
-Mostly about the one rule that matters: a duration is reported only when it is
-a measurement. A cancelled job carries a plausible-looking duration, and the
-shards `fail-fast` cancels are the long ones, so getting this wrong publishes
-"the 38m shard took 5m" on every red run.
-
-Stdlib `unittest`, no third-party imports.
-
-  python3 -m unittest discover -s .github/ci -p '*_test.py'
+Verifies that durations are reported only for successful runs.
 """
 
 from __future__ import annotations
@@ -86,7 +79,7 @@ def render(lines: list[str], table: dict[str, object] | None = None) -> str:
 
 
 class DurationTest(unittest.TestCase):
-  """When a number is a measurement and when it is not."""
+  """Tests for duration calculations and reporting."""
 
   def test_all_runners_green_reports_the_slowest(self) -> None:
     out = render([
@@ -118,7 +111,7 @@ class DurationTest(unittest.TestCase):
 
 
 class TableShapeTest(unittest.TestCase):
-  """The table reads the same on every run."""
+  """Tests for markdown table formatting."""
 
   def test_cancelled_shard_keeps_its_row(self) -> None:
     out = render([
@@ -162,7 +155,7 @@ class TableShapeTest(unittest.TestCase):
 
 
 class DriftTest(unittest.TestCase):
-  """Calling out a table that needs rebalancing."""
+  """Tests for flagging shards that drifted from table estimates."""
 
   def test_large_drift_is_called_out(self) -> None:
     out = render([job('core-short', 'h100', minutes=39)])
@@ -179,7 +172,7 @@ class DriftTest(unittest.TestCase):
 
 
 class ParseTest(unittest.TestCase):
-  """Reading the API output."""
+  """Tests for parsing GitHub Actions job JSON."""
 
   def test_non_shard_jobs_are_ignored(self) -> None:
     lines = [
@@ -190,8 +183,7 @@ class ParseTest(unittest.TestCase):
     self.assertEqual(list(summary.parse_jobs(lines)), ['core-short'])
 
   def test_malformed_line_does_not_lose_the_table(self) -> None:
-    # A summary that raises replaces the whole report with a traceback. The
-    # shard reads as "not run", which is visible and recoverable.
+    # Malformed lines should be skipped rather than raising an exception.
     out = render(['{not json', '', job('core-short', minutes=2)])
     self.assertIn('| `core-short` | pass | 2m | 2m | +0 | h100 |', out)
 
@@ -221,7 +213,7 @@ class ParseTest(unittest.TestCase):
 
 
 class CompatTest(unittest.TestCase):
-  """The compat bins, which get their own table."""
+  """Tests for compatibility test bin reporting."""
 
   def compat_job(self, name: str, runner: str, **kwargs: object) -> str:
     record = json.loads(job(name, runner, **kwargs))
@@ -246,7 +238,7 @@ class CompatTest(unittest.TestCase):
         self.compat_job('compat-1', 'tpu7x-jax0.11.0', conclusion='failure'),
     ])
     self.assertIn('| `compat-1` | tpu7x-jax0.11.1 | pass | 12m |', out)
-    # A failed job's duration is how far it got, not what the bin costs.
+    # Failed jobs report no duration.
     self.assertIn('| `compat-1` | tpu7x-jax0.11.0 | FAIL | - |', out)
 
   def test_bins_sort_numerically(self) -> None:
@@ -260,10 +252,11 @@ class CompatTest(unittest.TestCase):
 
 
 class RealTableTest(unittest.TestCase):
-  """Against the shard table as it actually is."""
+  """Tests against the production shards table."""
 
   def test_every_real_shard_appears_when_every_shard_ran(self) -> None:
-    # The state today: nothing narrows the run, so all of them dispatch.
+    # When all shards run (e.g. full suite or wide changeset), all appear in
+    # table.
     lines = [job(name, 'h100') for name in shards.SHARDS]
     out = '\n'.join(summary.render(summary.parse_jobs(lines)))
     for name in shards.SHARDS:

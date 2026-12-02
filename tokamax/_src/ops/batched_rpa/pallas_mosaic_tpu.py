@@ -65,25 +65,80 @@ def _build_scheduler_and_extra_scalars(
 
 @pydantic.dataclasses.dataclass(frozen=True)
 class Config:
-  """Autotuning parameters for Batched RPA Mosaic TPU kernel."""
+  """Autotuning parameters for Batched RPA Mosaic TPU kernel.
+
+  The 5 block-size fields must be either all `None` (delegating to the kernel's
+  `tuning.calculate_block_sizes()`) or all set.
+  """
 
   # Prefill block tuning
-  prefill_bq_sz: Annotated[int, pydantic.Field(gt=0, multiple_of=16)] = 128
-  prefill_bq_c_sz: Annotated[int, pydantic.Field(gt=0, multiple_of=16)] = 64
+  prefill_bq_sz: Annotated[int, pydantic.Field(gt=0, multiple_of=16)] | None = (
+      None
+  )
+  prefill_bq_c_sz: (
+      Annotated[int, pydantic.Field(gt=0, multiple_of=16)] | None
+  ) = None
   # Shared KV tile configuration
-  bkv_sz: Annotated[int, pydantic.Field(gt=0, multiple_of=128)] = 512
+  bkv_sz: Annotated[int, pydantic.Field(gt=0, multiple_of=128)] | None = None
   # Batch sizes (decode uses bq_sz=decode_query_size, bq_c_sz=decode_query_size)
-  decode_batch_size: Annotated[int, pydantic.Field(gt=0)] = 8
-  prefill_batch_size: Annotated[int, pydantic.Field(gt=0)] = 2
+  decode_batch_size: Annotated[int, pydantic.Field(gt=0)] | None = None
+  prefill_batch_size: Annotated[int, pydantic.Field(gt=0)] | None = None
   # KV memory layout
   kv_layout: str = "HEAD_ALONG_SUBLANE"
 
   def __post_init__(self):
-    if self.prefill_bq_c_sz > self.prefill_bq_sz:
+    block_fields = (
+        self.prefill_bq_sz,
+        self.prefill_bq_c_sz,
+        self.bkv_sz,
+        self.decode_batch_size,
+        self.prefill_batch_size,
+    )
+    if not (
+        all(field is None for field in block_fields)
+        or all(field is not None for field in block_fields)
+    ):
+      raise ValueError(
+          "Block-size fields (prefill_bq_sz, prefill_bq_c_sz, bkv_sz,"
+          " decode_batch_size, prefill_batch_size) must be either all None or"
+          " all set."
+      )
+    if (
+        self.prefill_bq_c_sz is not None
+        and self.prefill_bq_sz is not None
+        and self.prefill_bq_c_sz > self.prefill_bq_sz
+    ):
       raise ValueError(
           f"{self.prefill_bq_c_sz=} cannot be greater than"
           f" {self.prefill_bq_sz=}."
       )
+
+  def to_block_sizes(
+      self, decode_query_size: int
+  ) -> tuple[rpa_configs.BlockSizes | None, rpa_configs.BlockSizes | None]:
+    """Returns `(decode, prefill)` BlockSizes, or `(None, None)` when unset."""
+    if (
+        self.prefill_bq_sz is None
+        or self.prefill_bq_c_sz is None
+        or self.bkv_sz is None
+        or self.decode_batch_size is None
+        or self.prefill_batch_size is None
+    ):
+      return None, None
+    return (
+        rpa_configs.BlockSizes(
+            bq_sz=decode_query_size,
+            bq_c_sz=decode_query_size,
+            bkv_sz=self.bkv_sz,
+            batch_size=self.decode_batch_size,
+        ),
+        rpa_configs.BlockSizes(
+            bq_sz=self.prefill_bq_sz,
+            bq_c_sz=self.prefill_bq_c_sz,
+            bkv_sz=self.bkv_sz,
+            batch_size=self.prefill_batch_size,
+        ),
+    )
 
 
 class PallasTpuBatchedRpa(base.BatchedRpa[Config]):
@@ -161,20 +216,13 @@ class PallasTpuBatchedRpa(base.BatchedRpa[Config]):
     else:
       effective_kv_layout = base.KVLayout(kv_layout)
 
+    cfg_decode_block_sizes, cfg_prefill_block_sizes = config.to_block_sizes(
+        decode_query_size
+    )
     if decode_block_sizes is None:
-      decode_block_sizes = rpa_configs.BlockSizes(
-          bq_sz=decode_query_size,
-          bq_c_sz=decode_query_size,
-          bkv_sz=config.bkv_sz,
-          batch_size=config.decode_batch_size,
-      )
+      decode_block_sizes = cfg_decode_block_sizes
     if prefill_block_sizes is None:
-      prefill_block_sizes = rpa_configs.BlockSizes(
-          bq_sz=config.prefill_bq_sz,
-          bq_c_sz=config.prefill_bq_c_sz,
-          bkv_sz=config.bkv_sz,
-          batch_size=config.prefill_batch_size,
-      )
+      prefill_block_sizes = cfg_prefill_block_sizes
 
     scheduler, extra_scalars = _build_scheduler_and_extra_scalars(
         cp_group_size=cp_group_size,
@@ -225,15 +273,9 @@ class PallasTpuBatchedRpa(base.BatchedRpa[Config]):
 
   @override
   def _get_heuristics_config(self, ba: op.BoundArguments) -> Config:
-    """Default heuristic configuration based on input parameters."""
-    del ba  # Unused for basic heuristics.
-    return Config(
-        prefill_bq_sz=128,
-        prefill_bq_c_sz=64,
-        bkv_sz=512,
-        decode_batch_size=8,
-        prefill_batch_size=2,
-    )
+    """Delegates tile selection to the kernel's `calculate_block_sizes`."""
+    del ba
+    return Config()
 
   @override
   def _get_autotuning_configs(self, ba: op.BoundArguments) -> set[Config]:

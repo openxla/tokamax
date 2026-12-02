@@ -21,6 +21,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config
@@ -91,7 +92,7 @@ def make_gmm_config(
       has_bias=False,
       fused_gate_up=False,
   )
-  tpu_info = pltpu.get_tpu_info()
+  tpu_info = extended_tpu_info.ExtendedTpuInfo.current()
   gmm_spec = gmm_spec_lib.RoutingGmmSpec(
       x=x,
       w=w,
@@ -155,7 +156,7 @@ def fill_metadata(
   """Runs the metadata walk of `cfg` on TPU and returns `[num_gm, 3]` tiles."""
   metadata_in, metadata_scratch = metadata.create_metadata(
       routing.group_sizes.astype(jnp.int32),
-      jnp.array([routing.group_offset], dtype=jnp.int32),
+      routing.group_offset.reshape((1,)),
       cfg,
       row_group=routing.row_group if cfg.plan.live_group_walk else None,
   )
@@ -188,7 +189,7 @@ def expected_metadata(
   group_cum_sum = np.concatenate([[0], np.cumsum(routing.group_sizes)])
   tiles = []
   for local_group_id in range(routing.num_local_experts):
-    group_id = routing.group_offset + local_group_id
+    group_id = int(routing.group_offset) + local_group_id
     start, end = int(group_cum_sum[group_id]), int(group_cum_sum[group_id + 1])
     for offset in range(start, end, tile_m):
       tiles.append((local_group_id, offset, min(end - offset, tile_m)))
