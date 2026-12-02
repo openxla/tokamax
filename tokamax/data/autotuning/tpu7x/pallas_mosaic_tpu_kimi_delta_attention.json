@@ -1,0 +1,212 @@
+{
+  "{\"query\":\"bf16[32,1,8192,128]\",\"key\":\"bf16[32,1,8192,128]\",\"value\":\"bf16[32,1,8192,128]\",\"gate\":\"bf16[32,1,8192,128]\",\"beta\":\"bf16[32,1,8192]\",\"a_log\":\"f32[32]\",\"delta_time_bias\":\"f32[4096]\",\"scale\":0.08838834764831845,\"initial_state\":null,\"output_final_state\":false,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":null,\"return_residuals\":false,\"conv_weight_q\":null,\"conv_weight_k\":null,\"conv_weight_v\":null,\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":false,\"residual_checkpoint_name\":null}": {
+    "{\"chunk_size\":64,\"mini_batch\":32,\"safe_gate\":null,\"rematerialize_for_backward\":false,\"residual_checkpoint_name\":null,\"two_pass_bf16\":false}": {
+      "compile_time_ms": 1181.5794709837064,
+      "lower_time_ms": 505.5160900228657,
+      "evaluation_times_ms": [
+        1.266,
+        1.266,
+        1.266,
+        1.267,
+        1.266
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1141.392896
+    }
+  },
+  "{\"query\":\"bf16[32,1,8192,128]\",\"key\":\"bf16[32,1,8192,128]\",\"value\":\"bf16[32,1,8192,128]\",\"gate\":\"bf16[32,1,8192,128]\",\"beta\":\"bf16[32,1,8192]\",\"a_log\":\"f32[32]\",\"delta_time_bias\":\"f32[4096]\",\"scale\":0.08838834764831845,\"initial_state\":null,\"output_final_state\":false,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":null,\"return_residuals\":true,\"conv_weight_q\":null,\"conv_weight_k\":null,\"conv_weight_v\":null,\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":false,\"residual_checkpoint_name\":null}": {
+    "{\"chunk_size\":64,\"mini_batch\":32,\"safe_gate\":null,\"rematerialize_for_backward\":false,\"residual_checkpoint_name\":null,\"two_pass_bf16\":false}": {
+      "compile_time_ms": 1300.1761010382324,
+      "lower_time_ms": 422.441681032069,
+      "evaluation_times_ms": [
+        1.378,
+        1.378,
+        1.376,
+        1.378,
+        1.377
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1481.935936
+    }
+  },
+  "{\"query\":\"bf16[3,1,8,128]\",\"key\":\"bf16[3,1,8,128]\",\"value\":\"bf16[3,1,8,128]\",\"gate\":\"bf16[3,1,8,128]\",\"beta\":\"bf16[3,1,8]\",\"a_log\":\"f32[3]\",\"delta_time_bias\":\"f32[384]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,1,3,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,8]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":1,\"return_residuals\":false,\"conv_weight_q\":\"f32[3,4,128]\",\"conv_weight_k\":\"f32[3,4,128]\",\"conv_weight_v\":\"f32[3,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true,\"residual_checkpoint_name\":null}": {
+    "{\"chunk_size\":64,\"mini_batch\":null,\"safe_gate\":null,\"rematerialize_for_backward\":false,\"residual_checkpoint_name\":null,\"two_pass_bf16\":false}": {
+      "compile_time_ms": 338.43811898259446,
+      "lower_time_ms": 244.99714199919254,
+      "evaluation_times_ms": [
+        0.029,
+        0.029,
+        0.029,
+        0.029,
+        0.029
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1.814048
+    }
+  },
+  "{\"query\":\"bf16[3,1,64,128]\",\"key\":\"bf16[3,1,64,128]\",\"value\":\"bf16[3,1,64,128]\",\"gate\":\"bf16[3,1,64,128]\",\"beta\":\"bf16[3,1,64]\",\"a_log\":\"f32[3]\",\"delta_time_bias\":\"f32[384]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,16,3,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,64]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":16,\"return_residuals\":false,\"conv_weight_q\":\"f32[3,4,128]\",\"conv_weight_k\":\"f32[3,4,128]\",\"conv_weight_v\":\"f32[3,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true,\"residual_checkpoint_name\":null}": {
+    "{\"chunk_size\":64,\"mini_batch\":null,\"safe_gate\":null,\"rematerialize_for_backward\":false,\"residual_checkpoint_name\":null,\"two_pass_bf16\":false}": {
+      "compile_time_ms": 462.2339199995622,
+      "lower_time_ms": 247.30201694183052,
+      "evaluation_times_ms": [
+        0.322,
+        0.32,
+        0.32,
+        0.321,
+        0.32
+      ],
+      "metadata": {},
+      "peak_memory_mb": 20.385824
+    }
+  },
+  "{\"query\":\"bf16[3,1,64,128]\",\"key\":\"bf16[3,1,64,128]\",\"value\":\"bf16[3,1,64,128]\",\"gate\":\"bf16[3,1,64,128]\",\"beta\":\"bf16[3,1,64]\",\"a_log\":\"f32[3]\",\"delta_time_bias\":\"f32[384]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,64,3,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,64]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":64,\"return_residuals\":false,\"conv_weight_q\":\"f32[3,4,128]\",\"conv_weight_k\":\"f32[3,4,128]\",\"conv_weight_v\":\"f32[3,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true,\"residual_checkpoint_name\":null}": {
+    "{\"chunk_size\":64,\"mini_batch\":null,\"safe_gate\":null,\"rematerialize_for_backward\":false,\"residual_checkpoint_name\":null,\"two_pass_bf16\":false}": {
+      "compile_time_ms": 473.8910010200925,
+      "lower_time_ms": 242.3450059723109,
+      "evaluation_times_ms": [
+        1.195,
+        1.194,
+        1.198,
+        1.196,
+        1.196
+      ],
+      "metadata": {},
+      "peak_memory_mb": 60.045856
+    }
+  },
+  "{\"query\":\"bf16[6,1,64,128]\",\"key\":\"bf16[6,1,64,128]\",\"value\":\"bf16[6,1,64,128]\",\"gate\":\"bf16[6,1,64,128]\",\"beta\":\"bf16[6,1,64]\",\"a_log\":\"f32[6]\",\"delta_time_bias\":\"f32[768]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,16,6,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,64]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":16,\"return_residuals\":false,\"conv_weight_q\":\"f32[6,4,128]\",\"conv_weight_k\":\"f32[6,4,128]\",\"conv_weight_v\":\"f32[6,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true,\"residual_checkpoint_name\":null}": {
+    "{\"chunk_size\":64,\"mini_batch\":null,\"safe_gate\":null,\"rematerialize_for_backward\":false,\"residual_checkpoint_name\":null,\"two_pass_bf16\":false}": {
+      "compile_time_ms": 611.4764800295234,
+      "lower_time_ms": 250.5055629881099,
+      "evaluation_times_ms": [
+        0.339,
+        0.339,
+        0.339,
+        0.339,
+        0.339
+      ],
+      "metadata": {},
+      "peak_memory_mb": 34.4648
+    }
+  },
+  "{\"query\":\"bf16[6,1,64,128]\",\"key\":\"bf16[6,1,64,128]\",\"value\":\"bf16[6,1,64,128]\",\"gate\":\"bf16[6,1,64,128]\",\"beta\":\"bf16[6,1,64]\",\"a_log\":\"f32[6]\",\"delta_time_bias\":\"f32[768]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,64,6,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,64]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":64,\"return_residuals\":false,\"conv_weight_q\":\"f32[6,4,128]\",\"conv_weight_k\":\"f32[6,4,128]\",\"conv_weight_v\":\"f32[6,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true,\"residual_checkpoint_name\":null}": {
+    "{\"chunk_size\":64,\"mini_batch\":null,\"safe_gate\":null,\"rematerialize_for_backward\":false,\"residual_checkpoint_name\":null,\"two_pass_bf16\":false}": {
+      "compile_time_ms": 805.4194979486056,
+      "lower_time_ms": 240.78145698877051,
+      "evaluation_times_ms": [
+        1.289,
+        1.289,
+        1.288,
+        1.287,
+        1.285
+      ],
+      "metadata": {},
+      "peak_memory_mb": 138.95632
+    }
+  },
+  "{\"query\":\"bf16[32,1,8192,128]\",\"key\":\"bf16[32,1,8192,128]\",\"value\":\"bf16[32,1,8192,128]\",\"gate\":\"bf16[32,1,8192,128]\",\"beta\":\"bf16[32,1,8192]\",\"a_log\":\"f32[32]\",\"delta_time_bias\":\"f32[4096]\",\"scale\":0.08838834764831845,\"initial_state\":null,\"output_final_state\":false,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,8192]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":25,\"return_residuals\":false,\"conv_weight_q\":null,\"conv_weight_k\":null,\"conv_weight_v\":null,\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":false,\"residual_checkpoint_name\":null}": {
+    "{\"chunk_size\":64,\"mini_batch\":32,\"safe_gate\":null,\"rematerialize_for_backward\":false,\"residual_checkpoint_name\":null,\"two_pass_bf16\":false}": {
+      "compile_time_ms": 1775.6616660044529,
+      "lower_time_ms": 1429.8003540025093,
+      "evaluation_times_ms": [
+        1.483,
+        1.484,
+        1.484,
+        1.484,
+        1.483
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1141.4272
+    }
+  },
+  "{\"query\":\"bf16[32,1,8192,128]\",\"key\":\"bf16[32,1,8192,128]\",\"value\":\"bf16[32,1,8192,128]\",\"gate\":\"bf16[32,1,8192,128]\",\"beta\":\"bf16[32,1,8192]\",\"a_log\":\"f32[32]\",\"delta_time_bias\":\"f32[4096]\",\"scale\":0.08838834764831845,\"initial_state\":null,\"output_final_state\":false,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,8192]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":25,\"return_residuals\":true,\"conv_weight_q\":null,\"conv_weight_k\":null,\"conv_weight_v\":null,\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":false,\"residual_checkpoint_name\":null}": {
+    "{\"chunk_size\":64,\"mini_batch\":32,\"safe_gate\":null,\"rematerialize_for_backward\":false,\"residual_checkpoint_name\":null,\"two_pass_bf16\":false}": {
+      "compile_time_ms": 3264.446866000071,
+      "lower_time_ms": 1334.1275929706171,
+      "evaluation_times_ms": [
+        1.607,
+        1.603,
+        1.605,
+        1.604,
+        1.606
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1482.00304
+    }
+  },
+  "{\"query\":\"bf16[32,1,8192,128]\",\"key\":\"bf16[32,1,8192,128]\",\"value\":\"bf16[32,1,8192,128]\",\"gate\":\"bf16[32,1,8192,1]\",\"beta\":\"bf16[32,1,8192]\",\"a_log\":null,\"delta_time_bias\":null,\"scale\":0.08838834764831845,\"initial_state\":null,\"output_final_state\":false,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":false,\"per_channel_gate\":false,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":null,\"context_parallel_metadata\":null,\"max_num_segments\":null,\"return_residuals\":false,\"conv_weight_q\":null,\"conv_weight_k\":null,\"conv_weight_v\":null,\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":false,\"residual_checkpoint_name\":null}": {
+    "{\"chunk_size\":128,\"mini_batch\":16,\"safe_gate\":null,\"rematerialize_for_backward\":false,\"residual_checkpoint_name\":null,\"two_pass_bf16\":false}": {
+      "compile_time_ms": 1231.1828710371628,
+      "lower_time_ms": 432.9817770048976,
+      "evaluation_times_ms": [
+        1.074,
+        1.074,
+        1.075,
+        1.075,
+        1.075
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1007.683072
+    }
+  },
+  "{\"query\":\"bf16[32,1,8192,128]\",\"key\":\"bf16[32,1,8192,128]\",\"value\":\"bf16[32,1,8192,128]\",\"gate\":\"bf16[32,1,8192,1]\",\"beta\":\"bf16[32,1,8192]\",\"a_log\":null,\"delta_time_bias\":null,\"scale\":0.08838834764831845,\"initial_state\":null,\"output_final_state\":false,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":false,\"per_channel_gate\":false,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":null,\"context_parallel_metadata\":null,\"max_num_segments\":null,\"return_residuals\":true,\"conv_weight_q\":null,\"conv_weight_k\":null,\"conv_weight_v\":null,\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":false,\"residual_checkpoint_name\":null}": {
+    "{\"chunk_size\":128,\"mini_batch\":16,\"safe_gate\":null,\"rematerialize_for_backward\":false,\"residual_checkpoint_name\":null,\"two_pass_bf16\":false}": {
+      "compile_time_ms": 1392.6783700007945,
+      "lower_time_ms": 620.6888749729842,
+      "evaluation_times_ms": [
+        1.194,
+        1.193,
+        1.195,
+        1.196,
+        1.196
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1214.77792
+    }
+  },
+  "{\"query\":\"bf16[3,1,128,128]\",\"key\":\"bf16[3,1,128,128]\",\"value\":\"bf16[3,1,128,128]\",\"gate\":\"bf16[3,1,128,128]\",\"beta\":\"bf16[3,1,128]\",\"a_log\":\"f32[3]\",\"delta_time_bias\":\"f32[384]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,1,3,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":1,\"return_residuals\":false,\"conv_weight_q\":\"f32[3,4,128]\",\"conv_weight_k\":\"f32[3,4,128]\",\"conv_weight_v\":\"f32[3,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true,\"residual_checkpoint_name\":null}": {
+    "{\"chunk_size\":128,\"mini_batch\":null,\"safe_gate\":null,\"rematerialize_for_backward\":false,\"residual_checkpoint_name\":null,\"two_pass_bf16\":false}": {
+      "compile_time_ms": 385.3866950375959,
+      "lower_time_ms": 306.92472006194293,
+      "evaluation_times_ms": [
+        0.012,
+        0.012,
+        0.012,
+        0.012,
+        0.012
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2.235936
+    }
+  },
+  "{\"query\":\"bf16[3,1,512,128]\",\"key\":\"bf16[3,1,512,128]\",\"value\":\"bf16[3,1,512,128]\",\"gate\":\"bf16[3,1,512,128]\",\"beta\":\"bf16[3,1,512]\",\"a_log\":\"f32[3]\",\"delta_time_bias\":\"f32[384]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,1,3,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":1,\"return_residuals\":false,\"conv_weight_q\":\"f32[3,4,128]\",\"conv_weight_k\":\"f32[3,4,128]\",\"conv_weight_v\":\"f32[3,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true,\"residual_checkpoint_name\":null}": {
+    "{\"chunk_size\":128,\"mini_batch\":null,\"safe_gate\":null,\"rematerialize_for_backward\":false,\"residual_checkpoint_name\":null,\"two_pass_bf16\":false}": {
+      "compile_time_ms": 422.45640605688095,
+      "lower_time_ms": 306.48423405364156,
+      "evaluation_times_ms": [
+        0.025,
+        0.026,
+        0.026,
+        0.026,
+        0.026
+      ],
+      "metadata": {},
+      "peak_memory_mb": 7.029792
+    }
+  },
+  "{\"query\":\"bf16[3,1,1024,128]\",\"key\":\"bf16[3,1,1024,128]\",\"value\":\"bf16[3,1,1024,128]\",\"gate\":\"bf16[3,1,1024,128]\",\"beta\":\"bf16[3,1,1024]\",\"a_log\":\"f32[3]\",\"delta_time_bias\":\"f32[384]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,1,3,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":1,\"return_residuals\":false,\"conv_weight_q\":\"f32[3,4,128]\",\"conv_weight_k\":\"f32[3,4,128]\",\"conv_weight_v\":\"f32[3,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true,\"residual_checkpoint_name\":null}": {
+    "{\"chunk_size\":128,\"mini_batch\":null,\"safe_gate\":null,\"rematerialize_for_backward\":false,\"residual_checkpoint_name\":null,\"two_pass_bf16\":false}": {
+      "compile_time_ms": 418.70233102235943,
+      "lower_time_ms": 306.9370100274682,
+      "evaluation_times_ms": [
+        0.042,
+        0.042,
+        0.042,
+        0.042,
+        0.042
+      ],
+      "metadata": {},
+      "peak_memory_mb": 13.405728
+    }
+  }
+}

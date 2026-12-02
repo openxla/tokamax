@@ -73,5 +73,140 @@
       "metadata": {},
       "peak_memory_mb": 499.3024
     }
+  },
+  "{\"x\":\"bf16[81920,4096]\",\"indices\":\"i32[81920]\",\"topk_weights\":\"bf16[81920]\",\"valid_rows_mask\":\"bool[81920]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 660.7950089965016,
+      "lower_time_ms": 20.801470964215696,
+      "evaluation_times_ms": [
+        2.355,
+        2.355,
+        2.356,
+        2.354,
+        2.355
+      ],
+      "metadata": {},
+      "peak_memory_mb": 767.197184
+    }
+  },
+  "{\"x\":\"bf16[163840,4096]\",\"indices\":\"i32[163840]\",\"topk_weights\":\"bf16[163840]\",\"valid_rows_mask\":\"bool[163840]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 641.4974359795451,
+      "lower_time_ms": 19.723451929166913,
+      "evaluation_times_ms": [
+        4.711,
+        4.705,
+        4.705,
+        4.705,
+        4.707
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1507.016704
+    }
+  },
+  "{\"x\":\"bf16[48,4096]\",\"indices\":\"i32[40]\",\"topk_weights\":\"bf16[40]\",\"valid_rows_mask\":\"bool[40]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 88.92334601841867,
+      "lower_time_ms": 20.226225955411792,
+      "evaluation_times_ms": [
+        0.004,
+        0.004,
+        0.004,
+        0.004,
+        0.004
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1.28
+    }
+  },
+  "{\"x\":\"bf16[80,4096]\",\"indices\":\"i32[80]\",\"topk_weights\":\"bf16[80]\",\"valid_rows_mask\":\"bool[80]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 128.3582979813218,
+      "lower_time_ms": 19.349117996171117,
+      "evaluation_times_ms": [
+        0.003,
+        0.003,
+        0.004,
+        0.003,
+        0.003
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2.427392
+    }
+  },
+  "{\"x\":\"bf16[160,4096]\",\"indices\":\"i32[160]\",\"topk_weights\":\"bf16[160]\",\"valid_rows_mask\":\"bool[160]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 215.5519700027071,
+      "lower_time_ms": 15.423403994645923,
+      "evaluation_times_ms": [
+        0.004,
+        0.004,
+        0.004,
+        0.004,
+        0.004
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4.852736
+    }
+  },
+  "{\"x\":\"bf16[320,4096]\",\"indices\":\"i32[320]\",\"topk_weights\":\"bf16[320]\",\"valid_rows_mask\":\"bool[320]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 417.4130850005895,
+      "lower_time_ms": 17.516318941488862,
+      "evaluation_times_ms": [
+        0.008,
+        0.008,
+        0.008,
+        0.009,
+        0.008
+      ],
+      "metadata": {},
+      "peak_memory_mb": 9.704448
+    }
+  },
+  "{\"x\":\"bf16[640,4096]\",\"indices\":\"i32[640]\",\"topk_weights\":\"bf16[640]\",\"valid_rows_mask\":\"bool[640]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 246.32129108067602,
+      "lower_time_ms": 16.63661899510771,
+      "evaluation_times_ms": [
+        0.013,
+        0.013,
+        0.013,
+        0.013,
+        0.013
+      ],
+      "metadata": {},
+      "peak_memory_mb": 19.408896
+    }
+  },
+  "{\"x\":\"bf16[1280,4096]\",\"indices\":\"i32[1280]\",\"topk_weights\":\"bf16[1280]\",\"valid_rows_mask\":\"bool[1280]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 261.41691399971023,
+      "lower_time_ms": 17.845982976723462,
+      "evaluation_times_ms": [
+        0.032,
+        0.032,
+        0.032,
+        0.032,
+        0.032
+      ],
+      "metadata": {},
+      "peak_memory_mb": 28.42624
+    }
+  },
+  "{\"x\":\"bf16[40960,4096]\",\"indices\":\"i32[40960]\",\"topk_weights\":\"bf16[40960]\",\"valid_rows_mask\":\"bool[40960]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 650.2576670609415,
+      "lower_time_ms": 23.143725004047155,
+      "evaluation_times_ms": [
+        1.182,
+        1.181,
+        1.181,
+        1.181,
+        1.182
+      ],
+      "metadata": {},
+      "peak_memory_mb": 397.287424
+    }
   }
 }

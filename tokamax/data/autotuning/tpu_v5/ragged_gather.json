@@ -118,5 +118,35 @@
       "metadata": {},
       "peak_memory_mb": 100.697088
     }
+  },
+  "{\"x\":\"bf16[512,8192]\",\"indices\":\"i32[1024]\",\"start\":\"i32[1]\",\"end\":\"i32[1]\",\"return_residuals\":true}": {
+    "{}": {
+      "compile_time_ms": 539.6222209674306,
+      "lower_time_ms": 10.036038991529495,
+      "evaluation_times_ms": [
+        0.056,
+        0.056,
+        0.056,
+        0.056,
+        0.056
+      ],
+      "metadata": {},
+      "peak_memory_mb": 33.563648
+    }
+  },
+  "{\"x\":\"bf16[1024,8192]\",\"indices\":\"i32[2048]\",\"start\":\"i32[1]\",\"end\":\"i32[1]\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 1511.5239290171303,
+      "lower_time_ms": 10.396471014246345,
+      "evaluation_times_ms": [
+        0.156,
+        0.162,
+        0.158,
+        0.157,
+        0.167
+      ],
+      "metadata": {},
+      "peak_memory_mb": 50.35008
+    }
   }
 }

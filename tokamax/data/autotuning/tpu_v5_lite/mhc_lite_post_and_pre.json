@@ -1,0 +1,47 @@
+{
+  "{\"layer_output\":\"bf16[512,256]\",\"x\":\"bf16[512,1024]\",\"h_post\":\"f32[512,4]\",\"residual\":\"bf16[512,16]\",\"next_weights\":{\"norm_scale\":\"bf16[1024]\",\"w_pre\":\"bf16[1024,4]\",\"b_pre\":\"bf16[4]\",\"alpha_pre\":\"bf16[1]\",\"w_post\":\"bf16[1024,4]\",\"b_post\":\"bf16[4]\",\"alpha_post\":\"bf16[1]\",\"w_res\":\"bf16[1024,24]\",\"b_res\":\"bf16[24]\",\"alpha_res\":\"bf16[1]\"},\"permutations\":\"f32[24,4,4]\",\"rms_epsilon\":1e-6,\"pre_mapping_epsilon\":1e-6,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 364.55569800455123,
+      "lower_time_ms": 43.55112195480615,
+      "evaluation_times_ms": [
+        0.018,
+        0.018,
+        0.018,
+        0.018,
+        0.018
+      ],
+      "metadata": {},
+      "peak_memory_mb": 6.209024
+    }
+  },
+  "{\"layer_output\":\"bf16[8192,512]\",\"x\":\"bf16[8192,2048]\",\"h_post\":\"f32[8192,4]\",\"residual\":\"bf16[8192,16]\",\"next_weights\":{\"norm_scale\":\"bf16[2048]\",\"w_pre\":\"bf16[2048,4]\",\"b_pre\":\"bf16[4]\",\"alpha_pre\":\"bf16[1]\",\"w_post\":\"bf16[2048,4]\",\"b_post\":\"bf16[4]\",\"alpha_post\":\"bf16[1]\",\"w_res\":\"bf16[2048,24]\",\"b_res\":\"bf16[24]\",\"alpha_res\":\"bf16[1]\"},\"permutations\":\"f32[24,4,4]\",\"rms_epsilon\":1e-6,\"pre_mapping_epsilon\":1e-6,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 1261.842719046399,
+      "lower_time_ms": 49.30758394766599,
+      "evaluation_times_ms": [
+        0.408,
+        0.408,
+        0.408,
+        0.408,
+        0.408
+      ],
+      "metadata": {},
+      "peak_memory_mb": 189.865984
+    }
+  },
+  "{\"layer_output\":\"bf16[196608,512]\",\"x\":\"bf16[196608,2048]\",\"h_post\":\"f32[196608,4]\",\"residual\":\"bf16[196608,16]\",\"next_weights\":{\"norm_scale\":\"bf16[2048]\",\"w_pre\":\"bf16[2048,4]\",\"b_pre\":\"bf16[4]\",\"alpha_pre\":\"bf16[1]\",\"w_post\":\"bf16[2048,4]\",\"b_post\":\"bf16[4]\",\"alpha_post\":\"bf16[1]\",\"w_res\":\"bf16[2048,24]\",\"b_res\":\"bf16[24]\",\"alpha_res\":\"bf16[1]\"},\"permutations\":\"f32[24,4,4]\",\"rms_epsilon\":1e-6,\"pre_mapping_epsilon\":1e-6,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 747.396177961491,
+      "lower_time_ms": 44.88156107254326,
+      "evaluation_times_ms": [
+        24.962,
+        24.957,
+        24.962,
+        24.956,
+        24.964
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4449.001472
+    }
+  }
+}

@@ -238,5 +238,125 @@
       "metadata": {},
       "peak_memory_mb": 814.844928
     }
+  },
+  "{\"x\":\"bf16[72,72,512]\",\"mask\":\"bool[72,72]\",\"projection_in_weights\":\"bf16[512,2,512]\",\"gate_in_weights\":\"bf16[512,2,512]\",\"projection_out_weights\":\"bf16[512,512]\",\"gate_out_weights\":\"bf16[512,512]\",\"layernorm_in_scale\":\"bf16[512]\",\"layernorm_in_offset\":\"bf16[512]\",\"layernorm_out_scale\":\"bf16[512]\",\"layernorm_out_offset\":\"bf16[512]\",\"triangle_type\":\"outgoing\",\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"epsilon\":1e-6,\"return_residuals\":false,\"implementation\":null}": {
+    "{}": {
+      "compile_time_ms": 860.4793950216845,
+      "lower_time_ms": 42.028345982544124,
+      "evaluation_times_ms": [
+        0.072,
+        0.072,
+        0.072,
+        0.072,
+        0.072
+      ],
+      "metadata": {},
+      "peak_memory_mb": 42.728448
+    }
+  },
+  "{\"x\":\"bf16[72,72,512]\",\"mask\":\"bool[72,72]\",\"projection_in_weights\":\"bf16[512,2,512]\",\"gate_in_weights\":\"bf16[512,2,512]\",\"projection_out_weights\":\"bf16[512,512]\",\"gate_out_weights\":\"bf16[512,512]\",\"layernorm_in_scale\":\"bf16[512]\",\"layernorm_in_offset\":\"bf16[512]\",\"layernorm_out_scale\":\"bf16[512]\",\"layernorm_out_offset\":\"bf16[512]\",\"triangle_type\":\"outgoing\",\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"epsilon\":1e-6,\"return_residuals\":true,\"implementation\":null}": {
+    "{}": {
+      "compile_time_ms": 874.1188700078055,
+      "lower_time_ms": 49.18843100313097,
+      "evaluation_times_ms": [
+        0.08,
+        0.08,
+        0.08,
+        0.08,
+        0.08
+      ],
+      "metadata": {},
+      "peak_memory_mb": 59.794464
+    }
+  },
+  "{\"x\":\"bf16[72,72,512]\",\"mask\":\"bool[72,72]\",\"projection_in_weights\":\"bf16[512,2,512]\",\"gate_in_weights\":\"bf16[512,2,512]\",\"projection_out_weights\":\"bf16[512,512]\",\"gate_out_weights\":\"bf16[512,512]\",\"layernorm_in_scale\":\"bf16[512]\",\"layernorm_in_offset\":\"bf16[512]\",\"layernorm_out_scale\":\"bf16[512]\",\"layernorm_out_offset\":\"bf16[512]\",\"triangle_type\":\"incoming\",\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"epsilon\":1e-6,\"return_residuals\":false,\"implementation\":null}": {
+    "{}": {
+      "compile_time_ms": 995.8758009597659,
+      "lower_time_ms": 49.29802403785288,
+      "evaluation_times_ms": [
+        0.066,
+        0.066,
+        0.066,
+        0.066,
+        0.065
+      ],
+      "metadata": {},
+      "peak_memory_mb": 42.728448
+    }
+  },
+  "{\"x\":\"bf16[72,72,512]\",\"mask\":\"bool[72,72]\",\"projection_in_weights\":\"bf16[512,2,512]\",\"gate_in_weights\":\"bf16[512,2,512]\",\"projection_out_weights\":\"bf16[512,512]\",\"gate_out_weights\":\"bf16[512,512]\",\"layernorm_in_scale\":\"bf16[512]\",\"layernorm_in_offset\":\"bf16[512]\",\"layernorm_out_scale\":\"bf16[512]\",\"layernorm_out_offset\":\"bf16[512]\",\"triangle_type\":\"incoming\",\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"epsilon\":1e-6,\"return_residuals\":true,\"implementation\":null}": {
+    "{}": {
+      "compile_time_ms": 1031.7346240044571,
+      "lower_time_ms": 43.72378799598664,
+      "evaluation_times_ms": [
+        0.073,
+        0.073,
+        0.073,
+        0.073,
+        0.073
+      ],
+      "metadata": {},
+      "peak_memory_mb": 60.318752
+    }
+  },
+  "{\"x\":\"bf16[72,72,80]\",\"mask\":\"bool[72,72]\",\"projection_in_weights\":\"bf16[80,2,80]\",\"gate_in_weights\":\"bf16[80,2,80]\",\"projection_out_weights\":\"bf16[80,80]\",\"gate_out_weights\":\"bf16[80,80]\",\"layernorm_in_scale\":\"bf16[80]\",\"layernorm_in_offset\":\"bf16[80]\",\"layernorm_out_scale\":\"bf16[80]\",\"layernorm_out_offset\":\"bf16[80]\",\"triangle_type\":\"outgoing\",\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"epsilon\":1e-6,\"return_residuals\":false,\"implementation\":null}": {
+    "{}": {
+      "compile_time_ms": 298.26532199513167,
+      "lower_time_ms": 50.86742399726063,
+      "evaluation_times_ms": [
+        0.023,
+        0.024,
+        0.023,
+        0.023,
+        0.023
+      ],
+      "metadata": {},
+      "peak_memory_mb": 9.578496
+    }
+  },
+  "{\"x\":\"bf16[72,72,80]\",\"mask\":\"bool[72,72]\",\"projection_in_weights\":\"bf16[80,2,80]\",\"gate_in_weights\":\"bf16[80,2,80]\",\"projection_out_weights\":\"bf16[80,80]\",\"gate_out_weights\":\"bf16[80,80]\",\"layernorm_in_scale\":\"bf16[80]\",\"layernorm_in_offset\":\"bf16[80]\",\"layernorm_out_scale\":\"bf16[80]\",\"layernorm_out_offset\":\"bf16[80]\",\"triangle_type\":\"outgoing\",\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"epsilon\":1e-6,\"return_residuals\":true,\"implementation\":null}": {
+    "{}": {
+      "compile_time_ms": 295.4601729870774,
+      "lower_time_ms": 40.63487099483609,
+      "evaluation_times_ms": [
+        0.026,
+        0.025,
+        0.025,
+        0.026,
+        0.026
+      ],
+      "metadata": {},
+      "peak_memory_mb": 13.79536
+    }
+  },
+  "{\"x\":\"bf16[72,72,80]\",\"mask\":\"bool[72,72]\",\"projection_in_weights\":\"bf16[80,2,80]\",\"gate_in_weights\":\"bf16[80,2,80]\",\"projection_out_weights\":\"bf16[80,80]\",\"gate_out_weights\":\"bf16[80,80]\",\"layernorm_in_scale\":\"bf16[80]\",\"layernorm_in_offset\":\"bf16[80]\",\"layernorm_out_scale\":\"bf16[80]\",\"layernorm_out_offset\":\"bf16[80]\",\"triangle_type\":\"incoming\",\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"epsilon\":1e-6,\"return_residuals\":false,\"implementation\":null}": {
+    "{}": {
+      "compile_time_ms": 312.96339095570147,
+      "lower_time_ms": 41.515039978548884,
+      "evaluation_times_ms": [
+        0.022,
+        0.022,
+        0.022,
+        0.021,
+        0.022
+      ],
+      "metadata": {},
+      "peak_memory_mb": 9.578496
+    }
+  },
+  "{\"x\":\"bf16[72,72,80]\",\"mask\":\"bool[72,72]\",\"projection_in_weights\":\"bf16[80,2,80]\",\"gate_in_weights\":\"bf16[80,2,80]\",\"projection_out_weights\":\"bf16[80,80]\",\"gate_out_weights\":\"bf16[80,80]\",\"layernorm_in_scale\":\"bf16[80]\",\"layernorm_in_offset\":\"bf16[80]\",\"layernorm_out_scale\":\"bf16[80]\",\"layernorm_out_offset\":\"bf16[80]\",\"triangle_type\":\"incoming\",\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"epsilon\":1e-6,\"return_residuals\":true,\"implementation\":null}": {
+    "{}": {
+      "compile_time_ms": 329.8354879952967,
+      "lower_time_ms": 53.746015997603536,
+      "evaluation_times_ms": [
+        0.023,
+        0.024,
+        0.023,
+        0.023,
+        0.023
+      ],
+      "metadata": {},
+      "peak_memory_mb": 13.79536
+    }
   }
 }

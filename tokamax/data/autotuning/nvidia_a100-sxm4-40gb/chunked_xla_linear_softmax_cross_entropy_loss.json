@@ -1,0 +1,3752 @@
+{
+  "{\"x\":\"bf16[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 484.2331961262971,
+      "lower_time_ms": 61.12069310620427,
+      "evaluation_times_ms": [
+        12.454612,
+        12.454987,
+        12.453718,
+        11.229071,
+        11.098475
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2536.51764
+    }
+  },
+  "{\"x\":\"bf16[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 175.37071299739182,
+      "lower_time_ms": 60.04157802090049,
+      "evaluation_times_ms": [
+        11.105098,
+        11.099211,
+        11.097939,
+        11.095887,
+        11.067083
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2536.521752
+    }
+  },
+  "{\"x\":\"f32[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 308.81770607084036,
+      "lower_time_ms": 58.05100919678807,
+      "evaluation_times_ms": [
+        18.270695,
+        18.275718,
+        18.614518,
+        18.533723,
+        18.532116
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2565.881864
+    }
+  },
+  "{\"x\":\"f32[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 166.05990892276168,
+      "lower_time_ms": 56.97907391004264,
+      "evaluation_times_ms": [
+        16.89413,
+        16.892629,
+        16.898592,
+        16.89214,
+        16.890933
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2565.88188
+    }
+  },
+  "{\"x\":\"bf16[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 146.52249380014837,
+      "lower_time_ms": 58.36360692046583,
+      "evaluation_times_ms": [
+        10.331186,
+        10.329619,
+        10.326965,
+        10.329911000000001,
+        10.325492
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2536.51764
+    }
+  },
+  "{\"x\":\"bf16[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 127.51630111597478,
+      "lower_time_ms": 58.32864809781313,
+      "evaluation_times_ms": [
+        10.322251,
+        10.316807,
+        10.317115,
+        10.319385,
+        10.320861
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2536.521752
+    }
+  },
+  "{\"x\":\"f32[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 108.11379505321383,
+      "lower_time_ms": 54.464570013806224,
+      "evaluation_times_ms": [
+        16.955687,
+        16.948812,
+        16.951901,
+        16.948993,
+        16.953737
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2565.881864
+    }
+  },
+  "{\"x\":\"f32[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 133.95472499541938,
+      "lower_time_ms": 53.031074116006494,
+      "evaluation_times_ms": [
+        17.046675,
+        17.047504,
+        17.042067,
+        17.047863,
+        17.033423
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2565.88188
+    }
+  },
+  "{\"x\":\"bf16[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 621.3175430893898,
+      "lower_time_ms": 61.02545000612736,
+      "evaluation_times_ms": [
+        18.88481,
+        18.893301,
+        18.894852,
+        18.890852,
+        18.90061
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2553.30306
+    }
+  },
+  "{\"x\":\"bf16[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 519.5527989417315,
+      "lower_time_ms": 56.4172281883657,
+      "evaluation_times_ms": [
+        18.861805,
+        18.865247,
+        18.861696,
+        18.866196,
+        18.859813
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2553.311268
+    }
+  },
+  "{\"x\":\"f32[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 211.46526606753469,
+      "lower_time_ms": 59.201776050031185,
+      "evaluation_times_ms": [
+        31.97455,
+        31.985731,
+        31.982091,
+        31.965556,
+        32.329197
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2616.221724
+    }
+  },
+  "{\"x\":\"f32[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 207.07246288657188,
+      "lower_time_ms": 60.005195904523134,
+      "evaluation_times_ms": [
+        32.149827,
+        32.157075999999996,
+        32.14419,
+        32.247303,
+        32.424656
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2616.229932
+    }
+  },
+  "{\"x\":\"bf16[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 506.1568070668727,
+      "lower_time_ms": 57.369687128812075,
+      "evaluation_times_ms": [
+        18.923499,
+        18.925797,
+        18.918571,
+        18.923016,
+        18.925343
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2553.30306
+    }
+  },
+  "{\"x\":\"bf16[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 459.74049204960465,
+      "lower_time_ms": 57.28532397188246,
+      "evaluation_times_ms": [
+        18.907615,
+        18.915263,
+        18.912962,
+        18.905108,
+        18.908362
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2553.311268
+    }
+  },
+  "{\"x\":\"f32[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 122.34985106624663,
+      "lower_time_ms": 53.28508699312806,
+      "evaluation_times_ms": [
+        32.006832,
+        32.013384,
+        31.977375,
+        32.012581,
+        32.379957
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2616.221724
+    }
+  },
+  "{\"x\":\"f32[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 120.02168991602957,
+      "lower_time_ms": 58.93475981429219,
+      "evaluation_times_ms": [
+        32.095281,
+        32.081151,
+        32.145045,
+        32.09315,
+        32.341364
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2616.229932
+    }
+  },
+  "{\"x\":\"bf16[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 1383.3106150268577,
+      "lower_time_ms": 56.797861005179584,
+      "evaluation_times_ms": [
+        43.94062,
+        37.063816,
+        35.666647,
+        35.654179,
+        35.656995
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2570.088468
+    }
+  },
+  "{\"x\":\"bf16[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 472.75938000530005,
+      "lower_time_ms": 54.39284699968994,
+      "evaluation_times_ms": [
+        35.696254,
+        35.716857,
+        35.709476,
+        35.718089,
+        35.711433
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2570.104868
+    }
+  },
+  "{\"x\":\"f32[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 437.8761279513128,
+      "lower_time_ms": 53.120159020181745,
+      "evaluation_times_ms": [
+        62.002354,
+        61.997505,
+        62.446345,
+        62.565849,
+        62.580633
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2649.784348
+    }
+  },
+  "{\"x\":\"f32[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 191.73196103656664,
+      "lower_time_ms": 52.73224599659443,
+      "evaluation_times_ms": [
+        62.42958,
+        62.9751,
+        62.859999,
+        62.986503,
+        62.972723
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2649.800748
+    }
+  },
+  "{\"x\":\"bf16[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 445.06032700883225,
+      "lower_time_ms": 53.11155301751569,
+      "evaluation_times_ms": [
+        35.534563,
+        35.608944,
+        35.614153,
+        35.642246,
+        35.635581
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2570.088468
+    }
+  },
+  "{\"x\":\"bf16[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 429.09701500320807,
+      "lower_time_ms": 53.1253149965778,
+      "evaluation_times_ms": [
+        35.603543,
+        35.6433,
+        35.676385,
+        35.816554000000004,
+        35.673358
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2570.104868
+    }
+  },
+  "{\"x\":\"f32[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 230.8482130174525,
+      "lower_time_ms": 58.890844986308366,
+      "evaluation_times_ms": [
+        62.326303,
+        62.331765,
+        62.232169,
+        62.866502,
+        62.869749
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2649.784348
+    }
+  },
+  "{\"x\":\"f32[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 130.15960896154866,
+      "lower_time_ms": 74.68739297473803,
+      "evaluation_times_ms": [
+        62.002601,
+        62.59307,
+        62.546081,
+        62.611053,
+        62.625691
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2649.800748
+    }
+  },
+  "{\"x\":\"bf16[16384,4096]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 597.6387160480954,
+      "lower_time_ms": 56.445927009917796,
+      "evaluation_times_ms": [
+        137.223863,
+        137.65861,
+        138.148997,
+        138.234301,
+        138.242649
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2670.800916
+    }
+  },
+  "{\"x\":\"bf16[16384,4096]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 459.6001339959912,
+      "lower_time_ms": 54.270982975140214,
+      "evaluation_times_ms": [
+        137.462271,
+        138.66672,
+        138.292675,
+        138.568576,
+        138.36792
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2670.866468
+    }
+  },
+  "{\"x\":\"f32[16384,4096]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 268.0845019640401,
+      "lower_time_ms": 51.26842501340434,
+      "evaluation_times_ms": [
+        246.472688,
+        247.954773,
+        248.063162,
+        248.423189,
+        248.424452
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2851.160092
+    }
+  },
+  "{\"x\":\"f32[16384,4096]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 176.01870198268443,
+      "lower_time_ms": 51.56364996219054,
+      "evaluation_times_ms": [
+        247.954407,
+        249.017691,
+        248.940793,
+        248.948194,
+        248.944843
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2851.225644
+    }
+  },
+  "{\"x\":\"bf16[16384,4096]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 419.83690997585654,
+      "lower_time_ms": 53.41062101069838,
+      "evaluation_times_ms": [
+        137.438639,
+        138.24306,
+        138.336467,
+        138.239836,
+        138.241957
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2670.800916
+    }
+  },
+  "{\"x\":\"bf16[16384,4096]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 418.2353680371307,
+      "lower_time_ms": 54.50143798952922,
+      "evaluation_times_ms": [
+        137.568226,
+        138.289525,
+        138.290314,
+        138.278691,
+        138.352672
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2670.866468
+    }
+  },
+  "{\"x\":\"f32[16384,4096]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 126.37577002169564,
+      "lower_time_ms": 52.345447009429336,
+      "evaluation_times_ms": [
+        247.212412,
+        248.085332,
+        248.188522,
+        248.062198,
+        247.745893
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2851.160092
+    }
+  },
+  "{\"x\":\"f32[16384,4096]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 116.17960198782384,
+      "lower_time_ms": 49.54355699010193,
+      "evaluation_times_ms": [
+        247.224993,
+        247.885685,
+        247.590332,
+        247.433371,
+        247.55087
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2851.225644
+    }
+  },
+  "{\"x\":\"bf16[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 929.9384360201657,
+      "lower_time_ms": 55.08195492438972,
+      "evaluation_times_ms": [
+        37.026698,
+        37.020569,
+        34.064458,
+        30.021796,
+        29.953959
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2174.775316
+    }
+  },
+  "{\"x\":\"bf16[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 504.6924320049584,
+      "lower_time_ms": 54.801920196041465,
+      "evaluation_times_ms": [
+        29.939761,
+        29.944966,
+        29.933404,
+        29.942624,
+        29.94145
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2174.791716
+    }
+  },
+  "{\"x\":\"f32[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 376.6545760445297,
+      "lower_time_ms": 53.208001889288425,
+      "evaluation_times_ms": [
+        52.500908,
+        52.515524,
+        52.49241,
+        52.59887,
+        52.598848
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2254.471196
+    }
+  },
+  "{\"x\":\"f32[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 169.65965484268963,
+      "lower_time_ms": 56.62606912665069,
+      "evaluation_times_ms": [
+        52.454092,
+        52.483843,
+        52.909706,
+        52.530523,
+        52.929282
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2254.487596
+    }
+  },
+  "{\"x\":\"bf16[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 455.6720268446952,
+      "lower_time_ms": 54.220435908064246,
+      "evaluation_times_ms": [
+        29.948,
+        29.934175,
+        29.943714,
+        29.936924,
+        29.936899
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2174.775316
+    }
+  },
+  "{\"x\":\"bf16[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 452.12076092138886,
+      "lower_time_ms": 55.472296895459294,
+      "evaluation_times_ms": [
+        29.923382,
+        29.928272,
+        29.930582,
+        29.9208,
+        29.91136
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2174.791716
+    }
+  },
+  "{\"x\":\"f32[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 125.8897720836103,
+      "lower_time_ms": 54.32409280911088,
+      "evaluation_times_ms": [
+        52.241216,
+        52.418872,
+        52.631353,
+        52.606101,
+        52.602328
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2254.471196
+    }
+  },
+  "{\"x\":\"f32[4096,4096]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 118.09931183233857,
+      "lower_time_ms": 51.092733861878514,
+      "evaluation_times_ms": [
+        52.503804,
+        52.41637,
+        52.945362,
+        52.835743,
+        52.872267
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2254.487596
+    }
+  },
+  "{\"x\":\"bf16[16384,4096]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 556.824428960681,
+      "lower_time_ms": 57.072927011176944,
+      "evaluation_times_ms": [
+        115.130538,
+        116.282109,
+        116.162558,
+        116.14649,
+        116.164263
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2275.487764
+    }
+  },
+  "{\"x\":\"bf16[16384,4096]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 495.12745696119964,
+      "lower_time_ms": 57.42559093050659,
+      "evaluation_times_ms": [
+        115.351097,
+        116.619171,
+        116.38351,
+        116.196155,
+        116.38302
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2275.553316
+    }
+  },
+  "{\"x\":\"bf16[32768,4096]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 1243.695402983576,
+      "lower_time_ms": 63.327688025310636,
+      "evaluation_times_ms": [
+        232.004825,
+        232.380254,
+        232.415698,
+        232.386594,
+        232.341391
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2409.771028
+    }
+  },
+  "{\"x\":\"bf16[32768,4096]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 510.22323593497276,
+      "lower_time_ms": 59.09375986084342,
+      "evaluation_times_ms": [
+        231.345767,
+        231.33584,
+        231.350931,
+        231.316685,
+        231.331219
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2409.902116
+    }
+  },
+  "{\"x\":\"f32[32768,4096]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 647.3948210477829,
+      "lower_time_ms": 52.71592806093395,
+      "evaluation_times_ms": [
+        407.707674,
+        407.794459,
+        407.731461,
+        409.163195,
+        407.803648
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2724.347932
+    }
+  },
+  "{\"x\":\"f32[32768,4096]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 231.27246089279652,
+      "lower_time_ms": 55.44897401705384,
+      "evaluation_times_ms": [
+        411.103383,
+        411.288457,
+        411.284965,
+        411.239792,
+        411.360309
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2724.47902
+    }
+  },
+  "{\"x\":\"bf16[4096,7168]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 634.0833229478449,
+      "lower_time_ms": 66.18370185606182,
+      "evaluation_times_ms": [
+        58.096852,
+        48.441042,
+        48.417422,
+        48.251745,
+        48.322548
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3814.211604
+    }
+  },
+  "{\"x\":\"bf16[4096,7168]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 233.1883618608117,
+      "lower_time_ms": 70.64742292277515,
+      "evaluation_times_ms": [
+        48.182556,
+        47.979201,
+        48.268615,
+        48.460926,
+        48.761781
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3814.228004
+    }
+  },
+  "{\"x\":\"f32[4096,7168]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 520.8963148761541,
+      "lower_time_ms": 67.30898912064731,
+      "evaluation_times_ms": [
+        87.680299,
+        87.796966,
+        88.18674,
+        87.876406,
+        87.99465
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3935.862812
+    }
+  },
+  "{\"x\":\"f32[4096,7168]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 198.52831796742976,
+      "lower_time_ms": 61.08744186349213,
+      "evaluation_times_ms": [
+        87.50647000000001,
+        87.683218,
+        87.863569,
+        87.949963,
+        88.104943
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3935.879212
+    }
+  },
+  "{\"x\":\"bf16[4096,7168]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 187.9308798816055,
+      "lower_time_ms": 70.21842990070581,
+      "evaluation_times_ms": [
+        48.47043,
+        48.48365,
+        48.458779,
+        48.767881,
+        48.64301
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3814.211604
+    }
+  },
+  "{\"x\":\"bf16[4096,7168]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 139.88433103077114,
+      "lower_time_ms": 53.677903953939676,
+      "evaluation_times_ms": [
+        48.321843,
+        48.656101,
+        48.196189,
+        48.665427,
+        48.48313
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3814.228004
+    }
+  },
+  "{\"x\":\"f32[4096,7168]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 135.95252903178334,
+      "lower_time_ms": 61.3236129283905,
+      "evaluation_times_ms": [
+        88.22857,
+        87.691365,
+        87.717909,
+        88.005822,
+        88.393467
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3935.862812
+    }
+  },
+  "{\"x\":\"f32[4096,7168]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 152.10381103679538,
+      "lower_time_ms": 63.7323500122875,
+      "evaluation_times_ms": [
+        87.852757,
+        88.022198,
+        88.072903,
+        87.938814,
+        88.277851
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3935.879212
+    }
+  },
+  "{\"x\":\"bf16[8192,7168]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 343.38399511761963,
+      "lower_time_ms": 71.56749395653605,
+      "evaluation_times_ms": [
+        95.121371,
+        94.680724,
+        95.895363,
+        95.094731,
+        95.083765
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3872.948244
+    }
+  },
+  "{\"x\":\"bf16[8192,7168]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 247.1514311619103,
+      "lower_time_ms": 65.94445300288498,
+      "evaluation_times_ms": [
+        94.749919,
+        94.936103,
+        94.738738,
+        95.510763,
+        95.0381
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3872.981028
+    }
+  },
+  "{\"x\":\"f32[8192,7168]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 245.25312893092632,
+      "lower_time_ms": 62.309368047863245,
+      "evaluation_times_ms": [
+        173.441245,
+        173.927316,
+        173.756356,
+        173.889737,
+        173.748627
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4053.319708
+    }
+  },
+  "{\"x\":\"f32[8192,7168]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 206.82187704369426,
+      "lower_time_ms": 58.154650032520294,
+      "evaluation_times_ms": [
+        173.616482,
+        173.918587,
+        174.279704,
+        174.119767,
+        174.280345
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4053.352492
+    }
+  },
+  "{\"x\":\"bf16[8192,7168]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 151.1247088201344,
+      "lower_time_ms": 61.45030981861055,
+      "evaluation_times_ms": [
+        95.529403,
+        95.116595,
+        95.294576,
+        95.888471,
+        95.372804
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3872.948244
+    }
+  },
+  "{\"x\":\"bf16[8192,7168]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 158.60884496942163,
+      "lower_time_ms": 64.89470601081848,
+      "evaluation_times_ms": [
+        95.047979,
+        95.221222,
+        95.283815,
+        95.966837,
+        95.407703
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3872.981028
+    }
+  },
+  "{\"x\":\"bf16[16384,7168]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 1432.0563369547017,
+      "lower_time_ms": 56.67725298553705,
+      "evaluation_times_ms": [
+        187.851556,
+        186.230279,
+        187.667372,
+        187.815305,
+        186.682492
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3990.421524
+    }
+  },
+  "{\"x\":\"bf16[16384,7168]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 187.79742199694738,
+      "lower_time_ms": 57.21091100713238,
+      "evaluation_times_ms": [
+        185.846537,
+        186.762226,
+        186.937668,
+        187.311839,
+        187.076112
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3990.487076
+    }
+  },
+  "{\"x\":\"f32[16384,7168]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 1391.7693060357124,
+      "lower_time_ms": 56.39412102755159,
+      "evaluation_times_ms": [
+        343.026543,
+        345.45405,
+        346.492762,
+        346.169698,
+        346.158392
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4288.2335
+    }
+  },
+  "{\"x\":\"f32[16384,7168]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 170.38189398590475,
+      "lower_time_ms": 54.49200299335644,
+      "evaluation_times_ms": [
+        344.987821,
+        347.139314,
+        348.136693,
+        348.1718,
+        347.502256
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4288.299052
+    }
+  },
+  "{\"x\":\"bf16[16384,7168]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 166.4739580010064,
+      "lower_time_ms": 57.41863901494071,
+      "evaluation_times_ms": [
+        187.783405,
+        188.617027,
+        188.845043,
+        188.44636,
+        188.373428
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3990.421524
+    }
+  },
+  "{\"x\":\"bf16[16384,7168]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 141.3945850217715,
+      "lower_time_ms": 56.51059001684189,
+      "evaluation_times_ms": [
+        186.927353,
+        188.031355,
+        188.209283,
+        188.641348,
+        188.393045
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3990.487076
+    }
+  },
+  "{\"x\":\"f32[16384,7168]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 124.22674900153652,
+      "lower_time_ms": 55.07310200482607,
+      "evaluation_times_ms": [
+        346.166714,
+        347.770056,
+        347.71612700000003,
+        348.347936,
+        347.874776
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4288.2335
+    }
+  },
+  "{\"x\":\"bf16[1024,2880]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 1727.8605680039618,
+      "lower_time_ms": 58.60533000668511,
+      "evaluation_times_ms": [
+        12.638404,
+        12.64735,
+        12.639073,
+        11.799627,
+        11.777818
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2352.214024
+    }
+  },
+  "{\"x\":\"bf16[1024,2880]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 174.4699070113711,
+      "lower_time_ms": 57.13338599889539,
+      "evaluation_times_ms": [
+        11.828911,
+        11.829414,
+        11.829537,
+        11.831818,
+        11.829298
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2352.218136
+    }
+  },
+  "{\"x\":\"f32[1024,2880]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 1056.4975219895132,
+      "lower_time_ms": 56.21670701657422,
+      "evaluation_times_ms": [
+        16.589712,
+        16.585585,
+        16.583496,
+        16.593606,
+        16.580861
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2374.107144
+    }
+  },
+  "{\"x\":\"f32[1024,2880]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 288.0614030000288,
+      "lower_time_ms": 55.83425401709974,
+      "evaluation_times_ms": [
+        16.508711,
+        16.506772,
+        16.50984,
+        16.504767,
+        16.511193
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2374.10716
+    }
+  },
+  "{\"x\":\"bf16[1024,2880]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 159.92743498645723,
+      "lower_time_ms": 56.9356810010504,
+      "evaluation_times_ms": [
+        10.52137,
+        10.526045,
+        10.525105,
+        10.530247,
+        10.525949
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2352.214024
+    }
+  },
+  "{\"x\":\"bf16[1024,2880]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 120.98031700588763,
+      "lower_time_ms": 53.01919998601079,
+      "evaluation_times_ms": [
+        10.522543,
+        10.525726,
+        10.520165,
+        10.525939,
+        10.523675
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2352.218136
+    }
+  },
+  "{\"x\":\"f32[1024,2880]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 102.43972201715223,
+      "lower_time_ms": 51.04763401322998,
+      "evaluation_times_ms": [
+        16.524926,
+        16.522522,
+        16.518894,
+        16.527519,
+        16.529842
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2374.107144
+    }
+  },
+  "{\"x\":\"f32[1024,2880]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 124.42064099013805,
+      "lower_time_ms": 55.14022900024429,
+      "evaluation_times_ms": [
+        16.485695,
+        16.476202,
+        16.485629,
+        16.490998,
+        16.605926
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2374.10716
+    }
+  },
+  "{\"x\":\"bf16[2048,2880]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 1362.7527689968701,
+      "lower_time_ms": 59.189125982811674,
+      "evaluation_times_ms": [
+        23.647051,
+        23.633621,
+        23.651398,
+        19.329301,
+        19.266655
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2364.018708
+    }
+  },
+  "{\"x\":\"bf16[2048,2880]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 499.28399399504997,
+      "lower_time_ms": 54.80440001701936,
+      "evaluation_times_ms": [
+        19.431566,
+        19.429389,
+        19.43112,
+        19.435974,
+        19.430237
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2364.026916
+    }
+  },
+  "{\"x\":\"f32[2048,2880]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 979.8037829750683,
+      "lower_time_ms": 52.470096008619294,
+      "evaluation_times_ms": [
+        31.410893,
+        31.424761,
+        31.434664,
+        31.407905,
+        31.421422
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2409.488408
+    }
+  },
+  "{\"x\":\"f32[2048,2880]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 187.40874098148197,
+      "lower_time_ms": 53.19584801327437,
+      "evaluation_times_ms": [
+        31.375162,
+        31.369553,
+        31.507577,
+        31.381936,
+        31.375302
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2409.496616
+    }
+  },
+  "{\"x\":\"bf16[2048,2880]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 438.0540270067286,
+      "lower_time_ms": 55.04542600829154,
+      "evaluation_times_ms": [
+        19.447228,
+        19.451337,
+        19.453023,
+        19.449691,
+        19.46048
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2364.018708
+    }
+  },
+  "{\"x\":\"bf16[2048,2880]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 451.3419480063021,
+      "lower_time_ms": 58.18234302569181,
+      "evaluation_times_ms": [
+        19.417984,
+        19.413857,
+        19.415531,
+        19.417483999999998,
+        19.427102
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2364.026916
+    }
+  },
+  "{\"x\":\"f32[2048,2880]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 117.20220898860134,
+      "lower_time_ms": 52.329710975755006,
+      "evaluation_times_ms": [
+        31.365331,
+        31.355387,
+        31.359658,
+        31.359672,
+        31.366483
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2409.488408
+    }
+  },
+  "{\"x\":\"f32[2048,2880]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 131.92966501810588,
+      "lower_time_ms": 57.393876981223,
+      "evaluation_times_ms": [
+        31.565099,
+        31.555232,
+        31.662635,
+        31.541371,
+        31.536275
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2409.496616
+    }
+  },
+  "{\"x\":\"bf16[4096,2880]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 981.5898081287742,
+      "lower_time_ms": 63.131395960226655,
+      "evaluation_times_ms": [
+        45.984036,
+        37.342876,
+        37.479761,
+        37.485306,
+        37.477736
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2375.82338
+    }
+  },
+  "{\"x\":\"bf16[4096,2880]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 537.7492532134056,
+      "lower_time_ms": 61.327334959059954,
+      "evaluation_times_ms": [
+        37.619997,
+        37.555259,
+        37.606074,
+        37.604372,
+        37.65216
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2375.83978
+    }
+  },
+  "{\"x\":\"f32[4096,2880]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 418.560508871451,
+      "lower_time_ms": 57.75141902267933,
+      "evaluation_times_ms": [
+        61.939672,
+        61.988356,
+        61.936019,
+        61.977772,
+        62.014804
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2433.08956
+    }
+  },
+  "{\"x\":\"f32[4096,2880]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 206.71011111699045,
+      "lower_time_ms": 56.84064305387437,
+      "evaluation_times_ms": [
+        61.947681,
+        61.939988,
+        62.254847,
+        62.096057,
+        62.09832
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2433.10596
+    }
+  },
+  "{\"x\":\"bf16[4096,2880]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 497.66532285138965,
+      "lower_time_ms": 59.887909097597,
+      "evaluation_times_ms": [
+        37.30046,
+        37.35217,
+        37.34278,
+        37.363783,
+        37.403844
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2375.82338
+    }
+  },
+  "{\"x\":\"bf16[4096,2880]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 479.38854387030005,
+      "lower_time_ms": 59.87788806669414,
+      "evaluation_times_ms": [
+        37.51326,
+        37.46868,
+        37.444561,
+        37.493617,
+        37.531911
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2375.83978
+    }
+  },
+  "{\"x\":\"f32[4096,2880]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 123.54222498834133,
+      "lower_time_ms": 58.99618798866868,
+      "evaluation_times_ms": [
+        61.565768,
+        62.147732,
+        62.0022,
+        62.137658,
+        61.92776
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2433.08956
+    }
+  },
+  "{\"x\":\"f32[4096,2880]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 133.7722500320524,
+      "lower_time_ms": 54.12156996317208,
+      "evaluation_times_ms": [
+        62.039483,
+        62.169435,
+        62.050302,
+        62.145482,
+        62.250519
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2433.10596
+    }
+  },
+  "{\"x\":\"bf16[8192,2880]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 671.6536979656667,
+      "lower_time_ms": 59.66394511051476,
+      "evaluation_times_ms": [
+        73.260852,
+        73.26635,
+        73.321826,
+        73.239357,
+        73.216992
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2399.432724
+    }
+  },
+  "{\"x\":\"bf16[8192,2880]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 533.1472191028297,
+      "lower_time_ms": 58.26579895801842,
+      "evaluation_times_ms": [
+        73.680356,
+        73.788008,
+        73.84332,
+        73.665177,
+        73.849469
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2399.465508
+    }
+  },
+  "{\"x\":\"f32[8192,2880]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 222.96909196302295,
+      "lower_time_ms": 56.59747100435197,
+      "evaluation_times_ms": [
+        122.139852,
+        123.080855,
+        122.936318,
+        123.071064,
+        122.889437
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2480.291864
+    }
+  },
+  "{\"x\":\"f32[8192,2880]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 191.08760496601462,
+      "lower_time_ms": 55.483562871813774,
+      "evaluation_times_ms": [
+        122.694196,
+        123.396789,
+        123.615518,
+        123.436364,
+        123.502125
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2480.324648
+    }
+  },
+  "{\"x\":\"bf16[8192,2880]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 511.23097306117415,
+      "lower_time_ms": 60.42950204573572,
+      "evaluation_times_ms": [
+        73.198584,
+        73.309703,
+        73.347452,
+        73.248861,
+        73.391835
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2399.432724
+    }
+  },
+  "{\"x\":\"bf16[8192,2880]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 475.03523901104927,
+      "lower_time_ms": 54.5699018985033,
+      "evaluation_times_ms": [
+        73.380173,
+        73.415528,
+        73.44176,
+        73.437663,
+        73.517611
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2399.465508
+    }
+  },
+  "{\"x\":\"f32[8192,2880]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 120.87029498070478,
+      "lower_time_ms": 55.013311095535755,
+      "evaluation_times_ms": [
+        122.99395,
+        123.257856,
+        122.942127,
+        123.349744,
+        123.305395
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2480.291864
+    }
+  },
+  "{\"x\":\"f32[8192,2880]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 132.9465419985354,
+      "lower_time_ms": 56.76061101257801,
+      "evaluation_times_ms": [
+        123.200531,
+        123.689343,
+        123.576602,
+        123.613307,
+        123.654024
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2480.324648
+    }
+  },
+  "{\"x\":\"bf16[16384,2880]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 954.9209399847314,
+      "lower_time_ms": 61.80967402178794,
+      "evaluation_times_ms": [
+        150.343897,
+        144.30515,
+        144.252998,
+        144.159417,
+        144.164102
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2446.651412
+    }
+  },
+  "{\"x\":\"bf16[16384,2880]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 543.8516300055198,
+      "lower_time_ms": 58.552120986860245,
+      "evaluation_times_ms": [
+        144.357977,
+        144.217338,
+        144.2398,
+        144.267826,
+        144.250172
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2446.716964
+    }
+  },
+  "{\"x\":\"f32[16384,2880]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 420.4103799420409,
+      "lower_time_ms": 55.610492010600865,
+      "evaluation_times_ms": [
+        241.56625,
+        241.678562,
+        241.751881,
+        241.643389,
+        241.605802
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2574.696472
+    }
+  },
+  "{\"x\":\"f32[16384,2880]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 198.62655899487436,
+      "lower_time_ms": 56.856246024835855,
+      "evaluation_times_ms": [
+        241.61969,
+        241.429225,
+        241.460557,
+        241.568803,
+        241.46554
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2574.762024
+    }
+  },
+  "{\"x\":\"bf16[16384,2880]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 523.1866600224748,
+      "lower_time_ms": 58.72610001824796,
+      "evaluation_times_ms": [
+        144.479113,
+        144.491467,
+        144.476277,
+        144.473967,
+        144.453024
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2446.651412
+    }
+  },
+  "{\"x\":\"bf16[16384,2880]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 474.81828898889944,
+      "lower_time_ms": 59.603478002827615,
+      "evaluation_times_ms": [
+        143.741066,
+        143.80093,
+        143.844643,
+        143.855942,
+        143.772894
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2446.716964
+    }
+  },
+  "{\"x\":\"f32[16384,2880]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 121.49551598122343,
+      "lower_time_ms": 58.0258050467819,
+      "evaluation_times_ms": [
+        241.445845,
+        241.518166,
+        241.554532,
+        242.045087,
+        242.364424
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2574.696472
+    }
+  },
+  "{\"x\":\"f32[16384,2880]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 137.3008259688504,
+      "lower_time_ms": 57.15815303847194,
+      "evaluation_times_ms": [
+        241.477076,
+        241.23063199999999,
+        243.180094,
+        243.593795,
+        243.486018
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2574.762024
+    }
+  },
+  "{\"x\":\"bf16[32768,2880]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 570.3428570413962,
+      "lower_time_ms": 59.89986198255792,
+      "evaluation_times_ms": [
+        285.01423,
+        284.660221,
+        284.61606,
+        284.62908,
+        284.649137
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2541.088788
+    }
+  },
+  "{\"x\":\"bf16[32768,2880]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 522.6417299709283,
+      "lower_time_ms": 59.807227982673794,
+      "evaluation_times_ms": [
+        285.733236,
+        285.371573,
+        285.361635,
+        285.565789,
+        285.54256
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2541.219876
+    }
+  },
+  "{\"x\":\"f32[32768,2880]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 187.36529996385798,
+      "lower_time_ms": 53.04200301179662,
+      "evaluation_times_ms": [
+        484.384234,
+        485.939342,
+        486.302934,
+        485.25496,
+        486.960848
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2763.505688
+    }
+  },
+  "{\"x\":\"f32[32768,2880]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 169.49784802272916,
+      "lower_time_ms": 59.38296398380771,
+      "evaluation_times_ms": [
+        487.037017,
+        488.046764,
+        488.397595,
+        488.301456,
+        489.42714
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2763.636776
+    }
+  },
+  "{\"x\":\"bf16[32768,2880]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 470.24483198765665,
+      "lower_time_ms": 58.40954603627324,
+      "evaluation_times_ms": [
+        286.802333,
+        286.78985,
+        286.862724,
+        286.839873,
+        286.813283
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2541.088788
+    }
+  },
+  "{\"x\":\"bf16[1024,5120]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 627.744255005382,
+      "lower_time_ms": 66.3514049956575,
+      "evaluation_times_ms": [
+        14.601321,
+        14.613163,
+        14.606613,
+        14.61249,
+        14.607946
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3168.546824
+    }
+  },
+  "{\"x\":\"bf16[1024,5120]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 205.29235200956464,
+      "lower_time_ms": 58.50394500885159,
+      "evaluation_times_ms": [
+        12.191622,
+        12.190441,
+        12.194172,
+        12.216599,
+        12.216945
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3168.550936
+    }
+  },
+  "{\"x\":\"f32[1024,5120]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 382.9773170291446,
+      "lower_time_ms": 64.30211197584867,
+      "evaluation_times_ms": [
+        20.578757,
+        20.568258,
+        20.609316,
+        20.612132,
+        20.620618
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3204.202504
+    }
+  },
+  "{\"x\":\"f32[1024,5120]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 173.17209299653769,
+      "lower_time_ms": 63.47902398556471,
+      "evaluation_times_ms": [
+        20.599303,
+        20.601099,
+        20.624113,
+        20.629258,
+        20.647753
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3204.20252
+    }
+  },
+  "{\"x\":\"bf16[1024,5120]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 148.6065149656497,
+      "lower_time_ms": 66.22769898967817,
+      "evaluation_times_ms": [
+        12.192541,
+        12.187967,
+        12.192407,
+        12.187774,
+        12.212374
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3168.546824
+    }
+  },
+  "{\"x\":\"bf16[1024,5120]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 131.64769200375304,
+      "lower_time_ms": 59.11787401419133,
+      "evaluation_times_ms": [
+        14.638921,
+        14.642994,
+        14.641941,
+        14.639562,
+        14.642633
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3168.550936
+    }
+  },
+  "{\"x\":\"f32[1024,5120]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 126.22299394570291,
+      "lower_time_ms": 75.60197898419574,
+      "evaluation_times_ms": [
+        24.971438,
+        24.95042,
+        24.945762,
+        20.62926,
+        20.601231
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3204.202504
+    }
+  },
+  "{\"x\":\"f32[1024,5120]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 144.33593396097422,
+      "lower_time_ms": 58.473871962632984,
+      "evaluation_times_ms": [
+        20.604656,
+        20.607449,
+        20.653634,
+        20.652809,
+        20.639109
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3204.20252
+    }
+  },
+  "{\"x\":\"bf16[2048,5120]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 457.9391200095415,
+      "lower_time_ms": 62.396278022788465,
+      "evaluation_times_ms": [
+        22.143853,
+        22.171993,
+        22.185194,
+        22.17799,
+        22.197806
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3200.00002
+    }
+  },
+  "{\"x\":\"bf16[2048,5120]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 228.46597898751497,
+      "lower_time_ms": 58.53826703969389,
+      "evaluation_times_ms": [
+        22.158039,
+        22.188885,
+        22.217934,
+        22.216939,
+        22.200283
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3200.008228
+    }
+  },
+  "{\"x\":\"f32[2048,5120]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 247.11373198078945,
+      "lower_time_ms": 55.2530360291712,
+      "evaluation_times_ms": [
+        39.096335,
+        39.126118,
+        39.158947,
+        39.159233,
+        39.137188
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3267.125276
+    }
+  },
+  "{\"x\":\"f32[2048,5120]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 215.44435701798648,
+      "lower_time_ms": 58.20030998438597,
+      "evaluation_times_ms": [
+        38.965915,
+        39.37003,
+        39.143566,
+        39.374048,
+        39.051835
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3267.133484
+    }
+  },
+  "{\"x\":\"bf16[2048,5120]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 170.79519300023094,
+      "lower_time_ms": 89.16680002585053,
+      "evaluation_times_ms": [
+        22.118363,
+        22.122877,
+        22.167289,
+        22.179796,
+        22.175668
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3200.00002
+    }
+  },
+  "{\"x\":\"bf16[2048,5120]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 178.78275399561971,
+      "lower_time_ms": 58.747271017637104,
+      "evaluation_times_ms": [
+        22.224028,
+        22.268704,
+        22.27221,
+        22.279194,
+        22.273294
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3200.008228
+    }
+  },
+  "{\"x\":\"f32[2048,5120]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 155.34521703375503,
+      "lower_time_ms": 55.11206400115043,
+      "evaluation_times_ms": [
+        38.991224,
+        39.056652,
+        39.074019,
+        39.063342,
+        39.084401
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3267.125276
+    }
+  },
+  "{\"x\":\"f32[2048,5120]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 169.4248600397259,
+      "lower_time_ms": 57.10888496832922,
+      "evaluation_times_ms": [
+        39.039999,
+        39.127315,
+        39.182101,
+        39.278236,
+        39.156886
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3267.133484
+    }
+  },
+  "{\"x\":\"bf16[4096,5120]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 1401.022715959698,
+      "lower_time_ms": 62.573902076110244,
+      "evaluation_times_ms": [
+        51.883017,
+        42.413543,
+        41.80079,
+        41.901017,
+        41.91056
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3220.979732
+    }
+  },
+  "{\"x\":\"bf16[4096,5120]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 210.8768119942397,
+      "lower_time_ms": 59.26096788607538,
+      "evaluation_times_ms": [
+        41.81987,
+        41.824843,
+        41.832378,
+        41.832529,
+        41.802176
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3220.996132
+    }
+  },
+  "{\"x\":\"f32[4096,5120]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 2164.948870195076,
+      "lower_time_ms": 54.87728817388415,
+      "evaluation_times_ms": [
+        80.330899,
+        79.438118,
+        76.268795,
+        76.267492,
+        76.254181
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3309.076508
+    }
+  },
+  "{\"x\":\"f32[4096,5120]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 187.2290710452944,
+      "lower_time_ms": 53.79624501802027,
+      "evaluation_times_ms": [
+        76.606438,
+        76.748908,
+        76.41425,
+        76.815728,
+        76.547479
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3309.092908
+    }
+  },
+  "{\"x\":\"bf16[4096,5120]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 167.30271792039275,
+      "lower_time_ms": 55.28889992274344,
+      "evaluation_times_ms": [
+        41.95053,
+        41.945564,
+        41.997109,
+        41.995125,
+        41.798755
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3220.979732
+    }
+  },
+  "{\"x\":\"bf16[4096,5120]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 138.58912605792284,
+      "lower_time_ms": 56.66984594427049,
+      "evaluation_times_ms": [
+        41.856346,
+        41.836543,
+        41.8657,
+        41.847382,
+        41.969497
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3220.996132
+    }
+  },
+  "{\"x\":\"f32[4096,5120]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 117.32216994278133,
+      "lower_time_ms": 55.17669511027634,
+      "evaluation_times_ms": [
+        76.258218,
+        76.312985,
+        76.936671,
+        76.30314,
+        76.205757
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3309.076508
+    }
+  },
+  "{\"x\":\"f32[4096,5120]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 118.17473801784217,
+      "lower_time_ms": 52.65587498433888,
+      "evaluation_times_ms": [
+        76.657665,
+        76.666454,
+        77.251358,
+        76.649173,
+        76.781257
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3309.092908
+    }
+  },
+  "{\"x\":\"bf16[8192,5120]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 995.3682150226086,
+      "lower_time_ms": 59.774471214041114,
+      "evaluation_times_ms": [
+        82.39803500000001,
+        81.96883,
+        82.391722,
+        82.423154,
+        82.312643
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3262.939156
+    }
+  },
+  "{\"x\":\"bf16[8192,5120]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 218.52629398927093,
+      "lower_time_ms": 58.59725410118699,
+      "evaluation_times_ms": [
+        82.374824,
+        82.37363,
+        82.759282,
+        82.240633,
+        82.391366
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3262.97194
+    }
+  },
+  "{\"x\":\"f32[8192,5120]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 1059.8006648942828,
+      "lower_time_ms": 56.50274083018303,
+      "evaluation_times_ms": [
+        150.78368,
+        151.593022,
+        151.576977,
+        151.927948,
+        151.983233
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3392.978972
+    }
+  },
+  "{\"x\":\"f32[8192,5120]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 175.6700361147523,
+      "lower_time_ms": 55.91764487326145,
+      "evaluation_times_ms": [
+        151.4078,
+        151.547521,
+        151.377172,
+        151.892115,
+        152.061399
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3393.011756
+    }
+  },
+  "{\"x\":\"bf16[8192,5120]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 137.26396090351045,
+      "lower_time_ms": 57.20760393887758,
+      "evaluation_times_ms": [
+        82.152461,
+        83.011804,
+        82.81822,
+        82.981131,
+        82.971776
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3262.939156
+    }
+  },
+  "{\"x\":\"bf16[8192,5120]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 133.98849498480558,
+      "lower_time_ms": 53.48172993399203,
+      "evaluation_times_ms": [
+        82.191572,
+        82.164685,
+        82.864046,
+        82.864666,
+        82.67499600000001
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3262.97194
+    }
+  },
+  "{\"x\":\"f32[8192,5120]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 122.23852495662868,
+      "lower_time_ms": 55.09615782648325,
+      "evaluation_times_ms": [
+        151.72941,
+        151.718333,
+        151.746477,
+        151.735091,
+        150.967899
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3392.978972
+    }
+  },
+  "{\"x\":\"f32[8192,5120]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 119.12449588999152,
+      "lower_time_ms": 52.28667496703565,
+      "evaluation_times_ms": [
+        150.753649,
+        151.000331,
+        151.817449,
+        151.933401,
+        151.971513
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3393.011756
+    }
+  },
+  "{\"x\":\"bf16[16384,5120]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 796.2370710447431,
+      "lower_time_ms": 59.26469503901899,
+      "evaluation_times_ms": [
+        171.358359,
+        161.978851,
+        161.616618,
+        161.622965,
+        161.631541
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3346.858004
+    }
+  },
+  "{\"x\":\"bf16[16384,5120]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 190.42108207941055,
+      "lower_time_ms": 54.7101020347327,
+      "evaluation_times_ms": [
+        161.622186,
+        161.552699,
+        161.340833,
+        161.434595,
+        161.474379
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3346.923556
+    }
+  },
+  "{\"x\":\"f32[16384,5120]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 509.26629500463605,
+      "lower_time_ms": 56.44156108610332,
+      "evaluation_times_ms": [
+        299.327451,
+        300.047609,
+        300.639814,
+        301.277101,
+        299.956383
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3560.7839
+    }
+  },
+  "{\"x\":\"f32[16384,5120]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 178.22567094117403,
+      "lower_time_ms": 57.58695909753442,
+      "evaluation_times_ms": [
+        299.943506,
+        300.708766,
+        300.425765,
+        300.022402,
+        300.354692
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3560.849452
+    }
+  },
+  "{\"x\":\"bf16[16384,5120]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 165.59611586853862,
+      "lower_time_ms": 56.811928981915116,
+      "evaluation_times_ms": [
+        162.17387,
+        162.327416,
+        162.182507,
+        162.407502,
+        162.409078
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3346.858004
+    }
+  },
+  "{\"x\":\"bf16[16384,5120]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 149.54448398202658,
+      "lower_time_ms": 58.218447025865316,
+      "evaluation_times_ms": [
+        162.172047,
+        162.157582,
+        162.257766,
+        162.858923,
+        162.464959
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3346.923556
+    }
+  },
+  "{\"x\":\"f32[16384,5120]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 115.59094092808664,
+      "lower_time_ms": 54.957750951871276,
+      "evaluation_times_ms": [
+        299.487356,
+        301.36656,
+        301.21139,
+        301.305749,
+        301.308327
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3560.7839
+    }
+  },
+  "{\"x\":\"f32[16384,5120]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 118.47653379663825,
+      "lower_time_ms": 53.71599900536239,
+      "evaluation_times_ms": [
+        300.49449,
+        300.347259,
+        300.406209,
+        300.523638,
+        300.244761
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3560.849452
+    }
+  },
+  "{\"x\":\"bf16[32768,5120]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 261.06188306584954,
+      "lower_time_ms": 57.55574395880103,
+      "evaluation_times_ms": [
+        324.730277,
+        324.776444,
+        324.415904,
+        324.793926,
+        324.775207
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3514.6957
+    }
+  },
+  "{\"x\":\"bf16[32768,5120]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 191.41332805156708,
+      "lower_time_ms": 59.62688289582729,
+      "evaluation_times_ms": [
+        324.390661,
+        324.349291,
+        324.152964,
+        324.42709,
+        324.474224
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3514.826788
+    }
+  },
+  "{\"x\":\"f32[32768,5120]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 237.72981599904597,
+      "lower_time_ms": 54.46910602040589,
+      "evaluation_times_ms": [
+        603.220243,
+        605.166926,
+        605.507558,
+        605.601916,
+        606.664351
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3896.393756
+    }
+  },
+  "{\"x\":\"f32[32768,5120]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 168.91588107682765,
+      "lower_time_ms": 52.84943105652928,
+      "evaluation_times_ms": [
+        603.193765,
+        605.400169,
+        605.230248,
+        605.009732,
+        604.051159
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3896.524844
+    }
+  },
+  "{\"x\":\"bf16[32768,5120]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 135.780509095639,
+      "lower_time_ms": 56.46547093056142,
+      "evaluation_times_ms": [
+        325.070883,
+        325.10165,
+        325.312103,
+        324.968569,
+        325.136412
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3514.6957
+    }
+  },
+  "{\"x\":\"bf16[32768,5120]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[5120,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 141.1720789037645,
+      "lower_time_ms": 56.6970210056752,
+      "evaluation_times_ms": [
+        324.684888,
+        324.753752,
+        324.43246,
+        324.981585,
+        325.257644
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3514.826788
+    }
+  },
+  "{\"x\":\"bf16[32768,4096]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 884.014432085678,
+      "lower_time_ms": 60.28333795256913,
+      "evaluation_times_ms": [
+        274.740279,
+        274.902796,
+        274.740148,
+        274.733234,
+        274.723343
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2805.08418
+    }
+  },
+  "{\"x\":\"bf16[32768,4096]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 519.7918470948935,
+      "lower_time_ms": 59.123091865330935,
+      "evaluation_times_ms": [
+        274.680698,
+        274.791764,
+        274.847617,
+        274.816845,
+        274.817548
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2805.215268
+    }
+  },
+  "{\"x\":\"f32[32768,4096]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 375.29746792279184,
+      "lower_time_ms": 55.398483062162995,
+      "evaluation_times_ms": [
+        491.028754,
+        493.307208,
+        494.005891,
+        492.697795,
+        494.529197
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3119.661084
+    }
+  },
+  "{\"x\":\"f32[32768,4096]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 166.55056807212532,
+      "lower_time_ms": 58.95972391590476,
+      "evaluation_times_ms": [
+        494.595383,
+        495.049003,
+        495.471502,
+        496.367849,
+        496.117139
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3119.792172
+    }
+  },
+  "{\"x\":\"bf16[32768,4096]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 495.8661920391023,
+      "lower_time_ms": 55.85622019134462,
+      "evaluation_times_ms": [
+        275.63444,
+        275.621538,
+        275.509444,
+        276.294051,
+        275.501522
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2805.08418
+    }
+  },
+  "{\"x\":\"bf16[32768,4096]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[4096,151936]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 467.9050398990512,
+      "lower_time_ms": 58.146280935034156,
+      "evaluation_times_ms": [
+        274.931789,
+        275.070264,
+        274.933217,
+        274.941956,
+        274.908513
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2805.215268
+    }
+  },
+  "{\"x\":\"bf16[1024,2560]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 604.3701148591936,
+      "lower_time_ms": 51.14512192085385,
+      "evaluation_times_ms": [
+        13.058174,
+        13.05223,
+        13.059012,
+        13.056486,
+        10.503895
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1366.306824
+    }
+  },
+  "{\"x\":\"bf16[1024,2560]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 110.23765220306814,
+      "lower_time_ms": 48.95152384415269,
+      "evaluation_times_ms": [
+        10.532515,
+        10.531564,
+        10.53089,
+        10.535808,
+        10.535236
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1366.30684
+    }
+  },
+  "{\"x\":\"f32[1024,2560]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 315.8134529367089,
+      "lower_time_ms": 47.788484022021294,
+      "evaluation_times_ms": [
+        17.477319,
+        17.486097,
+        17.489168,
+        17.482856,
+        17.471558
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1386.233864
+    }
+  },
+  "{\"x\":\"f32[1024,2560]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 91.91318205557764,
+      "lower_time_ms": 46.038424130529165,
+      "evaluation_times_ms": [
+        17.448367,
+        17.446737,
+        17.440847,
+        17.440152,
+        17.451256
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1386.23388
+    }
+  },
+  "{\"x\":\"bf16[1024,2560]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 129.12283185869455,
+      "lower_time_ms": 49.473088001832366,
+      "evaluation_times_ms": [
+        10.530461,
+        10.519611,
+        10.520184,
+        10.520046,
+        10.516566
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1366.306824
+    }
+  },
+  "{\"x\":\"bf16[1024,2560]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 110.43265298940241,
+      "lower_time_ms": 49.9921899754554,
+      "evaluation_times_ms": [
+        10.463887,
+        10.470301,
+        10.467937,
+        10.466105,
+        10.469244
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1366.30684
+    }
+  },
+  "{\"x\":\"f32[1024,2560]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 89.1840138938278,
+      "lower_time_ms": 45.13334692455828,
+      "evaluation_times_ms": [
+        17.473865,
+        17.48189,
+        17.469165,
+        17.480634,
+        17.473085
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1386.233864
+    }
+  },
+  "{\"x\":\"f32[1024,2560]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 90.74572590179741,
+      "lower_time_ms": 45.10379210114479,
+      "evaluation_times_ms": [
+        17.444772,
+        17.447302,
+        17.443902,
+        17.454141,
+        17.456423
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1386.23388
+    }
+  },
+  "{\"x\":\"bf16[2048,2560]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 325.5543939303607,
+      "lower_time_ms": 48.619979061186314,
+      "evaluation_times_ms": [
+        21.139906,
+        21.134054,
+        21.141729,
+        21.132489,
+        21.135311
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1376.800788
+    }
+  },
+  "{\"x\":\"bf16[2048,2560]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 132.67092406749725,
+      "lower_time_ms": 55.32922502607107,
+      "evaluation_times_ms": [
+        21.121096,
+        21.13101,
+        21.126046,
+        21.125254,
+        21.127741
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1376.808996
+    }
+  },
+  "{\"x\":\"f32[2048,2560]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 152.3209100123495,
+      "lower_time_ms": 46.17961891926825,
+      "evaluation_times_ms": [
+        35.051481,
+        35.072444,
+        35.063439,
+        35.065525,
+        35.071612
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1407.213592
+    }
+  },
+  "{\"x\":\"f32[2048,2560]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 103.04596205241978,
+      "lower_time_ms": 48.90236095525324,
+      "evaluation_times_ms": [
+        34.953721,
+        34.96404,
+        35.022922,
+        34.873861,
+        34.888119
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1407.2218
+    }
+  },
+  "{\"x\":\"bf16[2048,2560]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 160.01112200319767,
+      "lower_time_ms": 47.809145879000425,
+      "evaluation_times_ms": [
+        21.035335,
+        21.030663,
+        21.032476,
+        21.034698,
+        21.034955
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1376.800788
+    }
+  },
+  "{\"x\":\"bf16[2048,2560]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 120.49601296894252,
+      "lower_time_ms": 47.647614032030106,
+      "evaluation_times_ms": [
+        21.010498,
+        21.018108,
+        21.008946,
+        21.009583,
+        21.004968
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1376.808996
+    }
+  },
+  "{\"x\":\"f32[2048,2560]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 101.33589804172516,
+      "lower_time_ms": 45.138621935620904,
+      "evaluation_times_ms": [
+        34.989552,
+        34.96345,
+        34.965225000000004,
+        35.110897,
+        34.880425
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1407.213592
+    }
+  },
+  "{\"x\":\"f32[2048,2560]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 101.62038914859295,
+      "lower_time_ms": 44.59875705651939,
+      "evaluation_times_ms": [
+        34.922836000000004,
+        34.89592,
+        34.901475,
+        35.02325,
+        34.793708
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1407.2218
+    }
+  },
+  "{\"x\":\"bf16[4096,2560]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 396.9860221259296,
+      "lower_time_ms": 49.801114946603775,
+      "evaluation_times_ms": [
+        52.95717,
+        43.853883,
+        42.59077,
+        42.571861,
+        42.452244
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1387.29474
+    }
+  },
+  "{\"x\":\"bf16[4096,2560]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 150.00299201346934,
+      "lower_time_ms": 49.371419940143824,
+      "evaluation_times_ms": [
+        42.214137,
+        42.210496,
+        42.206268,
+        42.211014,
+        42.23937
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1387.31114
+    }
+  },
+  "{\"x\":\"f32[4096,2560]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 267.5773410592228,
+      "lower_time_ms": 45.53343611769378,
+      "evaluation_times_ms": [
+        70.393554,
+        70.465695,
+        70.462064,
+        70.541957,
+        70.570265
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1428.193304
+    }
+  },
+  "{\"x\":\"f32[4096,2560]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 100.11645802296698,
+      "lower_time_ms": 45.20492302253842,
+      "evaluation_times_ms": [
+        70.461293,
+        70.438143,
+        70.556628,
+        70.559383,
+        70.593866
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1428.209704
+    }
+  },
+  "{\"x\":\"bf16[4096,2560]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 125.396145042032,
+      "lower_time_ms": 48.10730810277164,
+      "evaluation_times_ms": [
+        42.272219,
+        42.234491,
+        42.243109,
+        42.250867,
+        42.324547
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1387.29474
+    }
+  },
+  "{\"x\":\"bf16[4096,2560]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 115.3254380915314,
+      "lower_time_ms": 46.86738317832351,
+      "evaluation_times_ms": [
+        42.262306,
+        42.260658,
+        42.304844,
+        42.344158,
+        42.325987
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1387.31114
+    }
+  },
+  "{\"x\":\"f32[4096,2560]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 101.7856439575553,
+      "lower_time_ms": 45.72589020244777,
+      "evaluation_times_ms": [
+        70.51239,
+        70.574042,
+        70.628982,
+        70.921333,
+        70.647448
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1428.193304
+    }
+  },
+  "{\"x\":\"f32[4096,2560]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 100.54130991920829,
+      "lower_time_ms": 45.270964968949556,
+      "evaluation_times_ms": [
+        70.53476500000001,
+        70.669291,
+        70.695755,
+        70.754022,
+        70.71317
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1428.209704
+    }
+  },
+  "{\"x\":\"bf16[16384,2560]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 351.27925989218056,
+      "lower_time_ms": 49.21131581068039,
+      "evaluation_times_ms": [
+        169.296351,
+        169.331848,
+        169.531289,
+        169.526145,
+        169.58506
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1450.258452
+    }
+  },
+  "{\"x\":\"bf16[16384,2560]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 130.97311602905393,
+      "lower_time_ms": 48.37282397784293,
+      "evaluation_times_ms": [
+        169.81569,
+        169.957887,
+        170.104677,
+        170.154198,
+        170.002009
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1450.324004
+    }
+  },
+  "{\"x\":\"f32[16384,2560]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 166.46786383353174,
+      "lower_time_ms": 46.589023899286985,
+      "evaluation_times_ms": [
+        283.649388,
+        284.016204,
+        284.9143,
+        284.188009,
+        284.937255
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1554.071576
+    }
+  },
+  "{\"x\":\"f32[16384,2560]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 101.15332808345556,
+      "lower_time_ms": 47.48180485330522,
+      "evaluation_times_ms": [
+        283.062667,
+        284.343613,
+        284.620045,
+        284.386987,
+        284.607316
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1554.137128
+    }
+  },
+  "{\"x\":\"bf16[16384,2560]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 118.31165617331862,
+      "lower_time_ms": 48.71043795719743,
+      "evaluation_times_ms": [
+        169.830352,
+        170.005959,
+        169.989455,
+        170.171829,
+        169.984746
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1450.258452
+    }
+  },
+  "{\"x\":\"bf16[16384,2560]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 118.49756585434079,
+      "lower_time_ms": 47.354927053675056,
+      "evaluation_times_ms": [
+        169.217648,
+        169.455351,
+        169.550468,
+        169.535485,
+        169.463742
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1450.324004
+    }
+  },
+  "{\"x\":\"f32[16384,2560]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 101.32541391067207,
+      "lower_time_ms": 44.60735805332661,
+      "evaluation_times_ms": [
+        284.521475,
+        284.776912,
+        284.86451,
+        284.987289,
+        285.028272
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1554.071576
+    }
+  },
+  "{\"x\":\"f32[16384,2560]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 100.44199088588357,
+      "lower_time_ms": 45.20617704838514,
+      "evaluation_times_ms": [
+        284.939846,
+        285.211026,
+        285.374947,
+        285.439534,
+        285.596729
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1554.137128
+    }
+  },
+  "{\"x\":\"bf16[32768,2560]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 489.21450099442154,
+      "lower_time_ms": 49.61698300030548,
+      "evaluation_times_ms": [
+        335.000471,
+        334.895083,
+        335.207293,
+        335.19434,
+        335.222876
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1534.210068
+    }
+  },
+  "{\"x\":\"bf16[32768,2560]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 170.39633900276385,
+      "lower_time_ms": 49.10146500333212,
+      "evaluation_times_ms": [
+        334.255173,
+        334.235205,
+        334.264235,
+        334.362256,
+        333.917576
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1534.341156
+    }
+  },
+  "{\"x\":\"f32[32768,2560]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 281.6288110043388,
+      "lower_time_ms": 46.9476099970052,
+      "evaluation_times_ms": [
+        562.650583,
+        565.528111,
+        566.289224,
+        567.681929,
+        565.535933
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1721.909272
+    }
+  },
+  "{\"x\":\"f32[32768,2560]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 106.71770099725109,
+      "lower_time_ms": 45.12688500108197,
+      "evaluation_times_ms": [
+        563.628577,
+        563.711061,
+        565.4939,
+        566.959991,
+        567.107534
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1722.04036
+    }
+  },
+  "{\"x\":\"bf16[32768,2560]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 138.36418400751427,
+      "lower_time_ms": 51.51838800520636,
+      "evaluation_times_ms": [
+        332.612096,
+        332.729813,
+        332.823834,
+        332.793236,
+        334.218996
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1534.210068
+    }
+  },
+  "{\"x\":\"bf16[32768,2560]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 121.95075199997518,
+      "lower_time_ms": 51.70724500203505,
+      "evaluation_times_ms": [
+        333.89711,
+        334.174417,
+        334.140124,
+        334.11183,
+        334.121354
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1534.341156
+    }
+  },
+  "{\"x\":\"f32[32768,2560]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[2560,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 103.81504699762445,
+      "lower_time_ms": 47.053521004272625,
+      "evaluation_times_ms": [
+        563.427265,
+        566.031337,
+        566.925971,
+        564.768099,
+        566.041146
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1721.909272
+    }
+  },
+  "{\"x\":\"bf16[1024,3840]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 355.5937190540135,
+      "lower_time_ms": 52.91225085966289,
+      "evaluation_times_ms": [
+        17.193723,
+        17.195346,
+        17.18985,
+        17.187984,
+        13.78521
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2045.259784
+    }
+  },
+  "{\"x\":\"bf16[1024,3840]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 110.70536100305617,
+      "lower_time_ms": 50.28802715241909,
+      "evaluation_times_ms": [
+        13.788485,
+        13.783053,
+        13.793867,
+        13.787956,
+        13.796806
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2045.2598
+    }
+  },
+  "{\"x\":\"f32[1024,3840]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 349.7748139780015,
+      "lower_time_ms": 47.49992396682501,
+      "evaluation_times_ms": [
+        24.401959,
+        24.412698,
+        24.403746,
+        24.502892,
+        24.393871
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2073.051144
+    }
+  },
+  "{\"x\":\"f32[1024,3840]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 90.56479297578335,
+      "lower_time_ms": 46.799372183158994,
+      "evaluation_times_ms": [
+        24.414021,
+        24.411893,
+        24.555466,
+        24.399318,
+        24.40971
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2073.05116
+    }
+  },
+  "{\"x\":\"bf16[1024,3840]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 439.652623841539,
+      "lower_time_ms": 49.24679617397487,
+      "evaluation_times_ms": [
+        13.815977,
+        13.810354,
+        13.818096,
+        13.818695,
+        13.816312
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2045.259784
+    }
+  },
+  "{\"x\":\"bf16[1024,3840]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 114.03259192593396,
+      "lower_time_ms": 46.80321901105344,
+      "evaluation_times_ms": [
+        13.817656,
+        13.819354,
+        13.814369,
+        13.819655000000001,
+        13.82474
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2045.2598
+    }
+  },
+  "{\"x\":\"f32[1024,3840]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 93.66379491984844,
+      "lower_time_ms": 45.56735907681286,
+      "evaluation_times_ms": [
+        24.44145,
+        24.446166,
+        24.448993,
+        24.43339,
+        24.429961
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2073.051144
+    }
+  },
+  "{\"x\":\"f32[1024,3840]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 92.24924398586154,
+      "lower_time_ms": 46.06271185912192,
+      "evaluation_times_ms": [
+        24.380636,
+        24.385276,
+        24.373018,
+        24.38704,
+        24.387089
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2073.05116
+    }
+  },
+  "{\"x\":\"bf16[2048,3840]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 475.1306849066168,
+      "lower_time_ms": 50.865821074694395,
+      "evaluation_times_ms": [
+        27.616289000000002,
+        27.61382,
+        27.612916,
+        27.622153,
+        27.636109
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2060.996628
+    }
+  },
+  "{\"x\":\"bf16[2048,3840]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 149.58704612217844,
+      "lower_time_ms": 52.770251175388694,
+      "evaluation_times_ms": [
+        27.593725,
+        27.589052,
+        27.59593,
+        27.585764,
+        27.578148
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2061.004836
+    }
+  },
+  "{\"x\":\"f32[2048,3840]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 231.86410800553858,
+      "lower_time_ms": 46.27922200597823,
+      "evaluation_times_ms": [
+        48.821139,
+        48.841462,
+        48.944844,
+        48.810821,
+        48.806007
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2104.516632
+    }
+  },
+  "{\"x\":\"f32[2048,3840]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 102.8113488573581,
+      "lower_time_ms": 47.50069114379585,
+      "evaluation_times_ms": [
+        48.870277,
+        48.860523,
+        48.87439,
+        48.873437,
+        48.869866
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2104.52484
+    }
+  },
+  "{\"x\":\"bf16[2048,3840]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 138.1019288673997,
+      "lower_time_ms": 48.345751129090786,
+      "evaluation_times_ms": [
+        27.596765,
+        27.589865,
+        27.591721,
+        27.590747,
+        27.594107
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2060.996628
+    }
+  },
+  "{\"x\":\"bf16[2048,3840]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 125.20791310817003,
+      "lower_time_ms": 48.663868103176355,
+      "evaluation_times_ms": [
+        27.604636,
+        27.597281,
+        27.603038,
+        27.60436,
+        27.614835
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2061.004836
+    }
+  },
+  "{\"x\":\"f32[2048,3840]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 103.38656906969845,
+      "lower_time_ms": 45.81053485162556,
+      "evaluation_times_ms": [
+        48.873679,
+        48.875969,
+        48.906982,
+        48.91404,
+        48.898257
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2104.516632
+    }
+  },
+  "{\"x\":\"f32[2048,3840]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 106.48451512679458,
+      "lower_time_ms": 46.65148910135031,
+      "evaluation_times_ms": [
+        48.830512999999996,
+        48.827538,
+        48.825634,
+        48.822232,
+        48.837604
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2104.52484
+    }
+  },
+  "{\"x\":\"bf16[4096,3840]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 416.2528140004724,
+      "lower_time_ms": 54.39462303183973,
+      "evaluation_times_ms": [
+        68.939352,
+        54.95345,
+        55.042531,
+        54.934691,
+        54.917365
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2076.73346
+    }
+  },
+  "{\"x\":\"bf16[4096,3840]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 169.1334107890725,
+      "lower_time_ms": 56.46561388857663,
+      "evaluation_times_ms": [
+        55.361405,
+        55.373796,
+        55.383708,
+        55.376261,
+        55.382201
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2076.74986
+    }
+  },
+  "{\"x\":\"f32[4096,3840]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 237.93491208925843,
+      "lower_time_ms": 53.27306315302849,
+      "evaluation_times_ms": [
+        97.886872,
+        97.878054,
+        97.862663,
+        97.878454,
+        97.935937
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2135.982104
+    }
+  },
+  "{\"x\":\"f32[4096,3840]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 120.1282988768071,
+      "lower_time_ms": 53.3171019051224,
+      "evaluation_times_ms": [
+        97.695801,
+        97.866738,
+        97.739506,
+        97.708659,
+        97.711952
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2135.998504
+    }
+  },
+  "{\"x\":\"bf16[4096,3840]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 129.7566459979862,
+      "lower_time_ms": 49.623362021520734,
+      "evaluation_times_ms": [
+        55.27359,
+        55.272035,
+        55.281025,
+        55.264268,
+        55.270269
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2076.73346
+    }
+  },
+  "{\"x\":\"bf16[4096,3840]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 133.5942349396646,
+      "lower_time_ms": 56.35432596318424,
+      "evaluation_times_ms": [
+        55.554285,
+        55.559758,
+        55.524583,
+        55.524923,
+        55.536901
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2076.74986
+    }
+  },
+  "{\"x\":\"f32[4096,3840]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 119.7391648311168,
+      "lower_time_ms": 51.7376649659127,
+      "evaluation_times_ms": [
+        97.632425,
+        97.415928,
+        97.421663,
+        97.427808,
+        97.432689
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2135.982104
+    }
+  },
+  "{\"x\":\"f32[4096,3840]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 116.99861311353743,
+      "lower_time_ms": 49.52427092939615,
+      "evaluation_times_ms": [
+        97.387861,
+        97.535978,
+        97.441535,
+        97.450482,
+        98.063579
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2135.998504
+    }
+  },
+  "{\"x\":\"bf16[16384,3840]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 256.25921692699194,
+      "lower_time_ms": 55.241266964003444,
+      "evaluation_times_ms": [
+        221.031632,
+        220.956294,
+        220.946245,
+        220.90695,
+        220.939649
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2171.154452
+    }
+  },
+  "{\"x\":\"bf16[16384,3840]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 157.81326591968536,
+      "lower_time_ms": 55.31539209187031,
+      "evaluation_times_ms": [
+        220.296153,
+        220.321551,
+        220.335391,
+        220.363423,
+        220.337568
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2171.220004
+    }
+  },
+  "{\"x\":\"f32[16384,3840]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 211.70245786197484,
+      "lower_time_ms": 52.13309405371547,
+      "evaluation_times_ms": [
+        389.928351,
+        390.493144,
+        392.362765,
+        391.815217,
+        393.18473
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2324.774936
+    }
+  },
+  "{\"x\":\"f32[16384,3840]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 115.27022905647755,
+      "lower_time_ms": 67.80335307121277,
+      "evaluation_times_ms": [
+        392.910016,
+        392.920789,
+        392.872796,
+        392.90375,
+        392.969001
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2324.840488
+    }
+  },
+  "{\"x\":\"bf16[16384,3840]\",\"labels\":\"i32[16384]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 129.68673999421299,
+      "lower_time_ms": 55.54305505938828,
+      "evaluation_times_ms": [
+        221.237121,
+        221.281604,
+        221.024046,
+        221.239958,
+        221.248574
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2171.154452
+    }
+  },
+  "{\"x\":\"bf16[32768,3840]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 443.7357730057556,
+      "lower_time_ms": 49.83648000052199,
+      "evaluation_times_ms": [
+        440.924614,
+        441.048114,
+        441.019093,
+        441.007542,
+        441.104999
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2297.049108
+    }
+  },
+  "{\"x\":\"bf16[32768,3840]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 136.63797100889497,
+      "lower_time_ms": 48.95569401560351,
+      "evaluation_times_ms": [
+        441.222036,
+        441.188478,
+        441.2823,
+        441.906671,
+        441.912118
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2297.180196
+    }
+  },
+  "{\"x\":\"bf16[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 617.9177230224013,
+      "lower_time_ms": 65.01310877501965,
+      "evaluation_times_ms": [
+        10.379343,
+        10.381038,
+        10.381221,
+        10.375626,
+        9.8735
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2141.204488
+    }
+  },
+  "{\"x\":\"bf16[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 203.20254494436085,
+      "lower_time_ms": 61.19401287287474,
+      "evaluation_times_ms": [
+        9.860065,
+        9.8553,
+        9.857036,
+        9.860036000000001,
+        9.860058
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2141.2086
+    }
+  },
+  "{\"x\":\"f32[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 377.69356998614967,
+      "lower_time_ms": 58.43986803665757,
+      "evaluation_times_ms": [
+        17.33598,
+        17.322025,
+        17.328844,
+        17.332916,
+        14.234416
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2170.568712
+    }
+  },
+  "{\"x\":\"f32[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 194.0681270789355,
+      "lower_time_ms": 56.69390200637281,
+      "evaluation_times_ms": [
+        14.212713,
+        14.218356,
+        14.215057,
+        14.208981,
+        14.212809
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2170.568728
+    }
+  },
+  "{\"x\":\"bf16[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 146.27664699219167,
+      "lower_time_ms": 58.384009171277285,
+      "evaluation_times_ms": [
+        8.641125,
+        8.634474,
+        8.638787,
+        8.633483,
+        8.638792
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2141.204488
+    }
+  },
+  "{\"x\":\"bf16[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 130.63424499705434,
+      "lower_time_ms": 56.55515310354531,
+      "evaluation_times_ms": [
+        8.60106,
+        8.603459,
+        8.59833,
+        8.599873,
+        8.598495
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2141.2086
+    }
+  },
+  "{\"x\":\"f32[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 123.67651588283479,
+      "lower_time_ms": 55.91178894974291,
+      "evaluation_times_ms": [
+        14.260461,
+        14.263513,
+        14.256487,
+        14.260132,
+        14.263717
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2170.568712
+    }
+  },
+  "{\"x\":\"f32[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 130.9149970766157,
+      "lower_time_ms": 56.013355031609535,
+      "evaluation_times_ms": [
+        14.313631,
+        14.303973,
+        14.312266,
+        14.312874,
+        14.318325
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2170.568728
+    }
+  },
+  "{\"x\":\"bf16[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 381.354384124279,
+      "lower_time_ms": 59.413449140265584,
+      "evaluation_times_ms": [
+        15.700086,
+        15.709797,
+        15.708584,
+        15.700089,
+        15.703347
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2166.366228
+    }
+  },
+  "{\"x\":\"bf16[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 196.70232199132442,
+      "lower_time_ms": 60.81841001287103,
+      "evaluation_times_ms": [
+        15.703569,
+        15.699617,
+        15.698437,
+        15.69541,
+        15.69294
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2166.374436
+    }
+  },
+  "{\"x\":\"f32[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 231.41208989545703,
+      "lower_time_ms": 61.957558151334524,
+      "evaluation_times_ms": [
+        26.864268,
+        26.874264,
+        26.875399,
+        26.871774,
+        26.851548
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2220.908572
+    }
+  },
+  "{\"x\":\"f32[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 201.9986710511148,
+      "lower_time_ms": 60.876511968672276,
+      "evaluation_times_ms": [
+        26.923837,
+        26.929879,
+        26.927706,
+        26.926265,
+        26.93114
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2220.91678
+    }
+  },
+  "{\"x\":\"bf16[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 172.0518849324435,
+      "lower_time_ms": 60.689316131174564,
+      "evaluation_times_ms": [
+        15.698591,
+        15.700308,
+        15.667379,
+        15.662268,
+        15.664394
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2166.366228
+    }
+  },
+  "{\"x\":\"bf16[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 148.5115820541978,
+      "lower_time_ms": 59.79890190064907,
+      "evaluation_times_ms": [
+        15.714286,
+        15.71003,
+        15.726701,
+        15.712846,
+        15.707876
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2166.374436
+    }
+  },
+  "{\"x\":\"f32[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 130.42856100946665,
+      "lower_time_ms": 65.58512104675174,
+      "evaluation_times_ms": [
+        26.867819,
+        26.869816,
+        26.880097,
+        26.872607,
+        26.880459
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2220.908572
+    }
+  },
+  "{\"x\":\"f32[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"sum\",\"return_residuals\":true}": {
+    "{\"b_block_size\":1024,\"v_block_size\":2048}": {
+      "compile_time_ms": 131.17067492567003,
+      "lower_time_ms": 60.03637588582933,
+      "evaluation_times_ms": [
+        26.983132,
+        26.982076,
+        26.966873,
+        26.98967,
+        26.982103
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2220.91678
+    }
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "{\"ql_nope\":\"f8_e4m3fn[128,4,512]\",\"q_pe\":\"f8_e4m3fn[4,128,64]\",\"new_kv_c\":\"f8_e4m3fn[4,512]\",\"new_k_pe\":\"f8_e4m3fn[4,64]\",\"cache_kv\":\"f8_e4m3fn[448,640,1024]\",\"kv_lens\":\"i32[32]\",\"page_indices\":\"i32[448]\",\"cu_q_lens\":\"i32[33]\",\"distribution\":\"i32[3]\",\"sm_scale\":0.07216878364870322,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"q_scale\":1.0,\"k_scale\":1.0,\"v_scale\":1.0,\"s_dtype\":\"jax.numpy.bfloat16\",\"schedules\":null,\"debug_mode\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 3179.2167145758867,
+      "lower_time_ms": 61.687106266617775,
+      "evaluation_times_ms": [
+        2.569,
+        2.568,
+        2.569,
+        2.568,
+        2.568
+      ],
+      "metadata": {},
+      "peak_memory_mb": 881.388576
+    }
+  },
+  "{\"ql_nope\":\"f8_e4m3fn[128,8,512]\",\"q_pe\":\"f8_e4m3fn[8,128,64]\",\"new_kv_c\":\"f8_e4m3fn[8,512]\",\"new_k_pe\":\"f8_e4m3fn[8,64]\",\"cache_kv\":\"f8_e4m3fn[448,640,1024]\",\"kv_lens\":\"i32[32]\",\"page_indices\":\"i32[448]\",\"cu_q_lens\":\"i32[33]\",\"distribution\":\"i32[3]\",\"sm_scale\":0.07216878364870322,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"q_scale\":1.0,\"k_scale\":1.0,\"v_scale\":1.0,\"s_dtype\":\"jax.numpy.bfloat16\",\"schedules\":null,\"debug_mode\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 3288.527902914211,
+      "lower_time_ms": 56.95871892385185,
+      "evaluation_times_ms": [
+        4.373,
+        4.372,
+        4.373,
+        4.372,
+        4.372
+      ],
+      "metadata": {},
+      "peak_memory_mb": 882.996256
+    }
+  },
+  "{\"ql_nope\":\"f8_e4m3fn[128,1024,512]\",\"q_pe\":\"f8_e4m3fn[1024,128,64]\",\"new_kv_c\":\"f8_e4m3fn[1024,512]\",\"new_k_pe\":\"f8_e4m3fn[1024,64]\",\"cache_kv\":\"f8_e4m3fn[448,640,1024]\",\"kv_lens\":\"i32[32]\",\"page_indices\":\"i32[448]\",\"cu_q_lens\":\"i32[33]\",\"distribution\":\"i32[3]\",\"sm_scale\":0.07216878364870322,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"q_scale\":1.0,\"k_scale\":1.0,\"v_scale\":1.0,\"s_dtype\":\"jax.numpy.bfloat16\",\"schedules\":null,\"debug_mode\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 2277.0522609998807,
+      "lower_time_ms": 58.1452590004119,
+      "evaluation_times_ms": [
+        219.171,
+        219.166,
+        219.167,
+        219.164,
+        219.169
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2344.96976
+    }
+  }
+}

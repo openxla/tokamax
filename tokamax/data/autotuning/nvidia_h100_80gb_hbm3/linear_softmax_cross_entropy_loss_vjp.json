@@ -1870,7 +1870,21 @@
       "peak_memory_mb": 45839.155232
     }
   },
-  "{\"residuals\":[\"f32[32768]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"f32[32768,7168]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {},
+  "{\"residuals\":[\"f32[32768]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"f32[32768,7168]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 119.46020300001692,
+      "lower_time_ms": 23.806168000021444,
+      "evaluation_times_ms": [
+        582.802742,
+        580.442899,
+        581.5176329999999,
+        579.121851,
+        578.348709
+      ],
+      "metadata": {},
+      "peak_memory_mb": 41017.016352
+    }
+  },
   "{\"residuals\":[\"bf16[32768]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"bf16[32768,7168]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
     "{}": {
       "compile_time_ms": 20863.728768000103,
@@ -1886,7 +1900,21 @@
       "peak_memory_mb": 23736.418336
     }
   },
-  "{\"residuals\":[\"f32[32768]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"f32[32768,7168]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {},
+  "{\"residuals\":[\"f32[32768]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"f32[32768,7168]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 65.41439500000479,
+      "lower_time_ms": 16.725941999993665,
+      "evaluation_times_ms": [
+        582.112775,
+        581.63409,
+        579.294479,
+        579.409293,
+        578.860368
+      ],
+      "metadata": {},
+      "peak_memory_mb": 41017.016352
+    }
+  },
   "{\"residuals\":[\"f32[1024]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"f32[1024,2880]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
     "{}": {
       "compile_time_ms": 2512.129097999832,
@@ -2920,6 +2948,126 @@
       ],
       "metadata": {},
       "peak_memory_mb": 32187.285536
+    }
+  },
+  "{\"residuals\":[\"f32[32768]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"bf16[32768,7168]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 134.1941590000033,
+      "lower_time_ms": 16.875502999994296,
+      "evaluation_times_ms": [
+        482.087708,
+        475.635143,
+        477.14316,
+        482.802123,
+        479.307904
+      ],
+      "metadata": {},
+      "peak_memory_mb": 32141.869088
+    }
+  },
+  "{\"residuals\":[\"f32[8192]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"bf16[8192,2880]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 130.50883500000054,
+      "lower_time_ms": 23.148191999950996,
+      "evaluation_times_ms": [
+        83.35731200000001,
+        78.931383,
+        79.782098,
+        85.825044,
+        79.815315
+      ],
+      "metadata": {},
+      "peak_memory_mb": 13500.334112
+    }
+  },
+  "{\"residuals\":[\"f32[8192]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"bf16[8192,2880]\",\"labels\":\"i32[8192]\",\"w\":\"bf16[2880,201088]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 105.18895799998518,
+      "lower_time_ms": 17.124461999969753,
+      "evaluation_times_ms": [
+        77.80278,
+        78.363386,
+        78.334937,
+        78.514456,
+        79.37202
+      ],
+      "metadata": {},
+      "peak_memory_mb": 13500.334112
+    }
+  },
+  "{\"residuals\":[\"f32[32768]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"bf16[32768,3840]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 317.2534790000441,
+      "lower_time_ms": 45.722770999987006,
+      "evaluation_times_ms": [
+        529.945543,
+        536.920204,
+        544.617747,
+        541.028179,
+        538.355676
+      ],
+      "metadata": {},
+      "peak_memory_mb": 58334.77328
+    }
+  },
+  "{\"residuals\":[\"f32[1024]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"bf16[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 148.4456539619714,
+      "lower_time_ms": 21.764252975117415,
+      "evaluation_times_ms": [
+        10.589451,
+        10.59726,
+        10.596811,
+        10.59246,
+        10.60494
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3752.865828
+    }
+  },
+  "{\"residuals\":[\"f32[1024]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"bf16[1024,4096]\",\"labels\":\"i32[1024]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 130.65040699439123,
+      "lower_time_ms": 16.84812200255692,
+      "evaluation_times_ms": [
+        10.593388,
+        10.598091,
+        10.597996,
+        10.622188,
+        10.602188
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3752.865824
+    }
+  },
+  "{\"residuals\":[\"f32[2048]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"bf16[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"mean\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 291.8960549868643,
+      "lower_time_ms": 16.947966010775417,
+      "evaluation_times_ms": [
+        18.400692,
+        18.709013,
+        18.623541,
+        18.526101,
+        18.885557
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4320.157732
+    }
+  },
+  "{\"residuals\":[\"f32[2048]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"bf16[2048,4096]\",\"labels\":\"i32[2048]\",\"w\":\"bf16[4096,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 91.2891710177064,
+      "lower_time_ms": 16.50969299953431,
+      "evaluation_times_ms": [
+        18.416787,
+        18.398003,
+        18.407412,
+        18.753524,
+        19.070901
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4320.157728
     }
   }
 }
