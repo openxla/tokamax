@@ -1167,8 +1167,6 @@ def inner_kernel(
     else:
       acc_ref[:acc_m] = acc
 
-  num_k = pl.cdiv(cfgs.dims.size_k, cfgs.tiles.tile_k)
-
   def run_matmul_step(bucket_idx: int):
     bucket_m = cfgs.tiles.bucket_base * (bucket_idx + 1)
 
@@ -1176,45 +1174,34 @@ def inner_kernel(
     def matmul_first_last():
       _matmul(is_first_k_step=True, is_last_k_step=True, bucket_m=bucket_m)
 
-    if num_k == 1:
-      matmul_first_last()
-      return
-
     @jax.named_scope(f"bm{bucket_m}_first")
     def matmul_first():
       _matmul(is_first_k_step=True, is_last_k_step=False, bucket_m=bucket_m)
-
-    @jax.named_scope(f"bm{bucket_m}_last")
-    def matmul_last():
-      _matmul(is_first_k_step=False, is_last_k_step=True, bucket_m=bucket_m)
-
-    k_id = step.index[2]
-    is_first_k_step = k_id == 0
-    if num_k == 2:
-      lax.cond(is_first_k_step, matmul_first, matmul_last)
-      return
 
     @jax.named_scope(f"bm{bucket_m}_mid")
     def matmul_mid():
       _matmul(is_first_k_step=False, is_last_k_step=False, bucket_m=bucket_m)
 
+    @jax.named_scope(f"bm{bucket_m}_last")
+    def matmul_last():
+      _matmul(is_first_k_step=False, is_last_k_step=True, bucket_m=bucket_m)
+
+    num_k = pl.cdiv(cfgs.dims.size_k, cfgs.tiles.tile_k)
+    k_id = step.index[2]
+    is_first_k_step = k_id == 0
     is_last_k_step = k_id == (num_k - 1)
+
     lax.cond(
         is_first_k_step,
         lambda: lax.cond(is_last_k_step, matmul_first_last, matmul_first),
         lambda: lax.cond(is_last_k_step, matmul_last, matmul_mid),
     )
 
-  num_buckets = cfgs.tiles.tile_m // cfgs.tiles.bucket_base
-  if num_buckets == 1:
-    run_matmul_step(bucket_idx=0)
-  else:
-    branches = [
-        functools.partial(run_matmul_step, bucket_idx=bucket_idx)
-        for bucket_idx in range(num_buckets)
-    ]
-    bucket_idx = select_bucket_idx(m_end_local, cfgs.tiles.bucket_base)
-    lax.switch(bucket_idx, branches)
+  branches = []
+  for bucket_idx in range(cfgs.tiles.tile_m // cfgs.tiles.bucket_base):
+    branches.append(functools.partial(run_matmul_step, bucket_idx=bucket_idx))
+  bucket_idx = select_bucket_idx(m_end_local, cfgs.tiles.bucket_base)
+  lax.switch(bucket_idx, branches)
 
 
 def select_bucket_idx(m_end_local: jax.Array, bucket_base: int) -> jax.Array:
@@ -1238,41 +1225,19 @@ def select_bucket_idx(m_end_local: jax.Array, bucket_base: int) -> jax.Array:
 def _start_m_offset(
     lhs_group_sizes_ref: jax.Array,  # int32[size_lhs_group]
     group_offset: jax.Array,
-    unroll: int = 8,
 ) -> jax.Array:
   """Returns the sum of the sizes of the groups before group_offset.
 
   Args:
-    lhs_group_sizes_ref: The nonnegative int32 group sizes of lhs.
+    lhs_group_sizes_ref: The group sizes of lhs.
     group_offset: Offset of the first group to process.
-    unroll: Groups summed per loop iteration.
   """
-  num_chunks = group_offset // unroll
-  tail_start = num_chunks * unroll
-
-  @jax.named_scope("skip_group_chunk_loop")
-  def skip_group_chunk_loop(chunk_idx, start_m_offset):
-    base = chunk_idx * unroll
-    vals = [lhs_group_sizes_ref[base + k] for k in range(unroll)]
-    while len(vals) > 1:
-      vals = [
-          vals[j] + vals[j + 1] if j + 1 < len(vals) else vals[j]
-          for j in range(0, len(vals), 2)
-      ]
-    return start_m_offset + vals[0]
 
   @jax.named_scope("skip_group_loop")
   def skip_group_loop(lhs_group_id, start_m_offset):
     return start_m_offset + lhs_group_sizes_ref[lhs_group_id]
 
-  if unroll == 1:
-    return lax.fori_loop(0, group_offset, skip_group_loop, jnp.int32(0))
-  start_m_offset = lax.fori_loop(
-      0, num_chunks, skip_group_chunk_loop, jnp.int32(0)
-  )
-  return lax.fori_loop(
-      tail_start, group_offset, skip_group_loop, start_m_offset
-  )
+  return lax.fori_loop(0, group_offset, skip_group_loop, 0)
 
 
 def fill_metadata(
@@ -1281,7 +1246,6 @@ def fill_metadata(
     metadata_ref: MetadataRef,
     *,
     cfgs: GmmConfigs,
-    chunked: bool = True,
 ) -> jax.Array:
   """Fills the metadata for the given lhs group sizes and group offset.
 
@@ -1290,193 +1254,81 @@ def fill_metadata(
   that are needed to process it and fills starting and ending offset
   (gm_id_to_m_offset), and the group id (gm_id_to_group_id) for each gm tile.
 
-  With `chunked`, processes local groups in chunks so all-empty chunks skip in
-  a single scalar branch. Chunks whose groups are guaranteed to fit in a single
-  M tile (`max_gs <= tile_m - (sublane - 1)`) bypass sublane modulo, integer
-  cdiv, and the inner tile loop.
-
   Args:
-    lhs_group_sizes_ref: The nonnegative int32 group sizes of lhs.
+    lhs_group_sizes_ref: The group sizes of lhs.
     group_offset_ref: Offset of the first group to process.
     metadata_ref: Metadata that is used to determine the group id and m offsets
       for each gmm tile.
     cfgs: GmmConfigs.
-    chunked: Whether to use the chunked walk with the empty-chunk and
-      single-tile fast paths. Without it, one compact loop with no branches
-      visits every group, which compiles faster but scans each group serially.
 
   Returns:
       The number of gm tiles to process lhs with given group offset.
   """
 
   group_offset = group_offset_ref[0]
-  size_group = cfgs.dims.size_group
-  max_num_group = group_offset + size_group
-  tile_m = cfgs.tiles.tile_m
-  sublane = cfgs.dims.size_lhs_sublane
-  # Any group with size <= single_tile_max is guaranteed to fit in 1 M tile
-  # regardless of `start_m_offset % sublane` (at most `sublane - 1`).
-  single_tile_max = tile_m - (sublane - 1)
+  max_num_group = group_offset + cfgs.dims.size_group
+  metadata_ref.gm_id_to_m_offset[0] = 0
 
   @jax.named_scope("inner_tm_loop")
   def inner_tm_loop(tm_id, curr_m_offset, *, end_m_offset, group_id):
-    local_offset = curr_m_offset % sublane
-    tm_size = jnp.minimum(tile_m - local_offset, end_m_offset - curr_m_offset)
+    local_offset = curr_m_offset % cfgs.dims.size_lhs_sublane
+    tm_size = jnp.minimum(
+        cfgs.tiles.tile_m - local_offset, end_m_offset - curr_m_offset
+    )
 
     metadata_ref.gm_id_to_group_id[tm_id] = group_id
 
     next_m_offset = curr_m_offset + tm_size
+    metadata_ref.gm_id_to_m_offset[tm_id] = curr_m_offset
     metadata_ref.gm_id_to_m_offset[tm_id + 1] = next_m_offset
 
     return next_m_offset
 
-  def emit_single_group(num_gm, start_m_offset, group_id, group_size):
-    def active():
-      end_m_offset = start_m_offset + group_size
-      metadata_ref.gm_id_to_group_id[num_gm] = group_id
-      metadata_ref.gm_id_to_m_offset[num_gm + 1] = end_m_offset
-      return num_gm + 1, end_m_offset
-
-    return lax.cond(group_size > 0, active, lambda: (num_gm, start_m_offset))
-
-  def emit_general_group(num_gm, start_m_offset, group_id, group_size):
-    def active():
-      end_m_offset = start_m_offset + group_size
-
-      # Assume following arguments:
-      # - size_lhs_sublane & tile_m = 4
-      # - group_size = 3
-      # - start_m_offset = 7
-      #
-      # If we visualize it, it will look like this where:
-      # - |: denotes boundaries between sublanes
-      # - 0: denotes values for other groups
-      # - 1: denotes values for the current group
-      # | 0 0 0 0 | 0 0 0 1 | 1 1 0 0 |
-      #
-      # In this example, we see that we require processing 2 m tiles.
-      # But, performing a naive cdiv(group_size, tile_m) will return 1.
-      # Instead, adding local_offset will give us the correct value.
-      local_offset = start_m_offset % sublane
-      aligned_group_size = group_size + local_offset
-
-      def single_tile():
-        metadata_ref.gm_id_to_group_id[num_gm] = group_id
-        metadata_ref.gm_id_to_m_offset[num_gm + 1] = end_m_offset
-        return num_gm + 1
-
-      def multi_tile():
-        curr_num_gm = pl.cdiv(aligned_group_size, tile_m)
-        next_num_gm = num_gm + curr_num_gm
-        tm_loop_fn = functools.partial(
-            inner_tm_loop,
-            end_m_offset=end_m_offset,
-            group_id=group_id,
-        )
-        lax.fori_loop(num_gm, next_num_gm, tm_loop_fn, start_m_offset)
-        return next_num_gm
-
-      next_num_gm = lax.cond(
-          aligned_group_size <= tile_m, single_tile, multi_tile
-      )
-      return next_num_gm, end_m_offset
-
-    return lax.cond(group_size > 0, active, lambda: (num_gm, start_m_offset))
-
-  def general_group_loop(lhs_group_id, carry):
+  @jax.named_scope("outer_group_loop")
+  def outer_group_loop(lhs_group_id, carry):
     num_gm, start_m_offset = carry
-    group_size = lhs_group_sizes_ref[lhs_group_id]
-    return emit_general_group(
-        num_gm, start_m_offset, lhs_group_id - group_offset, group_size
-    )
 
-  def compact_group_loop(lhs_group_id, carry):
-    num_gm, start_m_offset = carry
+    group_id = lhs_group_id - group_offset
     group_size = lhs_group_sizes_ref[lhs_group_id]
     end_m_offset = start_m_offset + group_size
-    # See `emit_general_group` for why the sublane offset is added.
-    local_offset = start_m_offset % sublane
-    curr_num_gm = pl.cdiv(group_size + local_offset, tile_m)
+
+    # Assume following arguments:
+    # - size_lhs_sublane & tile_m = 4
+    # - group_size = 3
+    # - start_m_offset = 7
+    #
+    # If we visualize it, it will look like this where:
+    # - |: denotes boundaries between sublanes
+    # - 0: denotes values for other groups
+    # - 1: denotes values for the current group
+    # | 0 0 0 0 | 0 0 0 1 | 1 1 0 0 |
+    #
+    # In this example, we see that we require processing 2 m tiles.
+    # But, performing a naive cdiv(group_size, tile_m) will return 1.
+    # Instead, adding local_offset will give us the correct value.
+    local_offset = start_m_offset % cfgs.dims.size_lhs_sublane
+    aligned_group_size = group_size + local_offset
+    curr_num_gm = pl.cdiv(aligned_group_size, cfgs.tiles.tile_m)
+
     # Even if group_size is 0, if local_offset is not 0, cdiv will return 1.
-    next_num_gm = num_gm + jnp.where(group_size > 0, curr_num_gm, 0)
+    curr_num_gm = jnp.where(group_size > 0, curr_num_gm, 0)
+    next_num_gm = num_gm + curr_num_gm
+
     tm_loop_fn = functools.partial(
         inner_tm_loop,
         end_m_offset=end_m_offset,
-        group_id=lhs_group_id - group_offset,
+        group_id=group_id,
     )
     lax.fori_loop(num_gm, next_num_gm, tm_loop_fn, start_m_offset)
+
     return next_num_gm, end_m_offset
-
-  chunk_size = 16
-  num_chunks = size_group // chunk_size if chunked else 0
-  tail_start = group_offset + num_chunks * chunk_size
-
-  @jax.named_scope("outer_group_chunk_loop")
-  def outer_group_chunk_loop(chunk_idx, carry):
-    num_gm, start_m_offset = carry
-    base_lhs = group_offset + chunk_idx * chunk_size
-    base_gid = chunk_idx * chunk_size
-    gs = [lhs_group_sizes_ref[base_lhs + k] for k in range(chunk_size)]
-
-    # Single tree reduction yields the chunk maximum, which determines both
-    # whether any group is active (max > 0) and whether all groups are
-    # guaranteed to fit in a single tile (max <= single_tile_max).
-    max_vals = list(gs)
-    while len(max_vals) > 1:
-      max_vals = [
-          jnp.maximum(max_vals[j], max_vals[j + 1])
-          if j + 1 < len(max_vals)
-          else max_vals[j]
-          for j in range(0, len(max_vals), 2)
-      ]
-    max_gs = max_vals[0]
-
-    def process_nonempty_chunk():
-      def do_all_single():
-        c_ngm, c_off = num_gm, start_m_offset
-        for k in range(chunk_size):
-          c_ngm, c_off = emit_single_group(c_ngm, c_off, base_gid + k, gs[k])
-        return c_ngm, c_off
-
-      def do_general():
-        return lax.fori_loop(
-            base_lhs,
-            base_lhs + chunk_size,
-            general_group_loop,
-            (num_gm, start_m_offset),
-        )
-
-      return lax.cond(max_gs <= single_tile_max, do_all_single, do_general)
-
-    return lax.cond(
-        max_gs > 0, process_nonempty_chunk, lambda: (num_gm, start_m_offset)
-    )
 
   # Groups before group_offset get no gm tiles; they only move where the local
   # groups start. Sum their sizes in a separate loop instead of walking them
-  # through outer_group_chunk_loop, which runs before the first DMA of the call.
-  start_m_offset = _start_m_offset(
-      lhs_group_sizes_ref, group_offset, unroll=8 if chunked else 1
-  )
-  # Seed slot 0 so each active tile only writes `gm_id_to_m_offset[k + 1]`,
-  # keeping `gm_id_to_m_offset[num_gm] == start_m_offset`.
-  metadata_ref.gm_id_to_m_offset[0] = start_m_offset
-  num_gm = jnp.int32(0)
-  if num_chunks > 0:
-    num_gm, start_m_offset = lax.fori_loop(
-        0, num_chunks, outer_group_chunk_loop, (num_gm, start_m_offset)
-    )
-  if num_chunks * chunk_size < size_group:
-    with jax.named_scope("outer_group_tail_loop"):
-      num_gm, _ = lax.fori_loop(
-          tail_start,
-          max_num_group,
-          general_group_loop if chunked else compact_group_loop,
-          (num_gm, start_m_offset),
-      )
-  # Preserve exact convention: when no local groups are active, slot 0 is 0.
-  metadata_ref.gm_id_to_m_offset[0] = jnp.where(
-      num_gm == 0, jnp.int32(0), metadata_ref.gm_id_to_m_offset[0]
+  # through outer_group_loop, which runs before the first DMA of the call.
+  start_m_offset = _start_m_offset(lhs_group_sizes_ref, group_offset)
+  num_gm, _ = lax.fori_loop(
+      group_offset, max_num_group, outer_group_loop, (0, start_m_offset)
   )
   return num_gm
 
@@ -1494,6 +1346,7 @@ def zero_out_start(
 
   num_lanes = pltpu.get_tpu_info().num_lanes
   assert num_lanes == zero_ref.shape[-1]
+  zero_ref[...] = jnp.zeros_like(zero_ref)
 
   zero_dma = zero_ref.reshape(-1, dims.size_lhs_sublane, num_lanes)
   out_dma = out_ref.reshape(-1, dims.size_lhs_sublane, out_ref.shape[-1])
@@ -1505,48 +1358,40 @@ def zero_out_start(
   left_zero_start = 0
   left_zero_end = compute_start // dims.size_lhs_sublane
   left_zero_size = left_zero_end - left_zero_start
+  left_num_loops = pl.cdiv(left_zero_size, row_size)
 
   right_zero_start = pl.cdiv(compute_end, dims.size_lhs_sublane)
   right_zero_end = out_dma.shape[0]
   right_zero_size = right_zero_end - right_zero_start
+  right_num_loops = pl.cdiv(right_zero_size, row_size)
 
-  def do_zero_out():
-    zero_ref[...] = jnp.zeros_like(zero_ref)
-    left_num_loops = pl.cdiv(left_zero_size, row_size)
-    right_num_loops = pl.cdiv(right_zero_size, row_size)
+  def fill_zero(i, zero_size, *, start, end):
+    dma_start = start + i * row_size
+    dma_end = jnp.minimum(dma_start + row_size, end)
+    dma_size = dma_end - dma_start
 
-    def fill_zero(i, zero_size, *, start, end):
-      dma_start = start + i * row_size
-      dma_end = jnp.minimum(dma_start + row_size, end)
-      dma_size = dma_end - dma_start
+    # Static loop. Will be unrolled during compile time.
+    for n_start in range(0, out_dma.shape[-1], num_lanes):
+      n_end = n_start + num_lanes
+      pltpu.make_async_copy(
+          src_ref=zero_dma.at[pl.ds(0, dma_size)],
+          dst_ref=out_dma.at[pl.ds(dma_start, dma_size), :, n_start:n_end],
+          sem=semaphore_ref.at[0],
+      ).start(priority=1)
 
-      # Static loop. Will be unrolled during compile time.
-      for n_start in range(0, out_dma.shape[-1], num_lanes):
-        n_end = n_start + num_lanes
-        pltpu.make_async_copy(
-            src_ref=zero_dma.at[pl.ds(0, dma_size)],
-            dst_ref=out_dma.at[pl.ds(dma_start, dma_size), :, n_start:n_end],
-            sem=semaphore_ref.at[0],
-        ).start(priority=1)
+    return zero_size + dma_size
 
-      return zero_size + dma_size
+  @jax.named_scope("left_fill_zero")
+  def left_fill_zero(i, zero_size):
+    return fill_zero(i, zero_size, start=left_zero_start, end=left_zero_end)
 
-    @jax.named_scope("left_fill_zero")
-    def left_fill_zero(i, zero_size):
-      return fill_zero(i, zero_size, start=left_zero_start, end=left_zero_end)
+  @jax.named_scope("right_fill_zero")
+  def right_fill_zero(i, zero_size):
+    return fill_zero(i, zero_size, start=right_zero_start, end=right_zero_end)
 
-    @jax.named_scope("right_fill_zero")
-    def right_fill_zero(i, zero_size):
-      return fill_zero(i, zero_size, start=right_zero_start, end=right_zero_end)
-
-    zero_size = lax.fori_loop(0, left_num_loops, left_fill_zero, jnp.int32(0))
-    return lax.fori_loop(0, right_num_loops, right_fill_zero, zero_size)
-
-  return lax.cond(
-      (left_zero_size > 0) | (right_zero_size > 0),
-      do_zero_out,
-      lambda: jnp.int32(0),
-  )
+  zero_size = lax.fori_loop(0, left_num_loops, left_fill_zero, 0)
+  zero_size = lax.fori_loop(0, right_num_loops, right_fill_zero, zero_size)
+  return zero_size
 
 
 def zero_out_end(
@@ -1556,14 +1401,12 @@ def zero_out_end(
     *,
     dims: Dimensions,
 ):
-  @pl.when(zero_size > 0)
-  def _wait():
-    out_dma = out_ref.reshape(-1, dims.size_lhs_sublane, out_ref.shape[-1])
-    pltpu.make_async_copy(
-        src_ref=out_dma.at[pl.ds(0, zero_size)],
-        dst_ref=out_dma.at[pl.ds(0, zero_size)],
-        sem=semaphore_ref.at[0],
-    ).wait()
+  out_dma = out_ref.reshape(-1, dims.size_lhs_sublane, out_ref.shape[-1])
+  pltpu.make_async_copy(
+      src_ref=out_dma.at[pl.ds(0, zero_size)],
+      dst_ref=out_dma.at[pl.ds(0, zero_size)],
+      sem=semaphore_ref.at[0],
+  ).wait()
 
 
 def kernel_main(
@@ -1631,7 +1474,6 @@ def kernel_main(
       group_offset_ref,
       metadata_ref,
       cfgs=cfgs,
-      chunked=_is_low_batch_decode(cfgs.dims, cfgs.transpose_rhs),
   )
 
   if cfgs.zero_init:
@@ -2650,8 +2492,7 @@ def gmm_v2(
     rhs: rhs with shape [size_group, size_k, size_n] (or [size_group, size_n,
       size_k] if transpose_rhs) if native else [size_group, size_k // 8, size_n]
       if packed.
-    group_sizes: Nonnegative int32 group sizes of lhs rows of shape
-      [size_lhs_group].
+    group_sizes: The group sizes of lhs rows of shape [size_lhs_group,].
     rhs_scale: The rhs scale of shape [size_group, num_blocks, 1, out_size].
     rhs_bias: The rhs bias of shape [size_group, 1, out_size].
     group_offset: Optional. The group offset of shape [1,].

@@ -239,9 +239,7 @@ def _reference_fill_metadata(
   return num_gm, group_ids, m_offsets
 
 
-def _run_fill_metadata(
-    group_sizes, group_offset, cfgs, max_num_gm, chunked=True
-):
+def _run_fill_metadata(group_sizes, group_offset, cfgs, max_num_gm):
   """Runs gmm_v2.fill_metadata in a kernel and returns its outputs."""
 
   def kernel(
@@ -256,11 +254,7 @@ def _run_fill_metadata(
         gm_id_to_group_id=group_id_ref, gm_id_to_m_offset=m_offset_ref
     )
     num_gm_ref[0] = gmm_v2.fill_metadata(
-        group_sizes_ref,
-        group_offset_ref,
-        metadata_ref,
-        cfgs=cfgs,
-        chunked=chunked,
+        group_sizes_ref, group_offset_ref, metadata_ref, cfgs=cfgs
     )
 
   smem = pl.BlockSpec(memory_space=pltpu.SMEM)
@@ -800,25 +794,9 @@ class GmmTest(parameterized.TestCase):
       ("ep16_384_last_shard", 384, 24, 360, 128, 16, "random"),
       ("ep8_512_last_shard", 512, 64, 448, 256, 16, "random"),
       ("offset_451", 512, 61, 451, 32, 8, "random"),
-      ("decode_512_sparse_72x1", 512, 512, 0, 64, 8, "sparse_m1"),
-      ("decode_512_single_active", 512, 512, 0, 64, 8, "single_active"),
-      ("decode_512_all_empty", 512, 512, 0, 64, 8, "empty_local"),
-      ("non_chunk_multiple_513_mixed", 513, 513, 0, 32, 8, "random"),
-      # The compact walk used by tgmm_v2.
-      ("compact_offset_7", 64, 8, 7, 32, 8, "random", False),
-      ("compact_ep8_512_last_shard", 512, 64, 448, 256, 16, "random", False),
-      ("compact_decode_sparse_72x1", 512, 512, 0, 64, 8, "sparse_m1", False),
-      ("compact_empty_local_groups", 64, 8, 21, 32, 16, "empty_local", False),
   )
   def test_fill_metadata_matches_reference(
-      self,
-      num_groups,
-      size_group,
-      group_offset,
-      tile_m,
-      sublane,
-      pattern,
-      chunked=True,
+      self, num_groups, size_group, group_offset, tile_m, sublane, pattern
   ):
     """The metadata matches a walk over every group from group 0.
 
@@ -833,22 +811,14 @@ class GmmTest(parameterized.TestCase):
       tile_m: Rows per gm tile.
       sublane: Rows per lhs sublane.
       pattern: How group sizes are drawn.
-      chunked: Whether to use the chunked walk.
     """
     rng = np.random.default_rng(num_groups + group_offset)
-    if pattern == "sparse_m1":
-      group_sizes = np.zeros(num_groups, dtype=np.int32)
-      group_sizes[np.linspace(0, num_groups - 1, 72, dtype=int)] = 1
-    elif pattern == "single_active":
-      group_sizes = np.zeros(num_groups, dtype=np.int32)
-      group_sizes[num_groups // 2] = 1
-    else:
-      group_sizes = rng.integers(1, 3 * tile_m, num_groups)
-      group_sizes[rng.random(num_groups) < 0.3] = 0
-      if pattern == "empty_before":
-        group_sizes[:group_offset] = 0
-      elif pattern == "empty_local":
-        group_sizes[group_offset : group_offset + size_group] = 0
+    group_sizes = rng.integers(1, 3 * tile_m, num_groups)
+    group_sizes[rng.random(num_groups) < 0.3] = 0
+    if pattern == "empty_before":
+      group_sizes[:group_offset] = 0
+    elif pattern == "empty_local":
+      group_sizes[group_offset : group_offset + size_group] = 0
     group_sizes = group_sizes.astype(np.int32)
 
     size_m = max(math.ceil(int(group_sizes.sum()) / sublane), 1) * sublane
@@ -883,7 +853,6 @@ class GmmTest(parameterized.TestCase):
         jnp.array([group_offset], jnp.int32),
         cfgs,
         max_num_gm,
-        chunked=chunked,
     )
     exp_num_gm, exp_group_ids, exp_m_offsets = _reference_fill_metadata(
         group_sizes, group_offset, size_group, tile_m, sublane, max_num_gm
@@ -4085,8 +4054,8 @@ class GmmV2OddLaneMultipleMegaCoreTest(parameterized.TestCase):
         assert_arrays_all_close(actual, expected)
 
 
-class DecodeTilingAndSparseGroupsTest(parameterized.TestCase):
-  """Tests for low-batch MoE decode tiling, chunked metadata, and edge cases."""
+class DecodeTilingTest(parameterized.TestCase):
+  """Tests for low-batch MoE decode tiling."""
 
   @parameterized.named_parameters(
       ("e512_72x1_gen5", 72, 16, 64),
@@ -4402,6 +4371,53 @@ class DecodeTilingAndSparseGroupsTest(parameterized.TestCase):
         self.assertLessEqual(tiles.tile_m // tiles.bucket_base, 4)
 
   @parameterized.named_parameters(
+      ("normal_rhs_2buf", False, 2),
+      ("normal_rhs_3buf", False, 3),
+      ("transpose_rhs_2buf", True, 2),
+      ("transpose_rhs_3buf", True, 3),
+  )
+  def test_generate_block_specs_uses_rhs_buffer_count(
+      self, transpose_rhs: bool, rhs_buffer_count: int
+  ):
+    dims = gmm_v2.Dimensions(
+        size_m=64,
+        size_k=512,
+        size_n=256,
+        size_group=64,
+        size_lhs_group=64,
+        size_lhs_sublane=8,
+    )
+    tiles = gmm_v2.TileSizes(
+        tile_m=64,
+        tile_k=512,
+        tile_n=256,
+        bucket_base=16,
+        lhs_buffer_count=2,
+        rhs_buffer_count=rhs_buffer_count,
+    )
+    cfgs = gmm_v2.GmmConfigs(
+        dims=dims,
+        tiles=tiles,
+        lhs_cfgs=_bf16_input_configs(),
+        rhs_cfgs=_bf16_input_configs(is_transposed=transpose_rhs),
+        transpose_rhs=transpose_rhs,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=jnp.dtype(jnp.float32),
+        zero_init=False,
+        fuse_act=None,
+    )
+    metadata_ref = gmm_v2.MetadataRef(
+        gm_id_to_group_id=jnp.zeros((64,), dtype=jnp.int32),
+        gm_id_to_m_offset=jnp.zeros((65,), dtype=jnp.int32),
+    )
+    (_, rhs_spec, _), _ = gmm_v2.generate_block_specs(
+        metadata_ref, cfgs, num_gm=jnp.int32(1)
+    )
+    self.assertEqual(
+        rhs_spec.weight.pipeline_mode.buffer_count, rhs_buffer_count
+    )
+
+  @parameterized.named_parameters(
       dict(
           testcase_name="e512_72x1_bf16_zi_true",
           num_groups=512,
@@ -4410,7 +4426,6 @@ class DecodeTilingAndSparseGroupsTest(parameterized.TestCase):
           zero_initialize=True,
           group_offset=0,
           local_groups=512,
-          num_k_tiles=1,
       ),
       dict(
           testcase_name="e512_72x1_int8_zi_false",
@@ -4420,28 +4435,6 @@ class DecodeTilingAndSparseGroupsTest(parameterized.TestCase):
           zero_initialize=False,
           group_offset=0,
           local_groups=512,
-          num_k_tiles=1,
-      ),
-      dict(
-          testcase_name="e512_72x2_int8_numk2",
-          num_groups=512,
-          pattern="sparse_72x2",
-          quantized=True,
-          zero_initialize=True,
-          group_offset=0,
-          local_groups=512,
-          num_k_tiles=2,
-      ),
-      dict(
-          testcase_name="e512_72x2_bf16_numk2_bias_and_partial_sum",
-          num_groups=512,
-          pattern="sparse_72x2",
-          quantized=False,
-          zero_initialize=True,
-          group_offset=0,
-          local_groups=512,
-          num_k_tiles=2,
-          use_bias_and_partial_sum=True,
       ),
       dict(
           testcase_name="e512_skewed_int8",
@@ -4451,27 +4444,6 @@ class DecodeTilingAndSparseGroupsTest(parameterized.TestCase):
           zero_initialize=True,
           group_offset=0,
           local_groups=512,
-          num_k_tiles=1,
-      ),
-      dict(
-          testcase_name="e512_all_empty_zi_true",
-          num_groups=512,
-          pattern="all_empty",
-          quantized=False,
-          zero_initialize=True,
-          group_offset=0,
-          local_groups=512,
-          num_k_tiles=1,
-      ),
-      dict(
-          testcase_name="e512_single_active_zi_true",
-          num_groups=512,
-          pattern="single_active",
-          quantized=False,
-          zero_initialize=True,
-          group_offset=0,
-          local_groups=512,
-          num_k_tiles=1,
       ),
       dict(
           testcase_name="e512_ep8_offset448_zi_true",
@@ -4481,20 +4453,9 @@ class DecodeTilingAndSparseGroupsTest(parameterized.TestCase):
           zero_initialize=True,
           group_offset=448,
           local_groups=64,
-          num_k_tiles=1,
-      ),
-      dict(
-          testcase_name="e512_ep8_offset448_zi_false",
-          num_groups=512,
-          pattern="ep_offset",
-          quantized=False,
-          zero_initialize=False,
-          group_offset=448,
-          local_groups=64,
-          num_k_tiles=1,
       ),
   )
-  def test_decode_sparse_groups_e2e(
+  def test_decode_tiling_e2e(
       self,
       num_groups: int,
       pattern: str,
@@ -4502,8 +4463,6 @@ class DecodeTilingAndSparseGroupsTest(parameterized.TestCase):
       zero_initialize: bool,
       group_offset: int,
       local_groups: int,
-      num_k_tiles: int,
-      use_bias_and_partial_sum: bool = False,
   ):
     if jax.default_backend() != "tpu":
       self.skipTest("Only supported on TPUs.")
@@ -4513,19 +4472,11 @@ class DecodeTilingAndSparseGroupsTest(parameterized.TestCase):
     if pattern == "sparse_72x1":
       gs[np.linspace(0, num_groups - 1, 72, dtype=int)] = 1
       batch_size = 72
-    elif pattern == "sparse_72x2":
-      gs[np.linspace(0, num_groups - 1, 72, dtype=int)] = 2
-      batch_size = 144
     elif pattern == "skewed":
       idx = np.linspace(0, num_groups - 1, 72, dtype=int)
       gs[idx[:70]] = 1
       gs[idx[70:]] = 32
       batch_size = 134
-    elif pattern == "all_empty":
-      batch_size = 16
-    elif pattern == "single_active":
-      gs[257] = 3
-      batch_size = 16
     elif pattern == "ep_offset":
       gs[:group_offset:8] = 1
       gs[group_offset + np.linspace(0, local_groups - 1, 9, dtype=int)] = 1
@@ -4552,27 +4503,13 @@ class DecodeTilingAndSparseGroupsTest(parameterized.TestCase):
       rhs_scale = None
       maybe_q = False
 
-    if num_k_tiles == 2:
-      tile_info = gmm_v2.TileSizes(
-          tile_m=64, tile_k=in_size // 2, tile_n=out_size, bucket_base=16
-      )
-    else:
-      tile_info = gmm_v2.calculate_tiling_from_request
-
-    rhs_bias = partial_sum = None
-    if use_bias_and_partial_sum:
-      rhs_bias = jnp.full((local_groups, 1, out_size), 4, dtype=jnp.bfloat16)
-      partial_sum = jnp.full((batch_size, out_size), 6, dtype=jnp.bfloat16)
-
     actual = gmm_v2.gmm_v2(
         lhs,
         rhs,
         group_sizes,
         rhs_scale=rhs_scale,
-        rhs_bias=rhs_bias,
-        partial_sum=partial_sum,
         group_offset=go,
-        tile_info=tile_info,
+        tile_info=gmm_v2.calculate_tiling_from_request,
         maybe_quantize_lhs=maybe_q,
         zero_initialize=zero_initialize,
     )
@@ -4581,8 +4518,6 @@ class DecodeTilingAndSparseGroupsTest(parameterized.TestCase):
         rhs,
         group_sizes,
         rhs_scale=rhs_scale,
-        rhs_bias=rhs_bias,
-        partial_sum=partial_sum,
         group_offset=go,
     )
     start = int(gs[:group_offset].sum())
