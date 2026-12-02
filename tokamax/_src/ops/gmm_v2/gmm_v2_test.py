@@ -4051,5 +4051,191 @@ class GmmV2OddLaneMultipleMegaCoreTest(parameterized.TestCase):
         assert_arrays_all_close(actual, expected)
 
 
+
+class GmmV2InnerKernelBranchingTest(parameterized.TestCase):
+  """Tests for num_k_tiles and num_buckets branch specialization."""
+
+  @staticmethod
+  def _walk_jaxpr_eqns(jaxpr):
+    for eqn in jaxpr.eqns:
+      yield eqn
+      for val in eqn.params.values():
+        if hasattr(val, "eqns"):
+          yield from GmmV2InnerKernelBranchingTest._walk_jaxpr_eqns(val)
+        elif hasattr(val, "jaxpr") and hasattr(val.jaxpr, "eqns"):
+          yield from GmmV2InnerKernelBranchingTest._walk_jaxpr_eqns(val.jaxpr)
+        elif isinstance(val, (tuple, list)):
+          for item in val:
+            if hasattr(item, "jaxpr") and hasattr(item.jaxpr, "eqns"):
+              yield from GmmV2InnerKernelBranchingTest._walk_jaxpr_eqns(
+                  item.jaxpr
+              )
+            elif hasattr(item, "eqns"):
+              yield from GmmV2InnerKernelBranchingTest._walk_jaxpr_eqns(item)
+
+  @parameterized.named_parameters(
+      ("k1_b1", 1, 1, {"bm64_first_last"}, 0),
+      ("k2_b1", 2, 1, {"bm64_first", "bm64_last"}, 1),
+      ("k3_b1", 3, 1, {"bm64_first", "bm64_mid", "bm64_last"}, 2),
+      ("k1_b2", 1, 2, {"bm32_first_last", "bm64_first_last"}, 1),
+      (
+          "k2_b2",
+          2,
+          2,
+          {"bm32_first", "bm32_last", "bm64_first", "bm64_last"},
+          3,
+      ),
+      (
+          "k3_b2",
+          3,
+          2,
+          {
+              "bm32_first",
+              "bm32_mid",
+              "bm32_last",
+              "bm64_first",
+              "bm64_mid",
+              "bm64_last",
+          },
+          5,
+      ),
+  )
+  def test_traced_k_and_bucket_branches(
+      self,
+      num_k: int,
+      num_buckets: int,
+      want_scopes: set[str],
+      want_dispatch_conds: int,
+  ):
+    size_m = 64
+    tile_k = 256
+    size_k = tile_k * num_k
+    size_n = 256
+    bucket_base = size_m // num_buckets
+    tiles = gmm_v2.TileSizes(
+        tile_m=size_m,
+        tile_k=tile_k,
+        tile_n=size_n,
+        bucket_base=bucket_base,
+    )
+    mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("x",),
+        abstract_device=jax.sharding.AbstractDevice(
+            device_kind="TPU v5 lite", num_cores=1, platform="tpu"
+        ),
+    )
+    with jax.sharding.use_abstract_mesh(mesh):
+      lhs = jax.ShapeDtypeStruct((size_m, size_k), jnp.bfloat16)
+      rhs = jax.ShapeDtypeStruct((4, size_k, size_n), jnp.bfloat16)
+      gs = jax.ShapeDtypeStruct((4,), jnp.int32)
+      traced = jax.make_jaxpr(
+          lambda lhs_in, rhs_in, gs_in: gmm_v2.gmm_v2(
+              lhs_in, rhs_in, gs_in, tile_info=tiles
+          )
+      )(lhs, rhs, gs)
+
+    found_scopes = set()
+    dispatch_conds = 0
+    for eqn in self._walk_jaxpr_eqns(traced.jaxpr):
+      parts = str(eqn.source_info.name_stack).split("/")
+      for part in parts:
+        if part.startswith("bm"):
+          found_scopes.add(part)
+      if eqn.primitive.name == "cond":
+        # Count conds belonging to bucket switch or k-step dispatch: every
+        # branch of a dispatch cond contains at least one bm* matmul scope
+        # (unlike outer pl.when guards whose false branch is empty).
+        if all(
+            any(
+                part.startswith("bm")
+                for sub_eqn in self._walk_jaxpr_eqns(branch.jaxpr)
+                for part in str(sub_eqn.source_info.name_stack).split("/")
+            )
+            for branch in eqn.params["branches"]
+        ):
+          dispatch_conds += 1
+
+    self.assertEqual(found_scopes, want_scopes)
+    self.assertEqual(dispatch_conds, want_dispatch_conds)
+
+  @parameterized.named_parameters(
+      ("k1_b1_bf16", 1, 1, False, False),
+      ("k2_b1_bf16", 2, 1, False, False),
+      ("k3_b1_bf16", 3, 1, False, False),
+      ("k1_b2_int8", 1, 2, True, False),
+      ("k2_b2_int8", 2, 2, True, False),
+      ("k2_b2_bf16_bias_partial_sum", 2, 2, False, True),
+      ("k3_b2_bf16_bias_partial_sum", 3, 2, False, True),
+  )
+  def test_specialized_k_and_bucket_paths_e2e(
+      self,
+      num_k: int,
+      num_buckets: int,
+      quantized: bool,
+      use_bias_and_partial_sum: bool,
+  ):
+    if jax.default_backend() != "tpu":
+      self.skipTest("Only supported on TPUs.")
+
+    num_groups = 16
+    batch_size = 144
+    tile_k = 256
+    in_size = tile_k * num_k
+    out_size = 256
+    tile_m = 64
+    tiles = gmm_v2.TileSizes(
+        tile_m=tile_m,
+        tile_k=tile_k,
+        tile_n=out_size,
+        bucket_base=tile_m // num_buckets,
+    )
+
+    gs = np.zeros(num_groups, dtype=np.int32)
+    gs[[0, 3, 7, 11, 15]] = [1, 17, 32, 45, 49]
+    k0, k1 = jax.random.split(jax.random.key(0), 2)
+    lhs = jax.random.normal(k0, (batch_size, in_size), dtype=jnp.bfloat16)
+    group_sizes = jnp.asarray(gs)
+    if quantized:
+      rhs = jax.random.randint(
+          k1, (num_groups, in_size, out_size), -127, 127, dtype=jnp.int8
+      )
+      rhs_scale = (
+          jnp.ones((num_groups, 1, 1, out_size), dtype=jnp.float32) * 0.001
+      )
+      maybe_q = True
+    else:
+      rhs = jax.random.normal(
+          k1, (num_groups, in_size, out_size), dtype=jnp.bfloat16
+      )
+      rhs_scale = None
+      maybe_q = False
+
+    rhs_bias = partial_sum = None
+    if use_bias_and_partial_sum:
+      rhs_bias = jnp.full((num_groups, 1, out_size), 4, dtype=jnp.bfloat16)
+      partial_sum = jnp.full((batch_size, out_size), 6, dtype=jnp.bfloat16)
+
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs,
+        group_sizes,
+        rhs_scale=rhs_scale,
+        rhs_bias=rhs_bias,
+        partial_sum=partial_sum,
+        tile_info=tiles,
+        maybe_quantize_lhs=maybe_q,
+    )
+    expected = reference_gmm(
+        lhs,
+        rhs,
+        group_sizes,
+        rhs_scale=rhs_scale,
+        rhs_bias=rhs_bias,
+        partial_sum=partial_sum,
+    )
+    assert_arrays_all_close(actual, expected)
+
+
 if __name__ == "__main__":
   absltest.main()

@@ -1162,41 +1162,55 @@ def inner_kernel(
     else:
       acc_ref[:acc_m] = acc
 
+  num_k = pl.cdiv(cfgs.dims.size_k, cfgs.tiles.tile_k)
+
   def run_matmul_step(bucket_idx: int):
     bucket_m = cfgs.tiles.bucket_base * (bucket_idx + 1)
 
-    @jax.named_scope(f"bm{bucket_m}_first_last")
-    def matmul_first_last():
-      _matmul(is_first_k_step=True, is_last_k_step=True, bucket_m=bucket_m)
+    if num_k == 1:
+
+      @jax.named_scope(f"bm{bucket_m}_first_last")
+      def matmul_first_last():
+        _matmul(is_first_k_step=True, is_last_k_step=True, bucket_m=bucket_m)
+
+      matmul_first_last()
+      return
 
     @jax.named_scope(f"bm{bucket_m}_first")
     def matmul_first():
       _matmul(is_first_k_step=True, is_last_k_step=False, bucket_m=bucket_m)
 
-    @jax.named_scope(f"bm{bucket_m}_mid")
-    def matmul_mid():
-      _matmul(is_first_k_step=False, is_last_k_step=False, bucket_m=bucket_m)
-
     @jax.named_scope(f"bm{bucket_m}_last")
     def matmul_last():
       _matmul(is_first_k_step=False, is_last_k_step=True, bucket_m=bucket_m)
 
-    num_k = pl.cdiv(cfgs.dims.size_k, cfgs.tiles.tile_k)
     k_id = step.index[2]
     is_first_k_step = k_id == 0
-    is_last_k_step = k_id == (num_k - 1)
+    if num_k == 2:
+      lax.cond(is_first_k_step, matmul_first, matmul_last)
+      return
 
+    @jax.named_scope(f"bm{bucket_m}_mid")
+    def matmul_mid():
+      _matmul(is_first_k_step=False, is_last_k_step=False, bucket_m=bucket_m)
+
+    is_last_k_step = k_id == (num_k - 1)
     lax.cond(
         is_first_k_step,
-        lambda: lax.cond(is_last_k_step, matmul_first_last, matmul_first),
+        matmul_first,
         lambda: lax.cond(is_last_k_step, matmul_last, matmul_mid),
     )
 
-  branches = []
-  for bucket_idx in range(cfgs.tiles.tile_m // cfgs.tiles.bucket_base):
-    branches.append(functools.partial(run_matmul_step, bucket_idx=bucket_idx))
-  bucket_idx = select_bucket_idx(m_end_local, cfgs.tiles.bucket_base)
-  lax.switch(bucket_idx, branches)
+  num_buckets = cfgs.tiles.tile_m // cfgs.tiles.bucket_base
+  if num_buckets == 1:
+    run_matmul_step(bucket_idx=0)
+  else:
+    branches = [
+        functools.partial(run_matmul_step, bucket_idx=bucket_idx)
+        for bucket_idx in range(num_buckets)
+    ]
+    bucket_idx = select_bucket_idx(m_end_local, cfgs.tiles.bucket_base)
+    lax.switch(bucket_idx, branches)
 
 
 def select_bucket_idx(m_end_local: jax.Array, bucket_base: int) -> jax.Array:
