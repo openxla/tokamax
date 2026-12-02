@@ -4051,5 +4051,264 @@ class GmmV2OddLaneMultipleMegaCoreTest(parameterized.TestCase):
         assert_arrays_all_close(actual, expected)
 
 
+
+class GmmV2ZeroInitSkipTest(parameterized.TestCase):
+  """Tests for skipping unconditional zero-init when all rows are covered."""
+
+  @staticmethod
+  def _walk_jaxpr_eqns(jaxpr):
+    for eqn in jaxpr.eqns:
+      yield eqn
+      for val in eqn.params.values():
+        if hasattr(val, "eqns"):
+          yield from GmmV2ZeroInitSkipTest._walk_jaxpr_eqns(val)
+        elif hasattr(val, "jaxpr") and hasattr(val.jaxpr, "eqns"):
+          yield from GmmV2ZeroInitSkipTest._walk_jaxpr_eqns(val.jaxpr)
+        elif isinstance(val, (tuple, list)):
+          for item in val:
+            if hasattr(item, "jaxpr") and hasattr(item.jaxpr, "eqns"):
+              yield from GmmV2ZeroInitSkipTest._walk_jaxpr_eqns(item.jaxpr)
+            elif hasattr(item, "eqns"):
+              yield from GmmV2ZeroInitSkipTest._walk_jaxpr_eqns(item)
+
+  def test_zero_out_start_and_end_are_guarded_in_jaxpr(self):
+    tiles = gmm_v2.TileSizes(tile_m=64, tile_k=256, tile_n=256, bucket_base=64)
+    mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("x",),
+        abstract_device=jax.sharding.AbstractDevice(
+            device_kind="TPU v5 lite", num_cores=1, platform="tpu"
+        ),
+    )
+    with jax.sharding.use_abstract_mesh(mesh):
+      lhs = jax.ShapeDtypeStruct((64, 256), jnp.bfloat16)
+      rhs = jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16)
+      gs = jax.ShapeDtypeStruct((4,), jnp.int32)
+      traced = jax.make_jaxpr(
+          lambda lhs_in, rhs_in, gs_in: gmm_v2.gmm_v2(
+              lhs_in, rhs_in, gs_in, tile_info=tiles, zero_initialize=True
+          )
+      )(lhs, rhs, gs)
+
+    zero_start_conds = []
+    zero_wait_conds = []
+    for eqn in self._walk_jaxpr_eqns(traced.jaxpr):
+      if eqn.primitive.name != "cond":
+        continue
+      branches = eqn.params["branches"]
+      has_fill_zero = [
+          any(
+              "left_fill_zero" in str(sub.source_info.name_stack)
+              or "right_fill_zero" in str(sub.source_info.name_stack)
+              for sub in self._walk_jaxpr_eqns(branch.jaxpr)
+          )
+          for branch in branches
+      ]
+      if any(has_fill_zero) and not all(has_fill_zero):
+        zero_start_conds.append(eqn)
+      has_dma_wait = [
+          any(
+              sub.primitive.name == "dma_wait"
+              for sub in self._walk_jaxpr_eqns(branch.jaxpr)
+          )
+          for branch in branches
+      ]
+      if any(has_dma_wait) and not all(has_dma_wait):
+        zero_wait_conds.append(eqn)
+
+    self.assertEqual(len(zero_start_conds), 1)
+    # In the zero_out_start cond, the fast-path branch (branch 0, condition
+    # False) must not write to zero_ref or launch any DMA.
+    false_branch = zero_start_conds[0].params["branches"][0].jaxpr
+    false_prims = {
+        sub.primitive.name for sub in self._walk_jaxpr_eqns(false_branch)
+    }
+    self.assertNotIn("ref_swap", false_prims)
+    self.assertNotIn("dma_start", false_prims)
+    self.assertGreaterEqual(len(zero_wait_conds), 1)
+
+  @parameterized.named_parameters(
+      ("all_covered", 0, 64, 1, False, 0),
+      ("sublane_partial_covered", 3, 61, 1, False, 0),
+      ("left_uncovered", 16, 64, 1, True, 2),
+      ("right_uncovered", 0, 48, 1, True, 2),
+      ("both_sides_uncovered", 16, 48, 1, True, 4),
+      ("all_empty_num_gm_zero", 0, 0, 0, True, 8),
+  )
+  def test_zero_out_start_and_end_branching(
+      self,
+      compute_start: int,
+      compute_end: int,
+      num_gm: int,
+      want_zero_work: bool,
+      want_zero_size: int,
+  ):
+    class _FakeAt:
+
+      def __init__(self, shape):
+        self.shape = shape
+
+      def __getitem__(self, item):
+        return (self.shape, item)
+
+    class _FakeRef:
+
+      def __init__(self, shape, dtype):
+        self.shape = shape
+        self.dtype = jnp.dtype(dtype)
+        self.writes = 0
+        self.at = _FakeAt(shape)
+
+      def __setitem__(self, key, val):
+        del key, val
+        self.writes += 1
+
+      def reshape(self, *shape):
+        total = math.prod(self.shape)
+        resolved = list(shape)
+        if -1 in resolved:
+          idx = resolved.index(-1)
+          known = math.prod(s for s in resolved if s != -1)
+          resolved[idx] = total // known
+        return _FakeRef(tuple(resolved), self.dtype)
+
+    zero_ref = _FakeRef((32, 128), jnp.bfloat16)
+    out_ref = _FakeRef((64, 256), jnp.bfloat16)
+    sem_ref = _FakeRef((1,), jnp.int32)
+    m_offsets = np.zeros(4, dtype=np.int32)
+    m_offsets[0] = compute_start
+    m_offsets[num_gm] = compute_end
+    metadata_ref = gmm_v2.MetadataRef(
+        gm_id_to_group_id=jnp.zeros((4,), dtype=jnp.int32),
+        gm_id_to_m_offset=jnp.asarray(m_offsets),
+    )
+    dims = gmm_v2.Dimensions(
+        size_m=64,
+        size_k=256,
+        size_n=256,
+        size_group=4,
+        size_lhs_group=4,
+        size_lhs_sublane=8,
+    )
+
+    starts = []
+    waits = []
+
+    class _FakeCopy:
+
+      def __init__(self, **kwargs):
+        self.kwargs = kwargs
+
+      def start(self, **kwargs):
+        starts.append((self.kwargs, kwargs))
+
+      def wait(self):
+        waits.append(self.kwargs)
+
+    def _eager_cond(pred, true_fun, false_fun):
+      return true_fun() if bool(pred) else false_fun()
+
+    def _eager_fori_loop(lower, upper, body_fun, init_val):
+      val = init_val
+      for i in range(int(lower), int(upper)):
+        val = body_fun(i, val)
+      return val
+
+    def _eager_when(pred):
+      def _wrap(fn):
+        if bool(pred):
+          fn()
+        return fn
+
+      return _wrap
+
+    with (
+        mock.patch.object(
+            gmm_v2.pltpu, "get_tpu_info", return_value=_mock_tpu_info(1)
+        ),
+        mock.patch.object(
+            gmm_v2.pltpu,
+            "make_async_copy",
+            side_effect=lambda **kw: _FakeCopy(**kw),
+        ),
+        mock.patch.object(gmm_v2.lax, "cond", side_effect=_eager_cond),
+        mock.patch.object(
+            gmm_v2.lax, "fori_loop", side_effect=_eager_fori_loop
+        ),
+        mock.patch.object(gmm_v2.pl, "when", side_effect=_eager_when),
+    ):
+      zero_size = gmm_v2.zero_out_start(
+          out_ref,
+          zero_ref,
+          sem_ref,
+          metadata_ref,
+          jnp.int32(num_gm),
+          dims=dims,
+      )
+      gmm_v2.zero_out_end(out_ref, sem_ref, zero_size, dims=dims)
+
+    self.assertEqual(int(zero_size), want_zero_size)
+    if want_zero_work:
+      self.assertEqual(zero_ref.writes, 1)
+      self.assertGreater(len(starts), 0)
+      self.assertEqual(len(waits), 1)
+    else:
+      self.assertEqual(zero_ref.writes, 0)
+      self.assertEqual(len(starts), 0)
+      self.assertEqual(len(waits), 0)
+
+  @parameterized.named_parameters(
+      ("all_covered", 16, 0, 16, "all_covered"),
+      ("trailing_uncovered", 16, 0, 16, "trailing_uncovered"),
+      ("ep_offset_both_sides", 32, 16, 16, "ep_offset"),
+      ("all_empty", 16, 0, 16, "all_empty"),
+  )
+  def test_zero_initialize_e2e(
+      self,
+      num_groups: int,
+      group_offset: int,
+      local_groups: int,
+      pattern: str,
+  ):
+    if jax.default_backend() != "tpu":
+      self.skipTest("Only supported on TPUs.")
+
+    in_size, out_size = 256, 256
+    gs = np.zeros(num_groups, dtype=np.int32)
+    if pattern == "all_covered":
+      gs[:4] = 16
+      batch_size = 64
+    elif pattern == "trailing_uncovered":
+      gs[:2] = 16
+      batch_size = 64
+    elif pattern == "ep_offset":
+      gs[0] = 16
+      gs[group_offset] = 16
+      gs[group_offset + 1] = 16
+      batch_size = 64
+    elif pattern == "all_empty":
+      batch_size = 64
+    else:
+      raise ValueError(f"Unknown pattern: {pattern}")
+
+    k0, k1 = jax.random.split(jax.random.key(7), 2)
+    lhs = jax.random.normal(k0, (batch_size, in_size), dtype=jnp.bfloat16)
+    rhs = jax.random.normal(
+        k1, (local_groups, in_size, out_size), dtype=jnp.bfloat16
+    )
+    group_sizes = jnp.asarray(gs)
+    go = jnp.array([group_offset], dtype=jnp.int32) if group_offset else None
+
+    actual = gmm_v2.gmm_v2(
+        lhs, rhs, group_sizes, group_offset=go, zero_initialize=True
+    )
+    expected = reference_gmm(lhs, rhs, group_sizes, group_offset=go)
+    start = int(gs[:group_offset].sum())
+    end = start + int(gs[group_offset : group_offset + local_groups].sum())
+    assert_arrays_all_close(actual[start:end], expected[start:end])
+    np.testing.assert_array_equal(actual[:start], 0)
+    np.testing.assert_array_equal(actual[end:], 0)
+
+
 if __name__ == "__main__":
   absltest.main()

@@ -1341,7 +1341,6 @@ def zero_out_start(
 
   num_lanes = pltpu.get_tpu_info().num_lanes
   assert num_lanes == zero_ref.shape[-1]
-  zero_ref[...] = jnp.zeros_like(zero_ref)
 
   zero_dma = zero_ref.reshape(-1, dims.size_lhs_sublane, num_lanes)
   out_dma = out_ref.reshape(-1, dims.size_lhs_sublane, out_ref.shape[-1])
@@ -1353,40 +1352,48 @@ def zero_out_start(
   left_zero_start = 0
   left_zero_end = compute_start // dims.size_lhs_sublane
   left_zero_size = left_zero_end - left_zero_start
-  left_num_loops = pl.cdiv(left_zero_size, row_size)
 
   right_zero_start = pl.cdiv(compute_end, dims.size_lhs_sublane)
   right_zero_end = out_dma.shape[0]
   right_zero_size = right_zero_end - right_zero_start
-  right_num_loops = pl.cdiv(right_zero_size, row_size)
 
-  def fill_zero(i, zero_size, *, start, end):
-    dma_start = start + i * row_size
-    dma_end = jnp.minimum(dma_start + row_size, end)
-    dma_size = dma_end - dma_start
+  def do_zero_out():
+    zero_ref[...] = jnp.zeros_like(zero_ref)
+    left_num_loops = pl.cdiv(left_zero_size, row_size)
+    right_num_loops = pl.cdiv(right_zero_size, row_size)
 
-    # Static loop. Will be unrolled during compile time.
-    for n_start in range(0, out_dma.shape[-1], num_lanes):
-      n_end = n_start + num_lanes
-      pltpu.make_async_copy(
-          src_ref=zero_dma.at[pl.ds(0, dma_size)],
-          dst_ref=out_dma.at[pl.ds(dma_start, dma_size), :, n_start:n_end],
-          sem=semaphore_ref.at[0],
-      ).start(priority=1)
+    def fill_zero(i, zero_size, *, start, end):
+      dma_start = start + i * row_size
+      dma_end = jnp.minimum(dma_start + row_size, end)
+      dma_size = dma_end - dma_start
 
-    return zero_size + dma_size
+      # Static loop. Will be unrolled during compile time.
+      for n_start in range(0, out_dma.shape[-1], num_lanes):
+        n_end = n_start + num_lanes
+        pltpu.make_async_copy(
+            src_ref=zero_dma.at[pl.ds(0, dma_size)],
+            dst_ref=out_dma.at[pl.ds(dma_start, dma_size), :, n_start:n_end],
+            sem=semaphore_ref.at[0],
+        ).start(priority=1)
 
-  @jax.named_scope("left_fill_zero")
-  def left_fill_zero(i, zero_size):
-    return fill_zero(i, zero_size, start=left_zero_start, end=left_zero_end)
+      return zero_size + dma_size
 
-  @jax.named_scope("right_fill_zero")
-  def right_fill_zero(i, zero_size):
-    return fill_zero(i, zero_size, start=right_zero_start, end=right_zero_end)
+    @jax.named_scope("left_fill_zero")
+    def left_fill_zero(i, zero_size):
+      return fill_zero(i, zero_size, start=left_zero_start, end=left_zero_end)
 
-  zero_size = lax.fori_loop(0, left_num_loops, left_fill_zero, 0)
-  zero_size = lax.fori_loop(0, right_num_loops, right_fill_zero, zero_size)
-  return zero_size
+    @jax.named_scope("right_fill_zero")
+    def right_fill_zero(i, zero_size):
+      return fill_zero(i, zero_size, start=right_zero_start, end=right_zero_end)
+
+    zero_size = lax.fori_loop(0, left_num_loops, left_fill_zero, jnp.int32(0))
+    return lax.fori_loop(0, right_num_loops, right_fill_zero, zero_size)
+
+  return lax.cond(
+      (left_zero_size > 0) | (right_zero_size > 0),
+      do_zero_out,
+      lambda: jnp.int32(0),
+  )
 
 
 def zero_out_end(
@@ -1396,12 +1403,14 @@ def zero_out_end(
     *,
     dims: Dimensions,
 ):
-  out_dma = out_ref.reshape(-1, dims.size_lhs_sublane, out_ref.shape[-1])
-  pltpu.make_async_copy(
-      src_ref=out_dma.at[pl.ds(0, zero_size)],
-      dst_ref=out_dma.at[pl.ds(0, zero_size)],
-      sem=semaphore_ref.at[0],
-  ).wait()
+  @pl.when(zero_size > 0)
+  def _wait():
+    out_dma = out_ref.reshape(-1, dims.size_lhs_sublane, out_ref.shape[-1])
+    pltpu.make_async_copy(
+        src_ref=out_dma.at[pl.ds(0, zero_size)],
+        dst_ref=out_dma.at[pl.ds(0, zero_size)],
+        sem=semaphore_ref.at[0],
+    ).wait()
 
 
 def kernel_main(
