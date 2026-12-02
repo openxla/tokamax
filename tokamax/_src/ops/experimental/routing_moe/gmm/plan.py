@@ -657,6 +657,15 @@ def inter_dtype(x: tensor_spec.ActivationSpec) -> jnp.dtype:
   return jnp.bfloat16.dtype if x.quant is not None else x.dtype
 
 
+def default_x_quant_block_size(
+    tpu_info: extended_tpu_info.ExtendedTpuInfo | None = None,
+) -> int:
+  """Returns the default activation subchannel quantization block size."""
+  del tpu_info
+  # TODO: Choose different block size based on HW.
+  return 512
+
+
 def _default_x_quant_block_size(
     x_quant_block_size: int | None,
     *,
@@ -665,7 +674,7 @@ def _default_x_quant_block_size(
     matmul_dtype: jnp.dtype | None,
     w: tensor_spec.WeightSpec | None,
 ) -> int | None:
-  """Defaults `x_quant_block_size` to 512 when an unquantized LHS narrows."""
+  """Defaults `x_quant_block_size` to subchannel size when LHS narrows."""
   if (
       enabled
       and x_quant_block_size is None
@@ -674,8 +683,7 @@ def _default_x_quant_block_size(
       and matmul_dtype != lhs_dtype
       and not isinstance(w.quant, tensor_spec.BlockScaledQuantSpec)
   ):
-    # TODO: Choose different block size based on HW.
-    return 512
+    return default_x_quant_block_size()
   return x_quant_block_size
 
 

@@ -184,6 +184,7 @@ class MoEAotUnitTest(parameterized.TestCase):
       *,
       topology_name: str,
       local_num_tokens: int,
+      hidden: int = 512,
   ) -> tuple[
       sharding.Mesh,
       sharding.NamedSharding,
@@ -203,7 +204,7 @@ class MoEAotUnitTest(parameterized.TestCase):
         (sharding.AxisType.Auto,),
     )
     global_tokens = local_num_tokens * num_ep
-    num_experts, topk, hidden, inter = num_ep * 2, 2, 512, 256
+    num_experts, topk, inter = num_ep * 2, 2, 256
     ep_sharding = sharding.NamedSharding(mesh, sharding.PartitionSpec("ep"))
     w_sharding = sharding.NamedSharding(
         mesh, sharding.PartitionSpec("ep", None, None)
@@ -249,11 +250,13 @@ class MoEAotUnitTest(parameterized.TestCase):
       dict(
           testcase_name="prefill_auto_fp8_gather",
           local_num_tokens=256,
+          hidden=1024,
           expected_hlo_dtype="f8e4m3fn",
       ),
       dict(
           testcase_name="decode_stays_bf16_gather",
           local_num_tokens=64,
+          hidden=1024,
           expected_hlo_dtype="bf16",
       ),
   )
@@ -261,6 +264,7 @@ class MoEAotUnitTest(parameterized.TestCase):
       self,
       *,
       local_num_tokens: int,
+      hidden: int,
       expected_hlo_dtype: str,
   ):
     (
@@ -274,7 +278,9 @@ class MoEAotUnitTest(parameterized.TestCase):
         w1_scale,
         w2_scale,
     ) = self._make_ep_aot_inputs(
-        topology_name="tpu7x=2x2x1", local_num_tokens=local_num_tokens
+        topology_name="tpu7x=2x2x1",
+        local_num_tokens=local_num_tokens,
+        hidden=hidden,
     )
 
     lowered = modular.routing_moe.lower(

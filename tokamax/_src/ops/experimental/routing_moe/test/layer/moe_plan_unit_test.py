@@ -40,7 +40,7 @@ def _tpu_info(
 _FP8_GATHER = out_format_lib.ResolvedActivationFormat(
     dtype=jnp.dtype(jnp.float8_e4m3fn),
     quant=out_format_lib.ResolvedSubchannel(
-        block_size=out_format_lib.tile_size
+        block_size=gmm_plan.default_x_quant_block_size()
     ),
 )
 
@@ -83,6 +83,26 @@ class MoEPlanTest(parameterized.TestCase):
     self.assertEqual(
         resolved_quant_gather.gather_format,
         _FP8_GATHER,
+    )
+    resolved_per_row_gather = moe_plan.ResolvedMoEPlan.create(
+        moe_plan.RoutingMoEPlan(
+            gather_format=out_format_lib.ActivationFormat(
+                dtype=jnp.float8_e4m3fn,
+                quant=out_format_lib.Subchannel(
+                    block_size=out_format_lib.tile_size
+                ),
+            )
+        ),
+        x_dtype=jnp.bfloat16,
+    )
+    self.assertEqual(
+        resolved_per_row_gather.gather_format,
+        out_format_lib.ResolvedActivationFormat(
+            dtype=jnp.dtype(jnp.float8_e4m3fn),
+            quant=out_format_lib.ResolvedSubchannel(
+                block_size=out_format_lib.tile_size
+            ),
+        ),
     )
 
   @parameterized.named_parameters(
@@ -199,6 +219,22 @@ class MoEPlanTest(parameterized.TestCase):
               block_size=256, is_replicated_scale=False
           ),
           expected_fp8=False,
+      ),
+      dict(
+          testcase_name="non_dividing_weight_quant_block",
+          hidden_size=3072,
+          w1_quant=tensor_spec.SubchannelQuantSpec(
+              block_size=384, is_replicated_scale=False
+          ),
+          expected_fp8=False,
+      ),
+      dict(
+          testcase_name="per_channel_non_dividing_weight_block",
+          hidden_size=3072,
+          w1_quant=tensor_spec.SubchannelQuantSpec(
+              block_size=3072, is_replicated_scale=False
+          ),
+          expected_fp8=True,
       ),
       dict(
           testcase_name="already_fp8_input",

@@ -92,9 +92,19 @@ def _should_use_quant_gather(
   # pack.input_pack currently quantizes only to float8_e4m3fn.
   if gather_dtype != fp8_dtype:
     return None
+  default_block_size = gmm_plan_lib.default_x_quant_block_size(tpu_info)
+  if default_block_size % tpu_info.num_lanes != 0:
+    return None
   chunk_cols = layout_util.get_packing(fp8_dtype) * tpu_info.num_lanes
   if w1_spec.in_size % chunk_cols != 0:
     return None
+  if (
+      isinstance(w1_spec.quant, tensor_spec.SubchannelQuantSpec)
+      and w1_spec.quant.block_size < w1_spec.in_size
+  ):
+    block_sizes = (default_block_size, w1_spec.quant.block_size)
+    if max(block_sizes) % min(block_sizes) != 0:
+      return None
   return fp8_dtype
 
 
@@ -168,7 +178,7 @@ class ResolvedMoEPlan:
         raw_gather_format,
         default_dtype=x_dtype,
         default_quant=out_format.ResolvedSubchannel(
-            block_size=out_format.tile_size
+            block_size=gmm_plan_lib.default_x_quant_block_size(tpu_info)
         ),
     )
     scatter_format = out_format.ResolvedActivationFormat.create(
