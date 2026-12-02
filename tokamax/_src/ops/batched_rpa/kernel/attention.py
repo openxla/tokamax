@@ -36,7 +36,8 @@ def init_softmax_values(
     m = jnp.full(cfgs.lm_scratch_shape, -jnp.inf, dtype=dtype)
     l = jnp.zeros(cfgs.lm_scratch_shape, dtype=dtype)
   else:
-    m = jnp.concat([sink] * cfgs.bq_sz, axis=1)
+    m = jnp.concat([sink * cfgs.softmax_log_scale] * cfgs.bq_sz, axis=1)
+    m = m.astype(dtype)
     l = jnp.ones(cfgs.lm_scratch_shape, dtype=dtype)
   acc = jnp.zeros(cfgs.acc_scratch_shape, dtype=dtype)
   return m, l, acc
@@ -74,6 +75,32 @@ def build_qk_mask(
     masks.append(mask_b)
 
   return masks
+
+
+def _scale_scores(
+    qk: jax.Array,
+    k_scale: jax.Array | float | None,
+    *,
+    cfgs: configs.RpaConfigs,
+) -> jax.Array:
+  """Scales f32 scores into cfgs.softmax_log_scale units, in the softmax dtype.
+
+  One static multiply applies every scale. With an 8-bit qk it runs after the
+  cast to the softmax dtype, which is cheaper than an f32 multiply on the full
+  score tile; the extra rounding is small next to the 8-bit quantization error.
+  """
+  softmax_dtype = cfgs.layout.softmax_dtype
+  if cfgs.serve.per_token_scale:
+    assert isinstance(k_scale, jax.Array)
+    qk *= k_scale
+  log_scale = cfgs.softmax_log_scale
+  if cfgs.model.soft_cap is not None:
+    soft_cap = cfgs.model.soft_cap
+    qk = (soft_cap * log_scale) * jnp.tanh(qk * (cfgs.score_scale / soft_cap))
+    return qk.astype(softmax_dtype)
+  if cfgs.serve.qk_is_8bit:
+    return qk.astype(softmax_dtype) * (cfgs.score_scale * log_scale)
+  return (qk * (cfgs.score_scale * log_scale)).astype(softmax_dtype)
 
 
 def qk_softmax_step(
@@ -124,15 +151,8 @@ def qk_softmax_step(
     )
   qk = qk.reshape(b, k_heads, tq, s)
 
-  qk *= cfgs.model.sm_scale
-  if cfgs.serve.scale_q is not None:
-    qk *= cfgs.serve.scale_q
-  if k_scale is not None:
-    qk *= k_scale
-
-  qk = qk.astype(softmax_dtype)
-  if cfgs.model.soft_cap is not None:
-    qk = cfgs.model.soft_cap * jnp.tanh(qk / cfgs.model.soft_cap)
+  qk = _scale_scores(qk, k_scale, cfgs=cfgs)
+  exp = jnp.exp2 if cfgs.use_base2_softmax else jnp.exp
 
   qk_masked = [
       jnp.where(custom_mask[b_idx], qk[b_idx], cfgs.model.mask_value)
@@ -143,18 +163,22 @@ def qk_softmax_step(
   m_curr = jnp.max(qk, axis=-1, keepdims=True)
   alpha_list = []
   m_next_list = []
-  m_reset = -jnp.inf if attention_sink is None else attention_sink
+  m_reset = (
+      -jnp.inf
+      if attention_sink is None
+      else attention_sink * cfgs.softmax_log_scale
+  )
 
   for b_idx in range(cfgs.block.batch_size):
     m_curr_b = m_curr[b_idx]
     m_next_b = jnp.maximum(m_prev, m_curr_b)
-    alpha_b = jnp.exp(m_prev - m_next_b)
+    alpha_b = exp(m_prev - m_next_b)
     alpha_list.append(alpha_b)
     m_next_list.append(m_next_b)
     m_prev = jnp.where(is_last_k[b_idx], m_reset, m_next_b)
 
   m_next = jnp.stack(m_next_list, axis=0)
-  p = jnp.exp(qk - utils.broadcast_minor(m_next, qk.shape))
+  p = exp(qk - utils.broadcast_minor(m_next, qk.shape))
   p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=softmax_dtype)
 
   l_next_list = []
@@ -246,6 +270,11 @@ def normalize_out(
   return result.astype(cfgs.serve.dtype_out)
 
 
-def compute_lse(batch_m: jax.Array, batch_l: jax.Array) -> jax.Array:
-  """Computes log-sum-exp `m + log(max(l, 1e-9))` for partial-attention merge."""
-  return batch_m + jnp.log(jnp.maximum(batch_l, 1e-9))
+def compute_lse(
+    batch_m: jax.Array, batch_l: jax.Array, *, cfgs: configs.RpaConfigs
+) -> jax.Array:
+  """Natural-log LSE `m + log(max(l, 1e-9))` for partial-attention merges."""
+  m = batch_m
+  if cfgs.use_base2_softmax:
+    m = m / cfgs.softmax_log_scale
+  return m + jnp.log(jnp.maximum(batch_l, 1e-9))

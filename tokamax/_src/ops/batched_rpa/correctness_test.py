@@ -1138,5 +1138,121 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
     np.testing.assert_allclose(out_f32, ref, atol=3e-2, rtol=2e-2)
 
 
+  @parameterized.named_parameters(
+      # (name, q_mode, k_scale, quantize_p, soft_cap, sink, rel_l2_bound,
+      #  lse_bound). q_mode: bf16 Q, q_scale=1.0, or calibrated q_scale.
+      # Bounds are 1.25x the larger of head's and this kernel's measured error
+      # on these inputs (v7). LSE is stored in bf16 (ulp 0.0625 at 8-16).
+      ("bf16_q", "bf16", None, False, None, False, 8e-3, 0.12),
+      ("bf16_q_kscale_fp8p", "bf16", 0.5, True, None, False, 2.9e-2, 0.12),
+      ("qscale1_kscale", "one", 0.5, False, None, False, 6.5e-3, 0.12),
+      ("calibrated_q_kscale", "cal", 0.5, False, None, False, 1.3e-2, 0.12),
+      (
+          "calibrated_q_kscale_fp8p", "cal", 0.5, True, None, False, 3.1e-2,
+          0.12,
+      ),
+      ("soft_cap", "bf16", None, False, 30.0, False, 1.25e-2, 0.12),
+      ("attention_sink", "bf16", None, False, None, True, 8.5e-3, 0.12),
+      ("qscale1_kscale_soft_cap", "one", 0.5, False, 30.0, False, 7.5e-3, 0.12),
+      (
+          "qscale1_kscale_attention_sink", "one", 0.5, False, None, True, 7e-3,
+          0.12,
+      ),
+  )
+  def test_softmax_vs_f32_reference(
+      self,
+      q_mode,
+      k_scale,
+      quantize_p,
+      soft_cap,
+      sink,
+      rel_l2_bound,
+      lse_bound,
+  ):
+    """Online softmax vs a dense f32 reference, output and LSE.
+
+    The reference quantizes Q exactly as the kernel does (`q / q_scale`, clip,
+    cast to the KV dtype), so the remaining error is the kernel's bf16 softmax
+    state and, with quantize_p, FP8 P.
+    """
+    if not jtu.is_device_tpu_at_least(version=5):
+      self.skipTest("Expect TPUv5+")
+    seq, num_q_heads, num_kv_heads, head_dim, page_size = 4096, 8, 1, 256, 256
+    kv_dtype = jnp.float8_e4m3fn
+    sm_scale = head_dim**-0.5
+    rng = np.random.default_rng(0)
+    q = jnp.array(rng.normal(size=(seq, num_q_heads, head_dim)), jnp.bfloat16)
+    k = jnp.array(rng.normal(size=(seq, num_kv_heads, head_dim)), kv_dtype)
+    v = jnp.array(rng.normal(size=(seq, num_kv_heads, head_dim)), kv_dtype)
+    q_scale = {
+        "bf16": None,
+        "one": 1.0,
+        "cal": float(jnp.max(jnp.abs(q.astype(jnp.float32))))
+        / float(jnp.finfo(kv_dtype).max),
+    }[q_mode]
+    sinks = None
+    if sink:
+      sinks = jnp.array(rng.normal(size=(num_q_heads,)), jnp.float32)
+    num_pages = seq // page_size
+    kv_cache = jnp.zeros(
+        wrapper.get_kv_cache_shape(
+            num_pages, page_size, num_kv_heads, head_dim, kv_dtype
+        ),
+        kv_dtype,
+    )
+    blocks = configs.BlockSizes(
+        bq_sz=512, bq_c_sz=64, bkv_sz=1024, batch_size=2
+    )
+    out, _, lse = wrapper.ragged_paged_attention(
+        q,
+        k,
+        v,
+        kv_cache,
+        jnp.array([seq], jnp.int32),
+        jnp.arange(num_pages, dtype=jnp.int32),
+        jnp.array([0, seq], jnp.int32),
+        jnp.array([0, 0, 1], jnp.int32),
+        sinks,
+        sm_scale=sm_scale,
+        q_scale=q_scale,
+        k_scale=k_scale,
+        soft_cap=soft_cap,
+        decode_block_sizes=blocks,
+        prefill_block_sizes=blocks,
+        out_dtype=jnp.bfloat16,
+        return_lse=True,
+        quantize_p=quantize_p,
+    )
+
+    # Dense f32 reference. Prefill of one sequence: all keys are new tokens.
+    q_ref = q.astype(jnp.float32)
+    if q_scale is not None:
+      info = jnp.finfo(kv_dtype)
+      q_ref = jnp.clip(q_ref / q_scale, float(info.min), float(info.max))
+      q_ref = q_ref.astype(kv_dtype).astype(jnp.float32) * q_scale
+    k_ref = k[:, 0].astype(jnp.float32) * (1.0 if k_scale is None else k_scale)
+    scores = jnp.einsum("qhd,kd->hqk", q_ref, k_ref) * sm_scale
+    if soft_cap is not None:
+      scores = soft_cap * jnp.tanh(scores / soft_cap)
+    causal = jnp.arange(seq)[None, :] <= jnp.arange(seq)[:, None]
+    scores = jnp.where(causal[None], scores, -jnp.inf)
+    if sinks is not None:
+      sink_col = jnp.broadcast_to(sinks[:, None, None], (num_q_heads, seq, 1))
+      scores = jnp.concatenate([sink_col, scores], axis=-1)
+    probs = jax.nn.softmax(scores, axis=-1)
+    ref_lse = jax.nn.logsumexp(scores, axis=-1).T  # [q, h]
+    if sinks is not None:
+      probs = probs[..., 1:]
+    ref_out = jnp.einsum("hqk,kd->qhd", probs, v[:, 0].astype(jnp.float32))
+
+    out = out[:seq].astype(jnp.float32)
+    rel_l2 = float(jnp.linalg.norm(out - ref_out) / jnp.linalg.norm(ref_out))
+    lse_err = float(
+        jnp.max(jnp.abs(lse[:seq].astype(jnp.float32) - ref_lse))
+    )
+    self.assertLess(rel_l2, rel_l2_bound)
+    self.assertLess(lse_err, lse_bound)
+
+
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
