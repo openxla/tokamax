@@ -92,7 +92,7 @@ class TileMeta(StructView):
   do_writeback = FieldOffset(2)  # 0 / 1: scatter new KV tokens into kv_cache
   causal_offset = FieldOffset(3)  # k_global - q_global (mask: q - k >= offset)
   k_min = FieldOffset(4)  # lower KV tile token bound (NEW_TOKENS_ONLY)
-  k_max = FieldOffset(5)  # upper KV tile token bound (CACHE_ONLY)
+  k_max = FieldOffset(5)  # upper KV tile token bound (CACHE_ONLY, non-causal)
 
   @property
   def has_writeback(self) -> Any:

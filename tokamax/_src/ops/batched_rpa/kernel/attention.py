@@ -52,12 +52,27 @@ def build_qk_mask(
     k_max: Sequence[jax.Array] | None = None,
     cfgs: configs.RpaConfigs,
 ) -> list[jax.Array]:
-  """Builds causal, sliding-window, and `[k_min, k_max)` masks per batch lane."""
+  """Builds the per-batch-lane QK masks.
+
+  Causal attention combines the causal, sliding-window, and `[k_min, k_max)`
+  masks. Non-causal attention bounds keys by `k_max` only.
+  """
   b, _, tq, s = shape
 
   # Keep iotas as rank-3 tensors with singleton dims to avoid allocating a
   # (k_heads, tq, s) integer tensor for q_iota - kv_iota.
   kv_iota = lax.broadcasted_iota(jnp.int32, (1, 1, s), 2)
+
+  if not cfgs.model.causal:
+    # Every query sees its sequence's whole KV range: the scheduler sets `k_max`
+    # to the sequence's KV length minus this tile's start. Sliding window and
+    # attention scopes are rejected for non-causal in `validate_inputs`.
+    assert k_max is not None
+    return [
+        jnp.broadcast_to(kv_iota < k_max[b_idx], (1, tq, s))
+        for b_idx in range(b)
+    ]
+
   q_iota = lax.broadcasted_iota(jnp.int32, (1, tq, 1), 1)
   q_iota //= cfgs.aligned_num_q_heads_per_kv_head
 

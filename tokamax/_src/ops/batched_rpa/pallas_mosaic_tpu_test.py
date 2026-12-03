@@ -72,9 +72,25 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
           distribution=[2, 3, 3],
           page_size=128,
       ),
+      dict(
+          testcase_name="non_causal_prefill_only",
+          seq_lens=[128, 128],
+          q_lens=[128, 128],
+          distribution=[0, 2, 2],
+          page_size=128,
+          use_causal_mask=False,
+      ),
+      dict(
+          testcase_name="non_causal_mixed_prefill_decode",
+          seq_lens=[128, 128, 128],
+          q_lens=[1, 1, 128],
+          distribution=[2, 3, 3],
+          page_size=128,
+          use_causal_mask=False,
+      ),
   )
   def test_pallas_matches_reference(
-      self, seq_lens, q_lens, distribution, page_size
+      self, seq_lens, q_lens, distribution, page_size, use_causal_mask=True
   ):
     num_seqs = len(seq_lens)
     num_q_heads = 4
@@ -127,6 +143,7 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
         page_indices=page_indices_jax,
         cu_q_lens=cu_q_lens_jax,
         distribution=distribution_jax,
+        use_causal_mask=use_causal_mask,
     )
 
     pallas_out, pallas_kv = op_pallas(
@@ -138,6 +155,7 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
         page_indices=page_indices_jax,
         cu_q_lens=cu_q_lens_jax,
         distribution=distribution_jax,
+        use_causal_mask=use_causal_mask,
     )
 
     self.assertEqual(pallas_out.shape, ref_out.shape)

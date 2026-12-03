@@ -67,6 +67,8 @@ class ModelConfigs:
     sm_scale: Softmax scaling factor.
     soft_cap: Soft-capping threshold for attention logits.
     sliding_window: Size of the sliding attention window.
+    causal: If False, every query attends to all of its sequence's KV positions,
+      including later ones in the same step (e.g. DFlash draft blocks).
   """
 
   num_q_heads: int
@@ -76,6 +78,7 @@ class ModelConfigs:
   sm_scale: float = 1.0
   soft_cap: float | None = None
   sliding_window: int | None = None
+  causal: bool = True
 
   @property
   def num_q_heads_per_kv_head(self) -> int:
@@ -687,7 +690,13 @@ class RpaConfigs:
 
   @property
   def max_schedule_size_multiplier(self) -> int:
-    return self.serve.max_schedule_size_multiplier
+    multiplier = self.serve.max_schedule_size_multiplier
+    # Without the causal triangle, a prefill visits every KV tile for every Q
+    # tile: about twice the steps. DECODE queries end the sequence, so the
+    # causal bound already covers every KV tile and needs no extra room.
+    if not self.model.causal and self.mode == RpaCase.MIXED:
+      multiplier *= 2
+    return multiplier
 
   # Layout delegates (kept as convenience pass-throughs to self.layout).
 
@@ -879,6 +888,21 @@ class RpaConfigs:
       if self.model.sliding_window is not None:
         raise ValueError(
             "Context Parallel does not support sliding window right now"
+        )
+
+    # Non-causal attention: these features have no defined non-causal meaning.
+    if not self.model.causal:
+      if self.model.sliding_window is not None:
+        raise NotImplementedError(
+            "Non-causal attention does not support sliding window."
+        )
+      if self.serve.cp_group_size is not None:
+        raise NotImplementedError(
+            "Non-causal attention does not support Context Parallel."
+        )
+      if self.serve.attention_scope != AttentionScope.FULL:
+        raise NotImplementedError(
+            "Non-causal attention only supports AttentionScope.FULL."
         )
 
     bkv_sz = self.block.bkv_sz
