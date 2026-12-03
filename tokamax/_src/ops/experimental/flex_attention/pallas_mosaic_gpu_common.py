@@ -30,8 +30,6 @@ from tokamax._src import shape as shape_lib
 from tokamax._src.ops.attention import pallas_mosaic_gpu_common as attn_common
 
 _WGMMA = plgpu.Layout.WGMMA
-_WGMMA_ROW = plgpu.Layout.WGMMA.reduce(1)
-_WGMMA_COL = plgpu.Layout.WGMMA.reduce(0)
 
 
 def prepare_qkv(q, k, v, precision):
@@ -50,6 +48,7 @@ class ModValueSpec:
   block_q: int
   block_kv: int
   dtype: jnp.dtype
+  layout: Any = _WGMMA
 
 
 def _is_squeezed(bd: Any) -> bool:
@@ -60,21 +59,23 @@ def _get_block_size(bd: Any) -> int:
   return bd if isinstance(bd, int) else bd.block_size
 
 
-def _layout_for_axes(axes: tuple[int, ...]) -> Any:
+def _layout_for_axes(axes: tuple[int, ...], layout: Any = _WGMMA) -> Any:
   if not axes:
     return None
   if axes == (0,):
-    return _WGMMA_ROW
+    return layout.reduce(1)
   if axes == (1,):
-    return _WGMMA_COL
+    return layout.reduce(0)
   if axes == (0, 1):
-    return _WGMMA
+    return layout
   raise NotImplementedError(f"Unsupported active tile axes: {axes}")
 
 
-def _cast_to_axes_layout(x: jax.Array, axes: tuple[int, ...]) -> jax.Array:
-  layout = _layout_for_axes(axes)
-  return x if layout is None else plgpu.layout_cast(x, layout)
+def _cast_to_axes_layout(
+    x: jax.Array, axes: tuple[int, ...], layout: Any = _WGMMA
+) -> jax.Array:
+  axes_layout = _layout_for_axes(axes, layout)
+  return x if axes_layout is None else plgpu.layout_cast(x, axes_layout)
 
 
 def _pid_avals(num_pids: int) -> tuple[jax.ShapeDtypeStruct, ...]:
@@ -93,6 +94,7 @@ def _broadcast_to_axes(
     dst_axes: tuple[int, ...],
     block_q: int,
     block_kv: int,
+    layout: Any = _WGMMA,
 ) -> jax.Array:
   """Broadcasts `val` from `src_axes` to `dst_axes` with Mosaic GPU layout."""
   if src_axes == dst_axes:
@@ -103,7 +105,7 @@ def _broadcast_to_axes(
   dst_shape = _shape_for_axes(dst_axes, block_q, block_kv)
   bcast_dims = tuple(dst_axes.index(a) for a in src_axes)
   res = lax.broadcast_in_dim(val, dst_shape, bcast_dims)
-  return _cast_to_axes_layout(res, dst_axes)
+  return _cast_to_axes_layout(res, dst_axes, layout)
 
 
 def _aval(v: jex.core.Var | jex.core.Literal) -> jax.core.ShapedArray:
@@ -305,9 +307,10 @@ def _make_mgpu_mod_fn(
     block_consts: Sequence[Any],
     var_axes: dict[jex.core.Var, tuple[int | None, ...]],
     num_pids: int,
-    num_values: int,
+    mod_value_specs: Sequence[ModValueSpec],
     block_q: int,
     block_kv: int,
+    layout: Any = _WGMMA,
 ) -> Callable[..., jax.Array]:
   """Builds a block-level function using squeezed Mosaic GPU register layouts."""
 
@@ -324,14 +327,21 @@ def _make_mgpu_mod_fn(
       squeeze_dims = tuple(i for i, d in enumerate(c_arr.shape) if d == 1)
       if squeeze_dims:
         c_arr = jnp.squeeze(c_arr, axis=squeeze_dims)
-      env[v] = _cast_to_axes_layout(c_arr, active_axes(v))
+      env[v] = _cast_to_axes_layout(c_arr, active_axes(v), layout)
 
     for v, pid in zip(block_jaxpr.invars[:num_pids], pids, strict=True):
       env[v] = pid
 
-    value_invars = block_jaxpr.invars[num_pids : num_pids + num_values]
-    for v, val_block in zip(value_invars, value_blocks, strict=True):
-      env[v] = val_block
+    value_invars = block_jaxpr.invars[
+        num_pids : num_pids + len(mod_value_specs)
+    ]
+    for v, val_block, mod_spec in zip(
+        value_invars, value_blocks, mod_value_specs, strict=True
+    ):
+      loaded_axes = tuple(ax for ax in mod_spec.dim_axes if ax is not None)
+      env[v] = _broadcast_to_axes(
+          val_block, loaded_axes, active_axes(v), block_q, block_kv, layout
+      )
 
     env[block_jaxpr.invars[-1]] = scores_block
 
@@ -352,13 +362,13 @@ def _make_mgpu_mod_fn(
         dst_shape = _shape_for_axes(dst_axes, block_q, block_kv)
         if iota_axis is None:
           res = jnp.zeros(dst_shape, dtype=dtype)
-          env[out_v] = _cast_to_axes_layout(res, dst_axes)
+          env[out_v] = _cast_to_axes_layout(res, dst_axes, layout)
         else:
           env[out_v] = plgpu.broadcasted_iota(
               dtype,
               dst_shape,
               dst_axes.index(iota_axis),
-              layout=_layout_for_axes(dst_axes),
+              layout=_layout_for_axes(dst_axes, layout),
           )
       elif eqn.primitive in (
           lax.broadcast_in_dim_p,
@@ -368,12 +378,17 @@ def _make_mgpu_mod_fn(
       ):
         in_v = eqn.invars[0]
         env[out_v] = _broadcast_to_axes(
-            read(in_v), active_axes(in_v), dst_axes, block_q, block_kv
+            read(in_v), active_axes(in_v), dst_axes, block_q, block_kv, layout
         )
       else:
         in_vals = [
             _broadcast_to_axes(
-                read(in_v), active_axes(in_v), dst_axes, block_q, block_kv
+                read(in_v),
+                active_axes(in_v),
+                dst_axes,
+                block_q,
+                block_kv,
+                layout,
             )
             for in_v in eqn.invars
         ]
@@ -387,13 +402,13 @@ def _make_mgpu_mod_fn(
             res = in_vals[0] != 0
         else:
           res = eqn.primitive.bind(*in_vals, **eqn.params)
-        env[out_v] = _cast_to_axes_layout(res, dst_axes)
+        env[out_v] = _cast_to_axes_layout(res, dst_axes, layout)
 
     out_var = block_jaxpr.outvars[0]
     out_val = _broadcast_to_axes(
-        read(out_var), active_axes(out_var), (0, 1), block_q, block_kv
+        read(out_var), active_axes(out_var), (0, 1), block_q, block_kv, layout
     )
-    return plgpu.layout_cast(out_val, _WGMMA)
+    return plgpu.layout_cast(out_val, layout)
 
   return mod_fn
 
@@ -434,6 +449,7 @@ def tile_score_mod(
     block_kv: int,
     *,
     out_dtype: jax.typing.DTypeLike = jnp.float32,
+    layout: Any = _WGMMA,
 ) -> tuple[
     Callable[..., jax.Array] | None,
     tuple[jax.Array, ...],
@@ -519,6 +535,7 @@ def tile_score_mod(
             block_q=block_q,
             block_kv=block_kv,
             dtype=v.dtype,
+            layout=layout,
         )
     )
 
@@ -527,9 +544,10 @@ def tile_score_mod(
       block_consts,
       var_axes,
       num_pids,
-      num_values,
+      mod_value_specs,
       block_q,
       block_kv,
+      layout=layout,
   )
   return mgpu_mod_fn, values, tuple(mod_value_specs)
 
@@ -539,6 +557,8 @@ def tile_mask_mod(
     scores_shape: tuple[int, ...],
     block_q: int,
     block_kv: int,
+    *,
+    layout: Any = _WGMMA,
 ) -> tuple[
     Callable[..., jax.Array] | None,
     tuple[jax.Array, ...],
@@ -554,6 +574,7 @@ def tile_mask_mod(
       block_q,
       block_kv,
       out_dtype=jnp.bool_,
+      layout=layout,
   )
 
 
@@ -597,7 +618,7 @@ def load_mod_value(
       idx.append(pl.ds(b_idx * block_size, block_size))
       active_axes.append(axis)
   idx_tuple = tuple(idx)
-  layout = _layout_for_axes(tuple(active_axes))
+  layout = _layout_for_axes(tuple(active_axes), mod_spec.layout)
   if layout is None:
     res = ref[idx_tuple]
   else:

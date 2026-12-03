@@ -47,8 +47,8 @@ class PallasMosaicGpuFlexAttentionTest(
     )
 
   def setUp(self):
-    if not gpu_utils.is_sm90():
-      self.skipTest("Only supported on SM90 GPUs.")
+    if not (gpu_utils.is_sm90() or gpu_utils.is_sm100()):
+      self.skipTest("Only supported on SM90 and SM100 GPUs.")
     super().setUp()
 
   def _run_bf16_test(self, test_fn):
@@ -159,6 +159,57 @@ class PallasMosaicGpuFlexAttentionTest(
     with self.assertRaisesRegex(NotImplementedError, "Unsupported reshape"):
       self._flex_attn(q, k, v, score_mod=score_mod, mask_mod=mask_mod)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="non_collective_256",
+          block_q=256,
+          collective=False,
+      ),
+      dict(
+          testcase_name="collective_128",
+          block_q=128,
+          collective=True,
+      ),
+      dict(
+          testcase_name="collective_512",
+          block_q=512,
+          collective=True,
+      ),
+  )
+  def test_sm100_config_rejects_invalid_block_q_per_cta(
+      self, block_q, collective
+  ):
+    with self.assertRaisesRegex(ValueError, "block_q per CTA must be 128"):
+      pallas_mosaic_gpu.ConfigSM100(block_q=block_q, collective=collective)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="unit_seq_q", seq_q=1, seq_kv=128),
+      dict(testcase_name="unit_seq_kv", seq_q=128, seq_kv=1),
+      dict(testcase_name="unit_both", seq_q=1, seq_kv=1),
+  )
+  def test_unit_seq_len_closed_over_mod_values(self, seq_q, seq_kv):
+    q, k, v, bias, mask, _ = attn_test_base._create_inputs(
+        q_shape=(2, seq_q, 4, 64),
+        kv_shape=(2, seq_kv, 4, 64),
+        bias_shape=(1, 1, seq_q, seq_kv),
+        mask_shape=(1, 1, seq_q, seq_kv),
+        dtype=jnp.bfloat16,
+    )
+    mask = mask.at[:, :, :, 0].set(True)
+    expected = jax.nn.dot_product_attention(
+        q.astype(jnp.float32),
+        k.astype(jnp.float32),
+        v.astype(jnp.float32),
+        bias=bias.astype(jnp.float32),
+        mask=mask,
+    )
+    score_mod = lambda s: s / jnp.sqrt(q.shape[-1]) + bias
+    mask_mod = lambda _: mask
+    actual = self._flex_attn(
+        q, k, v, score_mod=score_mod, mask_mod=mask_mod
+    )
+    chex.assert_trees_all_close(actual, expected, atol=0.02)
+
 
 class WrappedPallasMosaicGpuFlexAttentionTest(
     wrapper_test_base.WrappedFlexAttentionTestBase
@@ -174,8 +225,8 @@ class WrappedPallasMosaicGpuFlexAttentionTest(
     )
 
   def setUp(self):
-    if not gpu_utils.is_sm90():
-      self.skipTest("Only supported on SM90 GPUs.")
+    if not (gpu_utils.is_sm90() or gpu_utils.is_sm100()):
+      self.skipTest("Only supported on SM90 and SM100 GPUs.")
     super().setUp()
 
   @override
