@@ -20,6 +20,7 @@ from absl.testing import parameterized
 import jax
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+import numpy as np
 import qwix
 from tokamax._src import benchmarking
 from tokamax._src import quantization
@@ -246,6 +247,85 @@ class GmmPerfTest(parameterized.TestCase):
     res = benchmarking.benchmark(fn, args, method="hermetic_xprof")
     logging.info("Benchmark time (ms): %s", res.median_evaluation_time_ms)
     self.assertLessEqual(res.median_evaluation_time_ms, threshold)
+
+  # Low-batch MoE decode (vllm-project/tpu-inference#3520): a few rows routed
+  # to each of a subset of the experts, the regime that `_decode_tiling`
+  # targets. Thresholds are 110% of the measured median latency in ms, per TPU
+  # generation.
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="e512_k4096_n256_72x1",
+          num_groups=512,
+          k=4096,
+          n=256,
+          touched_groups=72,
+          rows_per_group=1,
+          thresholds={5: 0.1243},
+      ),
+      dict(
+          testcase_name="e512_k512_n4096_72x1",
+          num_groups=512,
+          k=512,
+          n=4096,
+          touched_groups=72,
+          rows_per_group=1,
+          thresholds={5: 0.2354},
+      ),
+      dict(
+          testcase_name="e64_k4096_n2048_30x3",
+          num_groups=64,
+          k=4096,
+          n=2048,
+          touched_groups=30,
+          rows_per_group=3,
+          thresholds={5: 0.3751},
+      ),
+      dict(
+          testcase_name="e64_k4096_n2048_64x8",
+          num_groups=64,
+          k=4096,
+          n=2048,
+          touched_groups=64,
+          rows_per_group=8,
+          thresholds={5: 0.7931},
+      ),
+  )
+  def test_gmm_perf_low_batch_decode(
+      self, num_groups, k, n, touched_groups, rows_per_group, thresholds
+  ):
+    tpu_gen = pltpu.get_tpu_info().generation
+    if tpu_gen not in thresholds:
+      self.skipTest(f"No measured threshold for TPU generation {tpu_gen}")
+    m = touched_groups * rows_per_group
+    k0, k1 = jax.random.split(jax.random.key(0), 2)
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
+    rhs = jax.random.normal(k1, (num_groups, k, n), jnp.bfloat16)
+    touched = np.linspace(0, num_groups - 1, touched_groups, dtype=np.int32)
+    group_sizes = np.zeros((num_groups,), np.int32)
+    group_sizes[touched] = rows_per_group
+
+    rhs_q, rhs_scale = gmm_util.quantize_tensor(
+        rhs, jnp.int8, axis=1, block_size=k
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+
+    gmm_op = pallas_mosaic_tpu_v2.PallasMosaicTpuV2RaggedDot()
+    benchmark_config = dict(
+        lhs=quantization.AsQArray(lhs, jnp.int8),
+        rhs=qwix.QArray(rhs_q, rhs_scale),
+        group_sizes=jnp.asarray(group_sizes),
+        zero_initialize=False,
+        preferred_element_type=jnp.bfloat16,
+    )
+    fn, args = benchmarking.standardize_function(
+        gmm_op,
+        kwargs=benchmark_config,
+        mode="forward",
+    )
+    fn = jax.jit(fn)
+    res = benchmarking.benchmark(fn, args, method="hermetic_xprof")
+    logging.info("Benchmark time (ms): %s", res.median_evaluation_time_ms)
+    self.assertLessEqual(res.median_evaluation_time_ms, thresholds[tpu_gen])
 
 
 class GmmCompilePerfTest(parameterized.TestCase):

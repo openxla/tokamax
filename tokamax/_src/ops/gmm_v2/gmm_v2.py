@@ -410,8 +410,6 @@ class TileSizes:
   tile_n: int
   bucket_base: int
   lhs_buffer_count: int = 2
-  # Pipeline depth of the `gmm_v2` RHS weight tiles. `tgmm_v2` builds its own
-  # block specs and ignores both buffer counts.
   rhs_buffer_count: int = 3
 
 
@@ -1923,10 +1921,18 @@ def calculate_tiling(
   )
 
 
+# Forward calls averaging at most this many rows per group use decode tiling.
+_DECODE_MAX_ROWS_PER_GROUP = 8
+
+
 def _is_low_batch_decode(dims: Dimensions, is_transposed: bool) -> bool:
-  """Whether a forward call averages at most 8 rows per group."""
+  """Whether a forward call averages at most a few rows per group."""
   num_groups = max(1, dims.size_group, dims.size_lhs_group)
-  return not is_transposed and num_groups > 1 and dims.size_m <= 8 * num_groups
+  return (
+      not is_transposed
+      and num_groups > 1
+      and dims.size_m <= _DECODE_MAX_ROWS_PER_GROUP * num_groups
+  )
 
 
 def _decode_tiling(
@@ -1945,12 +1951,7 @@ def _decode_tiling(
 
   With few rows per group, a large `bucket_base` makes every small group run
   an oversized matmul and online LHS quantization, which exposes VPU and MXU
-  time past the weight DMA. The decode tiles keep the default `tile_k` and
-  `tile_n`, use at most the default `tile_m` and RHS buffer count, and at most
-  the default LHS buffer bytes, so no explicit tile buffer is larger than for
-  the default tiles. Extra M buckets can still add a little Mosaic scratch
-  (up to about 20 KiB at `tile_m=32` on v5e), so compile compatibility with
-  the default tiles is measured rather than guaranteed.
+  time past the weight DMA.
 
   Args:
     default: The default tiling for the call.

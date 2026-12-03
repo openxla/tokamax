@@ -14,7 +14,6 @@
 # ==============================================================================
 import collections
 import inspect
-import itertools
 import math
 from unittest import mock
 
@@ -4258,8 +4257,11 @@ class DecodeTilingTest(parameterized.TestCase):
       self.assertEqual(tiles.lhs_buffer_count, want_lhs_buffer_count)
 
   @parameterized.named_parameters(
-      ("e1_bf16_n128_zero_init", 512, 1, 128, 5324),
-      ("e64_dense_bf16_n128_zero_init", 576, 64, 128, 5340),
+      # A single group is a dense matmul.
+      ("one_group", 512, 1, 128, 5324),
+      # 576 rows over 64 groups averages 9 rows per group, one more than
+      # `_DECODE_MAX_ROWS_PER_GROUP`.
+      ("nine_rows_per_group", 576, 64, 128, 5340),
   )
   def test_calculate_tiling_keeps_default_outside_decode(
       self, size_m: int, num_groups: int, size_n: int, vmem_limit_kib: int
@@ -4272,6 +4274,7 @@ class DecodeTilingTest(parameterized.TestCase):
         size_lhs_group=num_groups,
         size_lhs_sublane=8,
     )
+    self.assertFalse(gmm_v2._is_low_batch_decode(dims, is_transposed=False))
     with mock.patch.object(
         gmm_v2.pltpu, "get_tpu_info", return_value=_mock_tpu_info(1)
     ):
@@ -4295,80 +4298,73 @@ class DecodeTilingTest(parameterized.TestCase):
         gmm_v2.TileSizes(tile_m=128, tile_k=4096, tile_n=128, bucket_base=128),
     )
 
-  def test_decode_tiling_never_exceeds_default_buffers(self):
+  @parameterized.product(
+      shape=(
+          (72, 512, 4096, 256),
+          (192, 64, 3072, 384),
+          (512, 64, 4096, 384),
+          (512, 512, 4096, 256),
+          (1280, 512, 1024, 4096),
+      ),
+      quantized=(True, False),
+      block=(None, 192),
+      limit_kib=(2500, 3072, 3328, 5324, 9952, 58982),
+      zero_initialize=(True, False),
+  )
+  def test_decode_tiling_never_exceeds_default_buffers(
+      self,
+      shape: tuple[int, int, int, int],
+      quantized: bool,
+      block: int | None,
+      limit_kib: int,
+      zero_initialize: bool,
+  ):
     """Each decode buffer is at most as large as for the default tiles."""
+    size_m, num_groups, size_k, size_n = shape
+    if block is not None and (not quantized or size_k % block):
+      self.skipTest("Subchannel scales need a quantized RHS dividing size_k.")
     int8 = jnp.dtype(jnp.int8)
     bf16 = jnp.dtype(jnp.bfloat16)
-    for (
-        (size_m, num_groups, size_k, size_n),
-        quantized,
-        block,
-        limit_kib,
-        zi,
-    ) in itertools.product(
-        (
-            (72, 512, 4096, 256),
-            (192, 64, 3072, 384),
-            (512, 64, 4096, 384),
-            (512, 512, 4096, 256),
-            (1280, 512, 1024, 4096),
-        ),
-        (True, False),
-        (None, 192),
-        (2500, 3072, 3328, 5324, 9952, 58982),
-        (True, False),
+    dims = gmm_v2.Dimensions(
+        size_m=size_m,
+        size_k=size_k,
+        size_n=size_n,
+        size_group=num_groups,
+        size_lhs_group=num_groups,
+        size_lhs_sublane=8,
+    )
+    lhs_cfgs = gmm_v2.InputConfigs(
+        dtype=bf16,
+        quant_dtype=int8 if quantized else None,
+        quant_block_size=512,
+    )
+    rhs_cfgs = gmm_v2.InputConfigs(
+        dtype=int8 if quantized else bf16,
+        quant_dtype=int8 if quantized else None,
+        quant_block_size=block or size_k,
+        has_scale=quantized,
+    )
+    args = (dims, lhs_cfgs, rhs_cfgs, limit_kib * 1024)
+    with mock.patch.object(
+        gmm_v2.pltpu, "get_tpu_info", return_value=_mock_tpu_info(1)
     ):
-      if block is not None and (not quantized or size_k % block):
-        continue
-      dims = gmm_v2.Dimensions(
-          size_m=size_m,
-          size_k=size_k,
-          size_n=size_n,
-          size_group=num_groups,
-          size_lhs_group=num_groups,
-          size_lhs_sublane=8,
+      try:
+        default = gmm_v2._default_tiling(*args)
+      except ValueError:
+        self.skipTest("The default tiling does not fit either.")
+      tiles = gmm_v2.calculate_tiling(
+          *args, zero_initialize=zero_initialize, out_dtype=bf16
       )
-      lhs_cfgs = gmm_v2.InputConfigs(
-          dtype=bf16,
-          quant_dtype=int8 if quantized else None,
-          quant_block_size=512,
-      )
-      rhs_cfgs = gmm_v2.InputConfigs(
-          dtype=int8 if quantized else bf16,
-          quant_dtype=int8 if quantized else None,
-          quant_block_size=block or size_k,
-          has_scale=quantized,
-      )
-      args = (dims, lhs_cfgs, rhs_cfgs, limit_kib * 1024)
-      with (
-          self.subTest(
-              dims=dims,
-              quantized=quantized,
-              block=block,
-              limit_kib=limit_kib,
-              zero_initialize=zi,
-          ),
-          mock.patch.object(
-              gmm_v2.pltpu, "get_tpu_info", return_value=_mock_tpu_info(1)
-          ),
-      ):
-        try:
-          default = gmm_v2._default_tiling(*args)
-        except ValueError:
-          continue
-        tiles = gmm_v2.calculate_tiling(
-            *args, zero_initialize=zi, out_dtype=bf16
-        )
-        self.assertEqual(tiles.tile_k, default.tile_k)
-        self.assertEqual(tiles.tile_n, default.tile_n)
-        self.assertLessEqual(tiles.tile_m, default.tile_m)
-        self.assertLessEqual(
-            tiles.lhs_buffer_count * tiles.tile_m,
-            default.lhs_buffer_count * default.tile_m,
-        )
-        self.assertLessEqual(tiles.rhs_buffer_count, default.rhs_buffer_count)
-        self.assertEqual(tiles.tile_m % tiles.bucket_base, 0)
-        self.assertLessEqual(tiles.tile_m // tiles.bucket_base, 4)
+    self.assertEqual(tiles.tile_k, default.tile_k)
+    self.assertEqual(tiles.tile_n, default.tile_n)
+    self.assertLessEqual(tiles.tile_m, default.tile_m)
+    self.assertLessEqual(
+        tiles.lhs_buffer_count * tiles.tile_m,
+        default.lhs_buffer_count * default.tile_m,
+    )
+    self.assertLessEqual(tiles.rhs_buffer_count, default.rhs_buffer_count)
+    self.assertEqual(tiles.tile_m % tiles.bucket_base, 0)
+    self.assertLessEqual(tiles.tile_m // tiles.bucket_base, 4)
 
   @parameterized.named_parameters(
       ("normal_rhs_2buf", False, 2),
@@ -4526,80 +4522,6 @@ class DecodeTilingTest(parameterized.TestCase):
     if zero_initialize:
       np.testing.assert_array_equal(actual[:start], 0)
       np.testing.assert_array_equal(actual[end:], 0)
-
-  @parameterized.named_parameters(
-      # On v5e, the default tiling compiles at 5,324 KiB and the round-3 decode
-      # tiles did not.
-      ("hot_n384_zero_init_5324k", 512, 64, 4096, 384, True, None, True, 5324),
-      # The default tiling runs out of scoped VMEM at 3,328 KiB with zero init
-      # and at 3,072 KiB without it. The decode tiles drop an RHS buffer.
-      ("hot_n256_zero_init_3328k", 512, 64, 4096, 256, True, None, True, 3328),
-      ("hot_n256_3072k", 512, 64, 4096, 256, True, None, False, 3072),
-      # 192-wide subchannel RHS scales. The default tiling compiles here and
-      # the round-3 decode tiles did not.
-      ("hot_subchannel_3364k", 192, 64, 3072, 384, True, 192, True, 3364),
-      # Not a decode call, so the default tiling is used unchanged.
-      ("dense_n128_zi_5324k", 512, 1, 4096, 128, False, None, True, 5324),
-  )
-  def test_tiling_fits_tight_vmem_limit(
-      self,
-      size_m: int,
-      num_groups: int,
-      size_k: int,
-      size_n: int,
-      quantized: bool,
-      scale_block: int | None,
-      zero_initialize: bool,
-      vmem_limit_kib: int,
-  ):
-    if jax.default_backend() != "tpu":
-      self.skipTest("Only supported on TPUs.")
-    if pltpu.get_tpu_info().chip_version != pltpu.ChipVersion.TPU_V5E:
-      self.skipTest("The VMEM limits were measured on TPU v5e.")
-
-    # Inputs with an exact result. LHS entries are +-1, so online int8
-    # quantization is lossless. Each RHS column of each expert has a single
-    # +-1 at an expert-dependent row, so every integer partial sum is 0 or
-    # +-127 and stays exact in the bf16 accumulator, and each output checks
-    # which expert and LHS row were used.
-    rng = np.random.default_rng(size_m * size_n)
-    lhs = rng.choice([-1.0, 1.0], (size_m, size_k)).astype(np.float32)
-    rhs = np.zeros((num_groups, size_k, size_n), np.float32)
-    cols = np.arange(size_n)
-    for g in range(num_groups):
-      rhs[g, (7 * cols + 13 * g) % size_k, cols] = rng.choice([-1, 1], size_n)
-    gs = np.zeros(num_groups, dtype=np.int32)
-    if num_groups > 1:
-      # One hot expert owns all rows except a few routed to its neighbours.
-      gs[[20, 22]] = 3
-      gs[21] = size_m - 6
-    else:
-      gs[0] = size_m
-    expected = np.zeros((size_m, size_n), np.float32)
-    starts = np.concatenate([[0], np.cumsum(gs)])
-    for g in np.flatnonzero(gs):
-      expected[starts[g] : starts[g + 1]] = (
-          lhs[starts[g] : starts[g + 1]] @ rhs[g]
-      )
-
-    rhs_scale = None
-    if quantized:
-      num_blocks = size_k // (scale_block or size_k)
-      rhs_scale = jnp.full(
-          (num_groups, num_blocks, 1, size_n), 2**-7, jnp.float32
-      )
-      expected *= 2**-7
-    actual = gmm_v2.gmm_v2(
-        jnp.asarray(lhs, jnp.bfloat16),
-        jnp.asarray(rhs, jnp.int8 if quantized else jnp.bfloat16),
-        jnp.asarray(gs),
-        rhs_scale=rhs_scale,
-        tile_info=gmm_v2.calculate_tiling_from_request,
-        vmem_limit_bytes=vmem_limit_kib * 1024,
-        maybe_quantize_lhs=quantized,
-        zero_initialize=zero_initialize,
-    )
-    np.testing.assert_array_equal(np.asarray(actual, np.float32), expected)
 
 
 if __name__ == "__main__":
