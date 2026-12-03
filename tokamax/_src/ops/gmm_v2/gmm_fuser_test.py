@@ -120,22 +120,43 @@ class GmmFuserTest(parameterized.TestCase):
     chex.assert_trees_all_close(actual, expected, atol=2e-2, rtol=2e-2)
 
   @parameterized.named_parameters(
-      dict(testcase_name="full_tile_n", n=256, tile_n=256, expected_error=None),
       dict(
-          testcase_name="half_tile_n",
+          testcase_name="full_tile_n",
           n=256,
-          tile_n=128,
+          tile_n=256,
+          expected_error=None,
+          multi_output=False,
+      ),
+      dict(
+          testcase_name="full_tile_n_multi_output",
+          n=256,
+          tile_n=256,
+          expected_error=None,
+          multi_output=True,
+      ),
+      dict(
+          testcase_name="half_tile_n_not_compatible_with_lax_split_semantic",
+          n=512,
+          tile_n=256,
+          # `jax.lax.split`'s semantic is not compatible if you have tile_n
+          # that does not span over the whole hidden dimension.
           expected_error="split over partial blocks not supported",
+          multi_output=False,
       ),
       dict(
           testcase_name="non_divisible_tile_n",
           n=768,
           tile_n=512,
+          # For width-changing epilogues, require `n` to be divisible by
+          # `tile_n` so every N-tile has the same unpadded width and maps
+          # `epilogue([tile_m, tile_n]) => [tile_m, new_tile_n]` cleanly onto
+          # equal, lane-aligned output tiles (`new_tile_n = new_n // num_n`).
           expected_error="Width-changing output fusion requires raw_out",
+          multi_output=False,
       ),
   )
   def test_gmm_v2_fusible_swiglu_split_epilogue(
-      self, n, tile_n, expected_error
+      self, n, tile_n, expected_error, multi_output
   ):
     """Test `h = GMM(lhs, rhs); gate, up = split(h); silu(gate) * up`."""
     m, k, num_groups = 256, 256, 4
@@ -148,9 +169,10 @@ class GmmFuserTest(parameterized.TestCase):
       gate, up = jax.lax.split(h, (n // 2, n // 2), axis=-1)
       # Cast the gate and up to float32 before element-wise op because
       # f32 is more numerically stable.
-      return (
+      out = (
           jax.nn.silu(gate.astype(jnp.float32)) * up.astype(jnp.float32)
       ).astype(h.dtype)
+      return (out, gate, up) if multi_output else out
 
     tile_info = gmm_v2.TileSizes(
         tile_m=128, tile_k=256, tile_n=tile_n, bucket_base=64
@@ -190,6 +212,63 @@ class GmmFuserTest(parameterized.TestCase):
 
     actual = fused_gmm(lhs, rhs, group_sizes)
     expected = jax.nn.silu(gmm_v2.gmm_v2(lhs, rhs, group_sizes))
+    chex.assert_trees_all_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="m65536_k1280_n1536_g128",
+          m=65536,
+          k=1280,
+          n=1536,
+          num_groups=128,
+      ),
+      dict(
+          testcase_name="m147456_k1280_n512_g32",
+          m=147456,
+          k=1280,
+          n=512,
+          num_groups=32,
+      ),
+      dict(
+          testcase_name="m98304_k1280_n1536_g128",
+          m=98304,
+          k=1280,
+          n=1536,
+          num_groups=128,
+      ),
+  )
+  def test_gmm_v2_fusible_multi_output_epilogue(self, m, k, n, num_groups):
+    """Tests multi-output epilogue: `h = GMM(lhs, rhs); return swish(h), d(swish)/dh`."""
+    if jax.__version_info__ < (0, 12, 1):
+      self.skipTest(
+          "Multi-output epilogue with nested pjit (`jax.vjp(jax.nn.swish)`) "
+          "requires JAX >= 0.12.1."
+      )
+    k0, k1 = jax.random.split(jax.random.key(0), 2)
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
+    rhs = jax.random.normal(k1, (num_groups, k, n), jnp.bfloat16)
+    group_sizes = util.get_group_sizes(m, num_groups)
+
+    def act_and_grad(h_f32):
+      act_f32, vjp_fn = jax.vjp(jax.nn.swish, h_f32)
+      (dact_f32,) = vjp_fn(jnp.ones_like(act_f32))
+      return act_f32.astype(jnp.bfloat16), dact_f32.astype(jnp.bfloat16)
+
+    @jax.jit
+    @op_fusion.fuse
+    def fused_gmm(x, r, gs):
+      h_f32 = gmm_fuser.gmm_v2_fusible(
+          x, r, gs, preferred_element_type=jnp.float32
+      )
+      return act_and_grad(h_f32)
+
+    actual = fused_gmm(lhs, rhs, group_sizes)
+    ref_h_f32 = gmm_v2.gmm_v2(
+        lhs, rhs, group_sizes, preferred_element_type=jnp.float32
+    )
+    expected = act_and_grad(ref_h_f32)
+    self.assertEqual(actual[0].dtype, jnp.bfloat16)
+    self.assertEqual(actual[1].dtype, jnp.bfloat16)
     chex.assert_trees_all_close(actual, expected, atol=2e-2, rtol=2e-2)
 
   def test_gmm_v2_fusible_rhs_prologue(self):

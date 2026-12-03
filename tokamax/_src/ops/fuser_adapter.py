@@ -29,10 +29,10 @@ from tokamax._src import utils
 
 type PyTree = Any
 type InputFusion = fuser.Fusion[[], jax.Array]
-type OutputFusion = fuser.Fusion[[jax.Array], tuple[jax.Array]]
+type OutputFusion = fuser.Fusion[[jax.Array], tuple[jax.Array, ...]]
 type ExtractedInputFn = Callable[[tuple[jax.Array, ...]], jax.Array]
 type ExtractedOutputFn = Callable[
-    [tuple[jax.Array, ...], jax.Array], tuple[jax.Array]
+    [tuple[jax.Array, ...], jax.Array], tuple[jax.Array, ...]
 ]
 type PrologueFn = Callable[
     [tuple[int | jax.Array, ...], tuple[jax.Array, ...], tuple[jax.Array, ...]],
@@ -45,7 +45,7 @@ type EpilogueFn = Callable[
         tuple[jax.Array, ...],
         jax.Array,
     ],
-    jax.Array,
+    tuple[jax.Array, ...],
 ]
 
 
@@ -301,49 +301,60 @@ def unpack_output_fusion(
     out_fusions: OutputFusion | None,
     raw_out_type: jax.ShapeDtypeStruct,
 ) -> (
-    tuple[None, None, None, jax.ShapeDtypeStruct]
+    tuple[None, None, None, tuple[jax.ShapeDtypeStruct, ...]]
     | tuple[
         ExtractedOutputFn,
         tuple[jax.Array, ...],
         tuple[jax.ShapeDtypeStruct, ...],
-        jax.ShapeDtypeStruct,
+        tuple[jax.ShapeDtypeStruct, ...],
     ]
 ):
-  """Unpacks an optional single-output `out_fusions` tuple.
+  """Extracts side inputs and final HBM output types from `out_fusions`.
 
   Args:
-    out_fusions: Output fusion specification passed by `fuser.fusible`, or None
-      when no output epilogue is fused.
-    raw_out_type: Unfused kernel output `ShapeDtypeStruct`.
+    out_fusions: Downstream JAX computation `raw_out -> (out_0, ...)` passed by
+      `fuser.fusible`, or None when unfused.
+    raw_out_type: Full-tensor shape and dtype of the unfused kernel output.
 
   Returns:
-    A 4-tuple `(out_fn, out_values, out_values_type, out_init)`. When
-    `out_fusions` is None, `out_fn`, `out_values`, and `out_values_type` are
-    None and `out_init` equals `raw_out_type`.
-
-  Raises:
-    NotImplementedError: If the epilogue produces multiple outputs.
+    `(out_fn, out_values, out_values_type, out_inits)`:
+      * `out_fn`: Pure full-tensor function `(out_values, raw_out) -> outs`, or
+        None when unfused.
+      * `out_values`: Captured HBM arrays as the inputs to `out_fusions`, or
+        None.
+      * `out_values_type`: `ShapeDtypeStruct` for each array in `out_values`, or
+        None.
+      * `out_inits`: `ShapeDtypeStruct` for each final HBM output buffer
+        (`(raw_out_type,)` when unfused).
   """
   if out_fusions is None:
-    return None, None, None, raw_out_type
-  raw_out_fn, raw_out_values, _ = fuser.get_fusion_values(
-      out_fusions, raw_out_type
-  )
-  out_fn = cast(ExtractedOutputFn, raw_out_fn)
-  out_values = cast(tuple[jax.Array, ...], raw_out_values)
+    return None, None, None, (raw_out_type,)
+  out_fn, out_values, _ = fuser.get_fusion_values(out_fusions, raw_out_type)
+  out_fn = cast(ExtractedOutputFn, out_fn)
+  out_values = cast(tuple[jax.Array, ...], out_values)
   out_values_type = tuple(
       jax.ShapeDtypeStruct(v.shape, v.dtype) for v in out_values
   )
   raw_out_init = jax.eval_shape(out_fn, out_values_type, raw_out_type)
-  if isinstance(raw_out_init, tuple):
-    if len(raw_out_init) != 1:
-      raise NotImplementedError(
-          "Multi-output epilogue fusion is not supported"
-          f" (got {len(raw_out_init)} outputs)."
+  out_inits = (
+      raw_out_init if isinstance(raw_out_init, tuple) else (raw_out_init,)
+  )
+  if not out_inits:
+    raise ValueError("Output fusion must produce at least one output.")
+
+  for out_init in out_inits:
+    if not isinstance(out_init, jax.ShapeDtypeStruct):
+      raise ValueError(
+          "We only support `out_inits` containing `jax.ShapeDtypeStruct`. Got"
+          f" {out_inits=}"
       )
-    raw_out_init = raw_out_init[0]
-  out_init = cast(jax.ShapeDtypeStruct, raw_out_init)
-  return out_fn, out_values, out_values_type, out_init
+
+  return (
+      out_fn,
+      out_values,
+      out_values_type,
+      cast(tuple[jax.ShapeDtypeStruct, ...], out_inits),
+  )
 
 
 def pull_input_spec(
@@ -507,8 +518,27 @@ def push_pull_block_spec(
     *,
     grid_len: int,
     num_scalar_prefetch: int = 0,
-) -> tuple[EpilogueFn, tuple[pl.BlockSpec, ...], pl.BlockSpec]:
-  """Pushes and pulls `out_spec` through a single-output epilogue `out_fn`.
+) -> tuple[
+    EpilogueFn,
+    tuple[pl.BlockSpec, ...],
+    tuple[pl.BlockSpec, ...],
+]:
+  """Pushes and pulls `out_spec` through an epilogue `out_fn`.
+
+  An epilogue `out_fn(out_values, raw_out) -> final_outs` combines the kernel's
+  unfused output (`raw_out`, with known `out_spec`) and any captured HBM side
+  inputs (`out_values`, e.g. a bias or residual):
+
+    raw_out    (known: out_spec)           --+
+                                             +--> out_fn --> final_outs
+    out_values (unknown: out_values_specs) --+    (unknown: final_out_specs)
+
+  1. `push_block_spec` propagates `out_spec` forward (`raw_out -> final_outs`)
+     to determine `final_out_specs`.
+  2. `pull_block_spec` propagates `final_out_specs` backward
+     (`final_outs -> out_values, raw_out`) to determine `out_values_specs`,
+     rewrite `out_fn` into VMEM-level `pulled_out_fn`, and verify that
+     `raw_out`'s pulled spec matches `out_spec`.
 
   Args:
     out_fn: Epilogue function extracted by `unpack_output_fusion`.
@@ -519,9 +549,9 @@ def push_pull_block_spec(
     num_scalar_prefetch: Number of scalar prefetch arguments in the kernel.
 
   Returns:
-    A 3-tuple `(pulled_out_fn, out_values_specs, final_out_spec)` containing the
-    unwrapped tile-level epilogue callable, pulled `BlockSpec`s for epilogue
-    side inputs, and the pushed/pulled kernel output `BlockSpec`.
+    `(pulled_out_fn, out_values_specs, final_out_specs)`, where
+    `final_out_specs` holds one output `BlockSpec` for each epilogue output
+    leaf.
 
   Raises:
     ValueError: If `out_fn` produces inconsistent or incompatible `BlockSpec`s.
@@ -537,12 +567,15 @@ def push_pull_block_spec(
         grid_len=grid_len,
     )(out_values_type, raw_out_type)
   except ValueError as e:
+    if "Illegal binary push" not in str(e):
+      raise
     out_type = jax.eval_shape(out_fn, out_values_type, raw_out_type)
+    if isinstance(out_type, tuple) and len(out_type) != 1:
+      raise NotImplementedError(
+          "Multi-output epilogue fallback for binary push is not supported."
+      ) from e
     single_out_type = out_type[0] if isinstance(out_type, tuple) else out_type
-    if (
-        "Illegal binary push" not in str(e)
-        or single_out_type.shape != raw_out_type.shape
-    ):
+    if single_out_type.shape != raw_out_type.shape:
       raise
     # JAX's `_binop_push_rule` rejects implicit size-1 broadcasts when both
     # operands carry `BlockSpec`s (e.g. RMSNorm's `x * rsqrt(mean(x**2))`).
@@ -576,21 +609,17 @@ def push_pull_block_spec(
         f" with {out_spec}."
     )
 
-  final_out_spec = (
-      out_specs[0] if isinstance(out_specs, tuple) else out_specs
-  )
+  final_out_specs = out_specs if isinstance(out_specs, tuple) else (out_specs,)
 
   def pulled_out_fn(
       pids: tuple[int | jax.Array, ...],
       scalar_prefetch: tuple[jax.Array, ...],
       out_vals: tuple[jax.Array, ...],
       raw_out: jax.Array,
-  ) -> jax.Array:
+  ) -> tuple[jax.Array, ...]:
     pulled_output = raw_pulled_fn(pids, scalar_prefetch, out_vals, raw_out)
     return (
-        pulled_output[0]
-        if isinstance(pulled_output, tuple)
-        else pulled_output
+        pulled_output if isinstance(pulled_output, tuple) else (pulled_output,)
     )
 
-  return pulled_out_fn, out_values_specs, final_out_spec
+  return pulled_out_fn, out_values_specs, final_out_specs

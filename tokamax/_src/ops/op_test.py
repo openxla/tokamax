@@ -288,11 +288,53 @@ class OpTest(parameterized.TestCase):
     blocked_spec = pl.BlockSpec((16, 32), lambda i, j: (i, j))
     out_fn, _, out_vals_type, _ = capture_out_fusion(lambda out: out.mT)
     assert out_fn is not None and out_vals_type is not None
-    _, val_specs, final_spec = fuser_adapter.push_pull_block_spec(
+    _, val_specs, [final_spec] = fuser_adapter.push_pull_block_spec(
         out_fn, blocked_spec, out_vals_type, raw_type, grid_len=2
     )
     self.assertEqual(val_specs, ())
     self.assertEqual(final_spec.block_shape, (32, 16))
+
+    with self.subTest(
+        "multi_output_epilogue_unpacks_and_pulls_mixed_dtypes_and_captured_bias"
+    ):
+      bias = jnp.ones((1, 32), jnp.float32)
+      out_dtype = jnp.bfloat16
+      # f(out) = (out + bias, out.astype(bf16))
+      raw_multi_function = lambda out: (out + bias, out.astype(out_dtype))
+
+      multi_fn, multi_vals, multi_vals_type, out_inits = capture_out_fusion(
+          raw_multi_function
+      )
+      assert multi_fn is not None
+      assert multi_vals is not None and multi_vals_type is not None
+      self.assertLen(out_inits, 2)
+      self.assertEqual(out_inits[1].dtype, out_dtype)
+      pulled_multi_fn, multi_val_specs, multi_specs = (
+          fuser_adapter.push_pull_block_spec(
+              multi_fn, blocked_spec, multi_vals_type, raw_type, grid_len=2
+          )
+      )
+      # 1 pulled input spec for `bias`, and 2 pushed output specs for the two
+      # epilogue outputs.
+      self.assertLen(multi_val_specs, 1)
+      self.assertLen(multi_specs, 2)
+      multi_tile = jnp.full((16, 32), 2.0, dtype=jnp.float32)
+      out0, out1 = pulled_multi_fn((0, 0), (), multi_vals, multi_tile)
+      # out0 assertion
+      self.assertTrue(jnp.allclose(out0, multi_tile + 1.0))
+
+      # out1 assertion
+      self.assertEqual(out1.dtype, jnp.bfloat16)
+      self.assertTrue(jnp.allclose(out1, multi_tile))
+
+    with self.subTest("empty_output_epilogue_raises_value_error"):
+
+      def empty_epilogue(_: jax.Array, /) -> tuple[jax.Array, ...]:
+        return ()
+
+      empty_fusion = fuser.Fusion(empty_epilogue, ((raw_type,), {}), ())
+      with self.assertRaisesRegex(ValueError, "at least one output"):
+        fuser_adapter.unpack_output_fusion(empty_fusion, raw_type)
 
     # Reconvergent RMSNorm epilogue with BoundedSlice succeeds and matches ref.
     bounded_spec = pl.BlockSpec(
@@ -307,14 +349,14 @@ class OpTest(parameterized.TestCase):
     out_fn, out_vals, out_vals_type, _ = capture_out_fusion(rms_fn)
     assert out_fn is not None
     assert out_vals is not None and out_vals_type is not None
-    pulled_fn, val_specs, final_spec = fuser_adapter.push_pull_block_spec(
+    pulled_fn, val_specs, [final_spec] = fuser_adapter.push_pull_block_spec(
         out_fn, bounded_spec, out_vals_type, raw_type, grid_len=2
     )
     self.assertLen(val_specs, 1)
     self.assertEqual(final_spec.block_shape, (pl.BoundedSlice(16), 32))
     tile = jnp.full((16, 32), 2.0, dtype=jnp.float32)
     self.assertTrue(
-        jnp.allclose(pulled_fn((0, 0), (), out_vals, tile), rms_fn(tile))
+        jnp.allclose(pulled_fn((0, 0), (), out_vals, tile)[0], rms_fn(tile))
     )
 
     # Simulate pre-0.12.1 JAX rejecting unreduced full-axis strict DAG pulls.
@@ -349,13 +391,13 @@ class OpTest(parameterized.TestCase):
     assert swap_out_fn is not None and swap_vals_type is not None
 
     with mock.patch.object(fuser, "pull_block_spec", side_effect=legacy_pull):
-      fb_fn, fb_val_specs, fb_spec = fuser_adapter.push_pull_block_spec(
+      fb_fn, fb_val_specs, [fb_spec] = fuser_adapter.push_pull_block_spec(
           out_fn, bounded_spec, out_vals_type, raw_type, grid_len=2
       )
       self.assertLen(fb_val_specs, 1)
       self.assertEqual(fb_spec.block_shape, (pl.BoundedSlice(16), 32))
       self.assertTrue(
-          jnp.allclose(fb_fn((0, 0), (), out_vals, tile), rms_fn(tile))
+          jnp.allclose(fb_fn((0, 0), (), out_vals, tile)[0], rms_fn(tile))
       )
 
       with self.assertRaises(ValueError):
