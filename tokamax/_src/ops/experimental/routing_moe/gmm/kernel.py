@@ -19,7 +19,6 @@ other modules. This is because we want any XLA side logic that is handled
 outside of the kernel to be consolidated here without scavenging other modules.
 """
 
-import dataclasses
 import functools
 from typing import Any
 
@@ -111,22 +110,6 @@ def _prepare_kernel_args(
   return metadata_in, metadata_scratch, inputs, out
 
 
-def _unfused_plans(
-    custom_plan: plan.RoutingGmmPlan | None,
-    x_spec: tensor_spec.ActivationSpec,
-) -> tuple[plan.RoutingGmmPlan | None, plan.RoutingGmmPlan | None]:
-  """Returns per-projection custom plans for unfused gate/up and down."""
-  if custom_plan is None:
-    return None, None
-  w1_plan = custom_plan
-  if x_spec.quant is not None:
-    # Dynamic-quant block size only applies to the down projection here.
-    w1_plan = dataclasses.replace(custom_plan, x_quant_block_size=None)
-  # The w2 call reads the gathered `gmm1_res`, so `prefetched_x` is skipped.
-  w2_plan = dataclasses.replace(custom_plan, prefetched_x=None)
-  return w1_plan, w2_plan
-
-
 @jax.jit(static_argnames=("fuse_act", "out_format", "custom_plan"))
 def routing_gmm(
     x: arg.ActivationWrapper[jax.Array],
@@ -203,7 +186,11 @@ def routing_gmm(
     # override custom plan as we need to respect user's custom plan.
     # TODO: Figure out a better way to handle this. Maybe simply
     # raise error if up down fusion is not possible.
-    w1_plan, w2_plan = _unfused_plans(custom_plan, x.spec)
+    w1_plan, w2_plan = (
+        (None, None)
+        if custom_plan is None
+        else plan.unfused_plans(custom_plan, gmm_spec)
+    )
     gmm1_res = routing_gmm(
         x=x,
         w=w,
