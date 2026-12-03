@@ -69,6 +69,34 @@ def _call_all_gather_activation(
   )(x_data)
 
 
+def _call_all_gather_routing_metadata(
+    topk_weights: jax.Array,
+    topk_indices: jax.Array,
+    *,
+    mesh: sharding.Mesh,
+    axis_name: tuple[str, ...],
+) -> tuple[jax.Array, jax.Array]:
+  """Shards routing metadata and runs `_all_gather_routing_metadata`."""
+
+  def _body(
+      weights_local: jax.Array, indices_local: jax.Array
+  ) -> tuple[jax.Array, jax.Array]:
+    # pylint: disable-next=protected-access  # Unit testing private helper.
+    return modular._all_gather_routing_metadata(
+        weights_local, indices_local, axis_name=axis_name
+    )
+
+  in_pspec = sharding.PartitionSpec(axis_name)
+  out_pspec = sharding.PartitionSpec()
+  return jax.shard_map(
+      _body,
+      mesh=mesh,
+      in_specs=(in_pspec, in_pspec),
+      out_specs=(out_pspec, out_pspec),
+      check_vma=False,
+  )(topk_weights, topk_indices)
+
+
 class MoEAotUnitTest(parameterized.TestCase):
 
   def setUp(self):
@@ -350,6 +378,165 @@ class MoEAotUnitTest(parameterized.TestCase):
           w1_scale,
           w2_scale,
       )
+
+  def _assert_single_packed_all_gather(
+      self,
+      *,
+      shape: tuple[int, int],
+      weights_dtype: jnp.dtype,
+      indices_dtype: jnp.dtype,
+      mesh_spec: _MeshSpec,
+  ):
+    local_rows, topk = shape
+    topo = topologies.get_topology_desc(mesh_spec.topology_name, platform="tpu")
+    mesh = sharding.Mesh(
+        mesh_utils.create_device_mesh(mesh_spec.mesh_shape, topo.devices),
+        mesh_spec.axis_name,
+        (sharding.AxisType.Auto,) * len(mesh_spec.axis_name),
+    )
+
+    global_rows = local_rows * len(topo.devices)
+    global_shape = (global_rows, topk)
+    in_sharding = sharding.NamedSharding(
+        mesh, sharding.PartitionSpec(mesh_spec.axis_name)
+    )
+    topk_weights = jax.ShapeDtypeStruct(
+        global_shape, weights_dtype, sharding=in_sharding
+    )
+    topk_indices = jax.ShapeDtypeStruct(
+        global_shape, indices_dtype, sharding=in_sharding
+    )
+
+    lowered = jax.jit(
+        functools.partial(
+            _call_all_gather_routing_metadata,
+            mesh=mesh,
+            axis_name=mesh_spec.axis_name,
+        )
+    ).lower(topk_weights, topk_indices)
+    out_weights, out_indices = lowered.out_info
+    self.assertEqual(out_weights.shape, global_shape)
+    self.assertEqual(out_weights.dtype, weights_dtype)
+    self.assertEqual(out_indices.shape, global_shape)
+    self.assertEqual(out_indices.dtype, indices_dtype)
+
+    compiled = lowered.compile()
+    modules = helper_hlo.hlo_modules(compiled)
+    hlo_text = compiled.as_text()
+
+    entries = helper_hlo.instructions(modules)
+    all_gather_insts = [
+        inst for inst, _ in entries if inst.opcode.name.startswith("kAllGather")
+    ]
+    self.assertLen(all_gather_insts, 1, msg=hlo_text)
+    ag_shape = all_gather_insts[0].shape
+    ag_dims = (
+        [s.dimensions() for s in ag_shape.tuple_shapes()]
+        if ag_shape.is_tuple()
+        else [ag_shape.dimensions()]
+    )
+    self.assertTrue(
+        any(
+            math.prod(dims[:-1]) == global_rows and dims[-1] == 2 * topk
+            for dims in ag_dims
+        ),
+        msg=(
+            f"Expected packed (..., {2 * topk}) all-gather, got {ag_dims}\n"
+            f"{hlo_text}"
+        ),
+    )
+
+  @parameterized.product(
+      shape=[(2, 8), (16, 10), (128, 64)],
+      mesh_spec=[
+          _MeshSpec("v6e=2x2", ("x",), (4,)),
+          _MeshSpec("v6e=2x2", ("x", "y"), (2, 2)),
+          _MeshSpec("tpu7x=2x2x1", ("x",), (8,)),
+          _MeshSpec("tpu7x=2x2x1", ("x", "y"), (4, 2)),
+      ],
+  )
+  def test_all_gather_routing_metadata_uses_single_all_gather(
+      self,
+      shape: tuple[int, int],
+      mesh_spec: _MeshSpec,
+  ):
+    self._assert_single_packed_all_gather(
+        shape=shape,
+        weights_dtype=jnp.float32.dtype,
+        indices_dtype=jnp.int32.dtype,
+        mesh_spec=mesh_spec,
+    )
+
+  @parameterized.product(
+      weights_dtype=[jnp.bfloat16.dtype, jnp.float32.dtype],
+      indices_dtype=[jnp.int32.dtype, jnp.uint32.dtype, jnp.int16.dtype],
+  )
+  def test_all_gather_routing_metadata_packs_dtypes(
+      self,
+      weights_dtype: jnp.dtype,
+      indices_dtype: jnp.dtype,
+  ):
+    self._assert_single_packed_all_gather(
+        shape=(16, 10),
+        weights_dtype=weights_dtype,
+        indices_dtype=indices_dtype,
+        mesh_spec=_MeshSpec("tpu7x=2x2x1", ("x",), (8,)),
+    )
+
+  def test_all_gather_routing_metadata_packs_x64(self):
+    with jax.enable_x64():
+      self._assert_single_packed_all_gather(
+          shape=(16, 8),
+          weights_dtype=jnp.float64.dtype,
+          indices_dtype=jnp.int64.dtype,
+          mesh_spec=_MeshSpec("tpu7x=2x2x1", ("x",), (8,)),
+      )
+
+  @parameterized.product(
+      weights_case=[
+          (
+              jnp.bfloat16.dtype,
+              (0.0, -0.0, 1e-4, 0.25, -3.5, jnp.inf, -jnp.inf, 1.0),
+          ),
+          (
+              jnp.float16.dtype,
+              (0.0, -0.0, 1e-4, 0.25, -3.5, jnp.inf, -jnp.inf, 1.0),
+          ),
+          (
+              jnp.float32.dtype,
+              (0.0, -0.0, 1e-40, 0.25, -3.5, jnp.inf, -jnp.inf, 1.0),
+          ),
+      ],
+      indices_case=[
+          (jnp.int32.dtype, (0, 1, 127, 511, 1024, 4095, -1, 7)),
+          (
+              jnp.uint32.dtype,
+              (0, 1, 127, 511, 65535, 2**31 - 1, 2**31 + 7, 2**32 - 1),
+          ),
+          (jnp.int16.dtype, (0, 1, 127, 511, 1024, 4095, -1, 7)),
+      ],
+  )
+  def test_all_gather_routing_metadata_round_trip_bit_exact(
+      self,
+      weights_case: tuple[jnp.dtype, tuple[float, ...]],
+      indices_case: tuple[jnp.dtype, tuple[int, ...]],
+  ):
+    weights_dtype, weight_values = weights_case
+    indices_dtype, index_values = indices_case
+    mesh = sharding.Mesh(jax.devices()[:1], ("x",))
+    weights = jnp.array([weight_values], dtype=weights_dtype)
+    indices = jnp.array([index_values], dtype=indices_dtype)
+    out_weights, out_indices = _call_all_gather_routing_metadata(
+        weights, indices, mesh=mesh, axis_name=("x",)
+    )
+    self.assertEqual(out_weights.dtype, weights_dtype)
+    self.assertEqual(out_indices.dtype, indices_dtype)
+    bits_dtype = jnp.uint32 if weights_dtype.itemsize == 4 else jnp.uint16
+    self.assertEqual(
+        jax.lax.bitcast_convert_type(out_weights, bits_dtype).tolist(),
+        jax.lax.bitcast_convert_type(weights, bits_dtype).tolist(),
+    )
+    self.assertEqual(out_indices.tolist(), indices.tolist())
 
 
 if __name__ == "__main__":

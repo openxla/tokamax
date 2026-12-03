@@ -84,6 +84,36 @@ def _all_gather_activation(
   return arg.ActivationWrapper(data=x_new, scale=None, spec=spec_new)
 
 
+def _all_gather_routing_metadata(
+    topk_weights: jax.Array,
+    topk_indices: jax.Array,
+    axis_name: tuple[str, ...],
+) -> tuple[jax.Array, jax.Array]:
+  """All-gathers top-k weights and indices in a single int32 collective."""
+  weights_dtype = topk_weights.dtype
+  indices_dtype = topk_indices.dtype
+  # XLA cannot combine heterogeneous-dtype all-gathers (e.g. f32 + s32).
+  # Packing both into s32[T, 2K] eliminates one collective launch and fits
+  # inside a single 128-lane chunk whenever topk <= 64.
+  topk = topk_indices.shape[-1]
+  packed = jnp.concatenate(
+      [
+          jax.lax.bitcast_convert_type(
+              topk_weights.astype(jnp.float32), jnp.int32
+          ),
+          topk_indices.astype(jnp.int32),
+      ],
+      axis=-1,
+  )
+  gathered = jax.lax.all_gather(packed, axis_name=axis_name, axis=0, tiled=True)
+  return (
+      jax.lax.bitcast_convert_type(gathered[..., :topk], jnp.float32).astype(
+          weights_dtype
+      ),
+      gathered[..., topk:].astype(indices_dtype),
+  )
+
+
 def _routing_moe_local(
     x: jax.Array,
     topk_weights: jax.Array,
@@ -125,12 +155,13 @@ def _routing_moe_local(
   if cfg.use_sp:
     # Step 3: If input is not replicated (SP), perform all-gather.
     if not cfg.plan.remote_scatter:
-      topk_weights = jax.lax.all_gather(
-          topk_weights, axis_name=cfg.reduction_axis, axis=0, tiled=True
+      topk_weights, topk_indices = _all_gather_routing_metadata(
+          topk_weights, topk_indices, axis_name=cfg.reduction_axis
       )
-    topk_indices = jax.lax.all_gather(
-        topk_indices, axis_name=cfg.reduction_axis, axis=0, tiled=True
-    )
+    else:
+      topk_indices = jax.lax.all_gather(
+          topk_indices, axis_name=cfg.reduction_axis, axis=0, tiled=True
+      )
     x_compact = _all_gather_activation(x_compact, axis_name=cfg.reduction_axis)
 
   # Step 4: Sort indices and compute expert group sizes.
