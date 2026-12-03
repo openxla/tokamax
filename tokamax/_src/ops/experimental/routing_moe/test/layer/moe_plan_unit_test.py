@@ -42,6 +42,21 @@ _FP8_GATHER = out_format_lib.ResolvedActivationFormat(
         block_size=gmm_plan.GmmPlanDefaults.create().x_quant_block_size
     ),
 )
+_FP8_SCATTER = out_format_lib.ResolvedActivationFormat(
+    dtype=jnp.dtype(jnp.float8_e4m3fn),
+    quant=out_format_lib.ResolvedLaneStrided(
+        block_col_size=out_format_lib.tile_size
+    ),
+)
+_BF16_SCATTER = out_format_lib.ResolvedActivationFormat(
+    dtype=jnp.dtype(jnp.bfloat16), quant=None
+)
+_FP32_SCATTER = out_format_lib.ResolvedActivationFormat(
+    dtype=jnp.dtype(jnp.float32), quant=None
+)
+_FP8_UNQUANTIZED_SCATTER = out_format_lib.ResolvedActivationFormat(
+    dtype=jnp.dtype(jnp.float8_e4m3fn), quant=None
+)
 
 
 class MoEPlanTest(parameterized.TestCase):
@@ -346,6 +361,157 @@ class MoEPlanTest(parameterized.TestCase):
         ValueError, "quant_gather_min_local_tokens must be non-negative"
     ):
       moe_plan.RoutingMoEPlan(quant_gather_min_local_tokens=-1)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="tpu_8i_subchannel_fp8",
+          expected=_FP8_SCATTER,
+      ),
+      dict(
+          testcase_name="tpu_7x_fp8_e5m2",
+          chip=pltpu.ChipVersion.TPU_7X,
+          w2_dtype=jnp.float8_e5m2,
+          expected=_FP8_SCATTER,
+      ),
+      dict(
+          testcase_name="mxfp8_block_scaled",
+          w2_quant=tensor_spec.BlockScaledQuantSpec(scale_rows=32),
+          expected=_FP8_SCATTER,
+      ),
+      dict(
+          testcase_name="tpu_8i_fp4_weights",
+          w2_dtype=jnp.float4_e2m1fn,
+          expected=_FP8_SCATTER,
+      ),
+      dict(
+          testcase_name="tpu_7x_fp4_weights",
+          chip=pltpu.ChipVersion.TPU_7X,
+          w2_dtype=jnp.float4_e2m1fn,
+          expected=_FP8_SCATTER,
+      ),
+      dict(
+          testcase_name="empty_activation_format_delegates",
+          scatter_format=out_format_lib.ActivationFormat(),
+          expected=_FP8_SCATTER,
+      ),
+      dict(
+          testcase_name="local_scatter",
+          remote_scatter=False,
+          expected=_BF16_SCATTER,
+      ),
+      dict(
+          testcase_name="unquantized_weights",
+          w2_dtype=jnp.bfloat16,
+          w2_quant=None,
+          expected=_BF16_SCATTER,
+      ),
+      dict(
+          testcase_name="unscaled_fp8_weights",
+          w2_quant=None,
+          expected=_BF16_SCATTER,
+      ),
+      dict(
+          testcase_name="int8_weights",
+          w2_dtype=jnp.int8,
+          expected=_BF16_SCATTER,
+      ),
+      dict(
+          testcase_name="float32_input",
+          x_dtype=jnp.float32,
+          expected=_FP32_SCATTER,
+      ),
+      dict(
+          testcase_name="unaligned_hidden_size",
+          hidden_size=768,
+          expected=_BF16_SCATTER,
+      ),
+      dict(
+          testcase_name="unaligned_gmm_tile_n",
+          hidden_size=1024,
+          gmm_tile_n=256,
+          expected=_BF16_SCATTER,
+      ),
+      dict(
+          testcase_name="aligned_gmm_tile_n",
+          hidden_size=1024,
+          gmm_tile_n=512,
+          expected=_FP8_SCATTER,
+      ),
+      dict(
+          testcase_name="v6e_fp8_weights",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          expected=_BF16_SCATTER,
+      ),
+      dict(
+          testcase_name="v6e_fp4_weights",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w2_dtype=jnp.float4_e2m1fn,
+          expected=_BF16_SCATTER,
+      ),
+      dict(
+          testcase_name="missing_tpu_info",
+          chip=None,
+          expected=_BF16_SCATTER,
+      ),
+      dict(
+          testcase_name="missing_w2_spec",
+          w2_dtype=None,
+          expected=_BF16_SCATTER,
+      ),
+      dict(
+          testcase_name="explicit_bf16_override",
+          scatter_format=out_format_lib.ActivationFormat(dtype=jnp.bfloat16),
+          expected=_BF16_SCATTER,
+      ),
+      dict(
+          testcase_name="explicit_unquantized_fp8_override",
+          scatter_format=out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn
+          ),
+          expected=_FP8_UNQUANTIZED_SCATTER,
+      ),
+  )
+  def test_auto_fp8_scatter_format(
+      self,
+      *,
+      remote_scatter: bool = True,
+      x_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+      hidden_size: int = 4096,
+      w2_dtype: jax.typing.DTypeLike | None = jnp.float8_e4m3fn,
+      w2_quant: tensor_spec.WeightQuantSpec | None = _DEFAULT_SUBCHANNEL,
+      chip: pltpu.ChipVersion | None = pltpu.ChipVersion.TPU_8I,
+      gmm_tile_n: int | None = None,
+      scatter_format: out_format_lib.ActivationFormat | None = None,
+      expected: out_format_lib.ResolvedActivationFormat,
+  ):
+    plan = moe_plan.RoutingMoEPlan(
+        remote_scatter=remote_scatter, scatter_format=scatter_format
+    )
+    resolved_gmm_plan = (
+        None
+        if gmm_tile_n is None
+        else gmm_plan.RoutingGmmPlan(tile_n=gmm_tile_n)
+    )
+    if w2_dtype is None:
+      w2_spec = None
+    else:
+      w2_spec = tensor_spec.WeightSpec(
+          group_size=64,
+          in_size=1024,
+          out_size=hidden_size,
+          dtype=jnp.dtype(w2_dtype),
+          quant=w2_quant,
+          has_bias=False,
+          fused_gate_up=False,
+      )
+    resolved = moe_plan.ResolvedMoEPlan.create(
+        plan,
+        x_dtype=x_dtype,
+        w2_spec=w2_spec,
+        gmm_plan=resolved_gmm_plan,
+        tpu_info=None if chip is None else _tpu_info(chip),
+    )
+    self.assertEqual(resolved.scatter_format, expected)
 
 
 if __name__ == "__main__":

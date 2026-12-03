@@ -34,6 +34,35 @@ from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 
 
+def _auto_scatter_dtype(
+    *,
+    remote_scatter: bool,
+    x_dtype: jnp.dtype,
+    w2_spec: tensor_spec.WeightSpec | None,
+    gmm_plan: gmm_plan_lib.RoutingGmmPlan | None,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo | None,
+) -> jnp.dtype | None:
+  """Returns quantized `scatter_format` dtype when auto-enabled, else None."""
+  if (
+      not remote_scatter
+      or tpu_info is None
+      or w2_spec is None
+      or w2_spec.quant is None
+      or x_dtype != jnp.bfloat16
+  ):
+    return None
+  fp8_dtype = jnp.dtype(jnp.float8_e4m3fn)
+  # Follow the MXU activation dtype this chip prefers for `w2` (FP8 for FP8 and
+  # FP4 weights on TPU v7+); routing_gmm quantizes scatter only to e4m3fn.
+  if tpu_info.preferred_quantized_matmul_dtype(w2_spec.dtype) != fp8_dtype:
+    return None
+  chunk_cols = layout_util.get_packing(fp8_dtype) * tpu_info.num_lanes
+  tile_n = None if gmm_plan is None else gmm_plan.tile_n
+  if any(n is not None and n % chunk_cols for n in (w2_spec.out_size, tile_n)):
+    return None
+  return fp8_dtype
+
+
 @dataclass_util.require_none_default
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class RoutingMoEPlan:
@@ -132,6 +161,7 @@ class ResolvedMoEPlan:
       w1_spec: tensor_spec.WeightSpec | None = None,
       num_gather_shards: int = 1,
       gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
+      w2_spec: tensor_spec.WeightSpec | None = None,
       tpu_info: extended_tpu_info.ExtendedTpuInfo | None = None,
   ) -> Self:
     """Resolves unset plan fields into concrete execution parameters.
@@ -146,8 +176,9 @@ class ResolvedMoEPlan:
         (`1` when inputs are already replicated).
       gmm_plan: Optional GMM plan override, or `None` to use default GMM
         planning heuristics.
-      tpu_info: Target TPU hardware info, or `None` to disable auto quant
-        gather.
+      w2_spec: Down weight spec, or `None` to disable auto quant scatter.
+      tpu_info: Target TPU hardware info, or `None` to disable auto quant gather
+        and auto quant scatter.
 
     Returns:
       Resolved plan with concrete formats and execution flags.
@@ -183,8 +214,22 @@ class ResolvedMoEPlan:
             ).x_quant_block_size
         ),
     )
+    raw_scatter_format = plan.scatter_format
+    if (raw_scatter_format is None or raw_scatter_format.dtype is None) and (
+        scatter_dtype := _auto_scatter_dtype(
+            remote_scatter=remote_scatter,
+            x_dtype=jnp.dtype(x_dtype),
+            w2_spec=w2_spec,
+            gmm_plan=gmm_plan,
+            tpu_info=tpu_info,
+        )
+    ) is not None:
+      raw_scatter_format = out_format.ActivationFormat(
+          dtype=scatter_dtype,
+          quant=out_format.auto_quant,
+      )
     scatter_format = out_format.ResolvedActivationFormat.create(
-        plan.scatter_format,
+        raw_scatter_format,
         default_dtype=x_dtype,
         default_quant=out_format.ResolvedLaneStrided(
             block_col_size=out_format.tile_size

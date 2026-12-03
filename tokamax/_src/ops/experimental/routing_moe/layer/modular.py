@@ -298,6 +298,7 @@ def routing_moe(
   w1_spec = arg.SingleWeightWrapper.create(
       w1, w1_scale, w1_bias, fused_gate_up=True
   ).spec
+  w2_spec = arg.SingleWeightWrapper.create(w2, w2_scale, w2_bias).spec
   resolved_plan = moe_plan_lib.ResolvedMoEPlan.create(
       moe_plan,
       x_dtype=hidden_states.dtype,
@@ -305,6 +306,7 @@ def routing_moe(
       w1_spec=w1_spec,
       num_gather_shards=num_gather_shards,
       gmm_plan=gmm_plan,
+      w2_spec=w2_spec,
       tpu_info=extended_tpu_info.get_extended_tpu_info(mesh=mesh),
   )
   cfg = config.RoutingMoEConfig.create(

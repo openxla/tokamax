@@ -17,6 +17,7 @@
 import dataclasses
 import functools
 import math
+import re
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -30,7 +31,9 @@ from tokamax._src.ops.experimental.routing_moe.adaptor import pallas_mosaic_tpu
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.common import spec
+from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import modular
+from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_hlo
 
 jax.config.parse_flags_with_absl()
@@ -537,6 +540,151 @@ class MoEAotUnitTest(parameterized.TestCase):
         jax.lax.bitcast_convert_type(weights, bits_dtype).tolist(),
     )
     self.assertEqual(out_indices.tolist(), indices.tolist())
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="fused_remote_scatter_uses_fp8",
+          hidden=1024,
+          intermediate=512,
+          remote_scatter=True,
+          gmm_plan=None,
+          min_scale_blocks=1,
+      ),
+      dict(
+          testcase_name="tight_vmem_unfused_n_tiled_uses_fp8",
+          hidden=4096,
+          intermediate=4096,
+          remote_scatter=True,
+          gmm_plan=gmm_plan_lib.RoutingGmmPlan(
+              tile_m=256, vmem_limit_bytes=16 * 1024 * 1024
+          ),
+          min_scale_blocks=2,
+      ),
+      dict(
+          testcase_name="explicit_unfused_uses_fp8",
+          hidden=1024,
+          intermediate=512,
+          remote_scatter=True,
+          gmm_plan=gmm_plan_lib.RoutingGmmPlan(fuse_up_and_down=False),
+          min_scale_blocks=1,
+      ),
+      dict(
+          testcase_name="unaligned_tile_n_uses_bf16",
+          hidden=1024,
+          intermediate=512,
+          remote_scatter=True,
+          gmm_plan=gmm_plan_lib.RoutingGmmPlan(tile_n=256),
+          min_scale_blocks=0,
+      ),
+      dict(
+          testcase_name="fp4_weights_uses_fp8",
+          hidden=1024,
+          intermediate=512,
+          remote_scatter=True,
+          gmm_plan=None,
+          min_scale_blocks=1,
+          w_dtype=jnp.float4_e2m1fn,
+      ),
+      dict(
+          testcase_name="local_scatter_uses_bf16",
+          hidden=1024,
+          intermediate=512,
+          remote_scatter=False,
+          gmm_plan=None,
+          min_scale_blocks=0,
+      ),
+  )
+  def test_routing_moe_auto_fp8_scatter_aot(
+      self,
+      *,
+      hidden: int,
+      intermediate: int,
+      remote_scatter: bool,
+      gmm_plan: gmm_plan_lib.RoutingGmmPlan | None,
+      min_scale_blocks: int,
+      w_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
+  ):
+    """Verifies CPU AOT lowering of auto-FP8 scatter across fused and N-tiled."""
+    topo = topologies.get_topology_desc("tpu7x=2x2x1", platform="tpu")
+    ep_size = len(topo.devices)
+    mesh = sharding.Mesh(
+        mesh_utils.create_device_mesh((ep_size,), topo.devices),
+        ("ep",),
+        (sharding.AxisType.Auto,),
+    )
+    num_tokens = 64
+    num_experts = 16
+    topk = 2
+
+    act_sharding = sharding.NamedSharding(mesh, sharding.PartitionSpec("ep"))
+    w_sharding = sharding.NamedSharding(
+        mesh, sharding.PartitionSpec("ep", None, None)
+    )
+    scale_sharding = sharding.NamedSharding(
+        mesh, sharding.PartitionSpec("ep", None, None, None)
+    )
+
+    hidden_states = jax.ShapeDtypeStruct(
+        (num_tokens, hidden), jnp.bfloat16, sharding=act_sharding
+    )
+    topk_weights = jax.ShapeDtypeStruct(
+        (num_tokens, topk), jnp.bfloat16, sharding=act_sharding
+    )
+    topk_indices = jax.ShapeDtypeStruct(
+        (num_tokens, topk), jnp.int32, sharding=act_sharding
+    )
+    w1 = jax.ShapeDtypeStruct(
+        (num_experts, hidden, intermediate * 2),
+        w_dtype,
+        sharding=w_sharding,
+    )
+    w2 = jax.ShapeDtypeStruct(
+        (num_experts, intermediate, hidden),
+        w_dtype,
+        sharding=w_sharding,
+    )
+    w1_scale = jax.ShapeDtypeStruct(
+        (num_experts, 1, 1, intermediate * 2),
+        jnp.float32,
+        sharding=scale_sharding,
+    )
+    w2_scale = jax.ShapeDtypeStruct(
+        (num_experts, 1, 1, hidden), jnp.float32, sharding=scale_sharding
+    )
+
+    lowered = modular.routing_moe.lower(
+        hidden_states,
+        topk_weights,
+        topk_indices,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        None,
+        None,
+        mesh=mesh,
+        activation="silu",
+        tp_axis=None,
+        ep_axis="ep",
+        use_sp=True,
+        moe_plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter),
+        gmm_plan=gmm_plan,
+    )
+    hlo_text = lowered.as_text("hlo")
+    local_routed_rows = (
+        num_tokens * topk // ep_size if remote_scatter else num_tokens * topk
+    )
+    match = re.search(
+        rf"f8e4m3fn\[{local_routed_rows},(\d+),4,128\]", hlo_text
+    )
+    if min_scale_blocks > 0:
+      self.assertIsNotNone(match, msg=hlo_text)
+      assert match is not None
+      self.assertGreaterEqual(
+          int(match.group(1)), hidden // 512 + min_scale_blocks
+      )
+    else:
+      self.assertIsNone(match, msg=hlo_text)
 
 
 if __name__ == "__main__":
