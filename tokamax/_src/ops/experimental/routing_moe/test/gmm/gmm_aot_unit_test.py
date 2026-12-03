@@ -90,7 +90,7 @@ def _resolve_config(
   """Resolves the single `RoutingGmmConfig` that `routing_gmm` compiles."""
   resolved_out = out_format_lib.ResolvedActivationFormat.create(
       out_format,
-      default_dtype=gmm_spec.x.dtype,
+      default_dtype=gmm_plan.inter_dtype(gmm_spec.x),
       default_quant=out_format_lib.ResolvedLaneStrided(
           block_col_size=out_format_lib.tile_size
       ),
@@ -128,21 +128,33 @@ def _weight_spec(
 
 
 def _make_abstract_x(
-    row_size: int, col_size: int, mesh: sharding.Mesh
-) -> tuple[jax.ShapeDtypeStruct, tensor_spec.ActivationSpec]:
-  """Builds replicated compact bf16 abstract activation data and spec."""
+    row_size: int,
+    col_size: int,
+    x_format: out_format_lib.ActivationFormat | None,
+    mesh: sharding.Mesh,
+) -> arg.ActivationWrapper[jax.ShapeDtypeStruct]:
+  """Builds a replicated compact abstract activation for `x_format`."""
+  resolved_format = out_format_lib.ResolvedActivationFormat.create(
+      x_format,
+      default_dtype=jnp.bfloat16,
+      default_quant=out_format_lib.ResolvedSubchannel(
+          block_size=out_format_lib.tile_size
+      ),
+  )
   x_spec = tensor_spec.ActivationSpec(
       row_size=row_size,
       col_size=col_size,
-      dtype=jnp.bfloat16.dtype,
-      quant=None,
+      dtype=resolved_format.dtype,
+      quant=out_format_lib.to_quant_spec(
+          resolved_format.quant, tile_col_size=col_size
+      ),
   )
   x_data = _with_sharding(
-      jax.ShapeDtypeStruct(x_spec.physical_compact_shape, jnp.bfloat16),
+      jax.ShapeDtypeStruct(x_spec.physical_compact_shape, x_spec.dtype),
       mesh,
       sharding.PartitionSpec(),
   )
-  return x_data, x_spec
+  return arg.ActivationWrapper(data=x_data, scale=None, spec=x_spec)
 
 
 def _make_abstract_weights_and_routing(
@@ -192,8 +204,7 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
       case: helper_cases.Case,
       *,
       mesh: sharding.Mesh,
-      x_data: jax.ShapeDtypeStruct,
-      x_spec: tensor_spec.ActivationSpec,
+      x: arg.ActivationWrapper[jax.ShapeDtypeStruct],
       w: _WeightTuple,
       w2: _WeightTuple | None,
       routing: helper_inputs.Routing,
@@ -221,7 +232,7 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
           num_indices=case.num_rows, remote_axis=remote_axis
       )
     gmm_spec = gmm_spec_lib.RoutingGmmSpec(
-        x=x_spec,
+        x=x.spec,
         w=_weight_spec(w, ep=ep, fused_gate_up=fused_gate_up),
         w2=None if w2 is None else _weight_spec(w2, ep=ep),
         gather=gather_spec,
@@ -240,11 +251,10 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
           gmm_spec=gmm_spec,
           out_format=out_format,
           custom_plan=custom_plan,
-          tpu_info=extended_tpu_info.ExtendedTpuInfo.current(),
+          tpu_info=extended_tpu_info.get_extended_tpu_info(),
       )
 
       def _run(x_in, w_in, w2_in, routing_in, offset_in):
-        x_wrap = arg.ActivationWrapper(data=x_in, scale=None, spec=x_spec)
         w_wrap = arg.SingleWeightWrapper.create(
             *w_in, fused_gate_up=fused_gate_up
         )
@@ -258,7 +268,7 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
               routing_in.sorted_to_flat, remote_axis=remote_axis
           )
         return kernel.routing_gmm(
-            x_wrap,
+            x_in,
             w_wrap,
             routing_in.group_sizes,
             w2=w2_wrap,
@@ -283,7 +293,7 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
             check_vma=False,
         )(x_in, w_in, w2_in, routing_in, group_offset)
 
-      compiled = jax.jit(_sharded_run).lower(x_data, w, w2, routing).compile()
+      compiled = jax.jit(_sharded_run).lower(x, w, w2, routing).compile()
 
     vmem_bytes_tuple = helper_hlo.extract_tpu_custom_call_vmem_bytes(
         helper_hlo.hlo_modules(compiled)
@@ -303,32 +313,39 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
   def _check_unfused(
       self,
       case: helper_cases.Case,
+      topology: str,
       *,
-      topology: str = "tpu7x=2x2x1",
       gather: bool = True,
       scatter: bool = True,
       remote_scatter: bool = False,
-      quantize_out: bool = False,
+      in_format: out_format_lib.ActivationFormat | None = None,
+      out_format: out_format_lib.ActivationFormat | None = None,
       custom_plan: gmm_plan.RoutingGmmPlan | None = None,
       max_underestimate: float = 0.10,
       max_overestimate: float = 0.10,
   ) -> None:
     """Checks VMEM estimates for unfused gate/up and down `routing_gmm`."""
+    if (
+        in_format is not None
+        and in_format.quant is not None
+        and (case.shape.w_dtype is None or case.shape.w_block_scaled)
+    ):
+      self.skipTest("Pre-quantized x requires subchannel-quantized weights.")
     helper_util.skip_unless_supported(
         self, min_devices=case.sharding.ep, topology=topology, case=case
     )
     mesh = self._make_mesh(case.sharding.ep, topology)
     w1, w2, routing = _make_abstract_weights_and_routing(case, mesh=mesh)
-    x_gate, x_gate_spec = _make_abstract_x(
+    x_gate = _make_abstract_x(
         case.num_tokens if gather else case.num_rows,
         case.shape.hidden_size,
+        in_format,
         mesh,
     )
     self._check_single_kernel(
         case,
         mesh=mesh,
-        x_data=x_gate,
-        x_spec=x_gate_spec,
+        x=x_gate,
         w=w1,
         w2=None,
         routing=routing,
@@ -342,19 +359,13 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         max_underestimate=max_underestimate,
         max_overestimate=max_overestimate,
     )
-    out_format = None
-    if quantize_out:
-      out_format = out_format_lib.ActivationFormat(
-          dtype=jnp.float8_e4m3fn, quant=out_format_lib.LaneStrided()
-      )
-    x_down, x_down_spec = _make_abstract_x(
-        case.num_rows, case.local_intermediate_size, mesh
+    x_down = _make_abstract_x(
+        case.num_rows, case.local_intermediate_size, None, mesh
     )
     self._check_single_kernel(
         case,
         mesh=mesh,
-        x_data=x_down,
-        x_spec=x_down_spec,
+        x=x_down,
         w=w2,
         w2=None,
         routing=routing,
@@ -372,40 +383,42 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
   def _check_fused(
       self,
       case: helper_cases.Case,
+      topology: str,
       *,
-      topology: str = "tpu7x=2x2x1",
       gather: bool = True,
       scatter: bool = True,
       remote_scatter: bool = False,
-      quantize_out: bool = False,
+      in_format: out_format_lib.ActivationFormat | None = None,
+      out_format: out_format_lib.ActivationFormat | None = None,
       custom_plan: gmm_plan.RoutingGmmPlan | None = None,
       max_underestimate: float = 0.10,
       max_overestimate: float = 0.10,
   ) -> None:
     """Checks VMEM estimate for fused gate/up + down `routing_gmm`."""
+    if (
+        in_format is not None
+        and in_format.quant is not None
+        and (case.shape.w_dtype is None or case.shape.w_block_scaled)
+    ):
+      self.skipTest("Pre-quantized x requires subchannel-quantized weights.")
     helper_util.skip_unless_supported(
         self, min_devices=case.sharding.ep, topology=topology, case=case
     )
     mesh = self._make_mesh(case.sharding.ep, topology)
     w1, w2, routing = _make_abstract_weights_and_routing(case, mesh=mesh)
-    x_data, x_spec = _make_abstract_x(
+    x = _make_abstract_x(
         case.num_tokens if gather else case.num_rows,
         case.shape.hidden_size,
+        in_format,
         mesh,
     )
-    out_format = None
-    if quantize_out:
-      out_format = out_format_lib.ActivationFormat(
-          dtype=jnp.float8_e4m3fn, quant=out_format_lib.LaneStrided()
-      )
     fused_plan = dataclasses.replace(
         custom_plan or gmm_plan.RoutingGmmPlan(), fuse_up_and_down=True
     )
     self._check_single_kernel(
         case,
         mesh=mesh,
-        x_data=x_data,
-        x_spec=x_spec,
+        x=x,
         w=w1,
         w2=w2,
         routing=routing,
@@ -444,17 +457,35 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
           ),
           helper_cases.Case("gpt_oss_120_64", helper_shapes.GPT_OSS_120, 64),
       ],
-      quantize_out=[False, True],
+      in_format=[
+          None,
+          out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn, quant=out_format_lib.Subchannel()
+          ),
+      ],
+      out_format=[
+          None,
+          out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn, quant=out_format_lib.LaneStrided()
+          ),
+      ],
       remote_scatter=[False, True],
+      topology=["tpu7x=2x2x1"],
   )
   def test_unfused(
       self,
       case: helper_cases.Case,
-      quantize_out: bool,
+      in_format: out_format_lib.ActivationFormat | None,
+      out_format: out_format_lib.ActivationFormat | None,
       remote_scatter: bool,
+      topology: str,
   ):
     self._check_unfused(
-        case, quantize_out=quantize_out, remote_scatter=remote_scatter
+        case,
+        topology,
+        in_format=in_format,
+        out_format=out_format,
+        remote_scatter=remote_scatter,
     )
 
   @parameterized.product(
@@ -467,9 +498,23 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
               "mistral_3_large_2048", helper_shapes.MISTRAL_3_LARGE, 2048
           ),
       ],
+      in_format=[
+          None,
+          out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn, quant=out_format_lib.Subchannel()
+          ),
+      ],
+      topology=["tpu7x=2x2x1"],
   )
-  def test_unfused_direct(self, case: helper_cases.Case):
-    self._check_unfused(case, gather=False, scatter=False)
+  def test_unfused_direct(
+      self,
+      case: helper_cases.Case,
+      in_format: out_format_lib.ActivationFormat | None,
+      topology: str,
+  ):
+    self._check_unfused(
+        case, topology, gather=False, scatter=False, in_format=in_format
+    )
 
   @parameterized.product(
       case=[
@@ -506,17 +551,39 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
               helper_cases.MoESharding(tp=2),
           ),
       ],
-      quantize_out=[False, True],
+      in_format=[
+          None,
+          out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn, quant=out_format_lib.Subchannel()
+          ),
+          out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn,
+              quant=out_format_lib.Subchannel(block_size=512),
+          ),
+      ],
+      out_format=[
+          None,
+          out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn, quant=out_format_lib.LaneStrided()
+          ),
+      ],
       remote_scatter=[False, True],
+      topology=["tpu7x=2x2x1"],
   )
   def test_fused(
       self,
       case: helper_cases.Case,
-      quantize_out: bool,
+      in_format: out_format_lib.ActivationFormat | None,
+      out_format: out_format_lib.ActivationFormat | None,
       remote_scatter: bool,
+      topology: str,
   ):
     self._check_fused(
-        case, quantize_out=quantize_out, remote_scatter=remote_scatter
+        case,
+        topology,
+        in_format=in_format,
+        out_format=out_format,
+        remote_scatter=remote_scatter,
     )
 
   @parameterized.product(
@@ -526,10 +593,29 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
               "qwen_35_397b_4096", helper_shapes.QWEN_35_397B, 4096
           ),
       ],
+      in_format=[
+          None,
+          out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn, quant=out_format_lib.Subchannel()
+          ),
+          out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn,
+              quant=out_format_lib.Subchannel(block_size=512),
+          ),
+      ],
+      topology=["tpu7x=2x2x1"],
   )
-  def test_fused_acc_f32(self, case: helper_cases.Case):
+  def test_fused_acc_f32(
+      self,
+      case: helper_cases.Case,
+      in_format: out_format_lib.ActivationFormat | None,
+      topology: str,
+  ):
     self._check_fused(
-        case, custom_plan=gmm_plan.RoutingGmmPlan(acc_dtype=jnp.float32)
+        case,
+        topology,
+        in_format=in_format,
+        custom_plan=gmm_plan.RoutingGmmPlan(acc_dtype=jnp.float32),
     )
 
   @parameterized.product(
@@ -554,12 +640,14 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
           ),
       ],
       remote_scatter=[False, True],
+      topology=["tpu7x=2x2x1"],
   )
   def test_weight_only_unfused(
-      self, case: helper_cases.Case, remote_scatter: bool
+      self, case: helper_cases.Case, remote_scatter: bool, topology: str
   ):
     self._check_unfused(
         case,
+        topology,
         remote_scatter=remote_scatter,
         custom_plan=gmm_plan.RoutingGmmPlan(matmul_dtype=jnp.bfloat16),
         max_overestimate=0.30,
@@ -593,19 +681,24 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
               helper_cases.MoESharding(ep=4),
           ),
       ],
-      quantize_out=[False, True],
+      out_format=[
+          None,
+          out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn, quant=out_format_lib.LaneStrided()
+          ),
+      ],
       remote_scatter=[False, True],
   )
   def test_block_scaled_unfused(
       self,
       case: helper_cases.Case,
-      quantize_out: bool,
+      out_format: out_format_lib.ActivationFormat | None,
       remote_scatter: bool,
   ):
     self._check_unfused(
         case,
         topology="tpu8t=2x2x1",
-        quantize_out=quantize_out,
+        out_format=out_format,
         remote_scatter=remote_scatter,
     )
 
@@ -637,19 +730,24 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
               helper_cases.MoESharding(ep=4),
           ),
       ],
-      quantize_out=[False, True],
+      out_format=[
+          None,
+          out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn, quant=out_format_lib.LaneStrided()
+          ),
+      ],
       remote_scatter=[False, True],
   )
   def test_block_scaled_fused(
       self,
       case: helper_cases.Case,
-      quantize_out: bool,
+      out_format: out_format_lib.ActivationFormat | None,
       remote_scatter: bool,
   ):
     self._check_fused(
         case,
         topology="tpu8t=2x2x1",
-        quantize_out=quantize_out,
+        out_format=out_format,
         remote_scatter=remote_scatter,
     )
 

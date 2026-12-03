@@ -172,7 +172,7 @@ class OutputReduceAotTest(parameterized.TestCase):
           data.spec,
           num_tokens=rows,
           topk=topk,
-          tpu_info=extended_tpu_info.ExtendedTpuInfo.current(),
+          tpu_info=extended_tpu_info.get_extended_tpu_info(),
       )
       # The compile raises RESOURCE_EXHAUSTED if the planned batching does not
       # fit in VMEM.

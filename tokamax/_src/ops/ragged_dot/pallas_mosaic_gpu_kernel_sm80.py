@@ -195,7 +195,7 @@ def ragged_dot_kernel(
         # back only this tile's valid rows one row at a time, so a tile
         # straddling a group boundary never clobbers the neighbouring group's
         # rows.
-        tk_mgpu.store(out_smem, acc.astype(out_smem.dtype), optimized=False)
+        plgpu.store(out_smem, acc.astype(out_smem.dtype), optimized=False)
 
         @pl.loop(0, actual_size)
         def _store_row(r):

@@ -70,7 +70,7 @@ def _skip_unless_supported(
   """Skips `test_case` unless TPU backend, arch, and device count match."""
   if jax.default_backend() != "tpu":
     test_case.skipTest("Routing MoE requires TPU.")
-  if require_fp8 and extended_tpu_info.ExtendedTpuInfo.current().generation < 7:
+  if require_fp8 and extended_tpu_info.get_extended_tpu_info().generation < 7:
     test_case.skipTest(
         "FP8 weights require TPU generation >= 7 (kernel limitation)."
     )
@@ -255,7 +255,7 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
     )
     ref = reference.routing_moe_reference(**args, activation="silu")
 
-    if extended_tpu_info.ExtendedTpuInfo.current().generation < 7:
+    if extended_tpu_info.get_extended_tpu_info(mesh=mesh).generation < 7:
       with self.assertRaises(NotImplementedError):
         api.routing_moe(
             **args,
@@ -391,19 +391,25 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
     self.assertEqual(out.shape, ref.shape)
     self._assert_rel_l2_close(out, ref, 0.02)
 
-  def test_arg_spec_matches_reference(self):
+  @parameterized.named_parameters(
+      ("qwen3_5_397b_decode_32", "qwen3.5_397b", "decode_32"),
+      ("qwen3_8_flash_next_decode_8", "qwen3.8_flash_next", "decode_8"),
+      ("glm_5_3_decode_8", "glm_5_3", "decode_8"),
+      ("dsv4_1_flash_decode_8", "dsv4.1_flash", "decode_8"),
+  )
+  def test_arg_spec_matches_reference(self, project: str, spec_name: str):
     spec = next(
         s
         for s in arg_specs.ARG_SPECS
-        if s.project == "qwen3.5_397b" and s.name == "decode_32"
+        if s.project == project and s.name == spec_name
     )
     spec_args = dict(spec.args)
     abstract_mesh = spec_args["mesh"]
     ep = abstract_mesh.size
-    has_fp8 = any(
-        jnp.dtype(spec_args[key].dtype) == _FP8 for key in ("w1", "w2")
-    )
-    _skip_unless_supported(self, min_devices=ep, require_fp8=has_fp8)
+    w_dtypes = tuple(jnp.dtype(spec_args[key].dtype) for key in ("w1", "w2"))
+    has_sub_bf16 = any(dt.itemsize == 1 for dt in w_dtypes)
+    has_fp4 = any(dt == jnp.dtype(jnp.float4_e2m1fn) for dt in w_dtypes)
+    _skip_unless_supported(self, min_devices=ep, require_fp8=has_sub_bf16)
 
     concrete_mesh = Mesh(
         np.asarray(jax.devices()[:ep]),
@@ -427,7 +433,8 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
     ref = reference.routing_moe_reference(**concrete_args)
 
     self.assertEqual(out.shape, ref.shape)
-    self._assert_rel_l2_close(out, ref, 0.06 if has_fp8 else 0.02)
+    tol = 0.15 if has_fp4 else (0.06 if has_sub_bf16 else 0.02)
+    self._assert_rel_l2_close(out, ref, tol)
 
 
 class HostTest(parameterized.TestCase):
@@ -477,7 +484,33 @@ class AutotuningConfigsTest(absltest.TestCase):
     mosaic_op = pallas_mosaic_tpu.PallasMosaicTpuRoutingMoe()
     self.assertNotEmpty(arg_specs.ARG_SPECS)
     projects = {spec.project for spec in arg_specs.ARG_SPECS}
-    self.assertIn("qwen3.8_max", projects)
+    self.assertContainsSubset(
+        {"qwen3.8_max", "qwen3.8_flash_next", "glm_5_3", "dsv4.1_flash"},
+        projects,
+    )
+    qwen_flash_spec = next(
+        spec
+        for spec in arg_specs.ARG_SPECS
+        if spec.project == "qwen3.8_flash_next" and spec.name == "decode_8"
+    )
+    self.assertEqual(qwen_flash_spec.args["w1"].shape, (512, 2560, 1280))
+    self.assertEqual(qwen_flash_spec.args["w2"].shape, (512, 640, 2560))
+    glm_spec = next(
+        spec
+        for spec in arg_specs.ARG_SPECS
+        if spec.project == "glm_5_3" and spec.name == "decode_8"
+    )
+    self.assertEqual(glm_spec.args["w1_scale"].shape, (256, 12, 1, 4096))
+    self.assertEqual(glm_spec.args["w2_scale"].shape, (256, 4, 1, 6144))
+    dsv4_1_spec = next(
+        spec
+        for spec in arg_specs.ARG_SPECS
+        if spec.project == "dsv4.1_flash" and spec.name == "decode_8"
+    )
+    self.assertEqual(dsv4_1_spec.args["w1"].dtype, jnp.float4_e2m1fn)
+    self.assertEqual(dsv4_1_spec.args["w1_scale"].shape, (384, 20, 1, 4608))
+    self.assertEqual(dsv4_1_spec.args["w2_scale"].shape, (384, 9, 1, 5120))
+    self.assertEqual(dsv4_1_spec.args["activation"], "silu_and_mul_with_clamp")
     for spec in arg_specs.ARG_SPECS:
       with self.subTest(spec.full_name):
         bound = mosaic_op.bind(**spec.args)

@@ -58,7 +58,7 @@ class MetadataUnitTest(parameterized.TestCase):
         group_offset=routing_case.group_offset,
         num_local_experts=case.num_local_experts,
     )
-    tpu_info = extended_tpu_info.ExtendedTpuInfo.current()
+    tpu_info = extended_tpu_info.get_extended_tpu_info()
     if plan.live_group_walk and 4 * case.num_rows > tpu_info.smem_budget_bytes:
       # A forced walk whose row_group overflows the SMEM budget is rejected.
       with self.assertRaisesRegex(ValueError, "row_group"):

@@ -828,6 +828,79 @@ class PostInitValidationTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "compute.static_quant"):
       dataclasses.replace(cfg, spec=bad_spec)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unsupported_acc_dtype",
+          updates=dict(acc_dtype=jnp.dtype(jnp.float16)),
+          exc=ValueError,
+          expected_regex="acc_dtype must be bfloat16 or float32",
+      ),
+      dict(
+          testcase_name="both_dynamic_and_static_quant",
+          updates=dict(
+              dynamic_quant=spec.SubchannelQuantSpec(
+                  block_size=512, is_replicated_scale=False
+              ),
+          ),
+          exc=ValueError,
+          expected_regex="dynamic_quant and static_quant cannot both be set",
+      ),
+      dict(
+          testcase_name="static_quant_wrong_mode",
+          updates=dict(matmul_mode=gmm_config.MatmulMode.UNQUANTIZED),
+          exc=ValueError,
+          expected_regex="static_quant requires MatmulMode.QUANTIZED",
+      ),
+      dict(
+          testcase_name="static_quant_non_subchannel_w",
+          updates=dict(w_quant=None),
+          exc=NotImplementedError,
+          expected_regex="SubchannelQuantSpec weights",
+      ),
+      dict(
+          testcase_name="static_quant_unaligned_block_size",
+          updates=dict(
+              static_quant=spec.SubchannelQuantSpec(
+                  block_size=64, is_replicated_scale=False
+              ),
+          ),
+          exc=ValueError,
+          expected_regex="multiple of num_lanes",
+      ),
+      dict(
+          testcase_name="lhs_narrower_than_w",
+          updates=dict(
+              static_quant=None,
+              matmul_dtype=jnp.dtype(jnp.float8_e4m3fn),
+              w_dtype=jnp.dtype(jnp.bfloat16),
+          ),
+          exc=ValueError,
+          expected_regex="must not be narrower than w dtype",
+      ),
+  )
+  def test_compute_config_validates_in_post_init(
+      self,
+      updates: dict[str, Any],
+      exc: type[Exception],
+      expected_regex: str,
+  ):
+    base = gmm_config.ComputeConfig(
+        matmul_mode=gmm_config.MatmulMode.QUANTIZED,
+        matmul_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        acc_dtype=jnp.dtype(jnp.bfloat16),
+        tpu_info=_tpu_info(),
+        dynamic_quant=None,
+        static_quant=spec.SubchannelQuantSpec(
+            block_size=512, is_replicated_scale=False
+        ),
+        w_quant=spec.SubchannelQuantSpec(
+            block_size=512, is_replicated_scale=False
+        ),
+    )
+    with self.assertRaisesRegex(exc, expected_regex):
+      dataclasses.replace(base, **updates)
+
 
 # One scale per row of the 2560-wide pre-quantized x.
 _PER_ROW_X_QUANT = spec.SubchannelQuantSpec(
@@ -955,6 +1028,24 @@ class PrequantizedXConfigTest(parameterized.TestCase):
         spec.SubchannelQuantSpec(block_size=512, is_replicated_scale=False),
     )
 
+    sub_row_quant = spec.SubchannelQuantSpec(
+        block_size=512, is_replicated_scale=False
+    )
+    sub_row_spec = self._make_prequant_spec(
+        64, with_w2=True, x_quant=sub_row_quant
+    )
+    sub_row_plan = gmm_plan.ResolvedGmmPlan.create(
+        None, spec=sub_row_spec, out_format=out_fmt, tpu_info=tpu
+    )
+    sub_row_cfg = gmm_config.RoutingGmmConfig.create(
+        spec=sub_row_spec,
+        out_format=out_fmt,
+        plan=sub_row_plan,
+        tpu_info=tpu,
+    )
+    self.assertEqual(sub_row_cfg.compute.static_quant, sub_row_quant)
+    self.assertIsNone(sub_row_cfg.compute.dynamic_quant)
+
   def test_invalid_prequant_configs_raise(self):
     tpu = _tpu_info()
     out_fmt = out_format_lib.ResolvedActivationFormat.create(
@@ -987,15 +1078,53 @@ class PrequantizedXConfigTest(parameterized.TestCase):
       gmm_plan.ResolvedGmmPlan.create(
           None, spec=bad_spec, out_format=out_fmt, tpu_info=tpu
       )
-    with self.assertRaisesRegex(NotImplementedError, "per-row"):
+    with self.assertRaisesRegex(ValueError, "multiple of num_lanes"):
+      bad_spec = self._make_prequant_spec(
+          16,
+          x_quant=spec.SubchannelQuantSpec(
+              block_size=64, is_replicated_scale=False
+          ),
+      )
+      bad_plan = gmm_plan.ResolvedGmmPlan.create(
+          None, spec=bad_spec, out_format=out_fmt, tpu_info=tpu
+      )
+      gmm_config.RoutingGmmConfig.create(
+          spec=bad_spec, out_format=out_fmt, plan=bad_plan, tpu_info=tpu
+      )
+    with self.assertRaisesRegex(ValueError, "is_replicated_scale=True"):
+      bad_spec = self._make_prequant_spec(
+          16,
+          x_quant=spec.SubchannelQuantSpec(
+              block_size=512, is_replicated_scale=True
+          ),
+      )
+      bad_plan = gmm_plan.ResolvedGmmPlan.create(
+          None, spec=bad_spec, out_format=out_fmt, tpu_info=tpu
+      )
+      gmm_config.RoutingGmmConfig.create(
+          spec=bad_spec, out_format=out_fmt, plan=bad_plan, tpu_info=tpu
+      )
+    with self.assertRaisesRegex(ValueError, "must divide one another"):
       bad_spec = self._make_prequant_spec(
           16,
           x_quant=spec.SubchannelQuantSpec(
               block_size=512, is_replicated_scale=False
           ),
       )
-      gmm_plan.ResolvedGmmPlan.create(
+      bad_spec = dataclasses.replace(
+          bad_spec,
+          w=dataclasses.replace(
+              bad_spec.w,
+              quant=spec.SubchannelQuantSpec(
+                  block_size=640, is_replicated_scale=False
+              ),
+          ),
+      )
+      bad_plan = gmm_plan.ResolvedGmmPlan.create(
           None, spec=bad_spec, out_format=out_fmt, tpu_info=tpu
+      )
+      gmm_config.RoutingGmmConfig.create(
+          spec=bad_spec, out_format=out_fmt, plan=bad_plan, tpu_info=tpu
       )
     with self.assertRaisesRegex(ValueError, "must match pre-quantized x dtype"):
       good_spec = self._make_prequant_spec(16)

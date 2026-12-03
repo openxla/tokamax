@@ -19,6 +19,7 @@ from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import compute_gdn
+from tokamax._src.ops.causal_conv1d_gated_delta_rule import config
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import reference
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import test_base
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import wrapper
@@ -186,6 +187,72 @@ class GDNReferenceL2NormTest(parameterized.TestCase):
         f"least 10× tighter than bf16 MXU err {bf16_out_err:.4g}",
     )
     self.assertLess(test_state_err, 1e-4)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="ratio_1", n_kq=2, n_v=2, valid_len=16),
+      dict(testcase_name="ratio_2", n_kq=2, n_v=4, valid_len=16),
+      dict(testcase_name="ratio_4", n_kq=2, n_v=8, valid_len=16),
+      dict(testcase_name="ratio_8", n_kq=2, n_v=16, valid_len=16),
+      dict(
+          testcase_name="partial_chunk_zero_trailing_beta",
+          n_kq=2,
+          n_v=16,
+          valid_len=11,
+      ),
+  )
+  def test_chunked_gdn_per_seq_shared_kq_heads_matches_recurrent_ref(
+      self, n_kq: int, n_v: int, valid_len: int
+  ):
+    chunk, d = 16, 128
+    k0, k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(41), 6)
+    q_norm = compute_gdn.l2_norm(jax.random.normal(k0, (n_kq, chunk, d)))
+    q = q_norm * d**-0.5
+    k = compute_gdn.l2_norm(jax.random.normal(k1, (n_kq, chunk, d)))
+    v = jax.random.normal(k2, (n_v, chunk, d))
+    gating_log = -jnp.abs(jax.random.normal(k3, (1, chunk, n_v))) * 0.1
+    beta = jax.nn.sigmoid(jax.random.normal(k4, (1, chunk, n_v)))
+    if valid_len < chunk:
+      valid_mask = (jnp.arange(chunk) < valid_len)[None, :, None]
+      gating_log = jnp.where(valid_mask, gating_log, 0.0)
+      beta = jnp.where(valid_mask, beta, 0.0)
+    state_prev = jax.random.normal(k5, (n_v, d, d))
+    f32 = jnp.dtype(jnp.float32)
+    cfg = config.GDNConfig(
+        mode=config.GDNMode.PER_SEQ,
+        dtypes=config.Dtypes(f32, f32, f32, f32, f32),
+        batch_size=chunk,
+        dim_size=(2 * n_kq + n_v) * d,
+        kernel_size=4,
+        tile_size=chunk,
+        num_kq_heads=n_kq,
+        num_v_heads=n_v,
+        kq_head_dim=d,
+        v_head_dim=d,
+    )
+
+    with jax.default_matmul_precision("float32"):
+      out, state = compute_gdn.chunked_gdn_per_seq(
+          q, k, v, gating_log, beta, state_prev, cfg
+      )
+      v_per_kq = n_v // n_kq
+      q_rep = jnp.repeat(q_norm, v_per_kq, axis=0)
+      k_rep = jnp.repeat(k, v_per_kq, axis=0)
+      ref_state = state_prev[None]
+      ref_outs = []
+      for t in range(chunk):
+        step_out, ref_state = reference._recurrent_gated_delta_rule_step(
+            q_rep[None, :, t : t + 1, :],
+            k_rep[None, :, t : t + 1, :],
+            v[None, :, t : t + 1, :],
+            gating_log[:, t : t + 1, :].swapaxes(1, 2),
+            beta[:, t : t + 1, :].swapaxes(1, 2),
+            ref_state,
+        )
+        ref_outs.append(step_out[0, :, 0, :])
+      ref_out = jnp.stack(ref_outs, axis=0)
+
+    self.assertLess(float(jnp.max(jnp.abs(out - ref_out.swapaxes(0, 1)))), 1e-4)
+    self.assertLess(float(jnp.max(jnp.abs(state - ref_state[0]))), 1e-4)
 
 
 if __name__ == "__main__":

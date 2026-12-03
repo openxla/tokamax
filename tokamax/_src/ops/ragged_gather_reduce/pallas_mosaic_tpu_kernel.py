@@ -45,8 +45,6 @@ ROUTE_INDEX_BITS = 20
 ROUTE_INDEX_MASK = (1 << ROUTE_INDEX_BITS) - 1
 # Most rows of `x` the route metadata can address.
 MAX_SOURCE_ROWS = 1 << ROUTE_INDEX_BITS
-# SparseCore layout passes and pltpu.bitcast require JAX 0.12.0 or newer.
-_USE_LAYOUT_PASSES = jax.__version_info__ >= (0, 12, 0)
 
 
 def default_num_column_partitions(
@@ -429,24 +427,12 @@ def main_kernel(
               accum_row_start=accum_row_start,
           ):
             col_slice = pl.ds(col_offset, TOKEN_SUBCHUNK)
-            if _USE_LAYOUT_PASSES:
-              rows_bf16 = accum_vmem_ref[
-                  pl.ds(accum_row_start, TOKEN_SUBCHUNK), col_slice
-              ].astype(jnp.bfloat16)
-              out_tile_vmem_ref[output_buffer, :, col_slice] = pltpu.bitcast(
-                  rows_bf16, jnp.uint32
-              )
-            else:
-              for token_lane in range(0, TOKEN_SUBCHUNK, 2):
-                accum_row = accum_row_start + token_lane
-                packed_bf16 = plsc.pack(
-                    accum_vmem_ref[accum_row, col_slice],
-                    accum_vmem_ref[accum_row + 1, col_slice],
-                    format=plsc.PackFormat.INTERLEAVED,
-                )
-                out_tile_vmem_ref[output_buffer, token_lane // 2, col_slice] = (
-                    plsc.bitcast(packed_bf16, jnp.uint32)
-                )
+            rows_bf16 = accum_vmem_ref[
+                pl.ds(accum_row_start, TOKEN_SUBCHUNK), col_slice
+            ].astype(jnp.bfloat16)
+            out_tile_vmem_ref[output_buffer, :, col_slice] = pltpu.bitcast(
+                rows_bf16, jnp.uint32
+            )
 
           plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(
               cast_column
@@ -700,7 +686,7 @@ def ragged_gather_reduce(
       compiler_params=pltpu.CompilerParams(
           use_tc_tiling_on_sc=True,
           disable_bounds_checks=True,
-          needs_layout_passes=_USE_LAYOUT_PASSES,
+          needs_layout_passes=True,
       ),
       mesh=vector_mesh,
       name="sc_ragged_gather_reduce",

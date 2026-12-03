@@ -84,7 +84,7 @@ class PallasMosaicTpuRoutingMoe(base.RoutingMoe[Config]):
 
     if (
         (_is_fp8_weight(w1) or _is_fp8_weight(w2))
-        and extended_tpu_info.ExtendedTpuInfo.current().generation < 7
+        and extended_tpu_info.get_extended_tpu_info(mesh=mesh).generation < 7
     ):
       raise NotImplementedError(
           "Routing MoE Mosaic TPU kernel requires TPU generation >= 7 for FP8."

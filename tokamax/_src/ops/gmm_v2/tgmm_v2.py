@@ -598,7 +598,7 @@ def tgmm_inner_kernel(
         acc += tiled_partial_sum_ref[...].astype(acc.dtype)
       if out_fn is not None:
         out_vals = tuple(r[...] for r in tiled_out_fusion_input_refs)
-        acc = out_fn(pids, (), out_vals, acc.astype(cfgs.out_dtype))
+        [acc] = out_fn(pids, (), out_vals, acc.astype(cfgs.out_dtype))
       tiled_out_ref[...] = acc.astype(tiled_out_ref.dtype)
     else:
       acc_ref[...] = acc

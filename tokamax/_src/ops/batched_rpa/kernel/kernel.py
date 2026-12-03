@@ -166,7 +166,7 @@ def _store_outputs(
       b_idx: int | jax.Array, batch_m: jax.Array, batch_l: jax.Array
   ):
     assert lse_o_vref is not None
-    lse_val = attention.compute_lse(batch_m, batch_l)
+    lse_val = attention.compute_lse(batch_m, batch_l, cfgs=cfgs)
     vmem_ldst.store_lse_lane(lse_o_vref, b_idx, lse_val, cfgs=cfgs)
 
   if cfgs.fuse_accum:

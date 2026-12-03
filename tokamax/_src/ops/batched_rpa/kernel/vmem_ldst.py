@@ -32,6 +32,7 @@ class SoftmaxScratch:
 
   @staticmethod
   def scratch_shapes(cfgs: configs.RpaConfigs) -> tuple[Any, Any, Any]:
+    # m is in the units of cfgs.softmax_log_scale.
     dtype = cfgs.layout.softmax_dtype
     return (
         pltpu.VMEM(cfgs.lm_scratch_shape, dtype=dtype),

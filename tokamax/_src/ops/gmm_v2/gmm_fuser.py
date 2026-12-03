@@ -105,8 +105,9 @@ class GmmFusionSpec:
       gmm_v2.LhsRef[jax.Array] | gmm_v2.FusedLhsRef[jax.Array],
       gmm_v2.WeightsRef | gmm_v2.PrologueWeightsRef[jax.Array],
       gmm_v2.OutFusionInputRefs,
-      jax.ShapeDtypeStruct,
-      pl.MemoryRef,
+      jax.ShapeDtypeStruct
+      | gmm_v2.FusedOutRefs[jax.ShapeDtypeStruct],  # out_init
+      pl.MemoryRef | gmm_v2.FusedOutRefs[pl.MemoryRef],  # partial_out_shape
       gmm_v2.GmmSpecTransformFn,
   ]:
     """Unpacks fusion values and builds the GMM BlockSpec transform.
@@ -144,13 +145,14 @@ class GmmFusionSpec:
           " sub-byte weights."
       )
 
+    lhs_in: gmm_v2.LhsRef[jax.Array] | gmm_v2.FusedLhsRef[jax.Array]
     if self.lhs_fusion is not None:
       lhs_fn, lhs_values, lhs_values_type = fuser_adapter.unpack_input_fusion(
           self.lhs_fusion
       )
       assert lhs_fn is not None and lhs_values_type is not None
-      lhs_in: gmm_v2.LhsRef[jax.Array] | gmm_v2.FusedLhsRef[jax.Array] = (
-          gmm_v2.FusedLhsRef(values=lhs_values, scale=lhs_scale)
+      lhs_in: gmm_v2.FusedLhsRef[jax.Array] = gmm_v2.FusedLhsRef(
+          values=lhs_values, scale=lhs_scale
       )
     else:
       assert not isinstance(lhs, fuser.Fusion)
@@ -174,68 +176,81 @@ class GmmFusionSpec:
           weight=rhs, scale=rhs_scale, bias=rhs_bias
       )
 
+    out_init: jax.ShapeDtypeStruct | gmm_v2.FusedOutRefs[jax.ShapeDtypeStruct]
+    partial_out_shape: pl.MemoryRef | gmm_v2.FusedOutRefs[pl.MemoryRef]
     if self.out_fusions is not None:
       if cfgs.out_size_n != aligned_n:
         raise NotImplementedError(
             f"Fused output in gmm_v2 requires out_size_n ({cfgs.out_size_n})"
             f" to be aligned to num_lanes ({num_lanes})."
         )
-      out_fn, out_values, out_values_type, out_init = (
+      out_fn, out_values, out_values_type, out_inits = (
           fuser_adapter.unpack_output_fusion(self.out_fusions, raw_out_type)
       )
+      assert len(out_inits) > 0
       assert out_values is not None
       out_fusion_input_values: gmm_v2.OutFusionInputRefs = out_values
-      if (
-          len(out_init.shape) != 2
-          or out_init.shape[0] != dims.size_m
-          or out_init.shape[1] % num_lanes != 0
-      ):
-        raise NotImplementedError(
-            f"Unsupported fused output shape {out_init.shape} for gmm_v2"
-            f" raw output {raw_out_type.shape}."
-        )
       num_n = pl.cdiv(cfgs.out_size_n, tiles.tile_n)
-      if out_init.shape[1] == cfgs.out_size_n:
-        # Shape-preserving output-fusion path
-        out_tile_n = tiles.tile_n
-      else:
-        # Shape-changing output-fusion path
+      out_tile_ns = []
+      for out_init_ in out_inits:
         if (
-            cfgs.out_size_n % tiles.tile_n != 0
-            or out_init.shape[1] % num_n != 0
+            len(out_init_.shape) != 2
+            or out_init_.shape[0] != dims.size_m
+            or out_init_.shape[1] % num_lanes != 0
         ):
           raise NotImplementedError(
-              "Width-changing output fusion requires raw_out"
-              f" (n={cfgs.out_size_n}, tile_n={tiles.tile_n}) and fused output"
-              f" (n={out_init.shape[1]}) to divide evenly into the same"
-              f" {num_n} N-tiles."
+              f"Unsupported fused output shape {out_init_.shape} for gmm_v2"
+              f" raw output {raw_out_type.shape}."
           )
-        out_tile_n = out_init.shape[1] // num_n
+        if out_init_.shape[1] == cfgs.out_size_n:
+          # Shape-preserving output-fusion path
+          out_tile_ns.append(tiles.tile_n)
+        else:
+          # Shape-changing output-fusion path
+          if (
+              cfgs.out_size_n % tiles.tile_n != 0
+              or out_init_.shape[1] % (num_n * num_lanes) != 0
+          ):
+            raise NotImplementedError(
+                "Width-changing output fusion requires raw_out"
+                f" (n={cfgs.out_size_n}, tile_n={tiles.tile_n}) and fused"
+                f" output (n={out_init_.shape[1]}) to each divide evenly into"
+                f" {num_n} lane-aligned (num_lanes={num_lanes}) N-tiles."
+            )
+          out_tile_ns.append(out_init_.shape[1] // num_n)
+      out_init = gmm_v2.FusedOutRefs(out_inits)
+      partial_out_shape = gmm_v2.FusedOutRefs(
+          tuple(
+              pltpu.VMEM((dims.size_lhs_sublane, out_tile_n), out_init_.dtype)
+              for out_init_, out_tile_n in zip(
+                  out_inits, out_tile_ns, strict=True
+              )
+          )
+      )
     else:
       out_fn = out_values_type = None
       out_fusion_input_values = ()
       out_init = raw_out_type
-      out_tile_n = tiles.tile_n
-
-    partial_out_shape = pltpu.VMEM(
-        (dims.size_lhs_sublane, out_tile_n), out_init.dtype
-    )
+      partial_out_shape = pltpu.VMEM(
+          (dims.size_lhs_sublane, tiles.tile_n), raw_out_type.dtype
+      )
 
     def spec_transform_fn(
         *,
         lhs_ref: gmm_v2.LhsRef[jax.Array] | gmm_v2.FusedLhsRef[jax.Array],
-        out_ref: jax.Array,
+        # `out_ref` is initialized from `out_init` above.
+        out_ref: jax.Array | gmm_v2.FusedOutRefs[jax.Array],
         lhs_spec: gmm_v2.LhsSpec,
         rhs_spec: gmm_v2.WeightsRef,
         out_spec: pl.BlockSpec,
         cfgs: gmm_v2.GmmConfigs,
     ) -> tuple[
         gmm_v2.LhsRef[jax.Array] | gmm_v2.FusedLhsRef[jax.Array],
-        jax.Array,
+        jax.Array | gmm_v2.FusedOutRefs[jax.Array],
         gmm_v2.LhsSpec | gmm_v2.FusedLhsSpec,
         gmm_v2.WeightsRef | gmm_v2.PrologueWeightsSpec,
         gmm_v2.OutFusionInputSpecs,
-        pl.BlockSpec,
+        pl.BlockSpec | gmm_v2.FusedOutRefs[pl.BlockSpec],
         fuser_adapter.PrologueFn | None,
         fuser_adapter.PrologueFn | None,
         fuser_adapter.EpilogueFn | None,
@@ -249,27 +264,27 @@ class GmmFusionSpec:
             lhs_values_type,
             grid_len=3,
         )
-        k_lhs_spec: gmm_v2.LhsSpec | gmm_v2.FusedLhsSpec = gmm_v2.FusedLhsRef(
-            values=lhs_val_specs, scale=lhs_spec.scale
+        kernel_lhs_spec: gmm_v2.LhsSpec | gmm_v2.FusedLhsSpec = (
+            gmm_v2.FusedLhsRef(values=lhs_val_specs, scale=lhs_spec.scale)
         )
-        k_lhs_in: gmm_v2.LhsRef[jax.Array] | gmm_v2.FusedLhsRef[jax.Array] = (
-            lhs_ref
-        )
+        kernel_lhs_in: (
+            gmm_v2.LhsRef[jax.Array] | gmm_v2.FusedLhsRef[jax.Array]
+        ) = lhs_ref
       else:
         assert isinstance(lhs_ref, gmm_v2.LhsRef)
         pulled_lhs_fn = None
-        k_lhs_spec = lhs_spec
+        kernel_lhs_spec = lhs_spec
         lhs_value_in = lhs_ref.value.reshape(
             -1, cfgs.dims.size_lhs_sublane, lhs_ref.value.shape[-1]
         )
-        k_lhs_in = gmm_v2.LhsRef(value=lhs_value_in, scale=lhs_ref.scale)
+        kernel_lhs_in = gmm_v2.LhsRef(value=lhs_value_in, scale=lhs_ref.scale)
 
       if rhs_fn is not None:
         assert rhs_values_type is not None
         pulled_rhs_fn, rhs_val_specs = fuser_adapter.pull_input_spec(
             rhs_fn, rhs_spec.weight, rhs_values_type, grid_len=3
         )
-        k_rhs_spec: gmm_v2.WeightsRef | gmm_v2.PrologueWeightsSpec = (
+        kernel_rhs_spec: gmm_v2.WeightsRef | gmm_v2.PrologueWeightsSpec = (
             gmm_v2.PrologueWeightsRef(
                 weights=rhs_val_specs,
                 scale=rhs_spec.scale,
@@ -278,10 +293,12 @@ class GmmFusionSpec:
         )
       else:
         pulled_rhs_fn = None
-        k_rhs_spec = rhs_spec
+        kernel_rhs_spec = rhs_spec
 
       if out_fn is not None:
+        # Output fusion path
         assert out_values_type is not None
+        assert isinstance(out_ref, gmm_v2.FusedOutRefs)
         out_2d_spec = _to_2d_bounded_spec(out_spec)
         out_read_spec = _make_out_read_spec(lhs_spec.value, out_2d_spec)
         # Note that: We can NOT use the `out_fusion_input_specs` derived from
@@ -299,28 +316,33 @@ class GmmFusionSpec:
                 grid_len=3,
             )
         )
-        _, _, out_spec = fuser_adapter.push_pull_block_spec(
+        _, _, out_specs = fuser_adapter.push_pull_block_spec(
             out_fn,
             out_2d_spec,
             out_values_type,
             raw_out_type,
             grid_len=3,
         )
-        k_out_in = out_ref
+        kernel_out_spec: pl.BlockSpec | gmm_v2.FusedOutRefs[pl.BlockSpec] = (
+            gmm_v2.FusedOutRefs(out_specs)
+        )
+        kernel_out_in: jax.Array | gmm_v2.FusedOutRefs[jax.Array] = out_ref
       else:
+        assert not isinstance(out_ref, gmm_v2.FusedOutRefs)
         pulled_out_fn = None
         out_fusion_input_specs: gmm_v2.OutFusionInputSpecs = ()
-        k_out_in = out_ref.reshape(
+        kernel_out_spec = out_spec
+        kernel_out_in = out_ref.reshape(
             -1, cfgs.dims.size_lhs_sublane, out_ref.shape[-1]
         )
 
       return (
-          k_lhs_in,
-          k_out_in,
-          k_lhs_spec,
-          k_rhs_spec,
+          kernel_lhs_in,
+          kernel_out_in,
+          kernel_lhs_spec,
+          kernel_rhs_spec,
           out_fusion_input_specs,
-          out_spec,
+          kernel_out_spec,
           pulled_lhs_fn,
           pulled_rhs_fn,
           pulled_out_fn,
@@ -444,10 +466,16 @@ class TgmmFusionSpec:
             "Fused output in tgmm_v2 requires size_k and size_n to be tile"
             " aligned."
         )
-      out_fn, out_values, out_values_type, out_init = (
+      out_fn, out_values, out_values_type, out_inits = (
           fuser_adapter.unpack_output_fusion(self.out_fusions, raw_out_type)
       )
       assert out_values is not None
+      if len(out_inits) != 1:
+        raise NotImplementedError(
+            "Multi-output epilogue fusion is not supported in tgmm_v2"
+            f" (got {len(out_inits)} outputs)."
+        )
+      [out_init] = out_inits
       out_fusion_input_values: gmm_v2.OutFusionInputRefs = out_values
       if (
           len(out_init.shape) != 3
@@ -490,13 +518,13 @@ class TgmmFusionSpec:
         pulled_lhs_fn, pulled_lhs_specs = fuser_adapter.pull_input_spec(
             lhs_fn, _to_2d_bounded_spec(lhs_spec), lhs_values_type, grid_len=3
         )
-        k_lhs_spec: pl.BlockSpec | tgmm_v2.PrologueSpecs = pulled_lhs_specs
-        k_lhs_in: jax.Array | tgmm_v2.PrologueRefs = lhs_ref
+        kernel_lhs_spec: pl.BlockSpec | tgmm_v2.PrologueSpecs = pulled_lhs_specs
+        kernel_lhs_in: jax.Array | tgmm_v2.PrologueRefs = lhs_ref
       else:
         assert not isinstance(lhs_ref, tuple)
         pulled_lhs_fn = None
-        k_lhs_spec = lhs_spec
-        k_lhs_in = lhs_ref.reshape(
+        kernel_lhs_spec = lhs_spec
+        kernel_lhs_in = lhs_ref.reshape(
             -1, cfgs.dims.size_lhs_sublane, lhs_ref.shape[-1]
         )
 
@@ -509,25 +537,27 @@ class TgmmFusionSpec:
             rhs_values_type,
             grid_len=3,
         )
-        k_rhs_spec: tgmm_v2.OperandSpec | tgmm_v2.FusedOperandSpec = (
+        kernel_rhs_spec: tgmm_v2.OperandSpec | tgmm_v2.FusedOperandSpec = (
             tgmm_v2.FusedOperandRef(values=rhs_val_spec, scale=rhs_spec.scale)
         )
-        k_rhs_operand: (
+        kernel_rhs_operand: (
             tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array]
         ) = rhs_ref
       else:
         assert isinstance(rhs_ref, tgmm_v2.OperandRef)
         pulled_rhs_fn = None
-        k_rhs_spec = rhs_spec
+        kernel_rhs_spec = rhs_spec
         rhs_value = rhs_ref.value
         rhs_in = rhs_value.reshape(
             -1, cfgs.dims.size_lhs_sublane, rhs_value.shape[-1]
         )
-        k_rhs_operand = tgmm_v2.OperandRef(value=rhs_in, scale=rhs_ref.scale)
+        kernel_rhs_operand = tgmm_v2.OperandRef(
+            value=rhs_in, scale=rhs_ref.scale
+        )
 
       if out_fn is not None:
         assert out_values_type is not None
-        pulled_out_fn, out_fusion_input_specs, out_specs = (
+        pulled_out_fn, out_fusion_input_specs, [out_specs] = (
             fuser_adapter.push_pull_block_spec(
                 out_fn,
                 out_specs,
@@ -541,10 +571,10 @@ class TgmmFusionSpec:
         out_fusion_input_specs: gmm_v2.OutFusionInputSpecs = ()
 
       return (
-          k_lhs_in,
-          k_rhs_operand,
-          k_lhs_spec,
-          k_rhs_spec,
+          kernel_lhs_in,
+          kernel_rhs_operand,
+          kernel_lhs_spec,
+          kernel_rhs_spec,
           out_fusion_input_specs,
           out_specs,
           pulled_lhs_fn,
@@ -918,4 +948,3 @@ def _make_out_read_spec(
       memory_space=out_spec_2d.memory_space,
       pipeline_mode=out_spec_2d.pipeline_mode,
   )
-

@@ -386,6 +386,18 @@ class FusedLhsRef[T]:
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
+class FusedOutRefs[T]:
+  """Wraps epilogue-fused output refs so `pl.kernel` passes one `out_ref`."""
+
+  refs: tuple[T, ...]
+
+  def __post_init__(self):
+    if not self.refs:
+      raise ValueError("`FusedOutRefs` requires at least 1 ref (got 0).")
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
 class MetadataRef:
   gm_id_to_group_id: jax.Array
   gm_id_to_m_offset: jax.Array
@@ -524,7 +536,7 @@ type EpilogueFn = Callable[
         tuple[jax.Array, ...],
         jax.Array,
     ],
-    jax.Array,
+    tuple[jax.Array, ...],
 ]
 type LhsSpec = LhsRef[pl.BlockSpec]
 type FusedLhsSpec = FusedLhsRef[pl.BlockSpec]
@@ -540,18 +552,18 @@ class GmmSpecTransformFn(Protocol):
       self,
       *,
       lhs_ref: LhsRef[jax.Array] | FusedLhsRef[jax.Array],
-      out_ref: jax.Array,
+      out_ref: jax.Array | FusedOutRefs[jax.Array],
       lhs_spec: LhsSpec,
       rhs_spec: WeightsRef,
       out_spec: pl.BlockSpec,
       cfgs: GmmConfigs,
   ) -> tuple[
       LhsRef[jax.Array] | FusedLhsRef[jax.Array],
-      jax.Array,
+      jax.Array | FusedOutRefs[jax.Array],
       LhsSpec | FusedLhsSpec,
       WeightsRef | PrologueWeightsSpec,
       OutFusionInputSpecs,
-      pl.BlockSpec,
+      pl.BlockSpec | FusedOutRefs[pl.BlockSpec],
       PrologueFn | None,
       PrologueFn | None,
       EpilogueFn | None,
@@ -586,8 +598,8 @@ class GmmFusionSpecProtocol(Protocol):
       LhsRef[jax.Array] | FusedLhsRef[jax.Array],
       WeightsRef | PrologueWeightsRef[jax.Array],
       OutFusionInputRefs,
-      jax.ShapeDtypeStruct,
-      pl.MemoryRef,
+      jax.ShapeDtypeStruct | FusedOutRefs[jax.ShapeDtypeStruct],
+      pl.MemoryRef | FusedOutRefs[pl.MemoryRef],
       GmmSpecTransformFn,
   ]:
     """Prepares fused operands, output type, and BlockSpec transform."""
@@ -753,6 +765,51 @@ def generate_block_specs(
 # Define kernels.
 
 
+def _store_fused_tile(
+    tile: jax.Array,  # [acc_m, tile_n]
+    out_ref: jax.Array,  # [tile_m, tile_n]
+    partial_out_ref: jax.Array,  # [sublane, tile_n]
+    *,
+    m_start_local: jax.Array,
+    m_end_local: jax.Array,
+    gm_id: jax.Array,
+    sublane: int,
+) -> None:
+  """Masks out-of-group rows, carries sublane partials, and stores `tile`."""
+  acc_m = tile.shape[0]
+  assert acc_m % sublane == 0
+  assert acc_m <= out_ref.shape[0], f"{acc_m=} must be <= {out_ref.shape[0]=}"
+
+  last_row = m_end_local // sublane
+  iota = lax.broadcasted_iota(jnp.int32, tile.shape, 0)
+  mask = jnp.logical_and(m_start_local <= iota, iota < m_end_local)
+  tile_masked = jnp.where(mask, tile, 0).astype(out_ref.dtype)
+  partial_out_zeros = jnp.zeros_like(partial_out_ref)
+  prev_partial = jnp.where(gm_id == 0, partial_out_zeros, partial_out_ref[...])
+  # Fused `tiled_out_ref` is 2D `(tile_m, out_tile_n)`. Apply the
+  # `partial_out_ref` sublane boundary carry-over on 2D slices in VREGs
+  # before storing so we avoid 2D->3D `xir.memref_reshape` (unsupported
+  # for bf16 on TPU v6e).
+  first_block = tile_masked[:sublane] + prev_partial
+  if acc_m > sublane:
+    tile_out = jnp.concatenate([first_block, tile_masked[sublane:]], axis=0)
+  else:
+    tile_out = first_block
+  out_ref[:acc_m] = tile_out
+  last_block = partial_out_zeros
+  for sublane_block_idx in range(acc_m // sublane):
+    if sublane_block_idx == 0:
+      block = first_block
+    else:
+      block = tile_out[
+          sublane_block_idx * sublane : (sublane_block_idx + 1) * sublane
+      ]
+    last_block = jnp.where(last_row == sublane_block_idx, block, last_block)
+  partial_out_ref[...] = jnp.where(
+      m_end_local % sublane == 0, partial_out_zeros, last_block
+  )
+
+
 def inner_kernel(
     step: pltpu.PipelineStep,
     # In
@@ -764,10 +821,11 @@ def inner_kernel(
     # [tile_m // size_lhs_sublane, size_lhs_sublane, tile_n]
     tiled_out_fusion_input_refs: OutFusionInputRefs,
     # Out
-    tiled_out_ref: jax.Array,
+    tiled_out_ref: jax.Array | FusedOutRefs[jax.Array],
     # [tile_m // size_lhs_sublane, size_lhs_sublane, tile_n]
     # Scratch
-    partial_out_ref: jax.Array,  # [size_lhs_sublane, tile_n]
+    partial_out_ref: jax.Array | FusedOutRefs[jax.Array],
+    # [size_lhs_sublane, tile_n]
     acc_ref: jax.Array,  # [tile_m, tile_n]
     metadata_ref: MetadataRef,
     *,
@@ -1093,54 +1151,48 @@ def inner_kernel(
       #    adjacent groups sharing an unaligned `size_lhs_sublane` boundary do
       #    not corrupt neighboring rows or double-count `+ bias` when summed via
       #    `partial_out_ref`.
-      if out_fn is not None:
+      sublane = cfgs.dims.size_lhs_sublane
+      if isinstance(tiled_out_ref, FusedOutRefs):
+        assert out_fn is not None
+        assert isinstance(partial_out_ref, FusedOutRefs)
         acc_out = acc.astype(cfgs.out_dtype)
         if bucket_m < cfgs.tiles.tile_m:
           acc_out = jnp.pad(
               acc_out, ((0, cfgs.tiles.tile_m - bucket_m), (0, 0))
           )
         out_vals = tuple(r[...] for r in tiled_out_fusion_input_refs)
-        acc = out_fn(pids, (), out_vals, acc_out)[:acc_m]
-
-      # Mask out rows that does not belong to the current group.
-      iota = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
-      mask = jnp.logical_and(m_start_local <= iota, iota < m_end_local)
-      acc_masked = jnp.where(mask, acc, 0)
-
-      # If this is the first tile for grid[n_id, :, :], we initialize the
-      # partial out to zeros. Otherwise, partial out from last tile of
-      # grid[n_id-1, :, :] can be used and cause numeric issues.
-      partial_out_zeros = jnp.zeros_like(partial_out_ref)
-      prev_partial = jnp.where(
-          gm_id == 0, partial_out_zeros, partial_out_ref[...]
-      )
-      sublane = cfgs.dims.size_lhs_sublane
-      last_row = m_end_local // sublane
-
-      if out_fn is not None:
-        # Fused `tiled_out_ref` is 2D `(tile_m, out_tile_n)`. Apply the
-        # `partial_out_ref` sublane boundary carry-over on 2D slices in VREGs
-        # before storing so we avoid 2D->3D `xir.memref_reshape` (unsupported
-        # for bf16 on TPU v6e).
-        acc_out = acc_masked.astype(tiled_out_ref.dtype)
-        first_block = acc_out[:sublane] + prev_partial
-        if acc_m > sublane:
-          acc_out = jnp.concatenate([first_block, acc_out[sublane:]], axis=0)
-        else:
-          acc_out = first_block
-        tiled_out_ref[:acc_m] = acc_out
-        last_block = partial_out_zeros
-        for b in range(acc_m // sublane):
-          block = (
-              first_block
-              if b == 0
-              else acc_out[b * sublane : (b + 1) * sublane]
+        fused_outs = out_fn(pids, (), out_vals, acc_out)
+        for fused_tile, out_leaf_ref, partial_leaf_ref in zip(
+            fused_outs,
+            tiled_out_ref.refs,
+            partial_out_ref.refs,
+            strict=True,
+        ):
+          _store_fused_tile(
+              fused_tile[:acc_m],
+              out_leaf_ref,
+              partial_leaf_ref,
+              m_start_local=m_start_local,
+              m_end_local=m_end_local,
+              gm_id=gm_id,
+              sublane=sublane,
           )
-          last_block = jnp.where(last_row == b, block, last_block)
-        partial_out_ref[...] = jnp.where(
-            m_end_local % sublane == 0, partial_out_zeros, last_block
-        )
       else:
+        assert not isinstance(partial_out_ref, FusedOutRefs)
+        last_row = m_end_local // sublane
+        # Mask out rows that does not belong to the current group.
+        iota = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
+        mask = jnp.logical_and(m_start_local <= iota, iota < m_end_local)
+        acc_masked = jnp.where(mask, acc, 0)
+
+        # If this is the first tile for grid[n_id, :, :], we initialize the
+        # partial out to zeros. Otherwise, partial out from last tile of
+        # grid[n_id-1, :, :] can be used and cause numeric issues.
+        partial_out_zeros = jnp.zeros_like(partial_out_ref)
+        prev_partial = jnp.where(
+            gm_id == 0, partial_out_zeros, partial_out_ref[...]
+        )
+
         # Write the final output to the output ref.
         tiled_out_2d_ref = tiled_out_ref.reshape(-1, tiled_out_ref.shape[-1])
         tiled_out_2d_ref[:acc_m] = acc_masked.astype(tiled_out_ref.dtype)
@@ -1418,13 +1470,15 @@ def kernel_main(
     rhs_ref: WeightsRef | PrologueWeightsRef[jax.Array],
     out_fusion_input_refs: OutFusionInputRefs,
     # Out
-    out_ref: jax.Array,  # [size_m, size_n]
+    out_ref: jax.Array | FusedOutRefs[jax.Array],  # [size_m, size_n]
     # Scratch memory
-    partial_out_ref: jax.Array,  # [size_lhs_sublane, tile_n]
+    partial_out_ref: jax.Array | FusedOutRefs[jax.Array],
+    # [size_lhs_sublane, tile_n]
     acc_ref: jax.Array,  # [tile_m, tile_n]
     metadata_ref: MetadataRef,
-    zero_ref: jax.Array | None,  # [tile_zero_m, num_lanes]
-    semaphore_ref: jax.Array | None,  # [1]
+    zero_ref: jax.Array | FusedOutRefs[jax.Array] | None,
+    # [tile_zero_m, num_lanes]
+    semaphore_ref: jax.Array | FusedOutRefs[jax.Array] | None,  # [1]
     *,
     cfgs: GmmConfigs,
     spec_transform_fn: GmmSpecTransformFn | None = None,
@@ -1461,7 +1515,7 @@ def kernel_main(
   """
   num_k = pl.cdiv(cfgs.dims.size_k, cfgs.tiles.tile_k)
   num_n = pl.cdiv(cfgs.out_size_n, cfgs.tiles.tile_n)
-  out_ref = pad_lanes(out_ref)
+  out_ref = _map_out(pad_lanes, out_ref)
 
   if cfgs.rhs_cfgs.should_unpack:
     assert isinstance(rhs_ref, WeightsRef)
@@ -1477,14 +1531,16 @@ def kernel_main(
   )
 
   if cfgs.zero_init:
-    zero_size = zero_out_start(
-        out_ref,
-        zero_ref,  # pyrefly: ignore[bad-argument-type]
-        semaphore_ref,  # pyrefly: ignore[bad-argument-type]
-        metadata_ref,
-        num_gm,
-        dims=cfgs.dims,
-    )
+    assert zero_ref is not None and semaphore_ref is not None
+    zero_sizes = [
+        zero_out_start(ref, zero, sem, metadata_ref, num_gm, dims=cfgs.dims)
+        for ref, zero, sem in zip(
+            _maybe_flatten_fused_out_refs(out_ref),
+            _maybe_flatten_fused_out_refs(zero_ref),
+            _maybe_flatten_fused_out_refs(semaphore_ref),
+            strict=True,
+        )
+    ]
 
   (lhs_spec, rhs_spec, partial_sum_spec), out_spec = generate_block_specs(
       metadata_ref, cfgs, num_gm=num_gm
@@ -1510,6 +1566,7 @@ def kernel_main(
     )
   else:
     assert isinstance(lhs_ref, LhsRef)
+    assert not isinstance(out_ref, FusedOutRefs)
     pulled_lhs_fn = pulled_rhs_fn = pulled_out_fn = None
     out_fusion_input_specs: OutFusionInputSpecs = ()
     # Bounded slice requires second last dim to be aligned to the sublane size.
@@ -1591,7 +1648,14 @@ def kernel_main(
   )
 
   if cfgs.zero_init:
-    zero_out_end(out_ref, semaphore_ref, zero_size, dims=cfgs.dims)  # pyrefly: ignore[bad-argument-type, unbound-name]
+    assert semaphore_ref is not None
+    for ref, sem, z_size in zip(
+        _maybe_flatten_fused_out_refs(out_ref),
+        _maybe_flatten_fused_out_refs(semaphore_ref),
+        zero_sizes,  # pyrefly: ignore[unbound-name]
+        strict=True,
+    ):
+      zero_out_end(ref, sem, z_size, dims=cfgs.dims)
 
 
 def calculate_tiling_from_request(req: TilingRequest) -> TileSizes:
@@ -1608,25 +1672,6 @@ def calculate_tiling_from_request(req: TilingRequest) -> TileSizes:
       out_dtype=req.out_dtype,
   )
 
-
-def _zero_init_tile_m(size_m: int, out_dtype: jax.typing.DTypeLike) -> int:
-  """Returns the rows of the [rows, num_lanes] zero-initialization scratch."""
-  # TODO: Create better heuristics for determining this value.
-  target_zero_ref_bytes = 2 * 1024 * 1024
-
-  # Zero initialization is done by tiling size_m dim where each tile invokes
-  # zero initializing DMA for up-to tile_zero_m rows. This means larger
-  # tile_zero_m will result in fewer number of tiles and lead to smaller
-  # overhead. However, in order to invoke DMA call up-to tile_zero_m rows, we
-  # need to store equivalent sized memory in VMEM buffer for the duration of
-  # DMA. Storing [tile_zero_m, size_n] in buffer will trigger OOM if
-  # tile_zero_m is too large. Instead, if we set column size as num_lanes
-  # (which is smallest allowed column size for DMA) and reuse the buffer by
-  # size_n//num_lanes times in a single tile, we can significantly increase
-  # tile_zero_m without triggering OOM.
-  num_lanes = pltpu.get_tpu_info().num_lanes
-  out_bytes = jnp.dtype(out_dtype).itemsize
-  return min(target_zero_ref_bytes // num_lanes // out_bytes, size_m)
 
 
 def _default_tiling(
@@ -1725,6 +1770,8 @@ def _default_tiling(
     acc_vmem = tm * acc_cols * acc_dtype_bytes
 
     # 4. Output tile (double-buffered) and partial sum tile (double-buffered)
+    # TODO: Account for multiple fused outputs (and their dtypes /
+    # epilogue side inputs) when estimating output VMEM.
     out_dtype_bytes = jax.dtypes.itemsize_bits(lhs_cfgs.dtype) // 8
     out_vmem = 2 * tm * tn * out_dtype_bytes
     partial_sum_vmem = 2 * tm * tn * out_dtype_bytes if has_partial_sum else 0
@@ -2068,10 +2115,12 @@ def _decode_vmem_estimate(
   zero_init_vmem = 0
   if zero_initialize:
     zero_dtype = lhs_cfgs.dtype if out_dtype is None else out_dtype
-    zero_init_vmem = (
-        _zero_init_tile_m(dims.size_m, zero_dtype)
+    # At most `target_zero_ref_bytes` in `gmm_v2`, shared by all outputs.
+    zero_init_vmem = min(
+        2 * 1024 * 1024,
+        dims.size_m
         * pltpu.get_tpu_info().num_lanes
-        * jnp.dtype(zero_dtype).itemsize
+        * jnp.dtype(zero_dtype).itemsize,
     )
 
   compiler_vmem = tile_m * tile_k * matmul_lhs_bytes + tile_m * acc_cols * 4
@@ -2636,10 +2685,51 @@ def gmm_v2(
   ]
 
   if cfgs.zero_init:
-    tile_zero_m = _zero_init_tile_m(dims.size_m, out_init.dtype)
+    # TODO: Create better heuristics for determining this value.
+    target_zero_ref_bytes = 2 * 1024 * 1024
+
+    # Zero initialization is done by tiling size_m dim where each tile invokes
+    # zero initializing DMA for up-to tile_zero_m rows. This means larger
+    # tile_zero_m will result in fewer number of tiles and lead to smaller
+    # overhead. However, in order to invoke DMA call up-to tile_zero_m rows, we
+    # need to store equivalent sized memory in VMEM buffer for the duration of
+    # DMA. Storing [tile_zero_m, size_n] in buffer will trigger OOM if
+    # tile_zero_m is too large. Instead, if we set column size as num_lanes
+    # (which is smallest allowed column size for DMA) and reuse the buffer by
+    # size_n//num_lanes times in a single tile, we can significantly increase
+    # tile_zero_m without triggering OOM.
+    out_leaves = _maybe_flatten_fused_out_refs(out_init)
+    per_out_bytes = target_zero_ref_bytes // len(out_leaves)
+    assert per_out_bytes > 0, (
+        "Zero-ref size is too small to even store a single row for each"
+        " output. Increase target_zero_ref_bytes."
+    )
+
+    def _make_zero_vmem(out_init_: jax.ShapeDtypeStruct) -> pl.MemoryRef:
+      out_bytes = jnp.dtype(out_init_.dtype).itemsize
+      raw_rows = per_out_bytes // num_lanes // out_bytes
+      assert raw_rows > 0, (
+          "Zero-ref size is too small to even store a single row for each"
+          " output. Increase target_zero_ref_bytes."
+      )
+      # `zero_out_start` reshapes `zero_ref` by `size_lhs_sublane`, and
+      # `raw_rows` may not be divisible when `len(out_leaves)` isn't a power
+      # of 2.
+      aligned_rows = max(
+          dims.size_lhs_sublane,
+          (raw_rows // dims.size_lhs_sublane) * dims.size_lhs_sublane,
+      )
+      tile_zero_m = min(aligned_rows, dims.size_m)
+      return pltpu.VMEM((tile_zero_m, num_lanes), out_init_.dtype)
+
+    zero_vmem_refs = _map_out(_make_zero_vmem, out_init)
+    semaphore_init: Callable[[jax.ShapeDtypeStruct], pl.MemoryRef] = (
+        lambda _: pltpu.SemaphoreType.DMA((1,))
+    )
+    zero_semaphore_refs = _map_out(semaphore_init, out_init)
     scratch_shapes += [
-        pltpu.VMEM((tile_zero_m, num_lanes), out_init.dtype),
-        pltpu.SemaphoreType.DMA((1,)),
+        zero_vmem_refs,
+        zero_semaphore_refs,
     ]
   else:
     scratch_shapes += [None, None]
@@ -2668,7 +2758,7 @@ def gmm_v2(
                 jax.tree.map(lambda _: hbm_spec, rhs_weights),
                 jax.tree.map(lambda _: hbm_spec, out_fusion_input_values),
             ],
-            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            out_specs=jax.tree.map(lambda _: hbm_spec, out_init),
             # pyrefly: ignore[bad-argument-type]
             scratch_shapes=scratch_shapes,
         ),
@@ -2689,8 +2779,8 @@ def gmm_v2(
     # When output is fused, the epilogue already ran inside the kernel on
     # aligned (size_m, out_size_n) tiles (so there is no padding to trim) and
     # may have changed `out`'s column width from `cfgs.out_size_n`.
-    if fusion_spec is not None and fusion_spec.is_out_fused:
-      return out
+    if isinstance(out, FusedOutRefs):
+      return out.refs[0] if len(out.refs) == 1 else out.refs  # pyrefly: ignore[bad-return]
     return out[:size_m, : cfgs.out_size_n]
 
   group_sizes = pltpu.with_memory_space_constraint(group_sizes, pltpu.SMEM)
@@ -2736,6 +2826,18 @@ def gmm_v2(
   # When output is fused, the epilogue already ran inside the kernel on
   # aligned (size_m, out_size_n) tiles (so there is no padding to trim) and
   # may have changed `out`'s column width from `cfgs.out_size_n`.
-  if fusion_spec is not None and fusion_spec.is_out_fused:
-    return out
+  if isinstance(out, FusedOutRefs):
+    return out.refs[0] if len(out.refs) == 1 else out.refs  # pyrefly: ignore[bad-return]
   return out[:size_m, : cfgs.out_size_n]
+
+
+def _maybe_flatten_fused_out_refs[T](x: T | FusedOutRefs[T]) -> tuple[T, ...]:
+  return x.refs if isinstance(x, FusedOutRefs) else (x,)
+
+
+def _map_out[T, U](
+    fn: Callable[[T], U], x: T | FusedOutRefs[T]
+) -> U | FusedOutRefs[U]:
+  if isinstance(x, FusedOutRefs):
+    return FusedOutRefs(tuple(fn(r) for r in x.refs))
+  return fn(x)

@@ -28,7 +28,6 @@ from tokamax._src import jaxtyping
 from tokamax._src.ops import op
 from tokamax._src.ops.experimental.mla import base
 from tokamax._src.ops.experimental.mla import utils
-from tokamax._src.ops.experimental.mla.kernel import bref_override
 from tokamax._src.ops.experimental.mla.kernel import configs as mla_configs
 from tokamax._src.ops.experimental.mla.kernel import mla_wrapper
 from tokamax._src.ops.experimental.mla.kernel import schedule as mla_schedule
@@ -289,11 +288,7 @@ class PallasTpuMultiHeadLatentAttention(base.MultiHeadLatentAttention[Config]):
 
   @override
   def supported_on(self, device: jax.Device) -> bool:
-    return (
-        device.platform == "tpu"
-        and pltpu.get_tpu_info().generation >= 7
-        and bref_override.SUPPORTS_IN_OUT_BUFFER_COUNT
-    )
+    return device.platform == "tpu" and pltpu.get_tpu_info().generation >= 7
 
   @override
   def _get_autotuning_cache_key(self, ba: op.BoundArguments) -> Any:

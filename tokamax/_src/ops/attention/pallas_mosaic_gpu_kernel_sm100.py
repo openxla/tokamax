@@ -757,11 +757,8 @@ def flash_attention_kernel(
                   lambda: s,
               )
               scale *= math.log2(math.e)
-              if jax.__version_info__ >= (0, 12, 0):
-                max_ilp = (tile_q // 64) * (4 if bias_gmem is None else 2)
-                s_max = plgpu.max(s, axis=1, accumulator_ilp=max_ilp)
-              else:
-                s_max = s.max(axis=1)
+              max_ilp = (tile_q // 64) * (4 if bias_gmem is None else 2)
+              s_max = plgpu.max(s, axis=1, accumulator_ilp=max_ilp)
               m_i = jnp.maximum(m_i, s_max * scale)
               cannot_be_inf = mask_gmem is None and not has_k_range
               m_valid = cannot_be_inf | (m_i != -jnp.inf)
@@ -781,13 +778,10 @@ def flash_attention_kernel(
               bcast = lambda x: lax.broadcast_in_dim(x, s.shape, [0])
               p = jnp.exp2(s * scale - bcast(jnp.where(m_valid, m_scale, 0.0)))
               l_i = jnp.where(needs_rescale, l_i * alpha, l_i)
-              if jax.__version_info__ >= (0, 12, 0):
-                sum_ilp = (tile_q // 64) * 4
-                if bias_gmem is None and block_kv > 64:
-                  sum_ilp *= 2
-                l_i += plgpu.sum(p, axis=1, accumulator_ilp=sum_ilp)
-              else:
-                l_i += p.sum(axis=1)
+              sum_ilp = (tile_q // 64) * 4
+              if bias_gmem is None and block_kv > 64:
+                sum_ilp *= 2
+              l_i += plgpu.sum(p, axis=1, accumulator_ilp=sum_ilp)
 
               with jax.named_scope("write qk_tmem"):
                 plgpu.async_store_tmem(p_tmem.at[si], p.astype(p_tmem.dtype))
@@ -828,7 +822,7 @@ def flash_attention_kernel(
               l_i *= alpha
             m_i *= 1 / math.log2(math.e)
             for residual, gmem_ref in zip((m_i, l_i), residual_gmems):
-              mgpu_lib.store(
+              plgpu.store(
                   gmem_ref.at[hi, qs],
                   residual.astype(gmem_ref.dtype),
                   optimized=False,

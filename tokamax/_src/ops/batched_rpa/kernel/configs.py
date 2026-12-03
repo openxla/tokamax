@@ -206,12 +206,19 @@ class ServingConfigs:
     any in-kernel cast. qk's LHS is q, which is cast down when scale_q is set.
     pv's LHS is p, which is cast down only when quantize_p is set.
     """
-    kv_is_8bit = jnp.dtype(self.dtype_kv).itemsize == 1
-    qk_is_8bit = jnp.dtype(self.dtype_q).itemsize == 1 or (
-        self.scale_q is not None and kv_is_8bit
+    pv_is_8bit = self.quantize_p and jnp.dtype(self.dtype_kv).itemsize == 1
+    return self.qk_is_8bit and pv_is_8bit
+
+  @property
+  def qk_is_8bit(self) -> bool:
+    """True when the qk matmul runs at the 8-bit MXU rate (see above).
+
+    Unlike matmuls_are_8bit, this ignores pv: with scale_q set and quantize_p
+    off, qk is 8-bit but pv is not.
+    """
+    return jnp.dtype(self.dtype_q).itemsize == 1 or (
+        self.scale_q is not None and jnp.dtype(self.dtype_kv).itemsize == 1
     )
-    pv_is_8bit = self.quantize_p and kv_is_8bit
-    return qk_is_8bit and pv_is_8bit
 
   @property
   def max_decode_bkv_p_new(self) -> int:
@@ -648,6 +655,35 @@ class RpaConfigs:
   @property
   def fuse_accum(self) -> bool:
     return self.mode == RpaCase.DECODE
+
+  @property
+  def use_base2_softmax(self) -> bool:
+    """Whether the online softmax runs in base 2 (exp2, m in base 2).
+
+    Currently only with an 8-bit qk matmul: the softmax is VPU-bound there, the
+    score scale becomes one bf16 multiply and exp2 needs no hidden multiply.
+    With a 16-bit qk the bf16 rounding of the score is the largest error, and
+    base-2 scores in bf16 make it larger.
+    """
+    return self.serve.qk_is_8bit
+
+  @property
+  def softmax_log_scale(self) -> float:
+    """Factor from natural-log units to the online softmax's units."""
+    return math.log2(math.e) if self.use_base2_softmax else 1.0
+
+  @property
+  def score_scale(self) -> float:
+    """Static QK scale in natural units: sm_scale * scale_q * scale_k.
+
+    A per-token k_scale is a vector and is applied separately.
+    """
+    scale = float(self.model.sm_scale)
+    if self.serve.scale_q is not None:
+      scale *= float(self.serve.scale_q)
+    if self.serve.scale_k is not None and not self.serve.per_token_scale:
+      scale *= float(self.serve.scale_k)
+    return scale
 
   @property
   def max_schedule_size_multiplier(self) -> int:

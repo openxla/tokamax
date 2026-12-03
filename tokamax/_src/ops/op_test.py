@@ -19,6 +19,7 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import chex
 import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import fuser
@@ -287,11 +288,53 @@ class OpTest(parameterized.TestCase):
     blocked_spec = pl.BlockSpec((16, 32), lambda i, j: (i, j))
     out_fn, _, out_vals_type, _ = capture_out_fusion(lambda out: out.mT)
     assert out_fn is not None and out_vals_type is not None
-    _, val_specs, final_spec = fuser_adapter.push_pull_block_spec(
+    _, val_specs, [final_spec] = fuser_adapter.push_pull_block_spec(
         out_fn, blocked_spec, out_vals_type, raw_type, grid_len=2
     )
     self.assertEqual(val_specs, ())
     self.assertEqual(final_spec.block_shape, (32, 16))
+
+    with self.subTest(
+        "multi_output_epilogue_unpacks_and_pulls_mixed_dtypes_and_captured_bias"
+    ):
+      bias = jnp.ones((1, 32), jnp.float32)
+      out_dtype = jnp.bfloat16
+      # f(out) = (out + bias, out.astype(bf16))
+      raw_multi_function = lambda out: (out + bias, out.astype(out_dtype))
+
+      multi_fn, multi_vals, multi_vals_type, out_inits = capture_out_fusion(
+          raw_multi_function
+      )
+      assert multi_fn is not None
+      assert multi_vals is not None and multi_vals_type is not None
+      self.assertLen(out_inits, 2)
+      self.assertEqual(out_inits[1].dtype, out_dtype)
+      pulled_multi_fn, multi_val_specs, multi_specs = (
+          fuser_adapter.push_pull_block_spec(
+              multi_fn, blocked_spec, multi_vals_type, raw_type, grid_len=2
+          )
+      )
+      # 1 pulled input spec for `bias`, and 2 pushed output specs for the two
+      # epilogue outputs.
+      self.assertLen(multi_val_specs, 1)
+      self.assertLen(multi_specs, 2)
+      multi_tile = jnp.full((16, 32), 2.0, dtype=jnp.float32)
+      out0, out1 = pulled_multi_fn((0, 0), (), multi_vals, multi_tile)
+      # out0 assertion
+      self.assertTrue(jnp.allclose(out0, multi_tile + 1.0))
+
+      # out1 assertion
+      self.assertEqual(out1.dtype, jnp.bfloat16)
+      self.assertTrue(jnp.allclose(out1, multi_tile))
+
+    with self.subTest("empty_output_epilogue_raises_value_error"):
+
+      def empty_epilogue(_: jax.Array, /) -> tuple[jax.Array, ...]:
+        return ()
+
+      empty_fusion = fuser.Fusion(empty_epilogue, ((raw_type,), {}), ())
+      with self.assertRaisesRegex(ValueError, "at least one output"):
+        fuser_adapter.unpack_output_fusion(empty_fusion, raw_type)
 
     # Reconvergent RMSNorm epilogue with BoundedSlice succeeds and matches ref.
     bounded_spec = pl.BlockSpec(
@@ -306,14 +349,14 @@ class OpTest(parameterized.TestCase):
     out_fn, out_vals, out_vals_type, _ = capture_out_fusion(rms_fn)
     assert out_fn is not None
     assert out_vals is not None and out_vals_type is not None
-    pulled_fn, val_specs, final_spec = fuser_adapter.push_pull_block_spec(
+    pulled_fn, val_specs, [final_spec] = fuser_adapter.push_pull_block_spec(
         out_fn, bounded_spec, out_vals_type, raw_type, grid_len=2
     )
     self.assertLen(val_specs, 1)
     self.assertEqual(final_spec.block_shape, (pl.BoundedSlice(16), 32))
     tile = jnp.full((16, 32), 2.0, dtype=jnp.float32)
     self.assertTrue(
-        jnp.allclose(pulled_fn((0, 0), (), out_vals, tile), rms_fn(tile))
+        jnp.allclose(pulled_fn((0, 0), (), out_vals, tile)[0], rms_fn(tile))
     )
 
     # Simulate pre-0.12.1 JAX rejecting unreduced full-axis strict DAG pulls.
@@ -348,13 +391,13 @@ class OpTest(parameterized.TestCase):
     assert swap_out_fn is not None and swap_vals_type is not None
 
     with mock.patch.object(fuser, "pull_block_spec", side_effect=legacy_pull):
-      fb_fn, fb_val_specs, fb_spec = fuser_adapter.push_pull_block_spec(
+      fb_fn, fb_val_specs, [fb_spec] = fuser_adapter.push_pull_block_spec(
           out_fn, bounded_spec, out_vals_type, raw_type, grid_len=2
       )
       self.assertLen(fb_val_specs, 1)
       self.assertEqual(fb_spec.block_shape, (pl.BoundedSlice(16), 32))
       self.assertTrue(
-          jnp.allclose(fb_fn((0, 0), (), out_vals, tile), rms_fn(tile))
+          jnp.allclose(fb_fn((0, 0), (), out_vals, tile)[0], rms_fn(tile))
       )
 
       with self.assertRaises(ValueError):
@@ -770,6 +813,64 @@ class BoundArgumentsTest(parameterized.TestCase):
     bound_args = hlo_utils.get_bound_args(jax.jit(f).lower(x))
     [actual_vjp_ba] = [ba for ba in bound_args if ba.op == vjp_op]
     self.assertEqual(derived_vjp_spec, dict(actual_vjp_ba.arguments))
+
+  def test_residual_checkpoint_name(self):
+    base_op = attn_base.DotProductAttention(
+        vjp=attn_base.DotProductAttentionVjp()
+    )
+    op_named = base_op.replace(residual_checkpoint_name="context")
+    self.assertEqual(op_named._cache_key_op(), base_op._cache_key_op())
+    self.assertNotEqual(op_named, base_op)
+
+    q = jnp.ones((2, 16, 4, 8), jnp.float32)
+    k = jnp.ones((2, 16, 4, 8), jnp.float32)
+    v = jnp.ones((2, 16, 4, 8), jnp.float32)
+    remat_saved = jax.checkpoint(
+        op_named,
+        policy=jax.checkpoint_policies.save_only_these_names("context"),
+    )
+    remat_other = jax.checkpoint(
+        op_named,
+        policy=jax.checkpoint_policies.save_only_these_names("other"),
+    )
+
+    saved_shapes = [
+        x.shape
+        for x in jax.tree.leaves(jax.vjp(remat_saved, q, k, v)[1])
+        if isinstance(x, jax.Array)
+    ]
+    other_shapes = [
+        x.shape
+        for x in jax.tree.leaves(jax.vjp(remat_other, q, k, v)[1])
+        if isinstance(x, jax.Array)
+    ]
+    self.assertIn((2, 4, 16), saved_shapes)
+    self.assertNotIn((2, 4, 16), other_shapes)
+    self.assertGreater(len(saved_shapes), len(other_shapes))
+    self.assertGreater(saved_shapes.count(q.shape), other_shapes.count(q.shape))
+
+    grads = jax.grad(
+        lambda q, k, v: jnp.sum(remat_saved(q, k, v)), argnums=(0, 1, 2)
+    )(q, k, v)
+    ref_grads = jax.grad(
+        lambda q, k, v: jnp.sum(base_op(q, k, v)), argnums=(0, 1, 2)
+    )(q, k, v)
+    chex.assert_trees_all_close(grads, ref_grads, atol=1e-5)
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "`residual_checkpoint_name` requires `vjp`"
+    ):
+      _FakeOp(residual_checkpoint_name="context")(
+          jnp.ones((2, 2)), jnp.ones((2, 2))
+      )
+
+    # HLO metadata strips `vjp=None` and must also clear
+    # `residual_checkpoint_name` so deserialized ops remain callable.
+    bound_args = hlo_utils.get_bound_args(jax.jit(op_named).lower(q, k, v))
+    [deserialized_ba] = [
+        ba for ba in bound_args if isinstance(ba.op, type(op_named))
+    ]
+    self.assertIsNone(deserialized_ba.op.residual_checkpoint_name)
 
 
 if __name__ == "__main__":

@@ -1468,6 +1468,200 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     self.assertGreater(np.count_nonzero(actual), 0)
     self.assertLess(_rel_diff(actual, expected), 5e-2)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="streaming_fused_prefill",
+          num_tokens=128,
+          hidden_size=4096,
+          with_w2=True,
+          fuse_up_and_down=True,
+          routed=True,
+          prefetched_x=False,
+          w_q_block_size=512,
+      ),
+      dict(
+          testcase_name="prefetched_fused_decode",
+          num_tokens=8,
+          hidden_size=4096,
+          with_w2=True,
+          fuse_up_and_down=True,
+          routed=True,
+          prefetched_x=True,
+          w_q_block_size=None,
+      ),
+      dict(
+          testcase_name="streaming_fused_fp8_out",
+          num_tokens=128,
+          hidden_size=2048,
+          with_w2=True,
+          fuse_up_and_down=True,
+          routed=True,
+          prefetched_x=False,
+          w_q_block_size=512,
+          fp8_out=True,
+      ),
+      dict(
+          testcase_name="streaming_fused_fp4_w",
+          num_tokens=64,
+          hidden_size=3072,
+          with_w2=True,
+          fuse_up_and_down=True,
+          routed=True,
+          prefetched_x=False,
+          w_dtype=jnp.float4_e2m1fn,
+          w_q_block_size=512,
+          has_bias=True,
+      ),
+      dict(
+          testcase_name="streaming_unfused_w_lt_x",
+          num_tokens=64,
+          hidden_size=2048,
+          with_w2=True,
+          fuse_up_and_down=False,
+          routed=True,
+          prefetched_x=False,
+          w_q_block_size=256,
+      ),
+      dict(
+          testcase_name="streaming_single_w_gt_x",
+          num_tokens=64,
+          hidden_size=2048,
+          with_w2=False,
+          fuse_up_and_down=False,
+          routed=True,
+          prefetched_x=False,
+          w_q_block_size=1024,
+      ),
+      dict(
+          testcase_name="direct_single",
+          num_tokens=64,
+          hidden_size=2048,
+          with_w2=False,
+          fuse_up_and_down=False,
+          routed=False,
+          prefetched_x=False,
+          w_q_block_size=512,
+      ),
+      dict(
+          testcase_name="streaming_single_int8",
+          num_tokens=128,
+          hidden_size=2048,
+          with_w2=False,
+          fuse_up_and_down=False,
+          routed=True,
+          prefetched_x=False,
+          x_dtype=jnp.int8,
+          w_dtype=jnp.int8,
+          w_q_block_size=512,
+      ),
+  )
+  def test_subchannel_prequantized_x_matches_dynamic_quant(
+      self,
+      num_tokens: int,
+      hidden_size: int,
+      with_w2: bool,
+      fuse_up_and_down: bool,
+      routed: bool,
+      prefetched_x: bool,
+      w_q_block_size: int | None = None,
+      x_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
+      w_dtype: jax.typing.DTypeLike | None = None,
+      has_bias: bool = False,
+      fp8_out: bool = False,
+  ) -> None:
+    block_size = 512
+    x_dtype = jnp.dtype(x_dtype)
+    eff_w_dtype = x_dtype if w_dtype is None else jnp.dtype(w_dtype)
+    shape = helper_shapes.MoEShape(
+        "prequant_subchannel_x",
+        num_experts=16,
+        top_k=4,
+        hidden_size=hidden_size,
+        intermediate_size=max(512, w_q_block_size or 512),
+        w_dtype=eff_w_dtype,
+        w_quant_block_size=w_q_block_size,
+        has_bias=has_bias,
+    )
+    case = gmm_test_lib.GmmCase.make_case(
+        helper_cases.Case(f"prequant_sc_{num_tokens}", shape, num_tokens),
+        quant_w1=True,
+        quant_w2=with_w2,
+        has_bias=has_bias,
+    )
+    routing = case.routing
+    # Scale each 512-column block by a distinct factor so lane mix-ups fail.
+    num_blocks = hidden_size // block_size
+    block_gains = jnp.asarray(
+        [2.0 ** ((b % 5) - 2) for b in range(num_blocks)], dtype=case.x.dtype
+    )
+    x_raw = case.x if routed else case.x_sorted
+    x_raw = (
+        x_raw.reshape(-1, num_blocks, block_size) * block_gains[None, :, None]
+    ).reshape(x_raw.shape)
+    x_prequant = helper_reference.xla_input_pack(
+        x_raw,
+        out_dtype=x_dtype,
+        quant=spec.SubchannelQuantSpec(
+            block_size=block_size, is_replicated_scale=False
+        ),
+    )
+    x_bf16 = helper_reference.xla_input_pack(x_raw)
+    kwargs = dict(
+        w2=case.w2 if with_w2 else None,
+        gather=routing.gather if routed else None,
+        scatter=routing.scatter if routed else None,
+        fuse_act="silu",
+        out_format=_FP8_OUT_FORMAT if fp8_out else None,
+        **routing.kernel_kwargs,
+    )
+    actual_out = kernel.routing_gmm(
+        x_prequant,
+        case.w1,
+        custom_plan=gmm_plan.RoutingGmmPlan(
+            prefetched_x=prefetched_x,
+            fuse_up_and_down=fuse_up_and_down if with_w2 else None,
+        ),
+        **kwargs,
+    )
+    # Dynamic quantization with block_size=512 quantizes `x` the same way.
+    expected_out = kernel.routing_gmm(
+        x_bf16,
+        case.w1,
+        custom_plan=gmm_plan.RoutingGmmPlan(
+            prefetched_x=prefetched_x,
+            x_quant_block_size=block_size,
+            fuse_up_and_down=fuse_up_and_down if with_w2 else None,
+        ),
+        **kwargs,
+    )
+    x_sorted = x_raw[routing.gather_indices] if routed else x_raw
+    ref_out = helper_reference.reference_gmm(
+        x_sorted[routing.sorted_rows],
+        case.w1,
+        routing.local_group_sizes,
+        w2=case.w2 if with_w2 else None,
+        fuse_act="silu",
+    )
+    rows = (
+        np.asarray(routing.scattered_rows)
+        if routed
+        else slice(routing.row_start, routing.row_end)
+    )
+    if fp8_out:
+      self.assertEqual(actual_out.data.dtype, jnp.float8_e4m3fn)
+      actual = np.asarray(gmm_test_lib.dequantize_rows(actual_out.data))[rows]
+      expected = np.asarray(gmm_test_lib.dequantize_rows(expected_out.data))[
+          rows
+      ]
+    else:
+      actual = np.asarray(gmm_test_lib.to_large_layout(actual_out)[rows])
+      expected = np.asarray(gmm_test_lib.to_large_layout(expected_out)[rows])
+    ref = np.asarray(ref_out, np.float32)
+    self.assertGreater(np.count_nonzero(actual), 0)
+    self.assertLess(_rel_diff(actual, expected), 2**-3 if fp8_out else 5e-2)
+    ref_tol = 1.5e-1 if eff_w_dtype == jnp.float4_e2m1fn or fp8_out else 1e-1
+    self.assertLess(_rel_diff(actual.astype(np.float32), ref), ref_tol)
+
 
 class RemoteRoutingGmmUnitTest(parameterized.TestCase):
 

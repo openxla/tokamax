@@ -92,7 +92,7 @@ def make_gmm_config(
       has_bias=False,
       fused_gate_up=False,
   )
-  tpu_info = extended_tpu_info.ExtendedTpuInfo.current()
+  tpu_info = extended_tpu_info.get_extended_tpu_info()
   gmm_spec = gmm_spec_lib.RoutingGmmSpec(
       x=x,
       w=w,

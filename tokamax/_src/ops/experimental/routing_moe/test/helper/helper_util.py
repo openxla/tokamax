@@ -37,12 +37,12 @@ def _tpu_info_and_device_count(
   if topology is None:
     if jax.default_backend() != "tpu":
       test_case.skipTest("Only supported on TPUs.")
-    return extended_tpu_info.ExtendedTpuInfo.current(), jax.device_count()
+    return extended_tpu_info.get_extended_tpu_info(), jax.device_count()
   if jax.default_backend() not in ("cpu", "tpu"):
     test_case.skipTest("TPU AOT compilation requires CPU or TPU backend.")
   devices = topologies.get_topology_desc(topology, platform="tpu").devices
   with jax.set_mesh(jax.sharding.Mesh(np.asarray(devices), ("x",))):
-    return extended_tpu_info.ExtendedTpuInfo.current(), len(devices)
+    return extended_tpu_info.get_extended_tpu_info(), len(devices)
 
 
 def skip_unless_supported(
@@ -72,7 +72,7 @@ def skip_unless_block_scaled_supported(
   if not block_scaled.is_available():
     test_case.skipTest("Block-scaled matmul is not available in OSS.")
   skip_unless_supported(test_case, min_devices=min_devices)
-  if not extended_tpu_info.ExtendedTpuInfo.current().supports_block_scaled:
+  if not extended_tpu_info.get_extended_tpu_info().supports_block_scaled:
     test_case.skipTest("Block-scaled matmul requires TPU_8T or newer.")
 
 
@@ -81,7 +81,7 @@ def check_reference_hbm(case: helper_cases.Case) -> None:
   # Unsharded references materialize several f32 copies of `[num_rows, hidden]`
   # temporaries on a single core.
   est_ref_bytes = 4 * 4 * case.num_rows * case.shape.hidden_size
-  hbm_bytes = extended_tpu_info.ExtendedTpuInfo.current().hbm_capacity_bytes
+  hbm_bytes = extended_tpu_info.get_extended_tpu_info().hbm_capacity_bytes
   if est_ref_bytes > hbm_bytes:
     raise absltest.SkipTest(
         f"Unsharded reference for {case.name} needs ~{est_ref_bytes / 1e9:.1f}"
@@ -134,7 +134,7 @@ def check_gmm_supported(
         "TODO: Fix gmm/plan.py raising error if intermediate is not"
         " multiple of 256 even when up & down can be fused."
     )
-  tpu_info = extended_tpu_info.ExtendedTpuInfo.current()
+  tpu_info = extended_tpu_info.get_extended_tpu_info()
   if case.shape.w_block_scaled:
     if not block_scaled.is_available():
       raise absltest.SkipTest("Block-scaled matmul is not available in OSS.")
