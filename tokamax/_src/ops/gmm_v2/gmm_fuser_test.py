@@ -239,18 +239,17 @@ class GmmFuserTest(parameterized.TestCase):
   )
   def test_gmm_v2_fusible_multi_output_epilogue(self, m, k, n, num_groups):
     """Tests multi-output epilogue: `h = GMM(lhs, rhs); return swish(h), d(swish)/dh`."""
-    if jax.__version_info__ < (0, 12, 1):
-      self.skipTest(
-          "Multi-output epilogue with nested pjit (`jax.vjp(jax.nn.swish)`) "
-          "requires JAX >= 0.12.1."
-      )
     k0, k1 = jax.random.split(jax.random.key(0), 2)
     lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
     rhs = jax.random.normal(k1, (num_groups, k, n), jnp.bfloat16)
     group_sizes = util.get_group_sizes(m, num_groups)
 
     def act_and_grad(h_f32):
-      act_f32, vjp_fn = jax.vjp(jax.nn.swish, h_f32)
+      # Inline swish to avoid `block_spec._call_jaxpr_eval_rule` bug in
+      # JAX <= 0.12.0 on `jax.jit`-ed `jax.nn.swish` function.
+      def swish(h):
+        return h * jax.lax.logistic(h)
+      act_f32, vjp_fn = jax.vjp(swish, h_f32)
       (dact_f32,) = vjp_fn(jnp.ones_like(act_f32))
       return act_f32.astype(jnp.bfloat16), dact_f32.astype(jnp.bfloat16)
 
