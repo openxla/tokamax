@@ -47,12 +47,12 @@ class LinearSoftmaxCrossEntropyLoss[C](
       reduction: Literal["sum", "mean", "none"] = "sum",
       config: C,
       return_residuals: bool,
-  ) -> tuple[jax.Array, Residuals]:
+  ) -> tuple[jax.Array, Residuals | None]:
     loss, lse = reference.linear_softmax_cross_entropy_loss_fwd_reference(
         x, labels, w, reduction=reduction
     )
 
-    return loss, (lse,)
+    return loss, (lse,) if return_residuals else None
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -86,4 +86,4 @@ class LinearSoftmaxCrossEntropyLossVjp[C](op.Op[Any, Any, None, C, None]):
         reduction=reduction,
     )
     labels_grad = jnp.zeros_like(labels)
-    return (x_grad, labels_grad, w_grad), None
+    return (x_grad.astype(x.dtype), labels_grad, w_grad.astype(w.dtype)), None
