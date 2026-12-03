@@ -213,6 +213,72 @@ class ExtendedTpuInfoTest(parameterized.TestCase):
     concrete_info = extended_tpu_info.get_extended_tpu_info(mesh=concrete_mesh)
     self.assertEqual(concrete_info.chip_version, pltpu.ChipVersion.TPU_7X)
 
+  @parameterized.named_parameters(
+      (
+          "tpu_8i_fp8_int4",
+          pltpu.ChipVersion.TPU_8I,
+          jnp.float8_e4m3fn,
+          jnp.int4,
+          "fp8_ops_per_second",
+      ),
+      (
+          "tpu_8t_fp8_int4",
+          pltpu.ChipVersion.TPU_8T,
+          jnp.float8_e4m3fn,
+          jnp.int4,
+          "fp8_ops_per_second",
+      ),
+      (
+          "tpu_v5p_int8_int8",
+          pltpu.ChipVersion.TPU_V5P,
+          jnp.int8,
+          jnp.int8,
+          "int8_ops_per_second",
+      ),
+      (
+          "tpu_v5p_fp8_falls_back_to_bf16",
+          pltpu.ChipVersion.TPU_V5P,
+          jnp.float8_e4m3fn,
+          jnp.float8_e4m3fn,
+          "bf16_ops_per_second",
+      ),
+      (
+          "tpu_7x_bf16_fp8",
+          pltpu.ChipVersion.TPU_7X,
+          jnp.bfloat16,
+          jnp.float8_e4m3fn,
+          "bf16_ops_per_second",
+      ),
+      (
+          "tpu_8t_int4_int4",
+          pltpu.ChipVersion.TPU_8T,
+          jnp.int4,
+          jnp.int4,
+          "int4_ops_per_second",
+      ),
+      (
+          "tpu_8i_int4_falls_back_to_bf16",
+          pltpu.ChipVersion.TPU_8I,
+          jnp.int4,
+          jnp.int4,
+          "bf16_ops_per_second",
+      ),
+  )
+  def test_mxu_ops_per_second(
+      self,
+      chip: pltpu.ChipVersion,
+      lhs_dtype: jax.typing.DTypeLike,
+      rhs_dtype: jax.typing.DTypeLike,
+      expected_attr: str,
+  ):
+    info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    expected = getattr(info.tpu_info, expected_attr)
+    self.assertGreater(expected, 0)
+    self.assertEqual(
+        info.mxu_ops_per_second(jnp.dtype(lhs_dtype), jnp.dtype(rhs_dtype)),
+        expected,
+    )
+
 
 if __name__ == "__main__":
   absltest.main()
