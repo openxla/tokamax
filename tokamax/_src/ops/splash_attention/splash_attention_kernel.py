@@ -374,11 +374,13 @@ class SplashConfig:
   interpret: bool | pltpu.InterpretParams = False
   # The fused bwd kernel accumulates dq at every grid step. To safely avoid
   # read/write conflicts we conservatively avoid *any* in-kernel reductions.
-  # This parameter allows to override this behavior and specifies the number of
-  # reduction steps. Only 1, 3, or all kv steps (None) are supported: 1
-  # coalesces consecutive steps for the same q block in fp32 VMEM and reduces
-  # non-contiguous revisits into a single pl.Buffered(1) q.shape buffer in HBM,
-  # trading unpipelined dq DMAs for 3x lower dq HBM usage than 3.
+  # This parameter allows overriding this behavior: only 1, 3, or all kv steps
+  # (None) are supported. When set to 1, dq uses a single q.shape HBM buffer
+  # (coalescing consecutive same-q-block steps in fp32 VMEM and using
+  # pl.Buffered(1) aliasing when revisits are < 3 steps apart, or double-
+  # buffered aliasing when revisits are >= 3 steps apart). When set to 3, dq
+  # uses the fewest double-buffered ring slots (1, 2, or 3) needed to separate
+  # aliased revisits by at least 3 grid steps.
   dq_reduction_steps: int | None = None
   # An experimental scheduler that sometimes produces better softmax overlap.
   use_experimental_scheduler: bool = False
@@ -2701,6 +2703,31 @@ def _dq_matmul(ds: jax.Array, ds_lo: jax.Array, k: jax.Array) -> jax.Array:
   )
 
 
+# Mosaic's double-buffered DMA pipeline completes step t's output writeback at
+# the end of loop iteration t + 2, before initiating step t + 3's input read.
+# Consecutive visits to the same aliased dq HBM slot must be at least this many
+# grid steps apart.
+_MIN_DOUBLE_BUFFERED_ALIAS_STEP_GAP = 3
+
+
+def _dq_ring_slots(revisit_stride: int) -> int:
+  """Returns the minimum dq ring slots for a given revisit stride.
+
+  Args:
+    revisit_stride: Minimum grid steps between consecutive visits to the same
+      `(q_head, q_block)` slice.
+
+  Returns:
+    The smallest ring size `k` with `k * revisit_stride >= 3` so aliased
+    double-buffered `dq` reads never race with prior output writebacks.
+  """
+  if revisit_stride < 1:
+    raise ValueError(f"Expected positive revisit_stride, got {revisit_stride}.")
+  return (
+      _MIN_DOUBLE_BUFFERED_ALIAS_STEP_GAP + revisit_stride - 1
+  ) // revisit_stride
+
+
 def _flash_attention_dkv_kernel(
     # Prefetched inputs
     active_rows_ref,
@@ -3409,7 +3436,11 @@ def _splash_attention_bwd_dkv_single(
   dynamic_grid = mask_info.active_rows is not None
 
   use_vmem_dq_reduction = (
-      dynamic_grid or (num_q_heads == 1 and q_steps == 1)
+      (
+          dynamic_grid
+          and q_heads_per_kv_head < _MIN_DOUBLE_BUFFERED_ALIAS_STEP_GAP
+      )
+      or (num_q_heads == 1 and q_steps == 1)
   ) and config.dq_reduction_steps == 1
   # Group query heads under each KV head so dK/dV accumulate in VMEM without
   # HBM input/output aliasing. `use_vmem_dq_reduction` needs consecutive
@@ -3823,33 +3854,66 @@ def _splash_attention_bwd_dkv_single(
     dq_reduction_steps = 3
   if not dynamic_grid and kv_steps <= 3 and dq_reduction_steps == 3:
     dq_reduction_steps = None
+  # Minimum grid steps between consecutive visits to the same (q_head, q_block).
+  if group_dkv_by_kv_head:
+    dq_revisit_stride = q_heads_per_kv_head
+  elif dynamic_grid:
+    dq_revisit_stride = 1
+  else:
+    dq_revisit_stride = num_q_heads * q_steps
 
   dq = dq_alias_spec = None
   if dq_in_vmem_only:
     dq_spec = pl.BlockSpec((None, bq, head_dim_qk), o_index_map)
     dq_shape = jax.ShapeDtypeStruct(q.shape, _unquantized_dtype(q))
-  elif dq_reduction_steps == 1:
-    dq_spec = pl.BlockSpec(
-        (None, bq, head_dim_qk), o_index_map, pipeline_mode=pl.Buffered(1)
-    )
-    dq_alias_spec = dq_spec
-    dq_shape = jax.ShapeDtypeStruct(q.shape, _unquantized_dtype(q))
-    dq = jnp.zeros_like(dq_shape)
-  elif dq_reduction_steps == 3:
-    if group_dkv_by_kv_head:
-      dq_index_map = lambda kv_h, g, qh_local, r, c, *_: (
-          g % 3,
-          kv_h * q_heads_per_kv_head + qh_local,
-          to_i32(c[g]),
-          0,
+  elif dq_reduction_steps in (1, 3):
+    # `dq_reduction_steps=1` enforces a single `q.shape` HBM buffer: use
+    # double-buffered aliasing when the revisit stride clears the 2-deep DMA
+    # pipeline, and synchronous single-buffering otherwise.
+    # `dq_reduction_steps=3` keeps double-buffered aliasing with the fewest
+    # ring slots that clear the 2-deep pipeline.
+    if dq_reduction_steps == 1:
+      dq_slots = 1
+      dq_pipeline_mode = (
+          pl.Buffered(2)
+          if dq_revisit_stride >= _MIN_DOUBLE_BUFFERED_ALIAS_STEP_GAP
+          else pl.Buffered(1)
       )
-    elif dynamic_grid:
-      dq_index_map = lambda h, g, r, c, *_: (g % 3, h, to_i32(c[g]), 0)
     else:
-      dq_index_map = unravel(lambda h, i, j: (j % 3, h, i, 0))
-    dq_spec = pl.BlockSpec((None, None, bq, head_dim_qk), dq_index_map)
+      dq_slots = _dq_ring_slots(dq_revisit_stride)
+      dq_pipeline_mode = pl.Buffered(2)
+
+    if dq_slots == 1:
+      dq_spec = pl.BlockSpec(
+          (None, bq, head_dim_qk), o_index_map, pipeline_mode=dq_pipeline_mode
+      )
+      dq_shape = jax.ShapeDtypeStruct(q.shape, _unquantized_dtype(q))
+    else:
+      if group_dkv_by_kv_head:
+        dq_index_map = lambda kv_h, g, qh_local, r, c, *_: (
+            g % dq_slots,
+            kv_h * q_heads_per_kv_head + qh_local,
+            to_i32(c[g]),
+            0,
+        )
+      elif dynamic_grid:
+        dq_index_map = lambda h, g, r, c, *_: (
+            g % dq_slots,
+            h,
+            to_i32(c[g]),
+            0,
+        )
+      else:
+        dq_index_map = unravel(lambda h, i, j: (j % dq_slots, h, i, 0))
+      dq_spec = pl.BlockSpec(
+          (None, None, bq, head_dim_qk),
+          dq_index_map,
+          pipeline_mode=dq_pipeline_mode,
+      )
+      dq_shape = jax.ShapeDtypeStruct(
+          (dq_slots, *q.shape), _unquantized_dtype(q)
+      )
     dq_alias_spec = dq_spec
-    dq_shape = jax.ShapeDtypeStruct((3, *q.shape), _unquantized_dtype(q))
     dq = jnp.zeros_like(dq_shape)
   else:
     dq_index_map = unravel(lambda h, i, j: (j, h, i, 0))
@@ -4097,7 +4161,11 @@ def _splash_attention_bwd_dkv_single(
         interpret=config.interpret,
         metadata=metadata,
     )(*args, dq, dk, dv)
-  dq = dq_unreduced if dq_reduction_steps == 1 else dq_unreduced.sum(axis=0)
+  dq = (
+      dq_unreduced
+      if dq_unreduced.ndim == q.ndim
+      else dq_unreduced.sum(axis=0)
+  )
   if reduce_dkv_over_q_heads:
     dk = dk.reshape(
         num_kv_heads, q_heads_per_kv_head, kv_seq_len, head_dim_qk

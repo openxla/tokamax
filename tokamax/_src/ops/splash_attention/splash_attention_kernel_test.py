@@ -2959,6 +2959,302 @@ class SplashAttentionDropoutTest(test_utils.SplashAttentionTestCase):
     self.assertEqual(dk.dtype, jnp.bfloat16)
     self.assertEqual(dv.dtype, jnp.bfloat16)
 
+  @parameterized.parameters((1, 3), (2, 2), (3, 1), (4, 1), (8, 1))
+  def test_dq_ring_slots(self, revisit_stride, expected):
+    self.assertEqual(splash._dq_ring_slots(revisit_stride), expected)
+
+  def test_dq_ring_slots_invalid(self):
+    for bad in (0, -1):
+      with self.assertRaises(ValueError):
+        splash._dq_ring_slots(bad)
+
+  def _dkv_pallas_eqn(self, fn, *args):
+    jaxpr = jax.make_jaxpr(fn)(*args)
+    pallas_eqns = []
+    for eqn in jaxpr.jaxpr.eqns:
+      if eqn.primitive.name != "jit":
+        continue
+      for sub_eqn in eqn.params["jaxpr"].eqns:
+        if sub_eqn.primitive.name == "pallas_call":
+          pallas_eqns.append(sub_eqn)
+    self.assertLen(pallas_eqns, 2)
+    return pallas_eqns[-1]
+
+  def _check_dq_ring_sizing(
+      self,
+      *,
+      num_q_heads,
+      num_kv_heads,
+      dq_reduction_steps,
+      expected_slots,
+      expected_buf,
+      q_seq_len=1024,
+      kv_seq_len=1024,
+      is_mqa=False,
+      bkv=256,
+      bkv_compute=256,
+      mask_kind="causal",
+      diag_band_skip=False,
+      use_segments=False,
+      dynamic_mask=False,
+      expect_dkv_in_vmem=False,
+  ):
+    """Checks the dkv kernel's dq ring shape and buffering, and its numerics."""
+    bq, head_dim = 256, 128
+    k1, k2, k3, k4 = random.split(random.key(19), 4)
+    kv_shape = (
+        (kv_seq_len, head_dim)
+        if is_mqa
+        else (num_kv_heads, kv_seq_len, head_dim)
+    )
+    q = (
+        random.normal(k1, (num_q_heads, q_seq_len, head_dim), jnp.float32)
+        * head_dim**-0.5
+    ).astype(jnp.bfloat16)
+    k = random.normal(k2, kv_shape, jnp.bfloat16)
+    v = random.normal(k3, kv_shape, jnp.bfloat16)
+    do = random.normal(k4, (num_q_heads, q_seq_len, head_dim), jnp.bfloat16)
+    if mask_kind == "causal":
+      mask = mask_lib.CausalMask(shape=(q_seq_len, kv_seq_len))
+    elif mask_kind == "almost_full":
+      # One masked entry forces a dynamic grid (`active_rows is not None`)
+      # while keeping all `kv_steps` blocks active on the single `q_block=0`.
+      arr = np.ones((q_seq_len, kv_seq_len), dtype=np.bool_)
+      arr[0, -1] = False
+      mask = mask_lib.NumpyMask(arr)
+    else:
+      mask = mask_lib.FullMask(_shape=(q_seq_len, kv_seq_len))
+    segment_ids = None
+    if use_segments:
+      seg = jnp.concatenate([
+          jnp.zeros(384, dtype=jnp.int32),
+          jnp.ones(q_seq_len - 384, dtype=jnp.int32),
+      ])
+      segment_ids = base.SegmentIds(q=seg, kv=seg)
+
+    config = splash.SplashConfig(
+        block_q=bq,
+        block_kv=bkv,
+        block_kv_compute=bkv_compute,
+        block_q_dkv=bq,
+        block_kv_dkv=bkv,
+        block_kv_dkv_compute=bkv_compute,
+        use_fused_bwd_kernel=True,
+        use_base2_exp=True,
+        qk_diag_skip=diag_band_skip,
+        diag_band_skip=diag_band_skip,
+        dq_reduction_steps=dq_reduction_steps,
+        interpret=self.INTERPRET,
+    )
+    if dynamic_mask:
+      attn = splash.make_dynamic_splash_mha(
+          jnp.asarray(mask[:, :]), config=config
+      )
+    elif is_mqa:
+      attn = splash.make_splash_mqa_single_device(mask, config=config)
+    else:
+      attn = splash.make_splash_mha_single_device(mask, config=config)
+
+    def bwd(q_, k_, v_, do_):
+      out_, vjp_ = jax.vjp(
+          lambda qq, kk, vv: attn(qq, kk, vv, segment_ids=segment_ids),
+          q_,
+          k_,
+          v_,
+      )
+      return (out_, *vjp_(do_))
+
+    dkv_eqn = self._dkv_pallas_eqn(bwd, q, k, v, do)
+    dq_aval = dkv_eqn.outvars[0].aval
+    assert isinstance(dq_aval, jax.core.ShapedArray)
+    expected_dq_shape = (
+        q.shape if expected_slots == 1 else (expected_slots, *q.shape)
+    )
+    self.assertEqual(dq_aval.shape, expected_dq_shape)
+    aliases = dict(dkv_eqn.params["input_output_aliases"])
+    self.assertIn(0, aliases.values())
+    if expect_dkv_in_vmem:
+      self.assertNotIn(1, aliases.values())
+      self.assertNotIn(2, aliases.values())
+    gm = dkv_eqn.params["grid_mapping"]
+    dq_out_bm = gm.block_mappings[gm.num_inputs]
+    self.assertEqual(dq_out_bm.pipeline_mode.buffer_count, expected_buf)
+
+    out, dq, dk, dv = jax.jit(bwd)(q, k, v, do)
+    ref_out, ref_vjp = jax.vjp(
+        lambda q_, k_, v_: base.attention_reference(
+            q_, k_, v_, mask[:, :], segment_ids=segment_ids, is_mqa=is_mqa
+        ),
+        q.astype(jnp.float32),
+        k.astype(jnp.float32),
+        v.astype(jnp.float32),
+    )
+    ref_dq, ref_dk, ref_dv = ref_vjp(do.astype(jnp.float32))
+    for g, r in zip((out, dq, dk, dv), (ref_out, ref_dq, ref_dk, ref_dv)):
+      self.assertTrue(jnp.isfinite(g).all())
+      self.assertLess(_rel_l2(g, r), 1e-2)
+
+  @parameterized.product(
+      q_heads_per_kv_head=(1, 2, 3, 4),
+      dq_reduction_steps=(1, 3),
+  )
+  def test_grouped_dkv_dq_ring_sizing(
+      self, q_heads_per_kv_head, dq_reduction_steps
+  ):
+    """Head-grouped dkv sizes dq slots by GQA ratio and matches reference."""
+    self._check_dq_ring_sizing(
+        num_q_heads=2 * q_heads_per_kv_head,
+        num_kv_heads=2,
+        dq_reduction_steps=dq_reduction_steps,
+        expected_slots=(
+            1
+            if dq_reduction_steps == 1
+            else splash._dq_ring_slots(q_heads_per_kv_head)
+        ),
+        expected_buf=(
+            1 if dq_reduction_steps == 1 and q_heads_per_kv_head < 3 else 2
+        ),
+        expect_dkv_in_vmem=q_heads_per_kv_head >= 3,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="g3_q_steps_1_dynamic_grid_dq3",
+          num_q_heads=3,
+          num_kv_heads=1,
+          dq_reduction_steps=3,
+          expected_slots=1,
+          expected_buf=2,
+          q_seq_len=256,
+          mask_kind="almost_full",
+      ),
+      dict(
+          testcase_name="g3_q_steps_1_dynamic_grid_dq1",
+          num_q_heads=3,
+          num_kv_heads=1,
+          dq_reduction_steps=1,
+          expected_slots=1,
+          expected_buf=2,
+          q_seq_len=256,
+          mask_kind="almost_full",
+      ),
+      dict(
+          testcase_name="g2_q_steps_1_dynamic_grid_dq3",
+          num_q_heads=2,
+          num_kv_heads=1,
+          dq_reduction_steps=3,
+          expected_slots=2,
+          expected_buf=2,
+          q_seq_len=256,
+          mask_kind="almost_full",
+      ),
+      dict(
+          testcase_name="mqa_g3_causal_dq1",
+          num_q_heads=3,
+          num_kv_heads=1,
+          dq_reduction_steps=1,
+          expected_slots=1,
+          expected_buf=2,
+          is_mqa=True,
+      ),
+      dict(
+          testcase_name="g3_bkv_ne_bkv_compute_dq3",
+          num_q_heads=6,
+          num_kv_heads=2,
+          dq_reduction_steps=3,
+          expected_slots=1,
+          expected_buf=2,
+          bkv=512,
+      ),
+      dict(
+          testcase_name="g4_diag_band_skip_dq1",
+          num_q_heads=4,
+          num_kv_heads=1,
+          dq_reduction_steps=1,
+          expected_slots=1,
+          expected_buf=2,
+          diag_band_skip=True,
+      ),
+      dict(
+          testcase_name="g3_segments_dq1",
+          num_q_heads=3,
+          num_kv_heads=1,
+          dq_reduction_steps=1,
+          expected_slots=1,
+          expected_buf=2,
+          use_segments=True,
+      ),
+      dict(
+          testcase_name="dyn_mask_g3_dq3",
+          num_q_heads=3,
+          num_kv_heads=1,
+          dq_reduction_steps=3,
+          expected_slots=1,
+          expected_buf=2,
+          dynamic_mask=True,
+      ),
+      dict(
+          testcase_name="dyn_mask_g2_dq3",
+          num_q_heads=4,
+          num_kv_heads=2,
+          dq_reduction_steps=3,
+          expected_slots=2,
+          expected_buf=2,
+          dynamic_mask=True,
+      ),
+      dict(
+          testcase_name="static_full_mha_stride8_dq3",
+          num_q_heads=2,
+          num_kv_heads=2,
+          dq_reduction_steps=3,
+          expected_slots=1,
+          expected_buf=2,
+          mask_kind="full",
+      ),
+      dict(
+          testcase_name="static_full_mha_stride8_dq1",
+          num_q_heads=2,
+          num_kv_heads=2,
+          dq_reduction_steps=1,
+          expected_slots=1,
+          expected_buf=2,
+          mask_kind="full",
+      ),
+      dict(
+          testcase_name="static_full_mha_stride2_dq3",
+          num_q_heads=2,
+          num_kv_heads=2,
+          dq_reduction_steps=3,
+          expected_slots=2,
+          expected_buf=2,
+          q_seq_len=256,
+          mask_kind="full",
+      ),
+      dict(
+          testcase_name="static_full_mha_stride2_dq1",
+          num_q_heads=2,
+          num_kv_heads=2,
+          dq_reduction_steps=1,
+          expected_slots=1,
+          expected_buf=1,
+          q_seq_len=256,
+          mask_kind="full",
+      ),
+      dict(
+          testcase_name="static_full_mha_stride1_dq3",
+          num_q_heads=1,
+          num_kv_heads=1,
+          dq_reduction_steps=3,
+          expected_slots=3,
+          expected_buf=2,
+          q_seq_len=256,
+          mask_kind="full",
+      ),
+  )
+  def test_dq_ring_sizing_edge_cases(self, **kwargs):
+    """Verifies dq ring sizing across G=3, q_steps=1, MQA, segments, static."""
+    self._check_dq_ring_sizing(**kwargs)
+
 
 if __name__ == "__main__":
   absltest.main()
