@@ -25,7 +25,6 @@ from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan
 
-
 _DEFAULT_SUBCHANNEL = tensor_spec.SubchannelQuantSpec(
     block_size=512, is_replicated_scale=False
 )
@@ -40,7 +39,7 @@ def _tpu_info(
 _FP8_GATHER = out_format_lib.ResolvedActivationFormat(
     dtype=jnp.dtype(jnp.float8_e4m3fn),
     quant=out_format_lib.ResolvedSubchannel(
-        block_size=gmm_plan.default_x_quant_block_size()
+        block_size=gmm_plan.GmmPlanDefaults.create().x_quant_block_size
     ),
 )
 

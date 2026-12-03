@@ -382,6 +382,28 @@ class TileMTest(parameterized.TestCase):
     self.assertEqual(_resolve(16384, with_down=True).tile_m, 256)
     self.assertEqual(_resolve(16384, with_down=False).tile_m, 256)
 
+  def test_max_tile_m_caps_single_routed_bucket(self):
+    # Without max_tile_m, i_local=3072 yields single-bucket dma_floor tile 192.
+    unbounded = _resolve(
+        256,
+        with_down=False,
+        with_gather=False,
+        with_scatter=True,
+        size_k=3072,
+        size_n=2048,
+    )
+    self.assertEqual(unbounded.tile_m, 192)
+    capped = _resolve(
+        256,
+        gmm_plan.RoutingGmmPlan(max_tile_m=128),
+        with_down=False,
+        with_gather=False,
+        with_scatter=True,
+        size_k=3072,
+        size_n=2048,
+    )
+    self.assertEqual(capped.tile_m, 128)
+
   def test_explicit_tile_m_is_kept(self):
     custom_plan = gmm_plan.RoutingGmmPlan(tile_m=128)
     self.assertEqual(_resolve(8, custom_plan).tile_m, 128)
@@ -1933,6 +1955,7 @@ class PrefetchedXTest(parameterized.TestCase):
           size_out_m_override=size_out_m_override,
       )
 
+
 _SUBCHANNEL_512 = spec.SubchannelQuantSpec(
     block_size=512, is_replicated_scale=False
 )
@@ -2177,6 +2200,33 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
     )
     expected_dtype = None if expected is None else jnp.dtype(expected)
     self.assertEqual(actual, expected_dtype)
+
+
+class GmmPlanDefaultsTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      dict(testcase_name="without_tpu_info", pass_tpu_info=False),
+      dict(testcase_name="with_tpu_info", pass_tpu_info=True),
+  )
+  def test_create_populates_expected_defaults(self, pass_tpu_info: bool):
+    tpu_info = _tpu_info() if pass_tpu_info else None
+    defaults = gmm_plan.GmmPlanDefaults.create(tpu_info)
+    self.assertEqual(
+        defaults,
+        gmm_plan.GmmPlanDefaults(
+            num_stash_buffers=2,
+            acc_dtype=jnp.bfloat16.dtype,
+            x_quant_block_size=512,
+            stash_dtype=jnp.bfloat16.dtype,
+            vmem_usage_fraction=0.9,
+            max_num_xo_buffers=16,
+            max_tile_m=256,
+            max_num_buckets=2,
+            dma_floor_divisor=16,
+            base_num_xo_buffers=3,
+            base_num_w_buffers=2,
+        ),
+    )
 
 
 if __name__ == "__main__":

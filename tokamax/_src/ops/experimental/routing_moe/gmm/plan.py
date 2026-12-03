@@ -16,12 +16,13 @@
 """Tunable parameters and heuristic planner of the routing GMM kernel.
 
 `RoutingGmmPlan` exposes optional overrides where `None` delegates to the
-heuristic planner, while `ResolvedGmmPlan` holds the concrete parameters
-consumed by config construction and the kernel. Keeping them separate avoids
-carrying `None` unions past planning.
+heuristic planner, `GmmPlanDefaults` holds the static and hardware-derived
+defaults consulted when fields are unset, and `ResolvedGmmPlan` holds the
+concrete parameters consumed by config construction and the kernel. Keeping them
+separate avoids carrying `None` unions past planning.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import dataclasses
 import functools
 from typing import Self
@@ -75,6 +76,9 @@ class RoutingGmmPlan:
   weight_lookahead: bool | None = None
   # Keep small x in VMEM outside the kernel so rows gather in VMEM.
   prefetched_x: bool | None = None
+
+  # Meta tuning fields that influences how other tuning fields are choosen.
+  # ----------------------------------------------------------------------------
   # These fields bound the heuristic search and are omitted once resolved.
   vmem_usage_fraction: float | None = None
   # Upper bound when num_w_buffers is grown into spare VMEM, so that the next
@@ -83,27 +87,107 @@ class RoutingGmmPlan:
   # Upper bound when num_xo_buffers is grown into spare VMEM on remote-scatter
   # prefill.
   max_num_xo_buffers: int | None = None
-  # Upper bound on tile_m when it spans more than one bucket.
+  # Upper bound on tile_m for heuristic bucket sizing.
   max_tile_m: int | None = None
   # Upper bound on the number of buckets (tile_m / bucket_base).
   max_num_buckets: int | None = None
   # tile_m is kept at or above i_local // dma_floor_divisor, where i_local is
   # the per-shard intermediate width, so per-tile row gather/scatter stays
   # small next to the group's weight DMA.
-  # TODO: The default of 16 was chosen empirically from TPUv7x sweeps
-  # and is not derived. Revisit it on other chips and weight dtypes.
   dma_floor_divisor: int | None = None
 
   def __post_init__(self) -> None:
     if self.max_num_xo_buffers is not None and self.max_num_xo_buffers <= 0:
       raise ValueError(
-          "max_num_xo_buffers must be positive, got"
-          f" {self.max_num_xo_buffers}."
+          f"max_num_xo_buffers must be positive, got {self.max_num_xo_buffers}."
       )
     if self.dma_floor_divisor is not None and self.dma_floor_divisor <= 0:
       raise ValueError(
           f"dma_floor_divisor must be positive, got {self.dma_floor_divisor}."
       )
+
+
+@dataclass_util.defaults_for(
+    RoutingGmmPlan,
+    heuristic=(
+        "tile_m",
+        "tile_k",
+        "tile_k2",
+        "tile_n",
+        "bucket_base",
+        "num_xo_buffers",
+        "num_w_buffers",
+        "matmul_dtype",
+        "w2_matmul_dtype",
+        "fuse_up_and_down",
+        "vmem_limit_bytes",
+        "live_group_walk",
+        "smem_indices",
+        "weight_lookahead",
+        "prefetched_x",
+        "max_num_w_buffers",
+    ),
+    internal=(
+        "base_num_xo_buffers",
+        "base_num_w_buffers",
+    ),
+)
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class GmmPlanDefaults:
+  """Static and hardware-derived defaults for unset RoutingGmmPlan fields."""
+
+  # Applied when output quantization is enabled.
+  num_stash_buffers: int
+  acc_dtype: jnp.dtype
+  # Applied when activation subchannel quantization is enabled.
+  x_quant_block_size: int
+  # Applied when output quantization is enabled.
+  stash_dtype: jnp.dtype
+  vmem_usage_fraction: float
+  max_num_xo_buffers: int
+  max_tile_m: int
+  max_num_buckets: int
+  dma_floor_divisor: int
+  # Internal planner baselines not exposed as user fields on RoutingGmmPlan.
+  # Starting activation buffer count before remote-scatter VMEM growth.
+  base_num_xo_buffers: int
+  # Starting weight buffer count before spare-VMEM growth.
+  base_num_w_buffers: int
+
+  @classmethod
+  def create(
+      cls,
+      tpu_info: extended_tpu_info.ExtendedTpuInfo | None = None,
+  ) -> Self:
+    """Returns default plan parameters for `tpu_info`.
+
+    Args:
+      tpu_info: Optional target TPU hardware info, or `None` when chip-specific
+        info is unavailable.
+    """
+    del tpu_info
+    return cls(
+        num_stash_buffers=2,
+        acc_dtype=jnp.bfloat16.dtype,
+        # TODO: Choose different block size based on HW.
+        x_quant_block_size=512,
+        stash_dtype=jnp.bfloat16.dtype,
+        vmem_usage_fraction=0.9,
+        # TODO: Derive the default cap of 16 analytically from
+        # remote scatter latency and Mosaic pipeline overhead.
+        max_num_xo_buffers=16,
+        # TODO: Lift the 256 cap once larger tiles are validated.
+        max_tile_m=256,
+        # TODO: The default was chosen empirically. Revisit it
+        # based on instruction memory size.
+        max_num_buckets=2,
+        # TODO: The default of 16 was chosen empirically from TPUv7x
+        # sweeps and is not derived. Revisit it on other chips and weight
+        # dtypes.
+        dma_floor_divisor=16,
+        base_num_xo_buffers=3,
+        base_num_w_buffers=2,
+    )
 
 
 def _resolve_smem_indices(
@@ -155,6 +239,24 @@ def _resolve_prefetched_x(
       )
     return plan.prefetched_x
   return can_prefetch_x and x.row_size <= 2 * tpu_info.num_sublanes
+
+
+def _resolve_vmem_limit_bytes(
+    plan: RoutingGmmPlan,
+    *,
+    spec: gmm_spec_lib.RoutingGmmSpec,
+    prefetched_x: bool,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> int:
+  """Resolves the kernel VMEM limit in bytes."""
+  vmem_budget = tpu_info.vmem_budget_bytes
+  if prefetched_x and plan.vmem_limit_bytes is None:
+    sublanes = tpu_info.num_sublanes
+    padded_m = pl.cdiv(spec.x.row_size, sublanes) * sublanes
+    x_bytes = padded_m * spec.x.num_physical_chunks * tpu_info.sublane_bytes
+    # Leave headroom outside scoped VMEM so XLA can stage `x` in VMEM.
+    return (vmem_budget - 2 * x_bytes) & ~4095
+  return min(plan.vmem_limit_bytes or vmem_budget, vmem_budget)
 
 
 @dataclass_util.resolves_from(
@@ -244,12 +346,13 @@ class ResolvedGmmPlan:
     """Resolves unset plan fields into concrete execution parameters."""
     if plan is None:
       plan = RoutingGmmPlan()
+    defaults = GmmPlanDefaults.create(tpu_info)
 
     matmul_dtype, acc_dtype, x_quant_block_size = _resolve_dtypes(
-        plan, x=spec.x, w=spec.w, tpu_info=tpu_info
+        plan, defaults=defaults, x=spec.x, w=spec.w, tpu_info=tpu_info
     )
     num_stash_buffers, stash_dtype = _resolve_stash(
-        plan, out_quant=out_format.quant
+        plan, defaults=defaults, out_quant=out_format.quant
     )
 
     live_group_walk = _resolve_live_group_walk(plan, spec=spec)
@@ -267,19 +370,18 @@ class ResolvedGmmPlan:
     if spec.w2 is None and plan.w2_matmul_dtype is not None:
       raise ValueError("w2_matmul_dtype requires w2 to be set.")
 
-    vmem_usage_fraction = plan.vmem_usage_fraction or 0.9
-    vmem_budget = tpu_info.vmem_budget_bytes
-    if prefetched_x and plan.vmem_limit_bytes is None:
-      sublanes = tpu_info.num_sublanes
-      padded_m = pl.cdiv(spec.x.row_size, sublanes) * sublanes
-      x_bytes = padded_m * spec.x.num_physical_chunks * tpu_info.sublane_bytes
-      # Leave headroom outside scoped VMEM so XLA can stage `x` in VMEM.
-      vmem_limit_bytes = (vmem_budget - 2 * x_bytes) & ~4095
-    else:
-      vmem_limit_bytes = min(plan.vmem_limit_bytes or vmem_budget, vmem_budget)
+    vmem_usage_fraction = (
+        defaults.vmem_usage_fraction
+        if plan.vmem_usage_fraction is None
+        else plan.vmem_usage_fraction
+    )
+    vmem_limit_bytes = _resolve_vmem_limit_bytes(
+        plan, spec=spec, prefetched_x=prefetched_x, tpu_info=tpu_info
+    )
     effective_vmem_limit_bytes = int(vmem_usage_fraction * vmem_limit_bytes)
     tiling, fuse_up_and_down = resolve_tiling_and_fusion(
         plan,
+        defaults=defaults,
         spec=spec,
         matmul_dtype=matmul_dtype,
         acc_dtype=acc_dtype,
@@ -306,6 +408,7 @@ class ResolvedGmmPlan:
         lhs_dtype=inter_dtype(spec.x),
         matmul_dtype=w2_matmul_dtype,
         w=spec.w2,
+        defaults=defaults,
     )
     weight_lookahead = _resolve_weight_lookahead(
         plan,
@@ -317,6 +420,7 @@ class ResolvedGmmPlan:
     if spec.w2 is None or fuse_up_and_down:
       num_xo_buffers = _grow_num_xo_buffers(
           plan,
+          defaults=defaults,
           tiling=tiling,
           matmul_dtype=matmul_dtype,
           w2_matmul_dtype=w2_matmul_dtype,
@@ -385,6 +489,7 @@ class Tiling:
 def resolve_tiling_and_fusion(
     plan: RoutingGmmPlan,
     *,
+    defaults: GmmPlanDefaults,
     spec: gmm_spec_lib.RoutingGmmSpec,
     matmul_dtype: jnp.dtype,
     acc_dtype: jnp.dtype,
@@ -406,6 +511,7 @@ def resolve_tiling_and_fusion(
 
   Args:
     plan: User plan. Fields that are set are kept.
+    defaults: Plan defaults for unset fields.
     spec: Validated input specifications and operator semantics.
     matmul_dtype: Dtype in which inputs are fed to the MXU.
     acc_dtype: Accumulator dtype.
@@ -427,6 +533,7 @@ def resolve_tiling_and_fusion(
   ):
     tiling = _fused_tiling(
         plan,
+        defaults=defaults,
         spec=spec,
         matmul_dtype=matmul_dtype,
         acc_dtype=acc_dtype,
@@ -448,6 +555,7 @@ def resolve_tiling_and_fusion(
     raise ValueError("tile_k2 requires fuse_up_and_down=True.")
   tiling = calculate_tiling(
       plan,
+      defaults=defaults,
       spec=spec,
       matmul_dtype=matmul_dtype,
       acc_dtype=acc_dtype,
@@ -483,20 +591,25 @@ def _max_group_rows(
   return row_align * max(1, pl.cdiv(spec.x.row_size, row_align))
 
 
-def _tile_m_limits(plan: RoutingGmmPlan) -> tuple[int, int]:
+def _tile_m_limits(
+    plan: RoutingGmmPlan, *, defaults: GmmPlanDefaults
+) -> tuple[int, int]:
   """Returns the max tile_m and max number of buckets of the heuristic."""
-  # max_tile_m Defaults to 256.
-  # TODO: Lift the 256 cap once larger tiles are validated.
-
-  # max_num_buckets Defaults to 2.
-  # TODO: The default was chosen empirically. Revisit it based on
-  # instruction memory size.
-  return plan.max_tile_m or 256, plan.max_num_buckets or 2
+  max_tile_m = (
+      defaults.max_tile_m if plan.max_tile_m is None else plan.max_tile_m
+  )
+  max_num_buckets = (
+      defaults.max_num_buckets
+      if plan.max_num_buckets is None
+      else plan.max_num_buckets
+  )
+  return max_tile_m, max_num_buckets
 
 
 def _tile_m_candidates(
     plan: RoutingGmmPlan,
     *,
+    defaults: GmmPlanDefaults,
     bucket_base: int,
     max_group_rows: int,
     single_routed_bucket: bool = False,
@@ -504,7 +617,7 @@ def _tile_m_candidates(
   """The tile_m values the heuristic may pick, largest first."""
   if plan.tile_m is not None:
     return [plan.tile_m]
-  max_tile_m, max_num_buckets = _tile_m_limits(plan)
+  max_tile_m, max_num_buckets = _tile_m_limits(plan, defaults=defaults)
   if single_routed_bucket:
     max_num_buckets = 1
   candidates = set()
@@ -657,15 +770,6 @@ def inter_dtype(x: tensor_spec.ActivationSpec) -> jnp.dtype:
   return jnp.bfloat16.dtype if x.quant is not None else x.dtype
 
 
-def default_x_quant_block_size(
-    tpu_info: extended_tpu_info.ExtendedTpuInfo | None = None,
-) -> int:
-  """Returns the default activation subchannel quantization block size."""
-  del tpu_info
-  # TODO: Choose different block size based on HW.
-  return 512
-
-
 def _default_x_quant_block_size(
     x_quant_block_size: int | None,
     *,
@@ -673,6 +777,7 @@ def _default_x_quant_block_size(
     lhs_dtype: jnp.dtype,
     matmul_dtype: jnp.dtype | None,
     w: tensor_spec.WeightSpec | None,
+    defaults: GmmPlanDefaults,
 ) -> int | None:
   """Defaults `x_quant_block_size` to subchannel size when LHS narrows."""
   if (
@@ -683,13 +788,14 @@ def _default_x_quant_block_size(
       and matmul_dtype != lhs_dtype
       and not isinstance(w.quant, tensor_spec.BlockScaledQuantSpec)
   ):
-    return default_x_quant_block_size()
+    return defaults.x_quant_block_size
   return x_quant_block_size
 
 
 def _resolve_dtypes(
     plan: RoutingGmmPlan,
     *,
+    defaults: GmmPlanDefaults,
     x: tensor_spec.ActivationSpec,
     w: tensor_spec.WeightSpec,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
@@ -728,10 +834,11 @@ def _resolve_dtypes(
       lhs_dtype=x.dtype,
       matmul_dtype=matmul_dtype,
       w=w,
+      defaults=defaults,
   )
 
   acc_dtype = (
-      jnp.bfloat16.dtype
+      defaults.acc_dtype
       if plan.acc_dtype is None
       else jnp.dtype(plan.acc_dtype)
   )
@@ -763,6 +870,7 @@ def _resolve_live_group_walk(
 def _resolve_stash(
     plan: RoutingGmmPlan,
     *,
+    defaults: GmmPlanDefaults,
     out_quant: out_format_lib.ResolvedQuantFormat | None,
 ) -> tuple[int | None, jnp.dtype | None]:
   """Resolves VMEM stash parameters for quantized output."""
@@ -772,9 +880,9 @@ def _resolve_stash(
   )
   if out_quant is not None:
     if num_stash_buffers is None:
-      num_stash_buffers = 2
+      num_stash_buffers = defaults.num_stash_buffers
     if stash_dtype is None:
-      stash_dtype = jnp.bfloat16.dtype
+      stash_dtype = defaults.stash_dtype
   return num_stash_buffers, stash_dtype
 
 
@@ -841,13 +949,14 @@ def _supports_fusion(
 def _w_buffer_range(
     plan: RoutingGmmPlan,
     *,
+    defaults: GmmPlanDefaults,
     spec: gmm_spec_lib.RoutingGmmSpec,
     tile_m: int,
 ) -> tuple[int, int]:
   """Returns the min and max number of weight buffers to try."""
-  min_num_w_buffers = plan.num_w_buffers or 2
   if plan.num_w_buffers is not None:
-    return min_num_w_buffers, min_num_w_buffers
+    return plan.num_w_buffers, plan.num_w_buffers
+  min_num_w_buffers = defaults.base_num_w_buffers
   # TODO: On fused two-projection kernels at tile_m >= 64, tile
   # compute empirically covers weight DMA latency at 4 buffers while avoiding
   # extra prologue weight prefetches; on large (>= 12 MiB) expert weights, cap
@@ -858,7 +967,10 @@ def _w_buffer_range(
     default_max = 4
   else:
     default_max = 8
-  return min_num_w_buffers, plan.max_num_w_buffers or default_max
+  max_num_w_buffers = (
+      default_max if plan.max_num_w_buffers is None else plan.max_num_w_buffers
+  )
+  return min_num_w_buffers, max_num_w_buffers
 
 
 def _max_fitting_w_buffers(
@@ -907,9 +1019,32 @@ def _sliced_tile_k2_candidates(
   ]
 
 
+def _unsliced_fused_tile_candidates(
+    plan: RoutingGmmPlan,
+    *,
+    largest_tile_m: int,
+    bucket_base: int,
+    min_tile_m: int,
+    size_k2: int,
+) -> Sequence[tuple[int, int]]:
+  """Returns `(tile_m, bucket_base)` pairs for unsliced fusion."""
+  if plan.tile_k2 is not None and plan.tile_k2 != size_k2:
+    return []
+  candidates = [(largest_tile_m, bucket_base)]
+  if not (plan.fuse_up_and_down and plan.tile_m is None):
+    return candidates
+  floor_m = max(min_tile_m, plan.bucket_base or 0)
+  cand_m = largest_tile_m
+  while cand_m > floor_m:
+    cand_m = max(1 << ((cand_m - 1).bit_length() - 1), floor_m)
+    candidates.append((cand_m, min(bucket_base, cand_m)))
+  return candidates
+
+
 def _fused_tiling(
     plan: RoutingGmmPlan,
     *,
+    defaults: GmmPlanDefaults,
     spec: gmm_spec_lib.RoutingGmmSpec,
     matmul_dtype: jnp.dtype,
     acc_dtype: jnp.dtype,
@@ -929,6 +1064,7 @@ def _fused_tiling(
 
   Args:
     plan: User plan. Fields that are set are kept.
+    defaults: Plan defaults for unset fields.
     spec: Validated input specifications and operator semantics. Must have w2.
     matmul_dtype: Dtype in which inputs are fed to the MXU.
     acc_dtype: Accumulator dtype.
@@ -951,7 +1087,11 @@ def _fused_tiling(
 
   min_tile_m = tpu_info.num_sublanes
   max_group_rows = _max_group_rows(spec, tpu_info)
-  num_xo_buffers = plan.num_xo_buffers or 3
+  num_xo_buffers = (
+      defaults.base_num_xo_buffers
+      if plan.num_xo_buffers is None
+      else plan.num_xo_buffers
+  )
 
   estimate_vmem = functools.partial(
       _vmem_estimate,
@@ -981,7 +1121,7 @@ def _fused_tiling(
         tpu_info=tpu_info,
     )
     min_num_w_buffers, max_num_w_buffers = _w_buffer_range(
-        plan, spec=spec, tile_m=tile_m
+        plan, defaults=defaults, spec=spec, tile_m=tile_m
     )
     num_w_buffers = _max_fitting_w_buffers(
         lambda n: estimate_vmem(
@@ -1008,6 +1148,7 @@ def _fused_tiling(
 
   bucket_base, single_routed_bucket = _resolve_bucket_base(
       plan,
+      defaults=defaults,
       spec=spec,
       matmul_dtype=matmul_dtype,
       max_group_rows=max_group_rows,
@@ -1015,6 +1156,7 @@ def _fused_tiling(
   )
   largest_tile_m = _tile_m_candidates(
       plan,
+      defaults=defaults,
       bucket_base=bucket_base,
       max_group_rows=max_group_rows,
       single_routed_bucket=single_routed_bucket,
@@ -1024,18 +1166,16 @@ def _fused_tiling(
   # tile_m has more impact on performance than fusion based on some experiments.
   # Heuristic: It may not worth to use fusion with a smaller tile_m vs unfused
   # with a larger tile_m.
-  if plan.tile_k2 is None or plan.tile_k2 == size_k2:
-    tiling = try_fit(largest_tile_m, size_k2, bucket_base)
+  for cand_m, cand_bucket_base in _unsliced_fused_tile_candidates(
+      plan,
+      largest_tile_m=largest_tile_m,
+      bucket_base=bucket_base,
+      min_tile_m=min_tile_m,
+      size_k2=size_k2,
+  ):
+    tiling = try_fit(cand_m, size_k2, cand_bucket_base)
     if tiling is not None:
       return tiling
-    if plan.fuse_up_and_down and plan.tile_m is None:
-      floor_m = max(min_tile_m, plan.bucket_base or 0)
-      cand_m = largest_tile_m
-      while cand_m > floor_m:
-        cand_m = max(1 << ((cand_m - 1).bit_length() - 1), floor_m)
-        tiling = try_fit(cand_m, size_k2, min(bucket_base, cand_m))
-        if tiling is not None:
-          return tiling
 
   # Step 2: Slice k2 with largest possible tile_m.
   if not _may_slice_k2(plan, spec=spec):
@@ -1050,6 +1190,7 @@ def _fused_tiling(
   # (for HBM bw and compute overlap).
   bucket_base, _ = _resolve_bucket_base(
       dataclasses.replace(plan, tile_m=largest_tile_m),
+      defaults=defaults,
       spec=spec,
       matmul_dtype=matmul_dtype,
       max_group_rows=max_group_rows,
@@ -1279,6 +1420,7 @@ def _vmem_estimate(
 def _dma_floor(
     plan: RoutingGmmPlan,
     *,
+    defaults: GmmPlanDefaults,
     spec: gmm_spec_lib.RoutingGmmSpec,
     min_tile_m: int,
 ) -> int:
@@ -1291,12 +1433,18 @@ def _dma_floor(
     i_local = spec.size_k
   else:
     i_local = min(spec.size_k, spec.w.out_size)
-  return max(min_tile_m, i_local // (plan.dma_floor_divisor or 16))
+  divisor = (
+      defaults.dma_floor_divisor
+      if plan.dma_floor_divisor is None
+      else plan.dma_floor_divisor
+  )
+  return max(min_tile_m, i_local // divisor)
 
 
 def _resolve_bucket_base(
     plan: RoutingGmmPlan,
     *,
+    defaults: GmmPlanDefaults,
     spec: gmm_spec_lib.RoutingGmmSpec,
     matmul_dtype: jnp.dtype,
     max_group_rows: int,
@@ -1332,7 +1480,9 @@ def _resolve_bucket_base(
   # drops steps tightly (`mean=20`->`32`, `mean=80`->`112`, `mean=160`->`192`
   # instead of `48`/`208` at `5/4` or `128`/`240` at `1.5`).
   scaled_mean = pl.cdiv(9 * spec.size_out_m, 8 * spec.num_global_groups)
-  dma_floor = _dma_floor(plan, spec=spec, min_tile_m=min_tile_m)
+  dma_floor = _dma_floor(
+      plan, defaults=defaults, spec=spec, min_tile_m=min_tile_m
+  )
   target = pair_tile_m * pl.cdiv(
       max(dma_floor, scaled_mean + min_tile_m), pair_tile_m
   )
@@ -1346,8 +1496,9 @@ def _resolve_bucket_base(
       target >= 2 * bucket_base or _is_large_expert_weight(spec)
   ):
     return min(bucket_base, max_group_rows), False
+  max_tile_m, _ = _tile_m_limits(plan, defaults=defaults)
   floor_m = min(max_group_rows, pair_tile_m)
-  ceil_m = min(256, max_group_rows)
+  ceil_m = min(max_tile_m, max_group_rows)
   return max(floor_m, min(ceil_m, target)), True
 
 
@@ -1380,6 +1531,7 @@ def _resolve_w_tile_n(
 def _resolve_tile_m(
     plan: RoutingGmmPlan,
     *,
+    defaults: GmmPlanDefaults,
     bucket_base: int,
     single_routed_bucket: bool,
     max_group_rows: int,
@@ -1393,7 +1545,7 @@ def _resolve_tile_m(
   # BranchlessBufferedRef unrolls `tile_m` row DMAs regardless of bucket, so a
   # single bucket avoids `lax.switch` code duplication and VREG pressure. For
   # multi-bucket IO, `max_num_buckets=2` limits instruction-memory growth.
-  max_tile_m, max_num_buckets = _tile_m_limits(plan)
+  max_tile_m, max_num_buckets = _tile_m_limits(plan, defaults=defaults)
   if single_routed_bucket:
     max_num_buckets = 1
   tile_m = bucket_base
@@ -1456,6 +1608,7 @@ def _resolve_weight_lookahead(
 def _grow_num_w_buffers(
     plan: RoutingGmmPlan,
     *,
+    defaults: GmmPlanDefaults,
     spec: gmm_spec_lib.RoutingGmmSpec,
     num_w_buffers: int,
     tile_m: int,
@@ -1466,7 +1619,9 @@ def _grow_num_w_buffers(
   """Grows weight buffer count into spare VMEM unless the plan fixes it."""
   if plan.num_w_buffers is not None:
     return num_w_buffers
-  _, max_num_w_buffers = _w_buffer_range(plan, spec=spec, tile_m=tile_m)
+  _, max_num_w_buffers = _w_buffer_range(
+      plan, defaults=defaults, spec=spec, tile_m=tile_m
+  )
   while num_w_buffers < max_num_w_buffers and (
       estimate_vmem(
           tile_m=tile_m, tile_n=w_tile_n, num_w_buffers=num_w_buffers + 1
@@ -1480,6 +1635,7 @@ def _grow_num_w_buffers(
 def _grow_num_xo_buffers(
     plan: RoutingGmmPlan,
     *,
+    defaults: GmmPlanDefaults,
     tiling: Tiling,
     matmul_dtype: jnp.dtype,
     w2_matmul_dtype: jnp.dtype | None,
@@ -1515,9 +1671,11 @@ def _grow_num_xo_buffers(
   # the expected dense shard tiles so prologue/drain overhead never dominates
   # steady state, and cap at max_num_xo_buffers to bound SMEM index ring size
   # and unrolled DMA IR.
-  # TODO: Derive the default cap of 16 analytically from remote
-  # scatter latency and Mosaic pipeline overhead.
-  max_num_xo_buffers = plan.max_num_xo_buffers or 16
+  max_num_xo_buffers = (
+      defaults.max_num_xo_buffers
+      if plan.max_num_xo_buffers is None
+      else plan.max_num_xo_buffers
+  )
   expected_dense_tiles = spec.size_out_m // (spec.size_ep * tiling.tile_m)
   max_buffers = min(max_num_xo_buffers, expected_dense_tiles // 2)
   if tiling.num_xo_buffers >= max_buffers:
@@ -1570,6 +1728,7 @@ def _grow_num_xo_buffers(
 def calculate_tiling(
     plan: RoutingGmmPlan,
     *,
+    defaults: GmmPlanDefaults,
     spec: gmm_spec_lib.RoutingGmmSpec,
     matmul_dtype: jnp.dtype,
     acc_dtype: jnp.dtype,
@@ -1584,6 +1743,7 @@ def calculate_tiling(
 
   Args:
     plan: User plan. Fields that are set are kept.
+    defaults: Plan defaults for unset fields.
     spec: Validated input specifications and operator semantics.
     matmul_dtype: Dtype in which inputs are fed to the MXU.
     acc_dtype: Accumulator dtype.
@@ -1601,12 +1761,21 @@ def calculate_tiling(
   # Step 1: Set default values.
   min_tile_m = tpu_info.num_sublanes
   max_group_rows = _max_group_rows(spec, tpu_info)
-  num_xo_buffers = plan.num_xo_buffers or 3
-  num_w_buffers = plan.num_w_buffers or 2
+  num_xo_buffers = (
+      defaults.base_num_xo_buffers
+      if plan.num_xo_buffers is None
+      else plan.num_xo_buffers
+  )
+  num_w_buffers = (
+      defaults.base_num_w_buffers
+      if plan.num_w_buffers is None
+      else plan.num_w_buffers
+  )
   # TODO: Support K dim tiling.
   tile_k = plan.tile_k or spec.size_k
   bucket_base, single_routed_bucket = _resolve_bucket_base(
       plan,
+      defaults=defaults,
       spec=spec,
       matmul_dtype=matmul_dtype,
       max_group_rows=max_group_rows,
@@ -1661,6 +1830,7 @@ def calculate_tiling(
   )
   tile_m = _resolve_tile_m(
       plan,
+      defaults=defaults,
       bucket_base=bucket_base,
       single_routed_bucket=single_routed_bucket,
       max_group_rows=max_group_rows,
@@ -1674,6 +1844,7 @@ def calculate_tiling(
   # Spend spare VMEM on deeper weight prefetch.
   num_w_buffers = _grow_num_w_buffers(
       plan,
+      defaults=defaults,
       spec=spec,
       num_w_buffers=num_w_buffers,
       tile_m=tile_m,

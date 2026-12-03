@@ -92,7 +92,9 @@ def _should_use_quant_gather(
   # pack.input_pack currently quantizes only to float8_e4m3fn.
   if gather_dtype != fp8_dtype:
     return None
-  default_block_size = gmm_plan_lib.default_x_quant_block_size(tpu_info)
+  default_block_size = gmm_plan_lib.GmmPlanDefaults.create(
+      tpu_info
+  ).x_quant_block_size
   if default_block_size % tpu_info.num_lanes != 0:
     return None
   chunk_cols = layout_util.get_packing(fp8_dtype) * tpu_info.num_lanes
@@ -140,8 +142,8 @@ class ResolvedMoEPlan:
       local_num_tokens: Per-shard token count, or `None` to disable auto quant
         gather.
       w1_spec: Gate/up weight spec, or `None` to disable auto quant gather.
-      num_gather_shards: Number of shards participating in activation
-        all-gather (`1` when inputs are already replicated).
+      num_gather_shards: Number of shards participating in activation all-gather
+        (`1` when inputs are already replicated).
       gmm_plan: Optional GMM plan override, or `None` to use default GMM
         planning heuristics.
       tpu_info: Target TPU hardware info, or `None` to disable auto quant
@@ -157,9 +159,7 @@ class ResolvedMoEPlan:
     if remote_scatter is None:
       remote_scatter = False
     raw_gather_format = plan.gather_format
-    if (
-        raw_gather_format is None or raw_gather_format.dtype is None
-    ) and (
+    if (raw_gather_format is None or raw_gather_format.dtype is None) and (
         gather_dtype := _should_use_quant_gather(
             plan,
             x_dtype=jnp.dtype(x_dtype),
@@ -178,7 +178,9 @@ class ResolvedMoEPlan:
         raw_gather_format,
         default_dtype=x_dtype,
         default_quant=out_format.ResolvedSubchannel(
-            block_size=gmm_plan_lib.default_x_quant_block_size(tpu_info)
+            block_size=gmm_plan_lib.GmmPlanDefaults.create(
+                tpu_info
+            ).x_quant_block_size
         ),
     )
     scatter_format = out_format.ResolvedActivationFormat.create(
