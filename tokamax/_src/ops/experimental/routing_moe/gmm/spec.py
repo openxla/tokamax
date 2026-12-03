@@ -16,8 +16,14 @@
 
 import dataclasses
 
+import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
+
+
+def inter_dtype(x: tensor_spec.ActivationSpec) -> jnp.dtype:
+  """Returns the unquantized activation dtype for intermediates and outputs."""
+  return jnp.bfloat16.dtype if x.quant is not None else x.dtype
 
 
 def _validate_weights(
