@@ -19,6 +19,12 @@ import dataclasses
 from typing import Any
 
 
+def require_positive(value: int | float | None, name: str) -> None:
+  """Raises `ValueError` if `value` is set and not positive."""
+  if value is not None and value <= 0:
+    raise ValueError(f"{name} must be positive, got {value}.")
+
+
 def require_none_default[T: type[Any]](cls: T) -> T:
   """Verifies that every field of a dataclass defaults to None."""
   for f in dataclasses.fields(cls):

@@ -258,6 +258,14 @@ class DataclassUtilTest(absltest.TestCase):
           _Unresolved, heuristic=("b",), internal=("x",)
       )(_MissingInternal)
 
+  def test_require_positive(self):
+    dataclass_util.require_positive(None, "x")
+    dataclass_util.require_positive(1, "x")
+    dataclass_util.require_positive(0.5, "x")
+    for bad in (0, -1, 0.0, -0.1):
+      with self.assertRaisesRegex(ValueError, "x must be positive"):
+        dataclass_util.require_positive(bad, "x")
+
 
 if __name__ == "__main__":
   absltest.main()
