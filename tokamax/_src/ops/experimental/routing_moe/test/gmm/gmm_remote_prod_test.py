@@ -181,12 +181,16 @@ class RemoteRoutingGmmProdTest(parameterized.TestCase):
         routing.gather_indices,
         routing.sorted_to_flat,
     )
-    expected = helper_reference.reference_gmm(
-        case.x_sorted,
-        case.w1,
-        routing.local_group_sizes,
-        w2=case.w2,
-        fuse_act="silu",
+    expected = gmm_test_lib.to_large_layout(
+        helper_reference.reference_routing_gmm(
+            case.x_compact,
+            case.w1,
+            routing.group_sizes,
+            w2=case.w2,
+            gather=routing.gather,
+            scatter=routing.scatter,
+            fuse_act="silu",
+        )
     )
     # The kernel quantizes x and the intermediate to fp8 while the reference
     # keeps them in bf16, so as in the layer tests the tolerance scales with
@@ -205,9 +209,7 @@ class RemoteRoutingGmmProdTest(parameterized.TestCase):
       )
       out = timed.fn(timed.args)
       actual = out.reshape(routing.sorted_to_flat.size, -1)
-      np.testing.assert_allclose(
-          actual[routing.scattered_rows], expected, rtol=rtol, atol=atol
-      )
+      np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
       report.append(f"{name}: {timed.latency_us():.1f} us {timed.trace()}")
     logging.info("%s ep=%d: %s", case_spec.name, ep, "; ".join(report))
 

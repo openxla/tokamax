@@ -17,12 +17,17 @@
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax import sharding
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src import block_scaled
+from tokamax._src.ops.experimental.routing_moe.combine import plan as combine_plan
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
+from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec
+from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
+from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack_kernel
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
@@ -98,9 +103,13 @@ class HelperReferenceBlockScaledTest(absltest.TestCase):
     if not block_scaled.is_available():
       self.skipTest("Block-scaled matmul is not available in this build.")
 
-  def test_reference_gmm_block_scaled_compact_and_prepared_scales_match(self):
+  def test_reference_routing_gmm_block_scaled_compact_and_prepared_scales_match(
+      self,
+  ):
     k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(0), 5)
-    x_sorted = jax.random.normal(k1, (12, 512), dtype=jnp.bfloat16)
+    x_sorted = helper_reference.reference_input_pack(
+        jax.random.normal(k1, (12, 512), dtype=jnp.bfloat16)
+    )
     group_sizes = jnp.array([5, 7], dtype=jnp.int32)
     w1_f32 = jax.random.normal(k2, (2, 512, 256), dtype=jnp.float32) / 10
     w2_f32 = jax.random.normal(k3, (2, 128, 512), dtype=jnp.float32) / 10
@@ -112,21 +121,21 @@ class HelperReferenceBlockScaledTest(absltest.TestCase):
     s1_pad = block_scaled.prepare_scales(s1, 512)
     s2_pad = block_scaled.prepare_scales(s2, 128)
 
-    out_compact = helper_reference.reference_gmm(
+    out_compact = helper_reference.reference_routing_gmm(
         x_sorted,
         arg.SingleWeightWrapper.create(w1_q, s1, b1, fused_gate_up=True),
         group_sizes,
         w2=arg.SingleWeightWrapper.create(w2_q, s2, b2),
         fuse_act="silu",
-    )
-    out_padded = helper_reference.reference_gmm(
+    ).data
+    out_padded = helper_reference.reference_routing_gmm(
         x_sorted,
         arg.SingleWeightWrapper.create(w1_q, s1_pad, b1, fused_gate_up=True),
         group_sizes,
         w2=arg.SingleWeightWrapper.create(w2_q, s2_pad, b2),
         fuse_act="silu",
-    )
-    out_unquant = helper_reference.reference_gmm(
+    ).data
+    out_unquant = helper_reference.reference_routing_gmm(
         x_sorted,
         arg.SingleWeightWrapper.create(
             w1_f32.astype(jnp.bfloat16), bias=b1, fused_gate_up=True
@@ -134,7 +143,7 @@ class HelperReferenceBlockScaledTest(absltest.TestCase):
         group_sizes,
         w2=arg.SingleWeightWrapper.create(w2_f32.astype(jnp.bfloat16), bias=b2),
         fuse_act="silu",
-    )
+    ).data
     np.testing.assert_array_equal(out_compact, out_padded)
     np.testing.assert_allclose(
         out_compact,
@@ -318,7 +327,143 @@ def _unpack_scales(
   return data, scales.reshape(data.shape[0], -1)
 
 
-class XlaInputPackTest(parameterized.TestCase):
+def _dequantize_lane_strided(
+    packed: arg.ActivationWrapper[jax.Array],
+) -> np.ndarray:
+  """Dequantizes lane-strided compact `packed` to 2D float32."""
+  rows, cols = packed.spec.large_shape
+  data, scales = _unpack_scales(packed)
+  return (
+      data.astype(np.float32).reshape(rows, -1, 128) * scales[:, None, :]
+  ).reshape(rows, cols)
+
+
+class ReferenceOfTest(absltest.TestCase):
+
+  def test_accepts_jitted_match_and_test_fields(self):
+    @jax.jit(static_argnames=("flag",))
+    def my_op(x: jax.Array, *, flag: bool = False) -> jax.Array:
+      return x if flag else x + 1
+
+    @helper_reference.reference_of(my_op, test_fields={"bias"})
+    @jax.jit(static_argnames=("flag", "bias"))
+    def reference_my_op(
+        x: jax.Array, *, flag: bool = False, bias: int = 0
+    ) -> jax.Array:
+      return (x if flag else x + 1) + bias
+
+    np.testing.assert_array_equal(
+        reference_my_op(jnp.array([1]), flag=True, bias=2), jnp.array([3])
+    )
+
+  def test_rejects_name_and_return_annotation_mismatches(self):
+    def op_a(x: int) -> int:
+      return x
+
+    def xla_op_a(x: int) -> int:
+      return x
+
+    with self.assertRaisesRegex(ValueError, "must be named 'reference_op_a'"):
+      helper_reference.reference_of(op_a)(xla_op_a)
+
+    def reference_op_a(x: int) -> float:
+      return float(x)
+
+    with self.assertRaisesRegex(ValueError, "return annotation"):
+      helper_reference.reference_of(op_a)(reference_op_a)
+
+  def test_rejects_mismatched_parameters(self):
+    def op_order(a: int, b: int = 1, *, flag: bool = False) -> int:
+      return a + b + int(flag)
+
+    def reference_op_order(
+        b: int = 1, a: int = 0, *, flag: bool = False
+    ) -> int:
+      return a + b + int(flag)
+
+    with self.assertRaisesRegex(ValueError, "must match op_order signature"):
+      helper_reference.reference_of(op_order)(reference_op_order)
+
+    def op_kind(a: int, *, flag: bool = False) -> int:
+      return a + int(flag)
+
+    def reference_op_kind(a: int, flag: bool = False) -> int:
+      return a + int(flag)
+
+    with self.assertRaisesRegex(ValueError, "must match op_kind signature"):
+      helper_reference.reference_of(op_kind)(reference_op_kind)
+
+    def op_default(a: int, b: int = 1) -> int:
+      return a + b
+
+    def reference_op_default(a: int, b: int = True) -> int:
+      return a + int(b)
+
+    with self.assertRaisesRegex(ValueError, "must match op_default signature"):
+      helper_reference.reference_of(op_default)(reference_op_default)
+
+    def op_type(a: int) -> int:
+      return a
+
+    def reference_op_type(a: float) -> int:
+      return int(a)
+
+    with self.assertRaisesRegex(ValueError, "must match op_type signature"):
+      helper_reference.reference_of(op_type)(reference_op_type)
+
+  def test_rejects_invalid_test_fields(self):
+    def op_a(a: int, *, scale: int = 1) -> int:
+      return a * scale
+
+    with self.assertRaisesRegex(ValueError, "Duplicate test_fields"):
+      helper_reference.reference_of(op_a, test_fields=("extra", "extra"))
+
+    with self.assertRaisesRegex(ValueError, "already exist on op_a"):
+      helper_reference.reference_of(op_a, test_fields={"scale"})
+
+    def reference_op_a(a: int, *, scale: int = 1) -> int:
+      return a * scale
+
+    with self.assertRaisesRegex(ValueError, "Unknown test_fields"):
+      helper_reference.reference_of(op_a, test_fields={"missing"})(
+          reference_op_a
+      )
+
+    def op_pos(a: int, *, scale: int = 1) -> int:
+      return a * scale
+
+    def reference_op_pos(a: int, *, extra: int = 0, scale: int = 1) -> int:
+      return a * scale + extra
+
+    with self.assertRaisesRegex(ValueError, "must appear at the end"):
+      helper_reference.reference_of(op_pos, test_fields={"extra"})(
+          reference_op_pos
+      )
+
+    def op_kw(a: int) -> int:
+      return a
+
+    def reference_op_kw(a: int, extra: int = 0) -> int:
+      return a + extra
+
+    with self.assertRaisesRegex(ValueError, "must be keyword-only"):
+      helper_reference.reference_of(op_kw, test_fields={"extra"})(
+          reference_op_kw
+      )
+
+    def op_req(a: int, *, scale: int = 1) -> int:
+      return a * scale
+
+    def reference_op_req(a: int, *, scale: int = 1, extra: int) -> int:
+      return a * scale + extra
+
+    with self.assertRaisesRegex(ValueError, "must have a default value"):
+      helper_reference.reference_of(op_req, test_fields={"extra"})(
+          reference_op_req
+      )
+
+
+class ReferenceInputPackTest(parameterized.TestCase):
 
   @parameterized.product(
       shape=[(5, 512), (32, 1024)],
@@ -334,7 +479,9 @@ class XlaInputPackTest(parameterized.TestCase):
       )
     else:
       x = jax.random.normal(jax.random.key(0), shape, jnp.float32).astype(dtype)
-    packed = helper_reference.xla_input_pack(x)
+    packed = helper_reference.reference_input_pack(
+        x, plan=pack_kernel.InputPackPlan(tile_rows=16)
+    )
     expected_shape = layout_util.to_compact_shape(shape, x.dtype)
     self.assertEqual(packed.data.shape, expected_shape)
     self.assertEqual(packed.data.dtype, x.dtype)
@@ -357,19 +504,22 @@ class XlaInputPackTest(parameterized.TestCase):
   )
   def test_subchannel_quantized(self, cols: int, block_size: int):
     rows = 8
-    x = jax.random.normal(jax.random.key(1), (rows, cols), dtype=jnp.bfloat16)
+    x = jax.random.normal(jax.random.key(1), (rows, cols), dtype=jnp.float32)
     x = x.at[0].set(0)
-    # Row max 3.49 yields an f32 scale containing a 0xFF (fp8 NaN) byte.
+    # Float32 max 3.49 gives raw scale 3.49 / 448 with byte 2 == 0xFF (fp8 NaN).
     x = x.at[1].multiply(0.5).at[1, 0].set(3.49)
-    quant = spec.SubchannelQuantSpec(
+    fmt = out_format_lib.ActivationFormat(
+        dtype=jnp.float8_e4m3fn,
+        quant=out_format_lib.Subchannel(block_size=block_size),
+    )
+    packed = helper_reference.reference_input_pack(x, fmt)
+    expected_quant = spec.SubchannelQuantSpec(
         block_size=block_size, is_replicated_scale=block_size == cols
     )
-    packed = helper_reference.xla_input_pack(
-        x, out_dtype=jnp.float8_e4m3fn, quant=quant
-    )
+    self.assertEqual(packed.spec.quant, expected_quant)
     data, scales = _unpack_scales(packed)
     num_blocks = (cols + block_size - 1) // block_size
-    if quant.is_replicated_scale:
+    if expected_quant.is_replicated_scale:
       np.testing.assert_array_equal(
           scales, np.broadcast_to(scales[:, :1], scales.shape)
       )
@@ -383,13 +533,18 @@ class XlaInputPackTest(parameterized.TestCase):
   def test_lane_strided_quantized(self, block_col_size: int):
     rows, cols = 8, 1024
     num_blocks = cols // block_col_size
-    x = jax.random.normal(jax.random.key(2), (rows, cols), dtype=jnp.bfloat16)
+    x = jax.random.normal(jax.random.key(2), (rows, cols), dtype=jnp.float32)
     x = x.at[0].set(0)
-    quant = spec.LaneStridedQuantSpec(block_col_size=block_col_size)
-    packed = helper_reference.xla_input_pack(
-        x, out_dtype=jnp.float8_e4m3fn, quant=quant
+    x = x.at[1].multiply(0.5).at[1, 0].set(3.49)
+    fmt = out_format_lib.ActivationFormat(
+        dtype=jnp.float8_e4m3fn,
+        quant=out_format_lib.LaneStrided(block_col_size=block_col_size),
     )
-    self.assertEqual(packed.spec.quant, quant)
+    packed = helper_reference.reference_input_pack(x, fmt)
+    self.assertEqual(
+        packed.spec.quant,
+        spec.LaneStridedQuantSpec(block_col_size=block_col_size),
+    )
     self.assertEqual(packed.spec.num_scale_chunks, num_blocks)
     blocks = packed.data.reshape(rows, num_blocks, -1, 4, 128)
     scale_bytes = jax.lax.bitcast_convert_type(blocks, jnp.uint8)[:, :, -1]
@@ -408,5 +563,347 @@ class XlaInputPackTest(parameterized.TestCase):
     )
 
 
+class ReferenceOutputReduceUnpackTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("bf16_sharded", None, True, jnp.float32),
+      ("fp8_rowwise_sharded", 1024, True, jnp.bfloat16),
+      ("fp8_sub_row", 512, False, jnp.float32),
+  )
+  def test_reduces_and_ignores_inactive_nan_rows(
+      self,
+      block_col_size: int | None,
+      sharded: bool,
+      out_dtype: jax.typing.DTypeLike,
+  ):
+    num_tokens, topk, hidden_size, num_experts = 12, 4, 1024, 8
+    k_gate, k_rows = jax.random.split(jax.random.key(3))
+    gating = helper_inputs.random_gating(k_gate, num_tokens, num_experts)
+    weights, indices = helper_inputs.top_k(gating, topk)
+    rows = jax.random.normal(
+        k_rows, (num_tokens * topk, hidden_size), jnp.bfloat16
+    )
+
+    fmt = None
+    if block_col_size is not None:
+      fmt = out_format_lib.ActivationFormat(
+          dtype=jnp.float8_e4m3fn,
+          quant=out_format_lib.LaneStrided(block_col_size=block_col_size),
+      )
+    clean = helper_reference.reference_input_pack(rows, fmt)
+
+    if sharded:
+      group_offset, num_local = jnp.array([4], dtype=jnp.int32), 4
+      w_local = helper_reference.local_pick_weights(
+          weights, indices, group_offset, num_local
+      )
+      valid = w_local.reshape(-1) != 0
+      uint_dtype = layout_util.get_uint_dtype(clean.data.dtype.itemsize)
+      raw_u = jax.lax.bitcast_convert_type(clean.data, uint_dtype)
+      nan_bits = jnp.asarray(jnp.iinfo(uint_dtype).max, dtype=uint_dtype)
+      poisoned = jnp.where(valid[:, None, None, None], raw_u, nan_bits)
+      rows_in = arg.ActivationWrapper(
+          data=jax.lax.bitcast_convert_type(poisoned, clean.data.dtype),
+          scale=None,
+          spec=clean.spec,
+      )
+      actual = helper_reference.reference_output_reduce_unpack(
+          rows_in,
+          weights,
+          indices,
+          group_offset,
+          num_local,
+          out_dtype=out_dtype,
+          plan=combine_plan.OutputReducePlan(),
+      )
+      eff_weights = np.asarray(w_local, np.float32)
+    else:
+      actual = helper_reference.reference_output_reduce_unpack(
+          clean, weights, out_dtype=out_dtype
+      )
+      eff_weights = np.asarray(weights, np.float32)
+
+    expected = (
+        np.asarray(rows, np.float32).reshape(num_tokens, topk, hidden_size)
+        * eff_weights[:, :, None]
+    ).sum(axis=1)
+    expected = jnp.asarray(expected, dtype=out_dtype)
+    self.assertEqual(actual.dtype, jnp.dtype(out_dtype))
+    rtol = 0.07 if block_col_size is not None else 1e-2
+    atol = rtol * max(float(np.abs(expected).max()), 1e-2)
+    np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+
+
+class ReferenceRoutingGmmTest(parameterized.TestCase):
+
+  def _make_problem(
+      self,
+      *,
+      num_tokens: int = 16,
+      num_experts: int = 8,
+      topk: int = 2,
+      hidden_size: int = 512,
+      intermediate_size: int = 512,
+      num_skipped: int = 0,
+  ):
+    shape = helper_shapes.MoEShape(
+        "ref_gmm",
+        num_experts=num_experts,
+        top_k=topk,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        has_bias=True,
+    )
+    inputs = helper_inputs.MoEInputs.generate(
+        shape, num_tokens, num_skipped=num_skipped, has_bias=True
+    )
+    _, topk_indices = helper_inputs.top_k(inputs.gating_output, topk)
+    routing = helper_inputs.Routing.make_routing(topk_indices, num_experts)
+    w1 = arg.SingleWeightWrapper.create(
+        inputs.w1, bias=inputs.w1_bias, fused_gate_up=True
+    )
+    w2 = arg.SingleWeightWrapper.create(inputs.w2, bias=inputs.w2_bias)
+    return inputs.hidden_states, w1, w2, routing
+
+  @parameterized.named_parameters(
+      ("direct_w1", False, False, False, 0),
+      ("gather_w1_offset", True, False, False, 4),
+      ("scatter_w2", False, True, True, 0),
+      ("gather_scatter_w2_offset", True, True, True, 4),
+  )
+  def test_direct_and_local_modes_match_full_reference(
+      self,
+      use_gather: bool,
+      use_scatter: bool,
+      with_w2: bool,
+      group_offset: int,
+  ):
+    x, w1_all, w2_all, full_routing = self._make_problem()
+    num_local = 4
+    shard_routing = helper_inputs.Routing.make_routing(
+        full_routing.topk_indices,
+        num_experts=8,
+        group_offset=group_offset,
+        num_local_experts=num_local,
+    )
+    s = slice(group_offset, group_offset + num_local)
+    assert w1_all.bias is not None and w2_all.bias is not None
+    w1_local = arg.SingleWeightWrapper.create(
+        w1_all.weight[s], bias=w1_all.bias[s], fused_gate_up=True
+    )
+    w2_local = None
+    if with_w2:
+      w2_local = arg.SingleWeightWrapper.create(
+          w2_all.weight[s], bias=w2_all.bias[s]
+      )
+
+    x_sorted = x[full_routing.gather_indices]
+    full_out = helper_reference.reference_routing_gmm(
+        helper_reference.reference_input_pack(x_sorted),
+        w1_all,
+        full_routing.group_sizes,
+        w2=w2_all if with_w2 else None,
+        fuse_act="silu",
+        custom_plan=gmm_plan.RoutingGmmPlan(),
+    )
+    full_large = full_out.data.reshape(full_out.spec.large_shape)
+
+    x_in = helper_reference.reference_input_pack(x if use_gather else x_sorted)
+    shard_out = helper_reference.reference_routing_gmm(
+        x_in,
+        w1_local,
+        w2=w2_local,
+        gather=shard_routing.gather if use_gather else None,
+        scatter=shard_routing.scatter if use_scatter else None,
+        fuse_act="silu",
+        **shard_routing.kernel_kwargs,
+    )
+    shard_large = shard_out.data.reshape(shard_out.spec.large_shape)
+    written = (
+        shard_routing.scattered_rows
+        if use_scatter
+        else shard_routing.sorted_rows
+    )
+    np.testing.assert_allclose(
+        shard_large[written],
+        full_large[shard_routing.sorted_rows],
+        rtol=1e-3,
+        atol=1e-3,
+    )
+    # Rows outside this shard's local experts remain zero.
+    mask = np.ones(shard_large.shape[0], dtype=bool)
+    mask[np.asarray(written)] = False
+    np.testing.assert_array_equal(np.asarray(shard_large)[mask], 0)
+
+  def test_prequantized_x_and_quantized_out_format(self):
+    x, w1, w2, routing = self._make_problem()
+    x_bf16 = helper_reference.reference_input_pack(x)
+    x_fp8 = helper_reference.reference_input_pack(
+        x,
+        out_format_lib.ActivationFormat(
+            dtype=jnp.float8_e4m3fn,
+            quant=out_format_lib.Subchannel(block_size=256),
+        ),
+    )
+    fp8_out_fmt = out_format_lib.ActivationFormat(
+        dtype=jnp.float8_e4m3fn, quant=out_format_lib.LaneStrided()
+    )
+    out_bf16 = helper_reference.reference_routing_gmm(
+        x_bf16,
+        w1,
+        routing.group_sizes,
+        w2=w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+    )
+    out_fp8 = helper_reference.reference_routing_gmm(
+        x_fp8,
+        w1,
+        routing.group_sizes,
+        w2=w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        out_format=fp8_out_fmt,
+    )
+    self.assertEqual(out_fp8.spec.dtype, jnp.float8_e4m3fn)
+    self.assertEqual(
+        out_fp8.spec.quant, spec.LaneStridedQuantSpec(block_col_size=512)
+    )
+    deq = _dequantize_lane_strided(out_fp8)
+    expected = np.asarray(
+        out_bf16.data.reshape(out_bf16.spec.large_shape), np.float32
+    )
+    np.testing.assert_allclose(
+        deq, expected, rtol=1e-1, atol=1e-1 * float(np.abs(expected).max())
+    )
+
+  @parameterized.named_parameters(
+      ("bf16_empty_shard", False, True),
+      ("fp8_out", True, False),
+  )
+  def test_remote_scatter_matches_local_scatter(
+      self, quant_out: bool, skip_last_shard: bool
+  ):
+    ep = min(4, jax.device_count())
+    mesh = sharding.Mesh(np.array(jax.devices()[:ep]), ("ep",))
+    x, w1, w2, routing = self._make_problem(
+        num_tokens=16,
+        num_experts=8,
+        topk=2,
+        num_skipped=(8 // ep) if skip_last_shard and ep > 1 else 0,
+    )
+    x_compact = helper_reference.reference_input_pack(x)
+    out_fmt = None
+    if quant_out:
+      out_fmt = out_format_lib.ActivationFormat(
+          dtype=jnp.float8_e4m3fn, quant=out_format_lib.LaneStrided()
+      )
+    expected = helper_reference.reference_routing_gmm(
+        x_compact,
+        w1,
+        routing.group_sizes,
+        w2=w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        out_format=out_fmt,
+    )
+
+    group_offsets = jnp.arange(0, 8, 8 // ep, dtype=jnp.int32)
+    pspec = sharding.PartitionSpec
+
+    def run_shard(
+        x_in,
+        w1_w,
+        w1_b,
+        w2_w,
+        w2_b,
+        group_sizes,
+        offset,
+        gather_idx,
+        scatter_idx,
+    ):
+      return helper_reference.reference_routing_gmm(
+          x_in,
+          arg.SingleWeightWrapper.create(w1_w, bias=w1_b, fused_gate_up=True),
+          group_sizes,
+          w2=arg.SingleWeightWrapper.create(w2_w, bias=w2_b),
+          group_offset=offset,
+          gather=arg.RoutingWrapper.create(gather_idx),
+          scatter=arg.RoutingWrapper.create(scatter_idx, remote_axis="ep"),
+          fuse_act="silu",
+          out_format=out_fmt,
+      ).data
+
+    actual = jax.shard_map(
+        run_shard,
+        mesh=mesh,
+        in_specs=(
+            pspec(),
+            pspec("ep"),
+            pspec("ep"),
+            pspec("ep"),
+            pspec("ep"),
+            pspec(),
+            pspec("ep"),
+            pspec(),
+            pspec(),
+        ),
+        out_specs=pspec("ep"),
+        check_vma=False,
+    )(
+        x_compact,
+        w1.weight,
+        w1.bias,
+        w2.weight,
+        w2.bias,
+        routing.group_sizes,
+        group_offsets,
+        routing.gather_indices,
+        routing.sorted_to_flat,
+    )
+    self.assertEqual(actual.shape, expected.data.shape)
+    self.assertEqual(actual.dtype, expected.data.dtype)
+    if quant_out:
+      actual_wrapped = arg.ActivationWrapper(
+          data=actual, scale=None, spec=expected.spec
+      )
+      _, actual_scales = _unpack_scales(actual_wrapped)
+      _, expected_scales = _unpack_scales(expected)
+      np.testing.assert_allclose(
+          actual_scales, expected_scales, rtol=5e-3, atol=1e-6
+      )
+      # Sharded vs. unsharded f32 sums can straddle an fp8_e4m3fn midpoint,
+      # differing by up to 1 fp8 ULP (12.5%).
+      np.testing.assert_allclose(
+          _dequantize_lane_strided(actual_wrapped),
+          _dequantize_lane_strided(expected),
+          rtol=0.13,
+          atol=1e-3,
+      )
+    else:
+      np.testing.assert_allclose(
+          actual.reshape(expected.spec.large_shape),
+          expected.data.reshape(expected.spec.large_shape),
+          rtol=1e-2,
+          atol=1e-3,
+      )
+
+  def test_remote_gather_raises(self):
+    x, w1, _, routing = self._make_problem()
+    with self.assertRaisesRegex(NotImplementedError, "Remote gather"):
+      helper_reference.reference_routing_gmm(
+          helper_reference.reference_input_pack(x),
+          w1,
+          routing.group_sizes,
+          gather=arg.RoutingWrapper.create(
+              routing.gather_indices, remote_axis="ep"
+          ),
+      )
+
+
 if __name__ == "__main__":
+  jax.config.update("jax_num_cpu_devices", 4)
   absltest.main()

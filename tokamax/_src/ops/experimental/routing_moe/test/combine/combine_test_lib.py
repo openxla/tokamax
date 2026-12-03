@@ -15,58 +15,38 @@
 """Input preparation for output_reduce tests."""
 
 import dataclasses
-import functools
 from typing import Self
 
 import jax
 import jax.numpy as jnp
 from tokamax._src import test_utils
 from tokamax._src.ops.experimental.routing_moe.common import arg
-from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
+from tokamax._src.ops.experimental.routing_moe.common import layout_util
+from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 
 
-@functools.partial(jax.jit, static_argnames=("dtype", "block_col_size"))
-def quantize_to_compact(
-    rows: jax.Array,
-    dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
-    *,
-    valid: jax.Array | None = None,
-    block_col_size: int | None = None,
+@jax.jit
+def poison_invalid_rows(
+    packed: arg.ActivationWrapper[jax.Array], valid: jax.Array
 ) -> arg.ActivationWrapper[jax.Array]:
-  """Quantizes `[m, hidden]` rows to compact layout with embedded scales."""
-  dtype = jnp.dtype(dtype)
-  block_cols = rows.shape[1] if block_col_size is None else block_col_size
-  packed = helper_reference.xla_input_pack(
-      rows,
-      out_dtype=dtype,
-      quant=spec_lib.LaneStridedQuantSpec(block_col_size=block_cols),
-  )
-  if valid is None:
-    return packed
-  nan_bytes = jnp.full(packed.data.shape, 0xFF, dtype=jnp.uint8)
-  data_u8 = jax.lax.bitcast_convert_type(packed.data, jnp.uint8)
-  masked = jnp.where(valid[:, None, None, None], data_u8, nan_bytes)
+  """Fills rows where `valid` is False with all-1s (NaN) bit patterns."""
+  dtype = packed.data.dtype
+  if not jnp.issubdtype(dtype, jnp.floating):
+    raise ValueError(f"NaN poisoning requires floating dtype, got {dtype}.")
+  if valid.ndim != 1 or valid.shape[0] != packed.data.shape[0]:
+    raise ValueError(
+        f"valid must have shape ({packed.data.shape[0]},), got {valid.shape}."
+    )
+  uint_dtype = layout_util.get_uint_dtype(dtype.itemsize)
+  raw = jax.lax.bitcast_convert_type(packed.data, uint_dtype)
+  nan_bits = jnp.asarray(jnp.iinfo(uint_dtype).max, dtype=uint_dtype)
+  poisoned = jnp.where(valid[:, None, None, None], raw, nan_bits)
   return dataclasses.replace(
-      packed, data=jax.lax.bitcast_convert_type(masked, dtype)
+      packed, data=jax.lax.bitcast_convert_type(poisoned, dtype)
   )
-
-
-@functools.partial(jax.jit, static_argnames=("num_blocks",))
-def dequantize_compact(x: jax.Array, *, num_blocks: int = 1) -> jax.Array:
-  """Dequantizes compact rows with `num_blocks` scale chunks to `f32[m, h]`."""
-  m, total_chunks, packing, lanes = x.shape
-  block_chunks = total_chunks // num_blocks
-  blocks = x.reshape(m, num_blocks, block_chunks, packing, lanes)
-  scale_bytes = jax.lax.bitcast_convert_type(blocks, jnp.uint8)[:, :, -1]
-  scales = jax.lax.bitcast_convert_type(
-      jnp.swapaxes(scale_bytes, 2, 3), jnp.float32
-  )
-  payload = blocks[:, :, :-1]
-  chunks = payload.astype(jnp.float32).reshape(m, num_blocks, -1, lanes)
-  return (chunks * scales[:, :, None, :]).reshape(m, -1)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -102,32 +82,37 @@ class ReduceCase:
     )
 
   @property
+  def in_format(self) -> out_format_lib.ActivationFormat | None:
+    """Compact input format for `self.in_dtype`."""
+    if self.in_dtype.itemsize == 1:
+      return out_format_lib.ActivationFormat(
+          dtype=self.in_dtype,
+          quant=out_format_lib.LaneStrided(
+              block_col_size=out_format_lib.tile_size
+          ),
+      )
+    return None
+
+  @property
+  def rows_clean_compact(self) -> arg.ActivationWrapper[jax.Array]:
+    """`rows` in the compact layout with no NaN."""
+    return helper_reference.reference_input_pack(self.rows, self.in_format)
+
+  @property
   def rows_compact(self) -> arg.ActivationWrapper[jax.Array]:
     """`rows` in the compact layout, NaN where this shard holds no row."""
     valid = self.local_weights.reshape(-1) != 0
-    if self.in_dtype.itemsize == 1:
-      return quantize_to_compact(self.rows, self.in_dtype, valid=valid)
-    rows = jnp.where(valid[:, None], self.rows, jnp.nan)
-    return helper_reference.xla_input_pack(rows)
-
-  @property
-  def rows_clean_compact(self) -> jax.Array:
-    """`rows` in the compact layout with no NaN, for the XLA baseline."""
-    if self.in_dtype.itemsize == 1:
-      return quantize_to_compact(self.rows, self.in_dtype).data
-    return helper_reference.xla_input_pack(self.rows).data
-
-  @property
-  def dequantized_rows(self) -> jax.Array:
-    """`rows` after compact quantization/dequantization when `in_dtype` is fp8."""
-    if self.in_dtype.itemsize == 1:
-      return dequantize_compact(self.rows_clean_compact)
-    return self.rows
+    return poison_invalid_rows(self.rows_clean_compact, valid)
 
   def expected(self, out_dtype: jax.typing.DTypeLike) -> jax.Array:
     """Computes the reference weighted top-k sum in `out_dtype`."""
-    return helper_reference.topk_reduce(
-        self.dequantized_rows, self.local_weights, out_dtype
+    return helper_reference.reference_output_reduce_unpack(
+        self.rows_compact,
+        self.topk_weights,
+        self.topk_indices,
+        self.group_offset,
+        self.num_local_experts,
+        out_dtype=out_dtype,
     )
 
   def assert_close(self, actual: jax.Array) -> None:

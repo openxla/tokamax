@@ -21,7 +21,7 @@ import jax
 from jax import sharding
 import jax.numpy as jnp
 import numpy as np
-from tokamax._src.ops.experimental.routing_moe.common import spec
+from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.test.gmm import gmm_test_lib
@@ -67,12 +67,11 @@ class RoutingGmmProdTest(parameterized.TestCase):
       gmm_only: helper_util.Timed,
       unfused: helper_util.Timed,
       *,
-      actual_rows: jax.Array | np.ndarray,
-      expected_rows: jax.Array | np.ndarray,
+      rows: jax.Array | np.ndarray,
   ) -> None:
-    """Checks `fused` numerics against `gmm_only` and logs latencies."""
-    actual = gmm_test_lib.to_large_layout(fused.fn(fused.args))[actual_rows]
-    expected = gmm_only.fn(gmm_only.args)[expected_rows]
+    """Checks `fused` numerics against `unfused` and logs latencies."""
+    actual = gmm_test_lib.to_large_layout(fused.fn(fused.args))[rows]
+    expected = gmm_test_lib.to_large_layout(unfused.fn(unfused.args))[rows]
     rtol = 5e-2
     atol = max(8e-2, rtol * float(np.abs(expected).max()))
     np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
@@ -98,21 +97,21 @@ class RoutingGmmProdTest(parameterized.TestCase):
             **routing.kernel_kwargs,
         ),
         gmm_only=helper_util.Timed.create(
-            helper_reference.reference_gmm,
-            case.x_sorted,
+            helper_reference.reference_routing_gmm,
+            case.x_sorted_compact,
             case.w1,
-            routing.local_group_sizes,
+            routing.group_sizes,
             fuse_act="silu",
         ),
         unfused=helper_util.Timed.create(
-            helper_reference.unfused_gather_gmm,
-            case.x,
+            helper_reference.reference_routing_gmm,
+            case.x_compact,
             case.w1,
-            routing.local_group_sizes,
-            routing.gather_indices,
+            routing.group_sizes,
+            gather=routing.gather,
+            fuse_act="silu",
         ),
-        actual_rows=routing.sorted_rows,
-        expected_rows=routing.sorted_rows,
+        rows=routing.sorted_rows,
     )
 
   @parameterized.product(case_spec=helper_cases.PROD_CASES)
@@ -132,20 +131,19 @@ class RoutingGmmProdTest(parameterized.TestCase):
             **routing.kernel_kwargs,
         ),
         gmm_only=helper_util.Timed.create(
-            helper_reference.reference_gmm,
-            case.x_sorted,
+            helper_reference.reference_routing_gmm,
+            case.x_sorted_compact,
             case.w1,
-            routing.local_group_sizes,
+            routing.group_sizes,
         ),
         unfused=helper_util.Timed.create(
-            helper_reference.unfused_gmm_scatter,
-            case.x_sorted,
+            helper_reference.reference_routing_gmm,
+            case.x_sorted_compact,
             case.w1,
-            routing.local_group_sizes,
-            routing.sorted_to_flat,
+            routing.group_sizes,
+            scatter=routing.scatter,
         ),
-        actual_rows=routing.scattered_rows,
-        expected_rows=routing.sorted_rows,
+        rows=routing.scattered_rows,
     )
 
   @parameterized.product(case_spec=_PREQUANT_PROD_CASES)
@@ -165,14 +163,13 @@ class RoutingGmmProdTest(parameterized.TestCase):
     bf16_x = helper_util.Timed.create(
         kernel.routing_gmm, case.x_compact, case.w1, **kwargs
     )
-    x_quant = spec.SubchannelQuantSpec(
-        block_size=case.x.shape[1], is_replicated_scale=True
+    x_format = out_format.ActivationFormat(
+        dtype=jnp.float8_e4m3fn,
+        quant=out_format.Subchannel(block_size=out_format.tile_size),
     )
     prequant_x = helper_util.Timed.create(
         kernel.routing_gmm,
-        helper_reference.xla_input_pack(
-            case.x, out_dtype=jnp.float8_e4m3fn, quant=x_quant
-        ),
+        helper_reference.reference_input_pack(case.x, x_format),
         case.w1,
         **kwargs,
     )
@@ -210,24 +207,24 @@ class RoutingGmmProdTest(parameterized.TestCase):
             **routing.kernel_kwargs,
         ),
         gmm_only=helper_util.Timed.create(
-            helper_reference.reference_gmm,
-            case.x_sorted,
+            helper_reference.reference_routing_gmm,
+            case.x_sorted_compact,
             case.w1,
-            routing.local_group_sizes,
+            routing.group_sizes,
             w2=case.w2,
             fuse_act="silu",
         ),
         unfused=helper_util.Timed.create(
-            helper_reference.unfused_gather_gmm_gmm_scatter,
-            case.x,
+            helper_reference.reference_routing_gmm,
+            case.x_compact,
             case.w1,
-            case.w2,
-            routing.local_group_sizes,
-            routing.gather_indices,
-            routing.sorted_to_flat,
+            routing.group_sizes,
+            w2=case.w2,
+            gather=routing.gather,
+            scatter=routing.scatter,
+            fuse_act="silu",
         ),
-        actual_rows=routing.scattered_rows,
-        expected_rows=routing.sorted_rows,
+        rows=routing.scattered_rows,
     )
 
   @parameterized.product(

@@ -12,21 +12,166 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Pure-XLA references and unfused baselines for routing_moe tests."""
+"""Pure-XLA reference implementations for routing_moe tests."""
+
+from collections.abc import Callable, Collection
+import inspect
+from typing import Any
 
 import jax
 import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.combine import kernel as combine_kernel
+from tokamax._src.ops.experimental.routing_moe.combine import plan as combine_plan
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
+from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
+from tokamax._src.ops.experimental.routing_moe.gmm import config as gmm_config
+from tokamax._src.ops.experimental.routing_moe.gmm import kernel as gmm_kernel
+from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
+from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
+from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack_kernel
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
+
+
+def _params_match(
+    ref_param: inspect.Parameter, kernel_param: inspect.Parameter
+) -> bool:
+  """Returns whether two parameters match in name, kind, default, and type."""
+  same_default = ref_param.default is kernel_param.default or (
+      type(ref_param.default) is type(kernel_param.default)
+      and ref_param.default == kernel_param.default
+  )
+  return (
+      ref_param.name == kernel_param.name
+      and ref_param.kind == kernel_param.kind
+      and same_default
+      and ref_param.annotation == kernel_param.annotation
+  )
+
+
+def _strip_test_fields(
+    ref_name: str,
+    ref_params: tuple[inspect.Parameter, ...],
+    test_field_set: set[str],
+) -> tuple[inspect.Parameter, ...]:
+  """Validates trailing keyword-only `test_field_set` and returns the rest."""
+  if not test_field_set:
+    return ref_params
+  ref_names = tuple(p.name for p in ref_params)
+  unknown = sorted(test_field_set - set(ref_names))
+  if unknown:
+    raise ValueError(f"Unknown test_fields {unknown} not on {ref_name}.")
+  trailing = ref_params[-len(test_field_set) :]
+  if {p.name for p in trailing} != test_field_set:
+    raise ValueError(
+        f"test_fields {sorted(test_field_set)} must appear at the end of"
+        f" {ref_name}, got {ref_names}."
+    )
+  for p in trailing:
+    if p.kind is not inspect.Parameter.KEYWORD_ONLY:
+      raise ValueError(f"test_field {ref_name}.{p.name} must be keyword-only.")
+    if p.default is inspect.Parameter.empty:
+      raise ValueError(
+          f"test_field {ref_name}.{p.name} must have a default value."
+      )
+  return ref_params[: -len(test_field_set)]
+
+
+def _verify_reference_signature(
+    ref_fn: Callable[..., Any],
+    kernel_name: str,
+    kernel_sig: inspect.Signature,
+    test_field_set: set[str],
+) -> None:
+  """Verifies `ref_fn` matches `kernel_name` and `kernel_sig`."""
+  ref_name = inspect.unwrap(ref_fn).__name__
+  expected_name = f"reference_{kernel_name}"
+  if ref_name != expected_name:
+    raise ValueError(
+        f"Reference of {kernel_name} must be named {expected_name!r}, got"
+        f" {ref_name!r}."
+    )
+
+  ref_sig = inspect.signature(ref_fn)
+  ref_params = tuple(ref_sig.parameters.values())
+  checked_ref_params = _strip_test_fields(ref_name, ref_params, test_field_set)
+  kernel_params = tuple(kernel_sig.parameters.values())
+  if len(checked_ref_params) != len(kernel_params) or not all(
+      _params_match(rp, kp)
+      for rp, kp in zip(checked_ref_params, kernel_params, strict=True)
+  ):
+    raise ValueError(
+        f"{ref_name} signature {ref_sig} must match {kernel_name} signature"
+        f" {kernel_sig}."
+    )
+  if ref_sig.return_annotation != kernel_sig.return_annotation:
+    raise ValueError(
+        f"{ref_name} return annotation {ref_sig.return_annotation!r} must"
+        f" match {kernel_name} return annotation"
+        f" {kernel_sig.return_annotation!r}."
+    )
+
+
+def reference_of[F: Callable[..., Any]](
+    kernel_fn: Callable[..., Any],
+    *,
+    test_fields: Collection[str] = (),
+) -> Callable[[F], F]:
+  """Verifies that a reference mirrors `kernel_fn`'s name and signature.
+
+  Args:
+    kernel_fn: Kernel entry point that the decorated reference implements.
+    test_fields: Optional trailing keyword-only parameter names with defaults
+      that exist only on the reference for testing.
+
+  Returns:
+    Decorator enforcing `reference_<kernel_fn>` naming and signature parity.
+
+  Raises:
+    ValueError: If the name, `test_fields`, parameters, or return type diverge.
+  """
+  kernel_name = inspect.unwrap(kernel_fn).__name__
+  kernel_sig = inspect.signature(kernel_fn)
+  kernel_names = set(kernel_sig.parameters)
+  test_field_set = set(test_fields)
+  if len(test_field_set) != len(test_fields):
+    raise ValueError(f"Duplicate test_fields: {tuple(test_fields)}.")
+  colliding = sorted(test_field_set & kernel_names)
+  if colliding:
+    raise ValueError(f"test_fields {colliding} already exist on {kernel_name}.")
+
+  def decorator(ref_fn: F) -> F:
+    _verify_reference_signature(ref_fn, kernel_name, kernel_sig, test_field_set)
+    return ref_fn
+
+  return decorator
 
 
 def _pad_last(x: jax.Array, align: int, mode: str = "constant") -> jax.Array:
   """Pads a 2D array's last axis to a multiple of `align`."""
   padded = (x.shape[-1] + align - 1) // align * align
   return jnp.pad(x, ((0, 0), (0, padded - x.shape[-1])), mode=mode)
+
+
+def _avoid_fp8_nan_bytes(scales: jax.Array) -> jax.Array:
+  """Rounds non-negative f32 `scales` up so no byte equals 0xFF."""
+  # XLA has a weird bug where bitcast isn't just bitcast, instead, it attempts
+  # to convert fp8 -NaN (0xFF) into fp8 +NaN (0x7F). This means, a scale value
+  # with 8-bits of 0xFF will be "bitcasted" into a wrong value. To prevent this,
+  # if a group of 8-bits have a value of 0xFF, we increment them by exactly 1
+  # and zero out right bits to minimize the diff. The trailing 1 is carried
+  # to the next group of 8-bits.
+  bits = jax.lax.bitcast_convert_type(scales.astype(jnp.float32), jnp.uint32)
+  # 32-bits / 8-bits = 4 group of 8-bits.
+  for byte_idx in range(4):
+    shift = byte_idx * 8
+    val = bits >> shift
+    is_0xff = (val & 0xFF) == 0xFF
+    rounded_up = (val + jnp.uint32(1)) << shift
+    bits = jnp.where(is_0xff, rounded_up, bits)
+  return jax.lax.bitcast_convert_type(bits, jnp.float32)
 
 
 def _quantize_and_get_scales(
@@ -39,6 +184,8 @@ def _quantize_and_get_scales(
     dtype_max = float(jnp.iinfo(dtype).max)
 
   scales = jnp.max(jnp.abs(grouped), axis=-1, keepdims=True) / dtype_max
+  if dtype == jnp.float8_e4m3fn:
+    scales = _avoid_fp8_nan_bytes(scales)
   q = (grouped / jnp.where(scales == 0, 1.0, scales)).astype(dtype)
 
   return q, scales[..., 0]
@@ -69,16 +216,30 @@ def _quantize_activation(
   return q_x, scales
 
 
-@jax.jit(static_argnames=("out_dtype", "quant"))
-def xla_input_pack(
+@reference_of(pack_kernel.input_pack)
+@jax.jit(static_argnames=("out_format", "plan"))
+def reference_input_pack(
     x: jax.Array,
+    out_format: out_format_lib.ActivationFormatLike | None = None,
     *,
-    out_dtype: jax.typing.DTypeLike | None = None,
-    quant: spec_lib.QuantSpec | None = None,
+    plan: pack_kernel.InputPackPlan | None = None,
 ) -> arg.ActivationWrapper[jax.Array]:
   """Relayouts 2D `x` to 4D compact layout in pure XLA."""
+  del plan
+  if x.ndim != 2:
+    raise ValueError(f"Expected 2D input (batch_size, dim_size), got {x.shape}")
   rows, cols = x.shape
-  dtype = x.dtype if out_dtype is None else jnp.dtype(out_dtype)
+  resolved_format = out_format_lib.ResolvedActivationFormat.create(
+      out_format,
+      default_dtype=x.dtype,
+      default_quant=out_format_lib.ResolvedSubchannel(
+          block_size=out_format_lib.tile_size
+      ),
+  )
+  dtype = resolved_format.dtype
+  quant = out_format_lib.to_quant_spec(
+      resolved_format.quant, tile_col_size=cols
+  )
   out_spec = spec_lib.ActivationSpec(rows, cols, dtype, quant)
   if quant is None:
     out = x.astype(dtype).reshape(out_spec.physical_compact_shape)
@@ -100,11 +261,62 @@ def xla_input_pack(
     )
   else:
     out_u32 = jnp.concatenate([payload_u32, scales_u32], axis=1)
-  out = jax.lax.bitcast_convert_type(out_u32, dtype).swapaxes(-2, -1)
+  uint_dtype = layout_util.get_uint_dtype(dtype.itemsize)
+  out_u = jax.lax.bitcast_convert_type(out_u32, uint_dtype).swapaxes(-2, -1)
+  out = jax.lax.bitcast_convert_type(out_u, dtype)
   return arg.ActivationWrapper(data=out, scale=None, spec=out_spec)
 
 
-def topk_reduce(
+def _unpack_activation(x: arg.ActivationWrapper[jax.Array]) -> jax.Array:
+  """Unpacks 4D compact `x` to 2D large layout, dequantizing inline scales."""
+  if x.scale is not None:
+    raise NotImplementedError(
+        "Separate x.scale is not supported; pass scales inline in x.data."
+    )
+  spec = x.spec
+  if spec.quant is None:
+    return x.data.reshape(spec.large_shape)
+
+  assert x.data.dtype.itemsize < 4
+  lanes = 128
+  rows, cols = spec.large_shape
+  # Slice and transpose scale chunks as unsigned bytes before bitcasting to f32.
+  uint_dtype = layout_util.get_uint_dtype(x.data.dtype.itemsize)
+  raw_u = jax.lax.bitcast_convert_type(x.data, uint_dtype)
+
+  match spec.quant:
+    case spec_lib.LaneStridedQuantSpec(block_col_size=block_col_size):
+      num_blocks = cols // block_col_size
+      packing = layout_util.get_packing(x.data.dtype)
+      blocks_u = raw_u.reshape(rows, num_blocks, -1, packing, lanes)
+      scale_chunks = blocks_u[:, :, -1]
+      scales = jax.lax.bitcast_convert_type(
+          scale_chunks.swapaxes(-2, -1), jnp.float32
+      )
+      payload_f32 = jax.lax.bitcast_convert_type(
+          blocks_u[:, :, :-1], x.data.dtype
+      ).astype(jnp.float32)
+      return (
+          payload_f32.reshape(rows, num_blocks, -1, lanes)
+          * scales[:, :, None, :]
+      ).reshape(rows, cols)
+    case spec_lib.SubchannelQuantSpec(block_size=block_size):
+      scale_chunks = raw_u[:, spec.num_logical_chunks :]
+      scales = jax.lax.bitcast_convert_type(
+          scale_chunks.swapaxes(-2, -1), jnp.float32
+      )
+      payload_f32 = (
+          x.data[:, : spec.num_logical_chunks]
+          .reshape(spec.large_shape)
+          .astype(jnp.float32)
+      )
+      num_blocks = (cols + block_size - 1) // block_size
+      block_scales = scales.reshape(rows, -1)[:, :num_blocks]
+      col_scales = jnp.repeat(block_scales, block_size, axis=1)[:, :cols]
+      return payload_f32 * col_scales
+
+
+def _topk_reduce(
     rows: jax.Array, weights: jax.Array, out_dtype: jax.typing.DTypeLike
 ) -> jax.Array:
   """Computes the weighted sum of each token's `top_k` rows."""
@@ -121,27 +333,46 @@ def local_pick_weights(
     num_local_experts: int,
 ) -> jax.Array:
   """Zeros out `topk_weights` for picks served by other EP shards."""
+  lo = jnp.asarray(expert_lo, dtype=jnp.int32).reshape(())
   local = jnp.logical_and(
-      topk_indices >= expert_lo, topk_indices < expert_lo + num_local_experts
+      topk_indices >= lo, topk_indices < lo + num_local_experts
   )
   return jnp.where(local, topk_weights, 0)
 
 
-def xla_output_reduce_unpack(
-    rows_compact: jax.Array,
-    topk_weights: jax.Array,
-    topk_indices: jax.Array,
-    group_offset: jax.Array,
-    num_local_experts: int,
+@reference_of(combine_kernel.output_reduce_unpack)
+@jax.jit(static_argnames=("num_local_experts", "out_dtype", "plan"))
+def reference_output_reduce_unpack(
+    rows: arg.ActivationWrapper[jax.Array],
+    weights: jax.Array,
+    topk_indices: jax.Array | None = None,
+    group_offset: jax.Array | int | None = None,
+    num_local_experts: int | None = None,
     *,
     out_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    plan: combine_plan.OutputReducePlan | None = None,
 ) -> jax.Array:
-  """Unpacks and reduces this shard's routed rows in pure XLA."""
-  w_local = local_pick_weights(
-      topk_weights, topk_indices, group_offset, num_local_experts
-  )
-  rows = rows_compact.reshape(layout_util.to_large_shape(rows_compact.shape))
-  return topk_reduce(rows, w_local, out_dtype)
+  """Unpacks and reduces top-k routed rows in pure XLA."""
+  del plan
+  if weights.ndim != 2:
+    raise ValueError(f"weights must be 2D [T, K], got {weights.shape}")
+  num_tokens, topk = weights.shape
+  if rows.spec.row_size != num_tokens * topk:
+    raise ValueError(
+        f"weights must be [T, K] with T * K == {rows.spec.row_size}, got"
+        f" {weights.shape}"
+    )
+  if topk_indices is not None:
+    if group_offset is None or num_local_experts is None:
+      raise ValueError(
+          "group_offset and num_local_experts are required when"
+          " topk_indices is provided"
+      )
+    weights = local_pick_weights(
+        weights, topk_indices, group_offset, num_local_experts
+    )
+  rows_large = _unpack_activation(rows)
+  return _topk_reduce(rows_large, weights, out_dtype)
 
 
 def _apply_act_fn(acc: jax.Array, fuse_act: str | None) -> jax.Array:
@@ -220,64 +451,167 @@ def _ragged_matmul(
   return acc
 
 
-@jax.jit(static_argnames=("fuse_act", "out_dtype"))
-def reference_gmm(
-    x_sorted: jax.Array,
+def _routing_mode(
+    routing: arg.RoutingWrapper[jax.Array] | None,
+) -> gmm_config.RoutingMode:
+  """Resolves the routing mode from an optional routing wrapper."""
+  if routing is None:
+    return gmm_config.RoutingMode.DIRECT
+  if routing.spec.remote_axis is None:
+    return gmm_config.RoutingMode.LOCAL
+  return gmm_config.RoutingMode.REMOTE
+
+
+def _shifted_positions(size: int, row_start: jax.Array) -> jax.Array:
+  """Returns cyclic row positions shifted left by `row_start`."""
+  return (jnp.arange(size, dtype=jnp.int32) + row_start) % size
+
+
+def _slice_local_groups(
+    group_sizes: jax.Array,
+    num_local_groups: int,
+    group_offset: jax.Array | None,
+) -> tuple[jax.Array, jax.Array | None]:
+  """Slices this shard's group sizes and optional starting sorted row."""
+  group_sizes_i32 = group_sizes.astype(jnp.int32)
+  if group_offset is None or group_sizes_i32.size <= num_local_groups:
+    return group_sizes_i32[:num_local_groups], None
+  offset = jnp.asarray(group_offset, dtype=jnp.int32).reshape(())
+  group_cum_sum = jnp.cumulative_sum(group_sizes_i32, include_initial=True)
+  row_start = group_cum_sum[offset]
+  local_group_sizes = jax.lax.dynamic_slice_in_dim(
+      group_sizes_i32, offset, num_local_groups
+  )
+  return local_group_sizes, row_start
+
+
+def _route_inputs(
+    x_large: jax.Array,
+    gather: arg.RoutingWrapper[jax.Array] | None,
+    *,
+    size_out_m: int,
+    row_start: jax.Array | None,
+) -> jax.Array:
+  """Routes 2D `x_large` into shard-aligned sorted rows."""
+  match _routing_mode(gather):
+    case gmm_config.RoutingMode.DIRECT:
+      if row_start is None or size_out_m == 0:
+        return x_large
+      return x_large[_shifted_positions(size_out_m, row_start)]
+    case gmm_config.RoutingMode.LOCAL:
+      assert gather is not None
+      idx = gather.indices
+      if row_start is not None and size_out_m > 0:
+        idx = idx[_shifted_positions(size_out_m, row_start)]
+      return x_large[idx]
+    case mode:
+      raise NotImplementedError(f"Unsupported input routing mode: {mode}.")
+
+
+def _route_outputs(
+    act: jax.Array,
+    scatter: arg.RoutingWrapper[jax.Array] | None,
+    *,
+    local_rows: jax.Array,
+    row_start: jax.Array | None,
+) -> jax.Array:
+  """Masks non-local rows and routes `act` according to `scatter`'s mode."""
+  size_out_m = act.shape[0]
+  valid = jnp.arange(size_out_m, dtype=jnp.int32) < local_rows
+  act = jnp.where(valid[:, None], act, 0)
+  out_mode = _routing_mode(scatter)
+  match out_mode:
+    case gmm_config.RoutingMode.DIRECT:
+      if row_start is None or size_out_m == 0:
+        return act
+      src_idx = jnp.arange(size_out_m, dtype=jnp.int32) - row_start
+      in_range = jnp.logical_and(src_idx >= 0, src_idx < local_rows)
+      return jnp.where(
+          in_range[:, None], act[jnp.clip(src_idx, 0, size_out_m - 1)], 0
+      )
+    case gmm_config.RoutingMode.LOCAL | gmm_config.RoutingMode.REMOTE:
+      assert scatter is not None
+      idx = scatter.indices
+      if row_start is not None and size_out_m > 0:
+        idx = idx[_shifted_positions(size_out_m, row_start)]
+      dst_idx = jnp.where(valid, idx, size_out_m)
+      out = jnp.zeros_like(act).at[dst_idx].set(act, mode="drop")
+      if out_mode == gmm_config.RoutingMode.REMOTE:
+        axis = scatter.spec.remote_axis
+        assert axis is not None
+        out = jax.lax.psum_scatter(
+            out, axis_name=axis, scatter_dimension=0, tiled=True
+        )
+      return out
+    case _:
+      raise NotImplementedError(f"Unsupported output routing mode: {out_mode}.")
+
+
+@reference_of(gmm_kernel.routing_gmm)
+@jax.jit(static_argnames=("fuse_act", "out_format", "custom_plan"))
+def reference_routing_gmm(
+    x: arg.ActivationWrapper[jax.Array],
     w: arg.SingleWeightWrapper[jax.Array],
     group_sizes: jax.Array,
     *,
     w2: arg.SingleWeightWrapper[jax.Array] | None = None,
+    row_group: jax.Array | None = None,
+    group_offset: jax.Array | None = None,
+    gather: arg.RoutingWrapper[jax.Array] | None = None,
+    scatter: arg.RoutingWrapper[jax.Array] | None = None,
     fuse_act: str | None = None,
-    out_dtype: jax.typing.DTypeLike | None = None,
-) -> jax.Array:
-  """Computes grouped matmul on sorted rows in pure XLA."""
-  act = _apply_act_fn(_ragged_matmul(x_sorted, w, group_sizes), fuse_act)
-  if w2 is not None:
-    act = _ragged_matmul(act.astype(x_sorted.dtype), w2, group_sizes)
-  return act.astype(x_sorted.dtype if out_dtype is None else out_dtype)
-
-
-@jax.jit
-def unfused_gather_gmm(
-    x: jax.Array,
-    w: arg.SingleWeightWrapper[jax.Array],
-    group_sizes: jax.Array,
-    gather_indices: jax.Array,
-) -> jax.Array:
-  """Gathers rows and runs a grouped matmul as an unfused XLA baseline."""
-  return reference_gmm(x[gather_indices], w, group_sizes, fuse_act="silu")
-
-
-@jax.jit
-def unfused_gmm_scatter(
-    x_sorted: jax.Array,
-    w: arg.SingleWeightWrapper[jax.Array],
-    group_sizes: jax.Array,
-    sorted_to_flat: jax.Array,
-) -> jax.Array:
-  """Runs a grouped matmul and scatters rows as an unfused XLA baseline."""
-  out = reference_gmm(x_sorted, w, group_sizes)
-  mask = jnp.arange(out.shape[0]) < group_sizes.sum()
-  out = jnp.where(mask[:, None], out, 0)
-  return jnp.zeros_like(out).at[sorted_to_flat].set(out)
-
-
-@jax.jit
-def unfused_gather_gmm_gmm_scatter(
-    x: jax.Array,
-    w: arg.SingleWeightWrapper[jax.Array],
-    w2: arg.SingleWeightWrapper[jax.Array],
-    group_sizes: jax.Array,
-    gather_indices: jax.Array,
-    sorted_to_flat: jax.Array,
-) -> jax.Array:
-  """Gathers, runs gate/up and down GMMs, and scatters as an XLA baseline."""
-  out = reference_gmm(
-      x[gather_indices], w, group_sizes, w2=w2, fuse_act="silu"
+    out_format: out_format_lib.ActivationFormatLike | None = None,
+    custom_plan: gmm_plan.RoutingGmmPlan | None = None,
+) -> arg.ActivationWrapper[jax.Array]:
+  """Computes routed grouped matmul in pure XLA across routing modes."""
+  del custom_plan
+  gather_spec = None if gather is None else gather.spec
+  scatter_spec = None if scatter is None else scatter.spec
+  w2_spec = None if w2 is None else w2.spec
+  size_ep = 1
+  if scatter_spec is not None and scatter_spec.remote_axis is not None:
+    size_ep = jax.lax.axis_size(scatter_spec.remote_axis)
+  gmm_spec = gmm_spec_lib.RoutingGmmSpec(
+      x=x.spec,
+      w=w.spec,
+      w2=w2_spec,
+      gather=gather_spec,
+      scatter=scatter_spec,
+      num_global_groups=group_sizes.size,
+      fuse_act=fuse_act,
+      size_ep=size_ep,
+      size_row_group=0 if row_group is None else row_group.size,
   )
-  mask = jnp.arange(out.shape[0]) < group_sizes.sum()
-  out = jnp.where(mask[:, None], out, 0)
-  return jnp.zeros_like(out).at[sorted_to_flat].set(out)
+
+  local_group_sizes, row_start = _slice_local_groups(
+      group_sizes, gmm_spec.size_local_groups, group_offset
+  )
+  x_in = _route_inputs(
+      _unpack_activation(x),
+      gather,
+      size_out_m=gmm_spec.size_out_m,
+      row_start=row_start,
+  )
+
+  inter_dtype = gmm_plan.inter_dtype(x.spec)
+  act = _apply_act_fn(_ragged_matmul(x_in, w, local_group_sizes), fuse_act)
+  if w2 is not None:
+    act = _ragged_matmul(act.astype(inter_dtype), w2, local_group_sizes)
+
+  resolved_out_format = out_format_lib.ResolvedActivationFormat.create(
+      out_format,
+      default_dtype=inter_dtype,
+      default_quant=out_format_lib.ResolvedLaneStrided(
+          block_col_size=out_format_lib.tile_size
+      ),
+  )
+  if resolved_out_format.quant is None:
+    act = act.astype(resolved_out_format.dtype)
+
+  out_large = _route_outputs(
+      act, scatter, local_rows=local_group_sizes.sum(), row_start=row_start
+  )
+  return reference_input_pack(out_large, resolved_out_format)
 
 
 def compute_topk(
@@ -358,17 +692,23 @@ def reference_moe(
   )
   group_sizes = jnp.bincount(flat, length=num_experts)
 
-  x_sorted = moe.hidden_states[sorted_to_flat // topk]
   w1 = arg.SingleWeightWrapper.create(
       moe.w1, moe.w1_scale, moe.w1_bias, fused_gate_up=True
   )
   w2 = arg.SingleWeightWrapper.create(moe.w2, moe.w2_scale, moe.w2_bias)
-  out_sorted = reference_gmm(
-      x_sorted, w1, group_sizes, w2=w2, fuse_act=shape.activation
+  rows = reference_routing_gmm(
+      reference_input_pack(moe.hidden_states),
+      w1,
+      group_sizes,
+      w2=w2,
+      gather=arg.RoutingWrapper.create(sorted_to_flat // topk),
+      scatter=arg.RoutingWrapper.create(sorted_to_flat),
+      fuse_act=shape.activation,
   )
-  rows = jnp.zeros_like(out_sorted).at[sorted_to_flat].set(out_sorted)
   dtype = moe.hidden_states.dtype
-  out = topk_reduce(rows, topk_weights.astype(dtype), dtype)
+  out = reference_output_reduce_unpack(
+      rows, topk_weights.astype(dtype), out_dtype=dtype
+  )
   if moe.w1_shared is not None:
     assert moe.w2_shared is not None and moe.w_shared_gate is not None
     out += shared_expert(

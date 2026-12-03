@@ -115,8 +115,16 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
   ):
     w_dtype, tol = dtype_and_tol
     x, w1, _, routing = _make_block_scaled_inputs(num_tokens, w_dtype=w_dtype)
+    x_compact = helper_reference.reference_input_pack(x)
     out = kernel.routing_gmm(
-        helper_reference.xla_input_pack(x),
+        x_compact,
+        w1,
+        gather=routing.gather,
+        fuse_act="silu",
+        **routing.kernel_kwargs,
+    )
+    ref = helper_reference.reference_routing_gmm(
+        x_compact,
         w1,
         gather=routing.gather,
         fuse_act="silu",
@@ -124,9 +132,7 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
     )
     actual = np.asarray(gmm_test_lib.to_large_layout(out)[routing.sorted_rows])
     expected = np.asarray(
-        helper_reference.unfused_gather_gmm(
-            x, w1, routing.group_sizes, routing.gather_indices
-        )[routing.sorted_rows]
+        gmm_test_lib.to_large_layout(ref)[routing.sorted_rows]
     )
     _assert_close(actual, expected, tol)
 
@@ -134,8 +140,16 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
     x, w1, _, routing = _make_block_scaled_inputs(16, has_bias=True)
     assert w1.bias is not None
     w1 = dataclasses.replace(w1, bias=w1.bias * 10)
+    x_compact = helper_reference.reference_input_pack(x)
     out = kernel.routing_gmm(
-        helper_reference.xla_input_pack(x),
+        x_compact,
+        w1,
+        gather=routing.gather,
+        fuse_act="silu",
+        **routing.kernel_kwargs,
+    )
+    ref = helper_reference.reference_routing_gmm(
+        x_compact,
         w1,
         gather=routing.gather,
         fuse_act="silu",
@@ -143,16 +157,15 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
     )
     actual = np.asarray(gmm_test_lib.to_large_layout(out)[routing.sorted_rows])
     expected = np.asarray(
-        helper_reference.unfused_gather_gmm(
-            x, w1, routing.group_sizes, routing.gather_indices
-        )[routing.sorted_rows]
+        gmm_test_lib.to_large_layout(ref)[routing.sorted_rows]
     )
     _assert_close(actual, expected, 0.06)
 
   def test_gather_gmm_mixed_dtypes_f32_acc_and_large_tokens(self):
     x, w1, _, routing = _make_block_scaled_inputs(160, w_dtype=jnp.float8_e5m2)
+    x_compact = helper_reference.reference_input_pack(x)
     out = kernel.routing_gmm(
-        helper_reference.xla_input_pack(x),
+        x_compact,
         w1,
         gather=routing.gather,
         fuse_act="silu",
@@ -161,11 +174,16 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
         ),
         **routing.kernel_kwargs,
     )
+    ref = helper_reference.reference_routing_gmm(
+        x_compact,
+        w1,
+        gather=routing.gather,
+        fuse_act="silu",
+        **routing.kernel_kwargs,
+    )
     actual = np.asarray(gmm_test_lib.to_large_layout(out)[routing.sorted_rows])
     expected = np.asarray(
-        helper_reference.unfused_gather_gmm(
-            x, w1, routing.group_sizes, routing.gather_indices
-        )[routing.sorted_rows]
+        gmm_test_lib.to_large_layout(ref)[routing.sorted_rows]
     )
     _assert_close(actual, expected, 0.12)
 
@@ -173,19 +191,23 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
     x, _, w2, routing = _make_block_scaled_inputs(
         16, hidden_size=512, intermediate_size=512
     )
-    x_sorted = x[routing.gather_indices]
+    x_sorted_compact = helper_reference.reference_input_pack(
+        x[routing.gather_indices]
+    )
     out = kernel.routing_gmm(
-        helper_reference.xla_input_pack(x_sorted),
+        x_sorted_compact,
+        w2,
+        scatter=routing.scatter,
+        **routing.kernel_kwargs,
+    )
+    ref = helper_reference.reference_routing_gmm(
+        x_sorted_compact,
         w2,
         scatter=routing.scatter,
         **routing.kernel_kwargs,
     )
     actual = np.asarray(gmm_test_lib.to_large_layout(out))
-    expected = np.asarray(
-        helper_reference.unfused_gmm_scatter(
-            x_sorted, w2, routing.group_sizes, routing.sorted_to_flat
-        )
-    )
+    expected = np.asarray(gmm_test_lib.to_large_layout(ref))
     rows = routing.scattered_rows
     _assert_close(actual[rows], expected[rows], 0.08)
 
@@ -193,21 +215,25 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
     x, _, w2, routing = _make_block_scaled_inputs(
         16, hidden_size=512, intermediate_size=512
     )
-    x_sorted = x[routing.gather_indices]
+    x_sorted_compact = helper_reference.reference_input_pack(
+        x[routing.gather_indices]
+    )
     out = kernel.routing_gmm(
-        helper_reference.xla_input_pack(x_sorted),
+        x_sorted_compact,
         w2,
         scatter=routing.scatter,
         out_format=_FP8_OUT_FORMAT,
         **routing.kernel_kwargs,
     )
     self.assertEqual(out.data.dtype, jnp.float8_e4m3fn)
-    actual = np.asarray(gmm_test_lib.dequantize_rows(out.data))
-    expected = np.asarray(
-        helper_reference.unfused_gmm_scatter(
-            x_sorted, w2, routing.group_sizes, routing.sorted_to_flat
-        )
+    ref = helper_reference.reference_routing_gmm(
+        x_sorted_compact,
+        w2,
+        scatter=routing.scatter,
+        **routing.kernel_kwargs,
     )
+    actual = np.asarray(gmm_test_lib.dequantize_rows(out.data))
+    expected = np.asarray(gmm_test_lib.to_large_layout(ref))
     rows = routing.scattered_rows
     _assert_close(actual[rows], expected[rows], 0.08)
 
@@ -278,8 +304,9 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
         has_bias=has_bias,
         prepare_scales=prepare_scales,
     )
+    x_compact = helper_reference.reference_input_pack(x)
     out = kernel.routing_gmm(
-        helper_reference.xla_input_pack(x),
+        x_compact,
         w1,
         w2=w2,
         gather=routing.gather,
@@ -288,17 +315,17 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
         custom_plan=custom_plan,
         **routing.kernel_kwargs,
     )
-    actual = np.asarray(gmm_test_lib.to_large_layout(out))
-    expected = np.asarray(
-        helper_reference.unfused_gather_gmm_gmm_scatter(
-            x,
-            w1,
-            w2,
-            routing.group_sizes,
-            routing.gather_indices,
-            routing.sorted_to_flat,
-        )
+    ref = helper_reference.reference_routing_gmm(
+        x_compact,
+        w1,
+        w2=w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        **routing.kernel_kwargs,
     )
+    actual = np.asarray(gmm_test_lib.to_large_layout(out))
+    expected = np.asarray(gmm_test_lib.to_large_layout(ref))
     rows = routing.scattered_rows
     _assert_close(actual[rows], expected[rows], 0.08)
 

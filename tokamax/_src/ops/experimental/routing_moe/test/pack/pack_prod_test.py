@@ -56,7 +56,9 @@ class InputPackProdTest(parameterized.TestCase):
         batch_size, dim_size, dtype=dtype_obj, seed=0
     )
 
-    xla = helper_util.Timed.create(helper_reference.xla_input_pack, case.x)
+    xla = helper_util.Timed.create(
+        helper_reference.reference_input_pack, case.x
+    )
     xla_us = xla.latency_us()
 
     timed_by_tile = {
@@ -114,7 +116,9 @@ class InputPackProdTest(parameterized.TestCase):
         batch_size, dim_size, dtype=dtype_obj, seed=0
     )
 
-    xla = helper_util.Timed.create(helper_reference.xla_input_pack, case.x)
+    xla = helper_util.Timed.create(
+        helper_reference.reference_input_pack, case.x
+    )
     pack = helper_util.Timed.create(kernel.input_pack, case.x)
     case.assert_close(pack.fn(pack.args))
 

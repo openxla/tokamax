@@ -82,12 +82,12 @@ class GmmCase:
   @property
   def x_compact(self) -> arg.ActivationWrapper[jax.Array]:
     """`x` in the compact layout."""
-    return helper_reference.xla_input_pack(self.x)
+    return helper_reference.reference_input_pack(self.x)
 
   @property
   def x_sorted_compact(self) -> arg.ActivationWrapper[jax.Array]:
     """`x_sorted` in the compact layout."""
-    return helper_reference.xla_input_pack(self.x_sorted)
+    return helper_reference.reference_input_pack(self.x_sorted)
 
   @classmethod
   def make_case(

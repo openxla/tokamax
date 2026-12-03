@@ -110,10 +110,7 @@ class PackCase:
   @property
   def expected(self) -> arg.ActivationWrapper[jax.Array]:
     """Reference packed activation in pure XLA."""
-    spec = self.expected_spec
-    return helper_reference.xla_input_pack(
-        self.x, out_dtype=spec.dtype, quant=spec.quant
-    )
+    return helper_reference.reference_input_pack(self.x, self.out_format)
 
   def assert_close(self, actual: arg.ActivationWrapper[jax.Array]) -> None:
     """Asserts that `actual` matches the XLA reference for `out_format`."""

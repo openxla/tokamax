@@ -37,11 +37,11 @@ class OutputReduceProdTest(parameterized.TestCase):
   def test_prod_cases(self, case: helper_cases.Case):
     case_inputs = combine_test_lib.ReduceCase.make_case(case, seed=54321)
     xla = helper_util.Timed.create(
-        helper_reference.xla_output_reduce_unpack,
-        case_inputs.rows_clean_compact,
+        helper_reference.reference_output_reduce_unpack,
+        case_inputs.rows_compact,
         case_inputs.topk_weights,
         case_inputs.topk_indices,
-        case_inputs.group_offset.reshape(()),
+        case_inputs.group_offset,
         num_local_experts=case_inputs.num_local_experts,
     )
     timed_kernel = helper_util.Timed.create(
