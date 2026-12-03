@@ -162,6 +162,7 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
       is_mqa: bool = False,
       mask_value: float = base.DEFAULT_MASK_VALUE,
       attn_logits_soft_cap: float | None = None,
+      sm_scale: float = 1.0,
       dropout_rate: float = 0.0,
       prng_key: jax.Array | None = None,
       return_residuals: bool = False,
@@ -193,6 +194,7 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
     splash_config = dataclasses.replace(
         splash_attention_kernel.SplashConfig.get_default(),
         attn_logits_soft_cap=attn_logits_soft_cap,
+        sm_scale=sm_scale,
         dropout_rate=dropout_rate,
         block_q=config.block_q_dkv,
         block_kv=config.block_kv_dkv,

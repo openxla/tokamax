@@ -449,6 +449,8 @@ class SplashConfig:
   # The kernel skips its own q scaling and returns dq, dk w.r.t. the
   # pre-scaled input (both divided by LOG2E). Subsumes dkv_reuse_scaled_q.
   q_prescaled_log2e: bool = False
+  # Optional logits scaling factor applied to logits.
+  sm_scale: float = 1.0
   # Set by _make_splash_attention when the static dkv schedule visits every q
   # block in a single contiguous run, allowing dq_reduction_steps=1 to write dq
   # directly from VMEM without HBM read-modify-write aliasing.
@@ -486,6 +488,10 @@ class SplashConfig:
       raise ValueError("Only the fused bwd kernel is supported.")
     if self.q_prescaled_log2e and not self.use_base2_exp:
       raise ValueError("q_prescaled_log2e requires use_base2_exp=True.")
+    if self.q_prescaled_log2e and self.sm_scale != 1.0:
+      raise ValueError(
+          "q_prescaled_log2e cannot be combined with sm_scale != 1.0."
+      )
 
     if self.dropout_rate:
       # The backward regenerates the mask rather than reloading it, so the two
@@ -827,6 +833,11 @@ def flash_attention_kernel(
   float32 = jnp.float32
   HEAD_DIM_MINOR = QKVLayout.HEAD_DIM_MINOR
   dropout_rate = config.dropout_rate
+  sm_scale = config.sm_scale
+  if config.use_base2_exp:
+    logits_scale = sm_scale * LOG2E
+  else:
+    logits_scale = sm_scale
   attn_logits_soft_cap = config.attn_logits_soft_cap
   if attn_logits_soft_cap is not None and config.use_base2_exp:
     attn_logits_soft_cap *= LOG2E
@@ -1070,6 +1081,7 @@ def flash_attention_kernel(
         and not config.q_prescaled_log2e
         and q_scales_ref is None
         and not _is_fp8(q)
+        and sm_scale == 1.0
     ):
       q *= LOG2E
 
@@ -1090,6 +1102,8 @@ def flash_attention_kernel(
       qk *= jnp.tile(q_scales_ref[rows], (1, 1, nk // NUM_LANES))
     if k_scales_ref is not None:
       qk *= k_scales_ref[:1, slice_k]
+    if sm_scale != 1.0:
+      qk = qk * logits_scale
 
     qk = _apply_mask_and_soft_cap(
         qk,
@@ -2566,6 +2580,11 @@ def _flash_attention_dq_kernel(
   del mask_next_ref, active_rows_ref
   float32 = jnp.float32
   HEAD_DIM_MINOR = QKVLayout.HEAD_DIM_MINOR
+  sm_scale = config.sm_scale
+  if config.use_base2_exp:
+    logits_scale = sm_scale * LOG2E
+  else:
+    logits_scale = sm_scale
   attn_logits_soft_cap = config.attn_logits_soft_cap
   if attn_logits_soft_cap is not None and config.use_base2_exp:
     attn_logits_soft_cap *= LOG2E
@@ -2588,7 +2607,12 @@ def _flash_attention_dq_kernel(
 
   def body(has_partial_mask: bool = False):
     q = q_ref[...] if config.q_layout == HEAD_DIM_MINOR else q_ref[...].mT
-    if config.use_base2_exp and not config.q_prescaled_log2e and not _is_fp8(q):
+    if (
+        config.use_base2_exp
+        and not config.q_prescaled_log2e
+        and not _is_fp8(q)
+        and sm_scale == 1.0
+    ):
       q *= LOG2E
     # We keep k and v possibly transposed, since they are RHS of dots.
     k = k_ref[...]
@@ -2601,6 +2625,8 @@ def _flash_attention_dq_kernel(
         NT_DIM_NUMBERS if config.k_layout == HEAD_DIM_MINOR else NN_DIM_NUMBERS
     )
     qk_uncapped = lax.dot_general(q, k, qk_dims, preferred_element_type=float32)
+    if sm_scale != 1.0:
+      qk_uncapped = qk_uncapped * logits_scale
 
     qk = _apply_mask_and_soft_cap(
         qk_uncapped,
@@ -2653,7 +2679,7 @@ def _flash_attention_dq_kernel(
 
   @pl.when(should_write)
   def end():
-    dq_ref[...] = dq_scratch_ref[...].astype(dq_ref.dtype)
+    dq_ref[...] = (dq_scratch_ref[...] * sm_scale).astype(dq_ref.dtype)
 
 
 def _use_transposed_dq_matmul(
@@ -2785,6 +2811,11 @@ def _flash_attention_dkv_kernel(
   del mask_next_ref
   HEAD_DIM_MINOR = QKVLayout.HEAD_DIM_MINOR
   dropout_rate = config.dropout_rate
+  sm_scale = config.sm_scale
+  if config.use_base2_exp:
+    logits_scale = sm_scale * LOG2E
+  else:
+    logits_scale = sm_scale
   attn_logits_soft_cap = config.attn_logits_soft_cap
   if attn_logits_soft_cap is not None and config.use_base2_exp:
     attn_logits_soft_cap *= LOG2E
@@ -2878,6 +2909,7 @@ def _flash_attention_dkv_kernel(
         and not config.q_prescaled_log2e
         and q_scales_ref is None
         and not _is_fp8(q)
+        and sm_scale == 1.0
     ):
       scaled_q = q * LOG2E
     else:
@@ -2956,6 +2988,8 @@ def _flash_attention_dkv_kernel(
           qk_b *= jnp.tile(
               k_scales_ref[kv_rows, :], (1, (bq - q0) // NUM_LANES)
           )
+        if sm_scale != 1.0:
+          qk_b = qk_b * logits_scale
         p_b = exp(
             _apply_mask_and_soft_cap(
                 qk_b,
@@ -2998,7 +3032,8 @@ def _flash_attention_dkv_kernel(
         if q_dk_scales_ref is not None:
           dk_b *= q_dk_scales_ref[:1, :]
         if (
-            config.use_base2_exp
+            sm_scale == 1.0
+            and config.use_base2_exp
             and q_dk_ref is None
             and (config.q_prescaled_log2e or config.dkv_reuse_scaled_q)
         ):
@@ -3020,7 +3055,7 @@ def _flash_attention_dkv_kernel(
               part = dq_b[(qb - ki) * sq : (qb - ki + 1) * sq]
               prev = dq_acc.get(qb)
               dq_acc[qb] = part if prev is None else prev + part
-            dq_band = dq_acc.pop(ki)
+            dq_band = dq_acc.pop(ki) * sm_scale
             q_band = pl.ds(q0, sq)
             if dq_alias is not None:
               dq_ref[q_band, :] = (
@@ -3071,6 +3106,9 @@ def _flash_attention_dkv_kernel(
       qk_uncapped *= q_scales_ref[:1, :]
     if k_scales_ref is not None:
       qk_uncapped *= jnp.tile(k_scales_ref[slice_k, :], (1, bq // NUM_LANES))
+
+    if sm_scale != 1.0:
+      qk_uncapped = qk_uncapped * logits_scale
 
     qk = _apply_mask_and_soft_cap(
         qk_uncapped,
@@ -3159,7 +3197,8 @@ def _flash_attention_dkv_kernel(
       dk *= q_dk_scales_ref[:1, :]
     # Post-dK correction to undo the LOG2E scaling.
     if (
-        config.use_base2_exp
+        sm_scale == 1.0
+        and config.use_base2_exp
         and q_dk_ref is None
         and (config.q_prescaled_log2e or config.dkv_reuse_scaled_q)
     ):
@@ -3177,12 +3216,13 @@ def _flash_attention_dkv_kernel(
         dq_scratch_ref[...] += dq
       else:
         # Compute block size == memory block size
+        dq_out = dq * sm_scale
         if dq_alias is not None:
-          dq_ref[...] = (dq_alias[...].astype(jnp.float32) + dq).astype(
+          dq_ref[...] = (dq_alias[...].astype(jnp.float32) + dq_out).astype(
               dq_ref.dtype
           )
         else:
-          dq_ref[...] = dq.astype(dq_ref.dtype)
+          dq_ref[...] = dq_out.astype(dq_ref.dtype)
 
   if dq_scratch_ref is not None:
 
@@ -3213,19 +3253,20 @@ def _flash_attention_dkv_kernel(
 
     @pl.when(should_write_dq)
     def _write_dq_scratch():
+      dq_out = dq_scratch_ref[...] * sm_scale
       if dq_alias is not None:
         dq_ref[...] = (
-            dq_alias[...].astype(jnp.float32) + dq_scratch_ref[...]
+            dq_alias[...].astype(jnp.float32) + dq_out
         ).astype(dq_ref.dtype)
       else:
-        dq_ref[...] = dq_scratch_ref[...].astype(dq_ref.dtype)
+        dq_ref[...] = dq_out.astype(dq_ref.dtype)
 
   if dk_alias is None:
     assert dv_alias is None
 
     @pl.when(should_write)
     def _():
-      dk_ref[...] = dk_scratch_ref[...].astype(dk_ref.dtype)
+      dk_ref[...] = (dk_scratch_ref[...] * sm_scale).astype(dk_ref.dtype)
       dv_ref[...] = dv_scratch_ref[...].astype(dv_ref.dtype)
 
   else:
@@ -3234,12 +3275,13 @@ def _flash_attention_dkv_kernel(
 
     @pl.when(jnp.logical_and(should_write, first_q_head_in_kv_group))
     def _():
-      dk_ref[...] = dk_scratch_ref[...].astype(dk_ref.dtype)
+      dk_ref[...] = (dk_scratch_ref[...] * sm_scale).astype(dk_ref.dtype)
       dv_ref[...] = dv_scratch_ref[...].astype(dv_ref.dtype)
 
     @pl.when(jnp.logical_and(should_write, _not(first_q_head_in_kv_group)))
     def _():
-      dk_ref[...] = dk_alias[...] + dk_scratch_ref[...].astype(dk_ref.dtype)
+      dk_out = (dk_scratch_ref[...] * sm_scale).astype(dk_ref.dtype)
+      dk_ref[...] = dk_alias[...] + dk_out
       dv_ref[...] = dv_alias[...] + dv_scratch_ref[...].astype(dv_ref.dtype)
 
 

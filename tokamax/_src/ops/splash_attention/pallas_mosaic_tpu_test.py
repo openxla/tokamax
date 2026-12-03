@@ -597,6 +597,49 @@ class PallasMosaicTpuSplashAttentionTest(parameterized.TestCase):
     q, k, v, do = numerics.random_initialize((q_s, q_s, q_s, q_s), seed=22)
     self._test_attention(q, k, v, do, mask=mask_fn(seq_len))
 
+  @parameterized.parameters(None, 20.0)
+  def test_sm_scale(self, attn_logits_soft_cap):
+    num_heads, seq_len, head_dim = 4, 128, 64
+    shape = jax.ShapeDtypeStruct((num_heads, seq_len, head_dim), jnp.float32)
+    q, k, v, do = numerics.random_initialize((shape,) * 4, seed=12)
+    sm_scale = 0.3
+
+    @functools.partial(jax.jit, static_argnums=0)
+    def fwd_bwd(fn, q_, k_, v_, do_):
+      out, vjp_fn = jax.vjp(fn, q_, k_, v_)
+      return out, vjp_fn(do_)
+
+    out, grads = fwd_bwd(
+        functools.partial(
+            PallasTpuSplash(),
+            mask=base.CAUSAL_MASK,
+            attn_logits_soft_cap=attn_logits_soft_cap,
+            sm_scale=sm_scale,
+        ),
+        q,
+        k,
+        v,
+        do,
+    )
+    with jax.default_matmul_precision("highest"):
+      ref_out, ref_grads = fwd_bwd(
+          lambda q_, k_, v_: ReferenceSplash()(
+              q_ * sm_scale,
+              k_,
+              v_,
+              mask=base.CAUSAL_MASK,
+              attn_logits_soft_cap=attn_logits_soft_cap,
+          ),
+          q,
+          k,
+          v,
+          do,
+      )
+
+    chex.assert_trees_all_close(
+        (out, grads), (ref_out, ref_grads), atol=0.1, rtol=0.05
+    )
+
 
 if __name__ == "__main__":
   absltest.main()
