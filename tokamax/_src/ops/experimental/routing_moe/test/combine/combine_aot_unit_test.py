@@ -218,6 +218,23 @@ class OutputReduceAotTest(parameterized.TestCase):
     self._compile_and_check_vmem(rows, cols, topk, act_format, topology_name)
 
   @parameterized.product(
+      cols=[2048, 4096],
+      block_col_size=[512, 1024],
+      topology_name=["tpu7x=1x1x1", "tpu8t=1x1x1"],
+  )
+  def test_aot_sub_row_lane_strided(
+      self,
+      cols: int,
+      block_col_size: int,
+      topology_name: str,
+  ):
+    act_format = out_format.ResolvedActivationFormat(
+        dtype=jnp.float8_e4m3fn.dtype,
+        quant=out_format.ResolvedLaneStrided(block_col_size=block_col_size),
+    )
+    self._compile_and_check_vmem(128, cols, 10, act_format, topology_name)
+
+  @parameterized.product(
       rows=[128],
       cols=[4096],
       topk=[10],

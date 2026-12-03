@@ -55,8 +55,23 @@ class Config:
     return layout_util.get_packing(self.plan.acc_dtype)
 
   @property
-  def quant_scale_offset(self) -> int:
-    return self.spec.hidden_size // (self.in_packing * self.lanes)
+  def num_quant_blocks(self) -> int:
+    block_col_size = self.spec.quant_block_col_size
+    if block_col_size is None:
+      return 0
+    return self.spec.hidden_size // block_col_size
+
+  @property
+  def quant_block_in_chunks(self) -> int:
+    block_col_size = self.spec.quant_block_col_size
+    assert block_col_size is not None
+    return block_col_size // (self.in_packing * self.lanes)
+
+  @property
+  def quant_block_acc_chunks(self) -> int:
+    block_col_size = self.spec.quant_block_col_size
+    assert block_col_size is not None
+    return block_col_size // (self.acc_packing * self.lanes)
 
   @property
   def acc_chunks(self) -> int:

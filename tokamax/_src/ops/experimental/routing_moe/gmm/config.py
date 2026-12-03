@@ -320,12 +320,13 @@ class ActivationConfig:
   """Resolved spec, routing mode, and memory space of an activation.
 
   When `spec.quant` is `LaneStridedQuantSpec`, each row in compact layout
-  `[m, n // (packing * lanes) + 1, packing, lanes]` stores its logical chunks
-  followed by one trailing chunk of `f32` per-lane scales (`absmax /
-  dtype_max`, with lane `l` covering columns `l, l + lanes, ...`). Because the
-  trailing chunk stores `f32` bit patterns inside a narrow-dtype buffer,
-  consumers must reinterpret that chunk as raw bytes rather than narrow-float
-  values.
+  `[m, n // (packing * lanes) + num_blocks, packing, lanes]` interleaves
+  `num_blocks = n // block_col_size` blocks, each holding `block_col_size //
+  (packing * lanes)` payload chunks followed by one chunk of `f32` per-lane
+  scales (`absmax / dtype_max`, with lane `l` covering columns `l, l + lanes,
+  ...` within that block). Because scale chunks store `f32` bit patterns inside
+  a narrow-dtype buffer, consumers must reinterpret them as raw bytes rather
+  than narrow-float values.
   """
 
   spec: tensor_spec.ActivationSpec
@@ -565,11 +566,6 @@ class RoutingGmmConfig:
       raise ValueError(
           f"Output cols {self.spec.size_out_n} must fill whole"
           f" {out_spec.dtype} chunks."
-      )
-    if self.num_n != 1:
-      # The per-lane scale is taken over the whole output row.
-      raise NotImplementedError(
-          "A quantized output does not support N dim tiling yet."
       )
     if out_spec.quant.block_col_size != self.plan.tile_n:
       raise ValueError(

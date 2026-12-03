@@ -28,19 +28,21 @@ from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 
 
-@functools.partial(jax.jit, static_argnames=("dtype",))
+@functools.partial(jax.jit, static_argnames=("dtype", "block_col_size"))
 def quantize_to_compact(
     rows: jax.Array,
     dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
     *,
     valid: jax.Array | None = None,
+    block_col_size: int | None = None,
 ) -> arg.ActivationWrapper[jax.Array]:
-  """Quantizes `[m, hidden]` rows to `[m, chunks + 1, 4, 128]` with scales."""
+  """Quantizes `[m, hidden]` rows to compact layout with embedded scales."""
   dtype = jnp.dtype(dtype)
+  block_cols = rows.shape[1] if block_col_size is None else block_col_size
   packed = helper_reference.xla_input_pack(
       rows,
       out_dtype=dtype,
-      quant=spec_lib.LaneStridedQuantSpec(block_col_size=rows.shape[1]),
+      quant=spec_lib.LaneStridedQuantSpec(block_col_size=block_cols),
   )
   if valid is None:
     return packed
@@ -52,17 +54,19 @@ def quantize_to_compact(
   )
 
 
-@jax.jit
-def dequantize_compact(x: jax.Array) -> jax.Array:
-  """Dequantizes `[m, chunks + 1, 4, 128]` rows to `f32[m, hidden]`."""
-  scale_bytes = jax.lax.bitcast_convert_type(x, jnp.uint8)[:, -1]
+@functools.partial(jax.jit, static_argnames=("num_blocks",))
+def dequantize_compact(x: jax.Array, *, num_blocks: int = 1) -> jax.Array:
+  """Dequantizes compact rows with `num_blocks` scale chunks to `f32[m, h]`."""
+  m, total_chunks, packing, lanes = x.shape
+  block_chunks = total_chunks // num_blocks
+  blocks = x.reshape(m, num_blocks, block_chunks, packing, lanes)
+  scale_bytes = jax.lax.bitcast_convert_type(blocks, jnp.uint8)[:, :, -1]
   scales = jax.lax.bitcast_convert_type(
-      jnp.swapaxes(scale_bytes, 1, 2), jnp.float32
+      jnp.swapaxes(scale_bytes, 2, 3), jnp.float32
   )
-  payload = x[:, :-1]
-  m, lanes = scales.shape
-  chunks = payload.astype(jnp.float32).reshape(m, -1, lanes)
-  return (chunks * scales[:, None, :]).reshape(m, -1)
+  payload = blocks[:, :, :-1]
+  chunks = payload.astype(jnp.float32).reshape(m, num_blocks, -1, lanes)
+  return (chunks * scales[:, :, None, :]).reshape(m, -1)
 
 
 @dataclasses.dataclass(frozen=True)

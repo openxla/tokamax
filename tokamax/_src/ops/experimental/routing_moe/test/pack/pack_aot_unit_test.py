@@ -115,17 +115,23 @@ class InputPackAotTest(parameterized.TestCase):
     )
     self.assertEqual(two_chunks.quant_col_size, 2 * 128 * packing)
 
-    # Lane-strided sub-row quantization remains unsupported.
+    # Lane-strided sub-row quantization embeds one scale chunk per block.
     lane_strided = spec_lib.ActivationSpec(
         row_size=16,
         col_size=2048,
         dtype=jnp.dtype(jnp.float8_e4m3fn),
         quant=spec_lib.LaneStridedQuantSpec(block_col_size=512),
     )
-    with self.assertRaisesRegex(
-        NotImplementedError, "Sub-row LaneStridedQuantSpec"
-    ):
-      _ = lane_strided.quant_col_size
+    self.assertEqual(lane_strided.quant_col_size, 4 * 128 * packing)
+    self.assertEqual(lane_strided.num_scale_chunks, 4)
+
+    with self.assertRaisesRegex(ValueError, "compact chunk width"):
+      spec_lib.ActivationSpec(
+          row_size=16,
+          col_size=2048,
+          dtype=jnp.dtype(jnp.float8_e4m3fn),
+          quant=spec_lib.LaneStridedQuantSpec(block_col_size=256),
+      )
 
   def test_input_pack_invalid_shapes_raise_value_error(self):
     device = _tpu_device()

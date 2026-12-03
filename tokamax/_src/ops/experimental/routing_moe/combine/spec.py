@@ -71,3 +71,10 @@ class OutputReduceSpec:
   @property
   def is_quantized(self) -> bool:
     return self.rows.quant is not None
+
+  @property
+  def quant_block_col_size(self) -> int | None:
+    if self.rows.quant is None:
+      return None
+    assert isinstance(self.rows.quant, tensor_spec.LaneStridedQuantSpec)
+    return self.rows.quant.block_col_size

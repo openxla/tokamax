@@ -205,6 +205,24 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         spec.LaneStridedQuantSpec(block_col_size=size_n),
     )
 
+  def test_n_tiled_quantized_output_resolves_per_tile_scales(self):
+    fmt = out_format_lib.ActivationFormat(
+        dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
+    )
+    cfg = _make_config(
+        8,
+        gmm_plan.RoutingGmmPlan(tile_n=512),
+        out_format=fmt,
+        size_n=1536,
+    )
+    self.assertEqual(cfg.num_n, 3)
+    self.assertEqual(
+        cfg.out.spec.quant, spec.LaneStridedQuantSpec(block_col_size=512)
+    )
+    self.assertEqual(cfg.out.spec.num_logical_chunks, 3)
+    self.assertEqual(cfg.out.spec.num_scale_chunks, 3)
+    self.assertEqual(cfg.out.spec.num_physical_chunks, 6)
+
   def test_explicit_quant_block_col_size_matching_tile_n_is_preserved(self):
     fmt = out_format_lib.ActivationFormat(
         dtype=jnp.float8_e4m3fn,

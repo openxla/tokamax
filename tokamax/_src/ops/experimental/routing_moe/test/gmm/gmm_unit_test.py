@@ -267,6 +267,69 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         lane_max, float(jnp.finfo(jnp.float8_e4m3fn).max)
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="top1_odd_num_gm_tile_n_512",
+          case_spec=helper_cases.TOP1_200,
+          tile_n=512,
+          tile_m=80,
+      ),
+      dict(
+          testcase_name="top1_even_num_gm_tile_n_1024",
+          case_spec=helper_cases.TOP1_200,
+          tile_n=1024,
+          tile_m=64,
+      ),
+      dict(
+          testcase_name="prefill_16e_tile_n_512",
+          case_spec=helper_cases.PREFILL_16E,
+          tile_n=512,
+          tile_m=None,
+      ),
+  )
+  def test_gmm_scatter_fp8_n_tiled(
+      self,
+      case_spec: helper_cases.Case,
+      tile_n: int,
+      tile_m: int | None,
+  ):
+    case = gmm_test_lib.GmmCase.make_case(case_spec)
+    routing = case.routing
+    out = kernel.routing_gmm(
+        case.x_sorted_compact,
+        case.w1,
+        scatter=routing.scatter,
+        out_format=_FP8_OUT_FORMAT,
+        custom_plan=gmm_plan.RoutingGmmPlan(tile_n=tile_n, tile_m=tile_m),
+        **routing.kernel_kwargs,
+    )
+    num_blocks = case.w1.spec.out_size // tile_n
+    self.assertEqual(out.spec.dtype, jnp.float8_e4m3fn)
+    self.assertEqual(
+        out.spec.quant, spec.LaneStridedQuantSpec(block_col_size=tile_n)
+    )
+    self.assertEqual(out.spec.num_scale_chunks, num_blocks)
+    expected = helper_reference.reference_gmm(
+        case.x_sorted[routing.sorted_rows],
+        case.w1,
+        routing.local_group_sizes,
+    )
+    rows = np.asarray(routing.scattered_rows)
+    deq = np.asarray(
+        gmm_test_lib.dequantize_rows(out.data, num_blocks=num_blocks)
+    )[rows]
+    expected = np.asarray(expected, np.float32)
+    self.assertLessEqual(_rel_diff(deq, expected), 2**-4)
+    # Each block's lane max lands on the fp8 max.
+    payload, _ = gmm_test_lib.split_scaled_rows(out.data, num_blocks=num_blocks)
+    payload = np.asarray(payload, np.float32)[rows]
+    lane_max = np.abs(
+        payload.reshape(len(rows), num_blocks, -1, 128)
+    ).max(axis=2)
+    np.testing.assert_array_equal(
+        lane_max, float(jnp.finfo(jnp.float8_e4m3fn).max)
+    )
+
   def test_gmm_scatter_fp8_zero_row_has_zero_scale(self):
     # A zero row has a zero absmax, so its scales and payload are all 0.
     case = gmm_test_lib.GmmCase.make_case(helper_cases.TOP1_200)

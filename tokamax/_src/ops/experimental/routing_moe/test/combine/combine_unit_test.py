@@ -185,6 +185,73 @@ class OutputReduceUnitTest(parameterized.TestCase):
     )
     np.testing.assert_allclose(shard_sum, dense, rtol=2e-2, atol=2e-2)
 
+  @parameterized.parameters(512, 1024)
+  def test_sub_row_lane_strided(self, block_col_size: int):
+    shape = helper_shapes.MoEShape("tiled", 512, 10, 2048, 1024)
+    case = combine_test_lib.ReduceCase.make_case(
+        helper_cases.Case("tiled", shape, num_tokens=256),
+        in_dtype=jnp.float8_e4m3fn,
+        seed=77,
+    )
+    num_blocks = shape.hidden_size // block_col_size
+    rows = combine_test_lib.quantize_to_compact(
+        case.rows, jnp.float8_e4m3fn, block_col_size=block_col_size
+    )
+    actual = kernel.output_reduce_unpack(
+        rows, case.topk_weights, out_dtype=jnp.bfloat16
+    )
+    expected = helper_reference.topk_reduce(
+        combine_test_lib.dequantize_compact(rows.data, num_blocks=num_blocks),
+        case.topk_weights,
+        jnp.bfloat16,
+    )
+    np.testing.assert_allclose(actual, expected, rtol=2e-2, atol=2e-2)
+
+  @parameterized.parameters(512, 1024)
+  def test_sub_row_lane_strided_ragged(self, block_col_size: int):
+    shape = helper_shapes.MoEShape("tiled", 512, 10, 2048, 1024)
+    case = combine_test_lib.ReduceCase.make_case(
+        helper_cases.Case(
+            "tiled",
+            shape,
+            num_tokens=256,
+            sharding=helper_cases.MoESharding(ep=8),
+        ),
+        in_dtype=jnp.float8_e4m3fn,
+        seed=77,
+    )
+    num_blocks = shape.hidden_size // block_col_size
+    local = case.num_local_experts
+    w_local = helper_reference.local_pick_weights(
+        case.topk_weights, case.topk_indices, 0, local
+    )
+    valid = w_local.reshape(-1) != 0
+    rows = combine_test_lib.quantize_to_compact(
+        case.rows,
+        jnp.float8_e4m3fn,
+        valid=valid,
+        block_col_size=block_col_size,
+    )
+    actual = kernel.output_reduce_unpack(
+        rows,
+        case.topk_weights,
+        case.topk_indices,
+        0,
+        local,
+        out_dtype=jnp.bfloat16,
+    )
+    clean_rows = combine_test_lib.quantize_to_compact(
+        case.rows, jnp.float8_e4m3fn, block_col_size=block_col_size
+    )
+    expected = helper_reference.topk_reduce(
+        combine_test_lib.dequantize_compact(
+            clean_rows.data, num_blocks=num_blocks
+        ),
+        w_local,
+        jnp.bfloat16,
+    )
+    np.testing.assert_allclose(actual, expected, rtol=2e-2, atol=2e-2)
+
   @parameterized.parameters(jnp.bfloat16, jnp.float8_e4m3fn)
   def test_all_zero_weights(self, in_dtype: jax.typing.DTypeLike):
     """Zero weights produce zeros without reading the (NaN) rows."""

@@ -379,20 +379,30 @@ class XlaInputPackTest(parameterized.TestCase):
         dequant, np.asarray(x, np.float32), rtol=0.07, atol=1e-4
     )
 
-  def test_lane_strided_quantized(self):
+  @parameterized.parameters(1024, 512)
+  def test_lane_strided_quantized(self, block_col_size: int):
     rows, cols = 8, 1024
+    num_blocks = cols // block_col_size
     x = jax.random.normal(jax.random.key(2), (rows, cols), dtype=jnp.bfloat16)
     x = x.at[0].set(0)
-    quant = spec.LaneStridedQuantSpec(block_col_size=cols)
+    quant = spec.LaneStridedQuantSpec(block_col_size=block_col_size)
     packed = helper_reference.xla_input_pack(
         x, out_dtype=jnp.float8_e4m3fn, quant=quant
     )
     self.assertEqual(packed.spec.quant, quant)
-    data, scales = _unpack_scales(packed)
-    self.assertEqual(scales.shape, (rows, 128))
-    dequant = (
-        data.astype(np.float32).reshape(rows, -1, 128) * scales[:, None, :]
-    ).reshape(rows, cols)
+    self.assertEqual(packed.spec.num_scale_chunks, num_blocks)
+    blocks = packed.data.reshape(rows, num_blocks, -1, 4, 128)
+    scale_bytes = jax.lax.bitcast_convert_type(blocks, jnp.uint8)[:, :, -1]
+    scales = np.asarray(
+        jax.lax.bitcast_convert_type(
+            jnp.swapaxes(scale_bytes, 2, 3), jnp.float32
+        )
+    )
+    self.assertEqual(scales.shape, (rows, num_blocks, 128))
+    data = np.asarray(blocks[:, :, :-1], np.float32).reshape(
+        rows, num_blocks, -1, 128
+    )
+    dequant = (data * scales[:, :, None, :]).reshape(rows, cols)
     np.testing.assert_allclose(
         dequant, np.asarray(x, np.float32), rtol=0.07, atol=1e-4
     )

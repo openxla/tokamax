@@ -751,6 +751,36 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         remote_scatter=remote_scatter,
     )
 
+  @parameterized.product(
+      tile_n=[512, 1024],
+      remote_scatter=[False, True],
+  )
+  def test_n_tiled_quantized_scatter(
+      self,
+      tile_n: int,
+      remote_scatter: bool,
+  ):
+    case = helper_cases.Case(
+        "n_tiled_quant_scatter",
+        dataclasses.replace(
+            helper_shapes.BASIC,
+            name="n_tiled_quant_scatter",
+            hidden_size=2048,
+            intermediate_size=2048,
+        ),
+        256,
+        helper_cases.MoESharding(ep=4 if remote_scatter else 1),
+    )
+    self._check_unfused(
+        case,
+        topology="tpu7x=2x2x1",
+        out_format=out_format_lib.ActivationFormat(
+            dtype=jnp.float8_e4m3fn, quant=out_format_lib.LaneStrided()
+        ),
+        remote_scatter=remote_scatter,
+        custom_plan=gmm_plan.RoutingGmmPlan(tile_n=tile_n),
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -172,42 +172,55 @@ def to_large_layout(out: arg.ActivationWrapper[jax.Array]) -> jax.Array:
   return out.data.reshape(out.spec.large_shape)
 
 
-def split_scaled_rows(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+def split_scaled_rows(
+    x: jax.Array, *, num_blocks: int = 1
+) -> tuple[jax.Array, jax.Array]:
   """Splits compact quantized output rows into payload values and f32 scales.
 
   Args:
-    x: Compact output array of shape `[m, chunks + 1, 4, lanes]` from
+    x: Compact output array of shape `[m, chunks + num_blocks, 4, lanes]` from
       `routing_gmm`.
+    num_blocks: Number of lane-strided quantization blocks per row (`num_n`).
 
   Returns:
     A `(payload, scales)` pair where `payload` has shape `[m, chunks * 4 *
-    lanes]` with dtype `x.dtype` and `scales` has shape `f32[m, lanes]`.
+    lanes]` with dtype `x.dtype` and `scales` has shape `f32[m, lanes]` when
+    `num_blocks == 1` or `f32[m, num_blocks, lanes]` otherwise.
   """
   # The scale bytes are not fp8 values: moved as fp8, a NaN-pattern byte may
   # come back canonicalized, so they are bytes from the start.
-  scale_bytes = jax.lax.bitcast_convert_type(x, jnp.uint8)[:, -1]
+  m, total_chunks, packing, lanes = x.shape
+  block_chunks = total_chunks // num_blocks
+  blocks = x.reshape(m, num_blocks, block_chunks, packing, lanes)
+  scale_bytes = jax.lax.bitcast_convert_type(blocks, jnp.uint8)[:, :, -1]
   scales = jax.lax.bitcast_convert_type(
-      jnp.swapaxes(scale_bytes, 1, 2), jnp.float32
+      jnp.swapaxes(scale_bytes, 2, 3), jnp.float32
   )
-  payload = x[:, :-1]
+  payload = blocks[:, :, :-1].reshape(m, -1, packing, lanes)
+  if num_blocks == 1:
+    scales = scales[:, 0]
   return payload.reshape(layout_util.to_large_shape(payload.shape)), scales
 
 
-def dequantize_rows(x: jax.Array) -> jax.Array:
+def dequantize_rows(x: jax.Array, *, num_blocks: int = 1) -> jax.Array:
   """Dequantizes compact `routing_gmm` output rows to `f32[m, cols]`.
 
   Args:
-    x: Compact output array of shape `[m, chunks + 1, 4, lanes]` from
+    x: Compact output array of shape `[m, chunks + num_blocks, 4, lanes]` from
       `routing_gmm`.
+    num_blocks: Number of lane-strided quantization blocks per row (`num_n`).
 
   Returns:
-    Dequantized `f32[m, cols]` array where column `c` is scaled by lane
-    `c % lanes`.
+    Dequantized `f32[m, cols]` array where column `c` in block `b` is scaled by
+    lane `c % lanes` of block `b`.
   """
-  payload, scales = split_scaled_rows(x)
-  m, lanes = scales.shape
-  chunks = payload.astype(jnp.float32).reshape(m, -1, lanes)
-  return (chunks * scales[:, None, :]).reshape(m, -1)
+  payload, scales = split_scaled_rows(x, num_blocks=num_blocks)
+  m, lanes = x.shape[0], x.shape[-1]
+  if num_blocks == 1:
+    chunks = payload.astype(jnp.float32).reshape(m, -1, lanes)
+    return (chunks * scales[:, None, :]).reshape(m, -1)
+  chunks = payload.astype(jnp.float32).reshape(m, num_blocks, -1, lanes)
+  return (chunks * scales[:, :, None, :]).reshape(m, -1)
 
 
 @jax.jit(

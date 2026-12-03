@@ -58,10 +58,11 @@ def _quantize_activation(
       grouped = _pad_last(x_f32, block_size).reshape(rows, -1, block_size)
       q, scales = _quantize_and_get_scales(grouped, dtype)
       scales = _pad_last(scales, lanes, mode="edge")
-    case spec_lib.LaneStridedQuantSpec():
-      grouped = x_f32.reshape(rows, -1, lanes).swapaxes(1, 2)
+    case spec_lib.LaneStridedQuantSpec(block_col_size=block_col_size):
+      num_blocks = cols // block_col_size
+      grouped = x_f32.reshape(rows, num_blocks, -1, lanes).swapaxes(2, 3)
       q, scales = _quantize_and_get_scales(grouped, dtype)
-      q = q.swapaxes(1, 2)
+      q = q.swapaxes(2, 3)
 
   q_x = q.reshape(rows, -1)[:, :cols]
   scales = scales.reshape(rows, -1, lanes)
@@ -90,7 +91,15 @@ def xla_input_pack(
   scales_u32 = jax.lax.bitcast_convert_type(
       scales.astype(jnp.float32), jnp.uint32
   )
-  out_u32 = jnp.concatenate([payload_u32, scales_u32], axis=1)
+  if isinstance(quant, spec_lib.LaneStridedQuantSpec):
+    num_blocks = cols // quant.block_col_size
+    payload_blocks = payload_u32.reshape(rows, num_blocks, -1, 128)
+    scale_blocks = scales_u32[:, :, None, :]
+    out_u32 = jnp.concatenate([payload_blocks, scale_blocks], axis=2).reshape(
+        rows, -1, 128
+    )
+  else:
+    out_u32 = jnp.concatenate([payload_u32, scales_u32], axis=1)
   out = jax.lax.bitcast_convert_type(out_u32, dtype).swapaxes(-2, -1)
   return arg.ActivationWrapper(data=out, scale=None, spec=out_spec)
 

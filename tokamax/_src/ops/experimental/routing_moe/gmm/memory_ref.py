@@ -562,13 +562,12 @@ class QuantStash:
         ratio=ratio,
     )
 
-  def _stash_slot(self, gm_id: jax.Array | int) -> jax.Array:
-    count = self.stash.shape[0]
-    # Tiles cycle through the stash slots, and adding count keeps the dividend
-    # non-negative when gm_id is -1.
-    return lax.rem(gm_id + count, count)
+  @property
+  def buffer_count(self) -> int:
+    """Number of VMEM stash ring slots."""
+    return int(self.stash.shape[0])
 
-  def store(self, value: jax.Array, gm_id: jax.Array | int) -> None:
+  def store(self, value: jax.Array, slot: jax.Array | int) -> None:
     """Computes quantization scales and stashes `value` and scales in VMEM."""
     quant = self.act_cfg.spec.quant
     assert isinstance(quant, spec_lib.LaneStridedQuantSpec)
@@ -576,7 +575,6 @@ class QuantStash:
     scale, inv_scale = quant_util.compute_scale(
         value, self.act_cfg.spec.dtype, quant
     )
-    slot = self._stash_slot(gm_id)
     rows = value.shape[0]
     stash_dtype = self.stash.dtype
     chunks = jnp.split(value.astype(stash_dtype), self.stash.shape[1], axis=-1)
@@ -592,10 +590,9 @@ class QuantStash:
       self.inv_scale[slot, pl.ds(word, rows, stride=self.ratio)] = packed_inv
 
   def load_and_quantize_rows(
-      self, gm_id: jax.Array | int, first_row: int, num_rows: int
+      self, slot: jax.Array | int, first_row: int, num_rows: int
   ) -> tuple[list[jax.Array], jax.Array]:
     """Loads and quantizes `num_rows` stashed rows starting at `first_row`."""
-    slot = self._stash_slot(gm_id)
     lanes = self.scale.shape[-1]
     stash_dtype = self.stash.dtype
     stash_rows = pl.ds(self.ratio * first_row, self.ratio * num_rows)
@@ -696,7 +693,10 @@ class BranchlessBufferedRef(RoutingBufferedRef):
     if self.quant_stash is None:
       super().write_vmem(vmem_ref, value, grid_indices)
     else:
-      self.quant_stash.store(value, grid_indices[1])
+      slot = self.metadata_ref.slot(
+          *grid_indices, self.quant_stash.buffer_count
+      )
+      self.quant_stash.store(value, slot)
 
   def _copy_in_row(
       self,
@@ -760,13 +760,19 @@ class BranchlessBufferedRef(RoutingBufferedRef):
       # quant_stash writes vmem_src right before the row DMAs below.
       vmem_src = pltpu.annotate(vmem_src, no_hazard_no_deps=True)
 
+    stash_slot = None
+    if self.quant_stash is not None:
+      stash_slot = self.metadata_ref.slot(
+          *grid_indices, self.quant_stash.buffer_count
+      )
     sublanes = self.cfg.tpu_info.num_sublanes
     for r in range(self.cfg.plan.tile_m):
       if self.quant_stash is not None and r % sublanes == 0:
+        assert stash_slot is not None
         # Quantizing sublanes rows at a time bounds the VREG live range and
         # lets row DMAs start before the full tile is quantized.
         q_chunks, scale = self.quant_stash.load_and_quantize_rows(
-            grid_indices[1], r, sublanes
+            stash_slot, r, sublanes
         )
         layout_util.store_compact_chunk(
             vmem_src, r, len(q_chunks), pltpu.bitcast(scale, jnp.uint32)

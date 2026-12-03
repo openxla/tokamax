@@ -151,6 +151,12 @@ class ActivationSpec:
               f"quant block_col_size ({block_col_size}) must divide col_size"
               f" ({self.col_size})."
           )
+        chunk_cols = layout_util.get_packing(self.dtype) * 128
+        if block_col_size != self.col_size and block_col_size % chunk_cols != 0:
+          raise ValueError(
+              f"quant block_col_size ({block_col_size}) must be a multiple of"
+              f" compact chunk width ({chunk_cols})."
+          )
       case _:
         raise NotImplementedError(f"Not supported QuantSpec {self.quant}.")
 
@@ -167,11 +173,8 @@ class ActivationSpec:
         num_scale_chunks = _cdiv(num_blocks, lanes)
         return num_scale_chunks * lanes * layout_util.get_packing(self.dtype)
       case LaneStridedQuantSpec(block_col_size=block_col_size):
-        if block_col_size != self.col_size:
-          raise NotImplementedError(
-              "Sub-row LaneStridedQuantSpec is not supported yet."
-          )
-        return lanes * layout_util.get_packing(self.dtype)
+        num_blocks = self.col_size // block_col_size
+        return num_blocks * lanes * layout_util.get_packing(self.dtype)
       case _:
         raise NotImplementedError(f"Not supported QuantSpec {self.quant}.")
 
