@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import functools
 import zlib
 
@@ -99,6 +100,8 @@ def _make_spec(
     ep_axis: str = "d",
     dtype: jax.typing.DTypeLike = jnp.bfloat16,
     w_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
+    w_quant_block_size: int | None = None,
+    activation: str = "silu",
     project: str,
     tags: tuple[arg_spec.Tag, ...] = ("forward_only",),
 ) -> arg_spec.ArgSpec:
@@ -151,26 +154,52 @@ def _make_spec(
           sharding=w_sharding,
       ),
       mesh=mesh,
-      activation="silu",
+      activation=activation,
       tp_axis=None,
       ep_axis=ep_axis,
       use_sp=True,
   )
   if jnp.dtype(w_dtype) != jnp.dtype(dtype):
+    w1_blocks, w2_blocks = _scale_block_counts(
+        hidden_size, intermediate_size, w_quant_block_size
+    )
     args["w1_scale"] = jax.ShapeDtypeStruct(
-        (num_experts, 1, 1, 2 * intermediate_size),
+        (num_experts, w1_blocks, 1, 2 * intermediate_size),
         jnp.float32,
         sharding=w_scale_sharding,
     )
     args["w2_scale"] = jax.ShapeDtypeStruct(
-        (num_experts, 1, 1, hidden_size),
+        (num_experts, w2_blocks, 1, hidden_size),
         jnp.float32,
         sharding=w_scale_sharding,
     )
   return arg_spec.ArgSpec(args=args, project=project, name=name, tags=tags)
 
 
+def _scale_block_counts(
+    hidden_size: int,
+    intermediate_size: int,
+    w_quant_block_size: int | None,
+) -> tuple[int, int]:
+  """Returns `(w1_blocks, w2_blocks)` along each projection's contracting dim."""
+  if w_quant_block_size is None:
+    return 1, 1
+  if (
+      hidden_size % w_quant_block_size != 0
+      or intermediate_size % w_quant_block_size != 0
+  ):
+    raise ValueError(
+        f"w_quant_block_size={w_quant_block_size} must divide"
+        f" hidden_size={hidden_size} and intermediate_size={intermediate_size}."
+    )
+  return (
+      hidden_size // w_quant_block_size,
+      intermediate_size // w_quant_block_size,
+  )
+
+
 _INFERENCEX_8K1K_NUM_TOKENS: tuple[tuple[str, int], ...] = (
+    ("decode_8", 8),
     ("decode_32", 32),
     ("decode_64", 64),
     ("decode_128", 128),
@@ -179,6 +208,28 @@ _INFERENCEX_8K1K_NUM_TOKENS: tuple[tuple[str, int], ...] = (
     ("decode_1024", 1024),
     ("prefill_8192", 8192),
     ("prefill_16384", 16384),
+)
+
+_QWEN3_8_FLASH_NEXT_NUM_TOKENS: tuple[tuple[str, int], ...] = (
+    ("decode_8", 8),
+    ("decode_32", 32),
+    ("decode_256", 256),
+    ("prefill_4096", 4096),
+    ("prefill_16384", 16384),
+)
+
+_GLM_5_3_NUM_TOKENS: tuple[tuple[str, int], ...] = (
+    ("decode_8", 8),
+    ("decode_256", 256),
+    ("prefill_8192", 8192),
+)
+
+_DSV4_1_FLASH_NUM_TOKENS: tuple[tuple[str, int], ...] = (
+    ("decode_8", 8),
+    ("decode_256", 256),
+    ("decode_1024", 1024),
+    ("prefill_4096", 4096),
+    ("prefill_8192", 8192),
 )
 
 
@@ -190,8 +241,12 @@ def _model_specs(
     intermediate_size: int,
     top_k: int,
     tags: tuple[arg_spec.Tag, ...],
+    w_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
+    w_quant_block_size: int | None = None,
+    activation: str = "silu",
+    token_counts: Sequence[tuple[str, int]] = _INFERENCEX_8K1K_NUM_TOKENS,
 ) -> tuple[arg_spec.ArgSpec, ...]:
-  """Creates one model's specs over the InferenceX 8k/1k token counts, EP=8."""
+  """Creates one model's specs over the given token counts, EP=8."""
   return tuple(
       _make_spec(
           name,
@@ -201,10 +256,13 @@ def _model_specs(
           intermediate_size=intermediate_size,
           top_k=top_k,
           ep=8,
+          w_dtype=w_dtype,
+          w_quant_block_size=w_quant_block_size,
+          activation=activation,
           project=project,
           tags=tags,
       )
-      for name, tokens in _INFERENCEX_8K1K_NUM_TOKENS
+      for name, tokens in token_counts
   )
 
 
@@ -231,6 +289,53 @@ def _qwen3_8_specs() -> tuple[arg_spec.ArgSpec, ...]:
   )
 
 
+def _qwen3_8_flash_next_specs() -> tuple[arg_spec.ArgSpec, ...]:
+  """Qwen3.8-Flash-Next MoE layer with FP8 and EP=8."""
+  return _model_specs(
+      project="qwen3.8_flash_next",
+      num_experts=512,
+      hidden_size=2560,
+      intermediate_size=640,
+      top_k=10,
+      tags=("forward_only",),
+      token_counts=_QWEN3_8_FLASH_NEXT_NUM_TOKENS,
+  )
+
+
+def _glm_5_3_specs() -> tuple[arg_spec.ArgSpec, ...]:
+  """GLM-5.3 MoE layer with subchannel FP8 (qb=512) and EP=8."""
+  return _model_specs(
+      project="glm_5_3",
+      num_experts=256,
+      hidden_size=6144,
+      intermediate_size=2048,
+      top_k=8,
+      w_quant_block_size=512,
+      tags=("forward_only",),
+      token_counts=_GLM_5_3_NUM_TOKENS,
+  )
+
+
+def _dsv4_1_flash_specs() -> tuple[arg_spec.ArgSpec, ...]:
+  """DeepSeek-V4.1-Flash MoE layer with subchannel FP4 (qb=256) and EP=8."""
+  return _model_specs(
+      project="dsv4.1_flash",
+      num_experts=384,
+      hidden_size=5120,
+      intermediate_size=2304,
+      top_k=6,
+      w_dtype=jnp.float4_e2m1fn,
+      w_quant_block_size=256,
+      activation="silu_and_mul_with_clamp",
+      tags=("forward_only",),
+      token_counts=_DSV4_1_FLASH_NUM_TOKENS,
+  )
+
+
 ARG_SPECS: tuple[arg_spec.ArgSpec, ...] = (
-    _qwen3_5_397b_specs() + _qwen3_8_specs()
+    _qwen3_5_397b_specs()
+    + _qwen3_8_specs()
+    + _qwen3_8_flash_next_specs()
+    + _glm_5_3_specs()
+    + _dsv4_1_flash_specs()
 )
