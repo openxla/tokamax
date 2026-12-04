@@ -651,6 +651,14 @@ class RpaConfigs:
 
   @property
   def bkv_p_new(self) -> int:
+    """Max new-KV page slots per tile (one `NewKvDma` record each).
+
+    0 when `skip_kv_update`: every token, including this step's, is read from
+    `kv_cache`, so no tile fetches new KV or writes it back, and the schedule
+    carries no `NewKvDma` records.
+    """
+    if self.serve.skip_kv_update:
+      return 0
     if self.mode == RpaCase.DECODE or self.block.bq_sz == 1:
       return min(self.serve.max_decode_bkv_p_new, self.bkv_p)
     return self.bkv_p

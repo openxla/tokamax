@@ -242,6 +242,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
       nan_kv_seq_idx: int | None = None,
       attention_sink: jax.Array | None = None,  # f32[num_q_heads]
       use_causal_mask: bool = True,
+      skip_kv_update: bool = False,
   ):
     if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
       # Tokens live on the lane dim, so page_size must be a multiple of 128.
@@ -374,7 +375,12 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         **kwargs,
     )
 
-    rpa_kv_cache = kv_cache
+    # With skip_kv_update the caller has already written this step's KV, so
+    # the kernel reads it all from the reference's updated cache.
+    rpa_kv_cache = expected_kv_cache if skip_kv_update else kv_cache
+    # Poison this step's K/V so any new-KV fetch or writeback shows up as NaN.
+    rpa_k = jnp.full_like(k, jnp.nan) if skip_kv_update else k
+    rpa_v = jnp.full_like(v, jnp.nan) if skip_kv_update else v
     num_sublanes = pltpu.get_tpu_info().num_sublanes
     aligned_head_dim_rpa = utils.align_to(
         head_dim,
@@ -403,8 +409,8 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
 
     rpa_args = (
         q,
-        k,
-        v,
+        rpa_k,
+        rpa_v,
         rpa_kv_cache,
         kv_lens,
         page_indices,
@@ -440,6 +446,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         vmem_limit_bytes=vmem_limit_bytes,
         kv_layout=kv_layout,
         decode_query_size=decode_query_size,
+        skip_kv_update=skip_kv_update,
     )
     output = output[: cu_q_lens[distribution[-1]]]
 
@@ -599,6 +606,66 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         bkv_sz=bkv_sz,
         bq_csz=bq_csz,
         kv_layout=kv_layout,
+    )
+
+  @parameterized.named_parameters(
+      # Small-page prefill: page_size=4, bq_sz=16, bkv_sz=512 (128 pages),
+      # 12:1 heads, head_dim=256 fp8 KV folded into 2 lane slots.
+      dict(
+          testcase_name="page_size_4_fp8_head_fold",
+          seq_lens=[(1, 777), (1, 1030), (16, 2048), (16, 1500), (16, 513)]
+          + [(16, 16), (13, 999), (16, 2048)],
+          distribution=(2, 2, 8),
+          num_heads=(12, 1),
+          head_dim=256,
+          page_size=4,
+          kv_dtype=jnp.float8_e4m3fn,
+          bq_sz=16,
+          bkv_sz=512,
+          kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+      ),
+      dict(
+          testcase_name="seq_along_lane",
+          seq_lens=[(1, 300), (64, 640), (100, 257), (37, 37)],
+          distribution=(1, 1, 4),
+          num_heads=(8, 2),
+          head_dim=128,
+          page_size=128,
+          kv_dtype=jnp.bfloat16,
+          bq_sz=64,
+          bkv_sz=256,
+          kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+      ),
+  )
+  def test_ragged_paged_attention_skip_kv_update(
+      self,
+      seq_lens,
+      distribution,
+      num_heads,
+      head_dim,
+      page_size,
+      kv_dtype,
+      bq_sz,
+      bkv_sz,
+      kv_layout,
+  ):
+    if not jtu.is_device_tpu_at_least(version=5):
+      self.skipTest("Expect TPUv5+")
+    num_pages = sum(cdiv(kv_len, page_size) for _, kv_len in seq_lens) + 16
+    self._test_ragged_paged_attention(
+        seq_lens,
+        num_heads,
+        head_dim,
+        page_size,
+        jnp.bfloat16,
+        kv_dtype,
+        num_pages,
+        bq_sz=bq_sz,
+        bkv_sz=bkv_sz,
+        bq_csz=bq_sz,
+        kv_layout=kv_layout,
+        distribution=jnp.array(distribution, dtype=jnp.int32),
+        skip_kv_update=True,
     )
 
   # TODO: b/000000000 - Support integer (int8, int4) and fp4 kv cache
