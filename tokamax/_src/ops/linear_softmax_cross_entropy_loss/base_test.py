@@ -68,6 +68,20 @@ class LinearSoftmaxCrossEntropyLossBaseTest(parameterized.TestCase):
     self.assertTrue(jnp.allclose(ref_grad_x, op_grad_x, atol=1e-5, rtol=1e-5))
     self.assertTrue(jnp.allclose(ref_grad_w, op_grad_w, atol=1e-5, rtol=1e-5))
 
+  @parameterized.parameters(jnp.bfloat16, jnp.float16)
+  def test_low_precision_vjp_grad_dtypes(self, dtype):
+    x, labels, w = test_utils.generate_random_data(
+        jax.random.key(0), b_dim=32, h_dim=16, v_dim=64
+    )
+    x = x.astype(dtype)
+    w = w.astype(dtype)
+    fn = base.LinearSoftmaxCrossEntropyLoss()
+    _, (op_grad_x, op_grad_w) = jax.value_and_grad(fn, argnums=(0, 2))(
+        x, labels, w
+    )
+    self.assertEqual(op_grad_x.dtype, dtype)
+    self.assertEqual(op_grad_w.dtype, dtype)
+
 
 if __name__ == "__main__":
   absltest.main()

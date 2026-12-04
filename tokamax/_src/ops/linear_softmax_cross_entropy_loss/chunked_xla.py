@@ -510,7 +510,7 @@ class ChunkedXlaLinearSoftmaxCrossEntropyLoss(
       reduction: Literal["sum", "mean", "none"] = "sum",
       config: Config,
       return_residuals: bool,
-  ) -> tuple[jax.Array, base.Residuals]:
+  ) -> tuple[jax.Array, base.Residuals | None]:
     loss, lse = linear_softmax_cross_entropy_loss_fwd_chunked_xla(
         x,
         labels,
@@ -519,7 +519,7 @@ class ChunkedXlaLinearSoftmaxCrossEntropyLoss(
         b_block_sz=config.b_block_size,
         v_block_sz=config.v_block_size,
     )
-    return loss.astype(jnp.float32), (lse,)
+    return loss.astype(jnp.float32), (lse,) if return_residuals else None
 
   def _get_heuristics_config(self, ba: op.BoundArguments) -> Config:
     return Config()

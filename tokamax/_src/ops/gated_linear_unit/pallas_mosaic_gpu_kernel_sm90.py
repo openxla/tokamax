@@ -69,7 +69,7 @@ def get_heuristics_config(ba: op.BoundArguments) -> common.Config:
   out_itemsize = store_dtype.itemsize
 
   # Choose tile_m and wg_dimension to balance SM occupancy and tile efficiency.
-  if n >= 128 and pl.cdiv(m, 128) * (n // 128) < num_sms:
+  if n % 128 == 0 and pl.cdiv(m, 128) * (n // 128) < num_sms:
     tile_m = 64
     tile_n = 64
     wg_dimension = common.MatmulDimension.N
@@ -80,7 +80,7 @@ def get_heuristics_config(ba: op.BoundArguments) -> common.Config:
   else:
     tile_m = 128
     tile_n = 64
-    if n < 128:
+    if n % 128 != 0:
       wg_dimension = common.MatmulDimension.M
     elif pl.cdiv(m, 256) * (n // 64) >= num_sms:
       wg_dimension = common.MatmulDimension.M

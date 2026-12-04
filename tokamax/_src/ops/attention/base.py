@@ -18,7 +18,7 @@ from collections.abc import Callable, Hashable
 import dataclasses
 import functools
 import math
-from typing import Any, Literal, NotRequired, TypedDict, cast, overload, override
+from typing import Any, Literal, TypedDict, cast, overload, override
 
 import jax
 from jax.experimental import shard_map
@@ -962,7 +962,7 @@ class DotProductAttentionGrads(TypedDict):
   q: Float[Array, "*B T H D"]
   k: Float[Array, "*b t h D"]
   v: Float[Array, "*b t h d"]
-  bias: NotRequired[Float[Array, "*#B #H #T #t"] | None]
+  bias: Float[Array, "*#B #H #T #t"] | None
 
 
 class DotProductAttentionVjp[C, K: Hashable](
