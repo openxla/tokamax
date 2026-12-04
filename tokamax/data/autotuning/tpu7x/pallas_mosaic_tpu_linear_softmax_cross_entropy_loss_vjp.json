@@ -2368,5 +2368,35 @@
       "metadata": {},
       "peak_memory_mb": 5692.26192
     }
+  },
+  "{\"residuals\":[\"f32[32768]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"bf16[32768,7168]\",\"labels\":\"i32[32768]\",\"w\":\"bf16[7168,128256]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":2048,\"h_block_size\":512,\"v_block_size\":1024,\"buffer_count\":[2,2]}": {
+      "compile_time_ms": 19002.31678999262,
+      "lower_time_ms": 19526.022617006674,
+      "evaluation_times_ms": [
+        226.871,
+        226.825,
+        226.842,
+        226.882,
+        226.855
+      ],
+      "metadata": {},
+      "peak_memory_mb": 10625.222176
+    }
+  },
+  "{\"residuals\":[\"f32[4096]\"],\"out\":\"f32[]\",\"dout\":\"f32[]\",\"x\":\"bf16[4096,3840]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[3840,262144]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":2048,\"h_block_size\":512,\"v_block_size\":1024,\"buffer_count\":[2,2]}": {
+      "compile_time_ms": 5386.927707004361,
+      "lower_time_ms": 13118.679202976637,
+      "evaluation_times_ms": [
+        33.038,
+        33.042,
+        33.036,
+        33.034,
+        33.037
+      ],
+      "metadata": {},
+      "peak_memory_mb": 6134.236704
+    }
   }
 }

@@ -1,0 +1,32 @@
+{
+  "{\"layer_output\":\"bf16[512,256]\",\"x\":\"bf16[512,1024]\",\"h_post\":\"f32[512,4]\",\"residual\":\"bf16[512,16]\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 316.2797223776579,
+      "lower_time_ms": 13.343412429094315,
+      "evaluation_times_ms": [
+        0.006,
+        0.005,
+        0.006,
+        0.005,
+        0.006
+      ],
+      "metadata": {},
+      "peak_memory_mb": 5.791744
+    }
+  },
+  "{\"layer_output\":\"bf16[8192,512]\",\"x\":\"bf16[8192,2048]\",\"h_post\":\"f32[8192,4]\",\"residual\":\"bf16[8192,16]\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 1193.6597099993378,
+      "lower_time_ms": 9.854375035502017,
+      "evaluation_times_ms": [
+        0.087,
+        0.086,
+        0.087,
+        0.086,
+        0.087
+      ],
+      "metadata": {},
+      "peak_memory_mb": 172.35968
+    }
+  }
+}

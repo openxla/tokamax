@@ -1,0 +1,32 @@
+{
+  "{\"nope_cache\":\"i32[1000,256,128]\",\"rope_cache\":\"i32[1000,64,128]\",\"indices\":\"i32[4096]\",\"num_valid_indices\":null,\"top_k\":512,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 467.1769831329584,
+      "lower_time_ms": 16.80013071745634,
+      "evaluation_times_ms": [
+        0.144,
+        0.142,
+        0.142,
+        0.142,
+        0.143
+      ],
+      "metadata": {},
+      "peak_memory_mb": 299.663392
+    }
+  },
+  "{\"nope_cache\":\"i32[1000,256,128]\",\"rope_cache\":\"i32[1000,64,128]\",\"indices\":\"i32[131072]\",\"num_valid_indices\":null,\"top_k\":1024,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 674.6433359803632,
+      "lower_time_ms": 14.342074049636722,
+      "evaluation_times_ms": [
+        0.654,
+        0.656,
+        0.657,
+        0.657,
+        0.653
+      ],
+      "metadata": {},
+      "peak_memory_mb": 446.955552
+    }
+  }
+}
