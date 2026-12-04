@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 import collections
+import dataclasses
 import inspect
 import math
 from unittest import mock
@@ -2969,6 +2970,116 @@ class GmmTest(parameterized.TestCase):
       gmm_v2.gmm_v2(lhs, rhs_wrong_k, group_sizes, transpose_rhs=True)
     with self.assertRaisesRegex(ValueError, "rhs shape mismatch"):
       gmm_v2.gmm_v2(lhs, rhs_wrong_k, group_sizes, transpose_rhs=False)
+
+  @parameterized.product(
+      transpose_rhs=[False, True],
+      fuse_act=[None, "silu"],
+  )
+  def test_gmm_rhs_buffer_count_on_tpu(self, transpose_rhs, fuse_act):
+    """Explicit rhs_buffer_count=2 matches default output bit-for-bit."""
+    m_rows, in_size, out_size = 256, 256, 256
+    rhs_n = out_size * 2 if fuse_act is not None else out_size
+    gs = jnp.array([31, 0, 129, 64], dtype=jnp.int32)
+    k0, k1 = jax.random.split(jax.random.key(404), 2)
+    lhs = jax.random.normal(k0, (m_rows, in_size), dtype=jnp.bfloat16)
+    rhs_shape = (4, rhs_n, in_size) if transpose_rhs else (4, in_size, rhs_n)
+    rhs = (jax.random.normal(k1, rhs_shape, dtype=jnp.float32) * 0.1).astype(
+        jnp.bfloat16
+    )
+
+    base_tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=128, bucket_base=128
+    )
+    expected = gmm_v2.gmm_v2(
+        lhs,
+        rhs,
+        gs,
+        tile_info=base_tiles,
+        transpose_rhs=transpose_rhs,
+        fuse_act=fuse_act,
+        preferred_element_type=jnp.bfloat16,
+    )
+    opt_tiles = gmm_v2.TileSizes(
+        tile_m=128,
+        tile_k=256,
+        tile_n=128,
+        bucket_base=128,
+        rhs_buffer_count=2,
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs,
+        gs,
+        tile_info=opt_tiles,
+        transpose_rhs=transpose_rhs,
+        fuse_act=fuse_act,
+        preferred_element_type=jnp.bfloat16,
+    )
+    chex.assert_trees_all_equal(actual, expected)
+
+  def test_gmm_rhs_buffer_count_metadata_and_scope(self):
+    """Default TileSizes uses 3 RHS buffers (-rhsbuf_3); 2 emits -rhsbuf_2."""
+    lhs = jnp.zeros((256, 256), dtype=jnp.bfloat16)
+    rhs = jnp.zeros((4, 256, 512), dtype=jnp.bfloat16)
+    gs = jnp.array([64, 64, 64, 64], dtype=jnp.int32)
+    off = jnp.array([0], dtype=jnp.int32)
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=256, bucket_base=128
+    )
+    dummy_meta = gmm_v2.MetadataRef(
+        gm_id_to_group_id=jnp.zeros((8,), dtype=jnp.int32),
+        gm_id_to_m_offset=jnp.zeros((9,), dtype=jnp.int32),
+    )
+
+    base_cfgs = gmm_v2.make_gmm_configs(
+        lhs,
+        rhs,
+        None,
+        None,
+        None,
+        gs,
+        off,
+        tile_info=tiles,
+        vmem_limit_bytes=32 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+    )
+    (_, base_rhs_spec, _), _ = gmm_v2.generate_block_specs(
+        dummy_meta, base_cfgs, num_gm=jnp.int32(4)
+    )
+    self.assertEqual(base_cfgs.tiles.rhs_buffer_count, 3)
+    self.assertEqual(base_rhs_spec.weight.pipeline_mode.buffer_count, 3)
+    base_meta = gmm_v2.get_metadata(base_cfgs)
+    self.assertEqual(base_meta.pop("tiles.rhs_buffer_count"), 3)
+    base_scope = gmm_v2.get_scope_name(base_cfgs)
+    self.assertIn("-rhsbuf_3", base_scope)
+
+    opt_tiles = dataclasses.replace(tiles, rhs_buffer_count=2)
+    opt_cfgs = dataclasses.replace(base_cfgs, tiles=opt_tiles)
+    (_, opt_rhs_spec, _), _ = gmm_v2.generate_block_specs(
+        dummy_meta, opt_cfgs, num_gm=jnp.int32(4)
+    )
+    self.assertEqual(opt_cfgs.tiles.rhs_buffer_count, 2)
+    self.assertEqual(opt_rhs_spec.weight.pipeline_mode.buffer_count, 2)
+    opt_meta = gmm_v2.get_metadata(opt_cfgs)
+    self.assertEqual(opt_meta.pop("tiles.rhs_buffer_count"), 2)
+    self.assertEqual(opt_meta, base_meta)
+    opt_scope = gmm_v2.get_scope_name(opt_cfgs)
+    self.assertIn("-rhsbuf_2", opt_scope)
+    self.assertEqual(opt_scope, base_scope.replace("-rhsbuf_3", "-rhsbuf_2"))
+
+  @parameterized.parameters(1, 0, -1)
+  def test_rejects_invalid_rhs_buffer_count(self, invalid_count):
+    with self.assertRaisesRegex(ValueError, "rhs_buffer_count must be >= 2"):
+      gmm_v2.TileSizes(
+          tile_m=128,
+          tile_k=256,
+          tile_n=256,
+          bucket_base=128,
+          rhs_buffer_count=invalid_count,
+      )
 
 
 _VMEM_LIMIT_BYTES = int(64 * 1024 * 1024 * 0.9)

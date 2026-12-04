@@ -405,11 +405,29 @@ class MetadataRef:
 
 @dataclasses.dataclass(frozen=True)
 class TileSizes:
+  """Tile sizes and VMEM pipeline buffer counts for GMM kernels.
+
+  Attributes:
+    tile_m: Tile size along the M (token/row) dimension.
+    tile_k: Tile size along the K (contracting) dimension.
+    tile_n: Tile size along the N (output) dimension.
+    bucket_base: Row granularity of uniform M-buckets.
+    lhs_buffer_count: VMEM pipeline buffer count for LHS tiles.
+    rhs_buffer_count: VMEM pipeline buffer count (>= 2) for RHS weight tiles.
+  """
+
   tile_m: int
   tile_k: int
   tile_n: int
   bucket_base: int
   lhs_buffer_count: int = 2
+  rhs_buffer_count: int = 3
+
+  def __post_init__(self):
+    if self.rhs_buffer_count < 2:
+      raise ValueError(
+          f"rhs_buffer_count must be >= 2; got {self.rhs_buffer_count}."
+      )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -714,13 +732,13 @@ def generate_block_specs(
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_n, cfgs.tiles.tile_k),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=3),
+        pipeline_mode=pl.Buffered(buffer_count=cfgs.tiles.rhs_buffer_count),
     )
   else:
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=3),
+        pipeline_mode=pl.Buffered(buffer_count=cfgs.tiles.rhs_buffer_count),
     )
   rhs_scale_block_spec = rhs_bias_block_spec = partial_sum_block_spec = None
   if cfgs.rhs_cfgs.has_bias:
@@ -2052,6 +2070,7 @@ def get_cost_estimate(cfgs: GmmConfigs):
 
 
 def get_scope_name(cfgs: GmmConfigs) -> str:
+  """Returns the profiling scope/kernel name for a `GmmConfigs` instance."""
   dims = cfgs.dims
   tiles = cfgs.tiles
   scope_name = (
@@ -2061,6 +2080,7 @@ def get_scope_name(cfgs: GmmConfigs) -> str:
   )
   if cfgs.transpose_rhs:
     scope_name += "-transpose_rhs"
+  scope_name += f"-rhsbuf_{cfgs.tiles.rhs_buffer_count}"
   return scope_name
 
 

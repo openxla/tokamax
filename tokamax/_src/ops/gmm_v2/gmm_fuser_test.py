@@ -328,6 +328,53 @@ class GmmFuserTest(parameterized.TestCase):
       fuse_decorator=[fuser.fuse, op_fusion.fuse],
       disable_multi_core_mode=[False, True],
   )
+  def test_gmm_v2_fusible_rhs_buffer_count(
+      self, fuse_decorator, disable_multi_core_mode
+  ):
+    m, k, n, num_groups = 256, 256, 256, 4
+    k0, k1, k2 = jax.random.split(jax.random.key(7), 3)
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
+    rms_weight = jax.random.normal(k1, (1, k), jnp.bfloat16)
+    rhs = jax.random.normal(k2, (num_groups, k, n), jnp.bfloat16)
+    gs = jnp.array([0, 32, 64, m - 96], dtype=jnp.int32)
+    tile_info = gmm_v2.TileSizes(
+        tile_m=128,
+        tile_k=256,
+        tile_n=128,
+        bucket_base=128,
+        rhs_buffer_count=2,
+    )
+
+    @jax.jit
+    @fuse_decorator
+    def fused_gmm(x, w, r, group_sizes):
+      return jax.nn.silu(
+          gmm_fuser.gmm_v2_fusible(
+              _rms_norm(x, w),
+              r,
+              group_sizes,
+              tile_info=tile_info,
+          )
+      )
+
+    with config.disable_multi_core_mode(disable_multi_core_mode):
+      lowered_text = fused_gmm.lower(lhs, rms_weight, rhs, gs).as_text()
+      self.assertIn("rhsbuf_2", lowered_text)
+      actual = fused_gmm(lhs, rms_weight, rhs, gs)
+      expected = jax.nn.silu(
+          gmm_v2.gmm_v2(
+              _rms_norm(lhs, rms_weight),
+              rhs,
+              gs,
+              tile_info=tile_info,
+          )
+      )
+      chex.assert_trees_all_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+  @parameterized.product(
+      fuse_decorator=[fuser.fuse, op_fusion.fuse],
+      disable_multi_core_mode=[False, True],
+  )
   def test_tgmm_v2_fusible_prologue_and_epilogue(
       self, fuse_decorator, disable_multi_core_mode
   ):
