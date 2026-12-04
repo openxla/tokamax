@@ -94,7 +94,7 @@ def ragged_dot_gpu_quant_blackwell_kernel(
     config: common.Config,
     activation: base.ActivationFunction | None = None,
 ) -> Float[Array, "M N"]:
-  """Pallas kernel for bf16 x int4 ragged dot (in-loop or post-MMA scale)."""
+  """Pallas kernel for bf16 x int4/int8 ragged dot."""
   assert rhs.zero_point is None
 
   block_m = config.block_m
@@ -130,9 +130,9 @@ def ragged_dot_gpu_quant_blackwell_kernel(
         "Expected group_sizes to have shape"
         f" {(num_groups,)} but got {group_sizes.shape}"
     )
-  if (x.dtype, w.dtype) != (jnp.bfloat16, jnp.int4):
+  if x.dtype != jnp.bfloat16 or w.dtype not in (jnp.int4, jnp.int8):
     raise NotImplementedError(
-        "Only mixed precision bfloat16 x int4 supported, got:"
+        "Only mixed precision bfloat16 x int4/int8 supported, got:"
         f" {x.dtype=} {w.dtype=}."
     )
   if post_scale:
@@ -316,7 +316,10 @@ def ragged_dot_gpu_quant_blackwell_kernel(
           def _deq(ki, _):
             slot = mgpu_lib.urem(ki, num_stages)
             plgpu.barrier_wait(w_tma_barrier.at[slot])
-            w = plgpu.load(w_smem.at[slot], layout=_TMEM(8), optimized=False)
+            w_vec_len = 32 // jnp.iinfo(w_smem.dtype).bits
+            w = plgpu.load(
+                w_smem.at[slot], layout=_TMEM(w_vec_len), optimized=False
+            )
             w_deq = plgpu.layout_cast(
                 w.astype(x_smem.dtype if post_scale else ws_smem.dtype), _TMEM
             )

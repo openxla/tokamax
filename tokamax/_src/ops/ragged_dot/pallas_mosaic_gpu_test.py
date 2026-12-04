@@ -72,8 +72,13 @@ class PallasMosaicGpuRaggedDotTest(test_base.RaggedDotTestBase):
               num_stages=2,
               split_k=1,
           )
+          rhs_supported_qtypes = (
+              (jnp.int4,)
+              if isinstance(lhs_, qwix.QArray)
+              else (jnp.int4, jnp.int8)
+          )
           if (
-              rhs_.qtype != jnp.int4
+              rhs_.qtype not in rhs_supported_qtypes
               or rhs_.scale_tile_shape[0] != 1
               or rhs_.scale_tile_shape[1] < config.block_k
               or rhs_.scale_tile_shape[2] != 1
