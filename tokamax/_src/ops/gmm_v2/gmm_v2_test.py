@@ -14,6 +14,7 @@
 # ==============================================================================
 import collections
 import dataclasses
+import functools
 import inspect
 import math
 from unittest import mock
@@ -752,6 +753,304 @@ class GmmTest(parameterized.TestCase):
     )
 
     assert_arrays_all_close(actual, expected)
+
+  @parameterized.product(
+      # (in_size, tile_k): single K step, unaligned K, multi-K with a partial
+      # last K tile.
+      k_tiling=[(512, 512), (704, 768), (704, 256)],
+      transpose_rhs=[False, True],
+      bucket_base=[None, 128],
+      group_offset=[0, 1],
+  )
+  def test_gmm_paired_k(
+      self, k_tiling, transpose_rhs, bucket_base, group_offset
+  ):
+    in_size, tile_k = k_tiling
+    out_size, num_groups = 640, 6
+    num_local_groups = num_groups - group_offset
+    k0, k1, k2, k3 = jax.random.split(jax.random.key(0), 4)
+    # Partly filled tiles, an empty group and an unaligned group boundary.
+    group_sizes = jnp.array([300, 0, 512, 77, 600, 211], jnp.int32)
+    batch_size = 1792
+    lhs0 = jax.random.normal(k0, (batch_size, in_size), jnp.bfloat16)
+    lhs1 = jax.random.normal(k1, (batch_size, in_size), jnp.bfloat16)
+    rhs_shape = (
+        (num_local_groups, out_size, in_size)
+        if transpose_rhs
+        else (num_local_groups, in_size, out_size)
+    )
+    rhs0 = jax.random.normal(k2, rhs_shape, jnp.bfloat16)
+    rhs1 = jax.random.normal(k3, rhs_shape, jnp.bfloat16)
+    group_offset_arr = jnp.array([group_offset], dtype=jnp.int32)
+    tile_info = gmm_v2.TileSizes(
+        tile_m=512,
+        tile_k=tile_k,
+        tile_n=640,
+        bucket_base=bucket_base or 512,
+    )
+    gmm = functools.partial(
+        gmm_v2.gmm_v2,
+        group_sizes=group_sizes,
+        group_offset=group_offset_arr,
+        tile_info=tile_info,
+        transpose_rhs=transpose_rhs,
+        preferred_element_type=jnp.bfloat16,
+    )
+
+    actual = gmm(lhs0, rhs0, paired_lhs=lhs1, paired_rhs=rhs1)
+
+    # One f32 accumulation of both contractions, rounded once.
+    def ref_f32(lhs, rhs):
+      rhs = jnp.swapaxes(rhs, 1, 2) if transpose_rhs else rhs
+      return reference_gmm(
+          lhs.astype(jnp.float32),
+          rhs.astype(jnp.float32),
+          group_sizes,
+          group_offset=group_offset_arr,
+      ).astype(jnp.float32)
+
+    expected = (ref_f32(lhs0, rhs0) + ref_f32(lhs1, rhs1)).astype(jnp.bfloat16)
+    end = int(group_sizes.sum())
+    assert_arrays_all_close(actual[:end], expected, atol=0.25, rtol=1e-2)
+    # Rows past the groups stay zero.
+    chex.assert_trees_all_equal(actual[end:], jnp.zeros_like(actual[end:]))
+
+    # With a zero second pair, the paired kernel matches the unpaired kernel
+    # up to f32 summation order (within one bf16 ulp).
+    zero_pair = gmm(
+        lhs0, rhs0, paired_lhs=jnp.zeros_like(lhs1), paired_rhs=rhs1
+    )
+    assert_arrays_all_close(zero_pair, gmm(lhs0, rhs0), atol=2**-7, rtol=2**-7)
+
+  # Heuristic tiles, and explicit tiles that need double-buffered rhs and a
+  # K split to fit.
+  @parameterized.parameters((None,), ((512, 7168, 1024),))
+  def test_gmm_paired_k_large_k_fits_vmem(self, tiles):
+    # Mixtral-like input gradient: k = mlp = 14336. The paired operands double
+    # the lhs and rhs buffers, so the heuristic and explicit tiles must shrink
+    # tile_n / tile_k (or rhs buffering) to fit.
+    batch_size, in_size, out_size, num_groups = 2048, 14336, 4096, 8
+    k0, k1, k2, k3 = jax.random.split(jax.random.key(1), 4)
+    lhs0 = jax.random.normal(k0, (batch_size, in_size), jnp.bfloat16)
+    lhs1 = jax.random.normal(k1, (batch_size, in_size), jnp.bfloat16)
+    rhs0 = jax.random.normal(k2, (num_groups, out_size, in_size), jnp.bfloat16)
+    rhs1 = jax.random.normal(k3, (num_groups, out_size, in_size), jnp.bfloat16)
+    group_sizes = get_group_sizes(batch_size, num_groups)
+    tile_info = (
+        gmm_v2.calculate_tiling_from_request
+        if tiles is None
+        else gmm_v2.TileSizes(*tiles, bucket_base=tiles[0])
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs0,
+        rhs0,
+        group_sizes,
+        tile_info=tile_info,
+        transpose_rhs=True,
+        paired_lhs=lhs1,
+        paired_rhs=rhs1,
+    )
+    expected = (
+        reference_gmm(
+            lhs0.astype(jnp.float32),
+            jnp.swapaxes(rhs0, 1, 2).astype(jnp.float32),
+            group_sizes,
+        ).astype(jnp.float32)
+        + reference_gmm(
+            lhs1.astype(jnp.float32),
+            jnp.swapaxes(rhs1, 1, 2).astype(jnp.float32),
+            group_sizes,
+        ).astype(jnp.float32)
+    ).astype(jnp.bfloat16)
+    assert_arrays_all_close(actual, expected, atol=2.0, rtol=1e-2)
+
+  def test_gmm_paired_k_unsupported(self):
+    lhs = jnp.zeros((128, 256), jnp.bfloat16)
+    rhs = jnp.zeros((2, 256, 256), jnp.bfloat16)
+    group_sizes = jnp.array([64, 64], jnp.int32)
+    with self.assertRaisesRegex(ValueError, "passed together"):
+      gmm_v2.gmm_v2(lhs, rhs, group_sizes, paired_lhs=lhs)
+    with self.assertRaisesRegex(ValueError, "must match"):
+      gmm_v2.gmm_v2(
+          lhs, rhs, group_sizes, paired_lhs=lhs[:, :128], paired_rhs=rhs
+      )
+    with self.assertRaises(NotImplementedError):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs,
+          group_sizes,
+          rhs_bias=jnp.zeros((2, 1, 256), jnp.bfloat16),
+          paired_lhs=lhs,
+          paired_rhs=rhs,
+      )
+
+  def test_gmm_paired_k_fit_tiles_vmem_budget(self):
+    dims = gmm_v2.Dimensions(
+        size_m=2048,
+        size_k=1024,
+        size_n=2048,
+        size_group=4,
+        size_lhs_group=0,
+        size_lhs_sublane=8,
+    )
+    lhs_cfgs = gmm_v2.InputConfigs(
+        quant_dtype=None, quant_block_size=None, dtype=jnp.dtype(jnp.bfloat16)
+    )
+    rhs_cfgs = gmm_v2.InputConfigs(
+        quant_dtype=None,
+        quant_block_size=1024,
+        dtype=jnp.dtype(jnp.bfloat16),
+        is_transposed=True,
+    )
+
+    # Dropping lhs_buffer_count 3 -> 2 fits without splitting K when VMEM is
+    # between the 2-buffer and 3-buffer estimates.
+    tiles_3buf = gmm_v2.TileSizes(
+        tile_m=512,
+        tile_k=1024,
+        tile_n=512,
+        bucket_base=512,
+        lhs_buffer_count=3,
+        rhs_buffer_count=2,
+    )
+    fit_2buf_limit = gmm_v2.gmm_vmem_estimate(
+        512,
+        512,
+        1024,
+        dims=dims,
+        lhs_cfgs=lhs_cfgs,
+        rhs_cfgs=rhs_cfgs,
+        is_paired_k=True,
+        lhs_buffer_count=2,
+        rhs_buffer_count=2,
+    )
+    fitted_buf = gmm_v2._fit_paired_tiles(
+        tiles_3buf,
+        dims=dims,
+        lhs_cfgs=lhs_cfgs,
+        rhs_cfgs=rhs_cfgs,
+        has_partial_sum=False,
+        vmem_limit_bytes=fit_2buf_limit,
+    )
+    self.assertEqual(fitted_buf.lhs_buffer_count, 2)
+    self.assertEqual(fitted_buf.tile_k, 1024)
+
+    # Large tile_m * tile_n with lhs_buffer_count=3 under a v5e-like VMEM limit
+    # must shrink buffer counts and tile_n to stay within budget.
+    v5e_limit = int(14.4 * 1024 * 1024)
+    tiles = gmm_v2.TileSizes(
+        tile_m=512,
+        tile_k=512,
+        tile_n=2048,
+        bucket_base=512,
+        lhs_buffer_count=3,
+        rhs_buffer_count=3,
+    )
+    fitted = gmm_v2._fit_paired_tiles(
+        tiles,
+        dims=dims,
+        lhs_cfgs=lhs_cfgs,
+        rhs_cfgs=rhs_cfgs,
+        has_partial_sum=False,
+        vmem_limit_bytes=v5e_limit,
+    )
+    self.assertEqual(fitted.lhs_buffer_count, 2)
+    self.assertEqual(fitted.rhs_buffer_count, 2)
+    self.assertLessEqual(
+        gmm_v2.gmm_vmem_estimate(
+            fitted.tile_m,
+            fitted.tile_n,
+            fitted.tile_k,
+            dims=dims,
+            lhs_cfgs=lhs_cfgs,
+            rhs_cfgs=rhs_cfgs,
+            is_paired_k=True,
+            lhs_buffer_count=fitted.lhs_buffer_count,
+            rhs_buffer_count=fitted.rhs_buffer_count,
+        ),
+        v5e_limit,
+    )
+
+    # Large tile_m with M-buckets shrinks tile_m while keeping bucket_base valid.
+    tight_limit = 6 * 1024 * 1024
+    bucketed = gmm_v2.TileSizes(
+        tile_m=2048, tile_k=128, tile_n=128, bucket_base=512
+    )
+    fitted_m = gmm_v2._fit_paired_tiles(
+        bucketed,
+        dims=dims,
+        lhs_cfgs=lhs_cfgs,
+        rhs_cfgs=rhs_cfgs,
+        has_partial_sum=False,
+        vmem_limit_bytes=tight_limit,
+    )
+    self.assertEqual(fitted_m.tile_m % fitted_m.bucket_base, 0)
+    self.assertLessEqual(
+        gmm_v2.gmm_vmem_estimate(
+            fitted_m.tile_m,
+            fitted_m.tile_n,
+            fitted_m.tile_k,
+            dims=dims,
+            lhs_cfgs=lhs_cfgs,
+            rhs_cfgs=rhs_cfgs,
+            is_paired_k=True,
+            lhs_buffer_count=fitted_m.lhs_buffer_count,
+            rhs_buffer_count=fitted_m.rhs_buffer_count,
+        ),
+        tight_limit,
+    )
+
+    # Impossibly small VMEM limit fails closed instead of returning over-budget.
+    with self.assertRaisesRegex(ValueError, "cannot fit"):
+      gmm_v2._fit_paired_tiles(
+          tiles,
+          dims=dims,
+          lhs_cfgs=lhs_cfgs,
+          rhs_cfgs=rhs_cfgs,
+          has_partial_sum=False,
+          vmem_limit_bytes=2 * 1024 * 1024,
+      )
+
+  def test_gmm_paired_k_manual_cast_rhs(self):
+    tpu_info = pltpu.get_tpu_info()
+    if tpu_info.fp8_ops_per_second == 0:
+      self.skipTest("Expect TPU with fp8 matmul support.")
+    batch_size, in_size, out_size, num_groups = 128, 256, 256, 2
+    k0, k1, k2, k3 = jax.random.split(jax.random.key(7), 4)
+    lhs0 = jax.random.normal(k0, (batch_size, in_size), jnp.bfloat16).astype(
+        jnp.float8_e4m3fn
+    )
+    lhs1 = jax.random.normal(k1, (batch_size, in_size), jnp.bfloat16).astype(
+        jnp.float8_e4m3fn
+    )
+    rhs0 = jax.random.randint(
+        k2, (num_groups, in_size, out_size), -4, 4, dtype=jnp.int8
+    ).astype(jnp.int4)
+    rhs1 = jax.random.randint(
+        k3, (num_groups, in_size, out_size), -4, 4, dtype=jnp.int8
+    ).astype(jnp.int4)
+    group_sizes = jnp.array([64, 64], jnp.int32)
+    actual = gmm_v2.gmm_v2(
+        lhs0,
+        rhs0,
+        group_sizes,
+        preferred_element_type=jnp.bfloat16,
+        paired_lhs=lhs1,
+        paired_rhs=rhs1,
+    )
+    expected = (
+        reference_gmm(
+            lhs0.astype(jnp.float32),
+            rhs0.astype(jnp.float32),
+            group_sizes,
+        ).astype(jnp.float32)
+        + reference_gmm(
+            lhs1.astype(jnp.float32),
+            rhs1.astype(jnp.float32),
+            group_sizes,
+        ).astype(jnp.float32)
+    ).astype(jnp.bfloat16)
+    assert_arrays_all_close(actual, expected, atol=2.0, rtol=1e-2)
 
   @parameterized.product(
       bucket_base=[64, 128],
