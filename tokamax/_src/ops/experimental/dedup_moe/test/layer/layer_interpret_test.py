@@ -15,7 +15,7 @@
 """End-to-end tests of the monolithic layer: CPU interpret mode or TPU v8i.
 
 On CPU (default) the layer (dedup_ep_moe with wave dispatch) runs on eight CPU
-devices: every Pallas kernel (router top-k, fused EP MoE kernel, combine,
+devices: every Pallas kernel (router top-k, fused dedup_moe kernel, combine,
 token-gather assembly) is interpreted with simulated TPU memory, DMAs and
 semaphores (interpret_util.interpret_pallas), against the TPU v8i chip record.
 The split-phase exchange is emulated (interpret_util.emulate_wave_exchange).

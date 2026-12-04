@@ -25,7 +25,9 @@ from tokamax._src.ops.experimental.dedup_moe.layer import config as layer_config
 from tokamax._src.ops.experimental.dedup_moe.layer import mode_registry
 
 DEFAULT_T_BUCKETS = layer_config.DEFAULT_T_BUCKETS
+DECODE_T_BUCKETS = layer_config.DECODE_T_BUCKETS
 UnifiedRules = layer_config.UnifiedRules
+DECODE_RULES = layer_config.DECODE_RULES
 DedupMoeConfig = layer_config.DedupMoeConfig
 
 # Runs on every ep the layer supports (no De-Dup): any config the rules or a
@@ -33,7 +35,7 @@ DedupMoeConfig = layer_config.DedupMoeConfig
 FALLBACK_MODE = mode_registry.FALLBACK_MODE
 # Per-target-wave forwarding packs the target wave in a bit field.
 MAX_PTW_WAVES = dedup_plan_mod.MAX_PTW_WAVES
-POLICIES = ("auto", "rules")
+POLICIES = ("auto", "rules", "auto_decode")
 # The mode name the rules policy reports.
 RULES_MODE = "rules"
 
@@ -190,8 +192,10 @@ def derive_config(
   if boards >= 2 and rules.board_fanout > 0:
     fanout = rules.board_fanout
   savings = t_local * (1.0 - 1.0 / fanout)
+  is_decode = rules.decode_max_t > 0 and t_local <= rules.decode_max_t
   dedup = (
-      topology is not None
+      not is_decode
+      and topology is not None
       and boards >= max(2, rules.dedup_min_boards)
       and fanout >= rules.dedup_min_board_fanout
       and savings >= rules.dedup_min_savings
@@ -214,7 +218,14 @@ def derive_config(
       notes["dedup_off"] = (
           f"static stage {static_mib:.1f} MiB > {rules.static_stage_max_mib}"
       )
-  if dedup:
+  if is_decode:
+    waves = (
+        rules.waves_decode_small
+        if t_local <= rules.decode_small_max_t
+        else rules.waves_decode
+    )
+    notes["decode_wave_policy"] = True
+  elif dedup:
     waves = rules.waves_dedup
   else:
     waves = (
@@ -275,6 +286,37 @@ def measured_mode(
   return None
 
 
+def decode_mode(
+    t_bucket_: int,
+    g_local: int,
+    rules: UnifiedRules = DECODE_RULES,
+) -> str | None:
+  """Returns the direct decode mode (`direct_w1` / `direct_w2`) for small t.
+
+  Args:
+    t_bucket_: The t bucket.
+    g_local: Experts per device.
+    rules: Decode wave rules (`decode_max_t`, `decode_small_max_t`,
+      `waves_decode_small`, `waves_decode`).
+
+  Returns:
+    A direct mode name when `t_bucket_ <= decode_max_t`, else None.
+  """
+  max_t = rules.decode_max_t
+  if max_t <= 0:
+    max_t = DECODE_RULES.decode_max_t
+  if t_bucket_ > max_t:
+    return None
+  waves = (
+      rules.waves_decode_small
+      if t_bucket_ <= rules.decode_small_max_t
+      else rules.waves_decode
+  )
+  while waves > 1 and g_local % waves:
+    waves //= 2
+  return mode_registry.mode_name(dedup=False, waves=waves)
+
+
 def fallback_mode(g_local: int) -> str:
   """The direct mode with the most supported waves that divide g_local."""
   waves = max(w for w in mode_registry.SUPPORTED_WAVES if g_local % w == 0)
@@ -285,7 +327,9 @@ def resolve_policy(cfg: DedupMoeConfig, t_bucket_: int) -> str:
   """The concrete policy (`rules` or a mode name) at this bucket.
 
   `auto` takes the measured table where it covers (topology, format, t) and
-  the rules everywhere else.
+  the rules everywhere else. `auto_decode` selects a low-wave direct mode at
+  decode (`t_bucket_ <= decode_max_t`) with zero De-Dup plan ops, and falls
+  back to `auto` above `decode_max_t`.
 
   Args:
     cfg: The layer config.
@@ -297,6 +341,12 @@ def resolve_policy(cfg: DedupMoeConfig, t_bucket_: int) -> str:
   Raises:
     ValueError: If cfg.policy is neither a policy nor a mode name.
   """
+  if cfg.policy == "auto_decode":
+    dmode = decode_mode(t_bucket_, cfg.g_local, cfg.rules)
+    if dmode is not None:
+      return dmode
+    mode = measured_mode(cfg.topology, t_bucket_, cfg.weight_format)
+    return "rules" if mode is None else mode
   if cfg.policy == "auto":
     mode = measured_mode(cfg.topology, t_bucket_, cfg.weight_format)
     return "rules" if mode is None else mode
@@ -314,6 +364,14 @@ def _static_schedule(
   if topology is None:
     return kwargs
   kwargs = dict(kwargs)
+  boards = topology.num_boards
+  min_fanout = (
+      cfg.rules.min_fanout_small
+      if boards <= cfg.rules.min_fanout_boards_cut
+      else cfg.rules.min_fanout_large
+  )
+  if cfg.tuned_auto and min_fanout != 2:
+    kwargs["dedup_min_fanout"] = min_fanout
   kwargs["dedup_fwd_max_runs"] = static_fwd_max_runs(
       topology.tables().num_slots,
       kwargs["waves"],
@@ -335,7 +393,11 @@ def plan(cfg: DedupMoeConfig, t_local: int) -> UnifiedPlan:
   """
   tb = t_bucket(t_local, cfg.t_buckets)
   policy = resolve_policy(cfg, tb)
-  auto_notes = (("policy", f"auto->{policy}"),) if cfg.policy == "auto" else ()
+  auto_notes = (
+      (("policy", f"{cfg.policy}->{policy}"),)
+      if cfg.policy in ("auto", "auto_decode")
+      else ()
+  )
   if policy == "rules":
     mode, kw, notes = derive_config(
         cfg.topology,

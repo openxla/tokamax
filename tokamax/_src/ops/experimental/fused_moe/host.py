@@ -830,6 +830,8 @@ def build_routing_tables_sharded(
     shard_stride,
     all_gather_rows=None,
     gathered=None,
+    skip_pos: bool = False,
+    skip_slab_row: bool = False,
 ):
     """Build only the routing-plan slices consumed by shard ``me``.
 
@@ -844,6 +846,9 @@ def build_routing_tables_sharded(
     ``gathered`` supplies it instead, from a caller that folded the count row
     into the routing all-gather it was already paying for; ``topk_idx`` is
     then unused. Every table below is identical either way.
+
+    ``skip_pos`` / ``skip_slab_row`` return zeros for ``pos`` / ``mirror_pos``
+    and ``slab_row``, for callers that never read them.
     """
     if (gathered is None) == (all_gather_rows is None):
         raise ValueError("pass exactly one of all_gather_rows and gathered")
@@ -901,59 +906,73 @@ def build_routing_tables_sharded(
     # For a pair in this rank's token block the source prefix cancels from
     # the arrival row, leaving the destination receive base plus its offset
     # within the source's expert run.
-    my_recv_base = lax.dynamic_slice(recv_base, (me, 0, 0), (1, ep, g_local)).reshape(
-        e_total
-    )
-    pos_table = my_off + my_recv_base[None, :]
-    # The rank pass this consumer needs is the block-wide one restricted to
-    # this rank's own blocks, which is that pass over those blocks alone.
-    my_rank = _rank_within_block(my_blocks, block)
-    pos = (_lookup_per_pair(pos_table, my_blocks, bins) + my_rank).reshape(t_local, K)
+    my_recv_base = lax.dynamic_slice(
+        recv_base, (me, 0, 0), (1, ep, g_local)
+    ).reshape(e_total)
+    if skip_pos:
+        pos = jnp.zeros((t_local, K), dtype=jnp.int32)
+        my_rank = None
+    else:
+        pos_table = my_off + my_recv_base[None, :]
+        # The rank pass this consumer needs is the block-wide one restricted to
+        # this rank's own blocks, which is that pass over those blocks alone.
+        my_rank = _rank_within_block(my_blocks, block)
+        pos = (_lookup_per_pair(pos_table, my_blocks, bins) + my_rank).reshape(
+            t_local, K
+        )
 
     # The mirror position of the same pair: its offset within the run, past
     # the lane its source tile's sublane starts on. Same shape of lookup as
     # `pos`, over the one-hot the compiler shares between them.
     run_tiles = mirror_run_tiles(run_start_aligned, run_rows_aligned, tile_m)
-    shift = pow2_shift(tile_m, "tile_m")
-    my_run_start = lax.dynamic_slice(run_start_aligned, (0, me), (e_total, 1)).reshape(
-        e_total
-    )
-    mirror_table = (
-        my_off
-        + (
-            (
-                jnp.right_shift(my_recv_base, shift)
-                + 2 * jnp.arange(e_total, dtype=jnp.int32)
-            )
-            * tile_m
-            + (my_run_start & (tile_m - 1))
-        )[None, :]
-    )
-    mirror_pos = (_lookup_per_pair(mirror_table, my_blocks, bins) + my_rank).reshape(
-        t_local, K
-    )
+    if skip_pos:
+        mirror_pos = jnp.zeros((t_local, K), dtype=jnp.int32)
+    else:
+        assert my_rank is not None
+        shift = pow2_shift(tile_m, "tile_m")
+        my_run_start = lax.dynamic_slice(
+            run_start_aligned, (0, me), (e_total, 1)
+        ).reshape(e_total)
+        mirror_table = (
+            my_off
+            + (
+                (
+                    jnp.right_shift(my_recv_base, shift)
+                    + 2 * jnp.arange(e_total, dtype=jnp.int32)
+                )
+                * tile_m
+                + (my_run_start & (tile_m - 1))
+            )[None, :]
+        )
+        mirror_pos = (
+            _lookup_per_pair(mirror_table, my_blocks, bins) + my_rank
+        ).reshape(t_local, K)
 
-    # Across all tokens, compute offsets only for this rank's local experts.
-    first = me * g_local
-    my_experts = first + jnp.arange(g_local, dtype=jnp.int32)
-    win_hist = _window_hist(expert_blocks, my_experts, window)
-    hist_mine = _over_sub_blocks(win_hist)
-    by_source = hist_mine.reshape(ep, blocks_per_dest, g_local)
-    off_in_source = jnp.cumsum(by_source, axis=1) - by_source
-    run_base = (
-        lax.dynamic_slice(expert_base, (first,), (g_local,))[None, :]
-        + lax.dynamic_slice(run_start_aligned, (first, 0), (g_local, ep)).T
-    )
-    row_table = _window_table(
-        (off_in_source + run_base[:, None, :]).reshape(n_blocks, g_local), win_hist
-    )
-    on_me = (expert_blocks >= first) & (expert_blocks < first + g_local)
-    my_row = _lookup_per_sub_pair(
-        row_table, expert_blocks, my_experts, window
-    ) + _rank_within_window(expert_blocks, window)
-    slab_row = jnp.where(
-        on_me, my_row, jnp.int32(off_shard_slab_row(shard_stride, ep))
-    ).reshape(-1)
+    if skip_slab_row:
+        slab_row = jnp.zeros((n,), dtype=jnp.int32)
+    else:
+        # Across all tokens, compute offsets only for this rank's local experts.
+        first = me * g_local
+        my_experts = first + jnp.arange(g_local, dtype=jnp.int32)
+        win_hist = _window_hist(expert_blocks, my_experts, window)
+        hist_mine = _over_sub_blocks(win_hist)
+        by_source = hist_mine.reshape(ep, blocks_per_dest, g_local)
+        off_in_source = jnp.cumsum(by_source, axis=1) - by_source
+        run_base = (
+            lax.dynamic_slice(expert_base, (first,), (g_local,))[None, :]
+            + lax.dynamic_slice(run_start_aligned, (first, 0), (g_local, ep)).T
+        )
+        row_table = _window_table(
+            (off_in_source + run_base[:, None, :]).reshape(n_blocks, g_local),
+            win_hist,
+        )
+        on_me = (expert_blocks >= first) & (expert_blocks < first + g_local)
+        my_row = _lookup_per_sub_pair(
+            row_table, expert_blocks, my_experts, window
+        ) + _rank_within_window(expert_blocks, window)
+        slab_row = jnp.where(
+            on_me, my_row, jnp.int32(off_shard_slab_row(shard_stride, ep))
+        ).reshape(-1)
 
     return ShardRoutingTables(
         pos=pos,
@@ -1256,6 +1275,259 @@ def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
         ],
         axis=0,
     ).astype(jnp.int32)  # [N_COUNTS, ep]
+
+
+class ShardKernelTables(NamedTuple):
+    """All per-shard routing operands consumed by the fused MoE layer."""
+
+    pos: jax.Array
+    mirror_pos: jax.Array
+    kernel_tables: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
+    expert_rows: jax.Array
+    slab_base: jax.Array
+    counts: jax.Array
+    run_start_me: jax.Array
+    rbd_me: jax.Array
+
+
+def build_shard_kernel_tables(
+    gathered: GatheredPairs,
+    me,
+    *,
+    e_total,
+    ep,
+    t_local,
+    block,
+    tile_m,
+    shard_stride,
+    skip_pos: bool = False,
+    hist_me: jax.Array | None = None,
+    fast_v2: bool = False,
+) -> ShardKernelTables:
+    """Build shard ``me``'s kernel tables, counts, and arrival positions.
+
+    Replaces the separate ``build_routing_tables_sharded``,
+    ``shard_transport_tables_in_blocks``, ``shard_push_tables_in_rows``,
+    ``shard_expert_slabs``, and ``shard_count_vector`` passes with a single
+    local-expert slice and a stacked ``[pos, mirror_pos]`` lookup, keeping
+    every output bit-identical while skipping global ``[E, ep]`` / ``[ep, ep,
+    g_local]`` prefix sums and ``slab_row``.
+
+    Args:
+      gathered: The all-gathered routing pairs and per-destination row counts.
+      me: This shard's index.
+      e_total: Total experts.
+      ep: Expert-parallel width.
+      t_local: Tokens per shard.
+      block: Routing block size.
+      tile_m: Kernel tile height.
+      shard_stride: Per-shard slab stride in rows (a multiple of tile_m).
+      skip_pos: Skip the arrival / mirror position lookup (zeros instead).
+      hist_me: Optional precomputed [E] row counts this shard sends (its row of
+        `rows_by_dest`).
+      fast_v2: Use the fused count-vector and compare-based pair-rank paths
+        (same outputs).
+
+    Returns:
+      The ShardKernelTables for shard `me`.
+    """
+    n_tokens, topk = gathered.n_tokens, gathered.topk
+    g_local = e_total // ep
+    _refuse_bad_plan_args(
+        n_tokens,
+        topk,
+        e_total=e_total,
+        ep=ep,
+        t_local=t_local,
+        block=block,
+        tile_m=tile_m,
+    )
+    if shard_stride % tile_m:
+        raise ValueError(
+            f"the per-shard slab stride {shard_stride} is not a "
+            f"whole number of {tile_m}-row tiles"
+        )
+    me_i = jnp.asarray(me, dtype=jnp.int32)
+    rbd = gathered.rows_by_dest.astype(jnp.int32)  # [ep, E]
+    rbd_me = lax.dynamic_slice(rbd, (0, me_i * g_local), (ep, g_local))
+    true_rows_me = rbd_me.T  # [G, ep]
+    aligned_me = (true_rows_me + (ROWBLK - 1)) & jnp.int32(-ROWBLK)
+    rs_me = jnp.cumsum(aligned_me, axis=1) - aligned_me  # [G, ep]
+    exp_rows = aligned_me.sum(axis=1).astype(jnp.int32)  # [G]
+    g_iota = jnp.arange(g_local, dtype=jnp.int32)
+    tri_g = g_iota[None, :] < g_iota[:, None]
+    slab_base = jnp.sum(jnp.where(tri_g, exp_rows[None, :], 0), axis=1).astype(
+        jnp.int32
+    )  # [G]
+
+    out_total = aligned_me.sum(axis=0)  # [ep]
+    s_iota = jnp.arange(ep, dtype=jnp.int32)
+    tri_ep = s_iota[None, :] < s_iota[:, None]
+    contrib_base = jnp.sum(
+        jnp.where(tri_ep, out_total[None, :], 0), axis=1
+    )  # [ep]
+    grp_off = jnp.cumsum(aligned_me, axis=0) - aligned_me  # [G, ep]
+    contrib_off = contrib_base[None, :] + grp_off  # [G, ep]
+
+    rbd_aligned = (rbd + (ROWBLK - 1)) & jnp.int32(-ROWBLK)  # [ep, E]
+    shard_totals = rbd_aligned.reshape(ep, ep, g_local).sum(axis=2)  # [d, s]
+    before_me = jnp.sum(
+        jnp.where(s_iota[None, :] < me_i, shard_totals, 0), axis=1
+    )  # [d]
+    push_dst = before_me[None, :] + grp_off  # [G, ep]
+
+    def i32_blk(a):
+        return jnp.right_shift(a, ROWBLK_SHIFT).astype(jnp.int32)
+
+    kernel_tables = (
+        i32_blk(rs_me),
+        i32_blk(aligned_me),
+        i32_blk(contrib_off),
+        i32_blk(push_dst),
+        true_rows_me.astype(jnp.int32),
+    )
+
+    if hist_me is not None:
+        my_true_row = hist_me.astype(jnp.int32)
+    else:
+        my_true_row = lax.dynamic_index_in_dim(
+            rbd, me_i, axis=0, keepdims=False
+        )  # [E]
+    my_aligned_row = (my_true_row + (ROWBLK - 1)) & jnp.int32(-ROWBLK)  # [E]
+    my_run_start = jnp.sum(
+        jnp.where((s_iota < me_i)[:, None], rbd_aligned, 0), axis=0
+    )  # [E]
+
+    tiles_me = mirror_run_tiles(rs_me, aligned_me, tile_m).astype(jnp.int32)
+    my_recv_tiles = mirror_run_tiles(
+        my_run_start, my_aligned_row, tile_m
+    ).astype(jnp.int32)
+    sum_true_d = true_rows_me.sum(axis=0)
+    sum_tiles_d = tiles_me.sum(axis=0)
+    n_active = (exp_rows > 0).sum().astype(jnp.int32)
+    is_me = s_iota == me_i
+    if fast_v2:
+        r_iota = jnp.arange(8, dtype=jnp.int32)[:, None]
+        vec_other = (
+            jnp.where(r_iota == 0, sum_true_d[None, :], 0)
+            + jnp.where(r_iota == 2, out_total[None, :], 0)
+            + jnp.where(r_iota == 5, sum_tiles_d[None, :], 0)
+        )
+        vec_me = (
+            jnp.where(r_iota == 1, my_true_row.sum() - sum_true_d[None, :], 0)
+            + jnp.where(
+                r_iota == 3, my_aligned_row.sum() - out_total[None, :], 0
+            )
+            + jnp.where(r_iota == 4, n_active, 0)
+            + jnp.where(
+                r_iota == 6, my_recv_tiles.sum() - sum_tiles_d[None, :], 0
+            )
+            + jnp.where(r_iota == 7, sum_tiles_d[None, :], 0)
+        )
+        counts = jnp.where(is_me[None, :], vec_me, vec_other).astype(jnp.int32)
+    else:
+        counts = jnp.stack(
+            [
+                jnp.where(is_me, 0, sum_true_d),
+                jnp.where(is_me, my_true_row.sum() - sum_true_d, 0),
+                jnp.where(is_me, 0, out_total),
+                jnp.where(is_me, my_aligned_row.sum() - out_total, 0),
+                jnp.where(is_me, n_active, 0),
+                jnp.where(is_me, 0, sum_tiles_d),
+                jnp.where(is_me, my_recv_tiles.sum() - sum_tiles_d, 0),
+                jnp.where(is_me, sum_tiles_d, 0),
+            ],
+            axis=0,
+        ).astype(jnp.int32)
+
+    if skip_pos:
+        pos = jnp.zeros((t_local, topk), dtype=jnp.int32)
+        mirror_pos = jnp.zeros((t_local, topk), dtype=jnp.int32)
+    else:
+        bins = jnp.arange(e_total, dtype=jnp.int32)
+        ma2d = my_aligned_row.reshape(ep, g_local)
+        ma_s = ma2d.sum(axis=1)
+        ma_s_off = jnp.sum(jnp.where(tri_ep, ma_s[None, :], 0), axis=1)
+        ma_g_off = jnp.cumsum(ma2d, axis=1) - ma2d
+        my_recv_base = (ma_s_off[:, None] + ma_g_off).reshape(e_total)
+        shift = pow2_shift(tile_m, "tile_m")
+        mirror_base = (
+            jnp.right_shift(my_recv_base, shift) + 2 * bins
+        ) * tile_m + (my_run_start & (tile_m - 1))
+        m_pairs = t_local * topk
+        if fast_v2 and m_pairs <= 1024:
+            p_flat = gathered.local_blocks.reshape(m_pairs).astype(jnp.int32)
+            m_iota = jnp.arange(m_pairs, dtype=jnp.int32)
+            pair_rank = jnp.sum(
+                (
+                    (p_flat[None, :] == p_flat[:, None])
+                    & (m_iota[None, :] < m_iota[:, None])
+                ).astype(jnp.int32),
+                axis=1,
+            )
+            shifts_u = jnp.arange(4, dtype=jnp.uint32) * jnp.uint32(8)
+            bases_u = jnp.stack(
+                [
+                    my_recv_base.astype(jnp.uint32),
+                    mirror_base.astype(jnp.uint32),
+                ],
+                axis=1,
+            )
+            bases_bf16 = (
+                jnp.bitwise_and(
+                    jnp.right_shift(
+                        bases_u[:, :, None], shifts_u[None, None, :]
+                    ),
+                    jnp.uint32(0xFF),
+                )
+                .reshape(e_total, 8)
+                .astype(jnp.bfloat16)
+            )
+            hit_bf16 = (p_flat[:, None] == bins[None, :]).astype(jnp.bfloat16)
+            sel = jnp.dot(
+                hit_bf16, bases_bf16, preferred_element_type=jnp.float32
+            ).astype(jnp.uint32)
+            pos_sel = (
+                sel[:, 0]
+                | jnp.left_shift(sel[:, 1], 8)
+                | jnp.left_shift(sel[:, 2], 16)
+                | jnp.left_shift(sel[:, 3], 24)
+            ).astype(jnp.int32)
+            mirror_sel = (
+                sel[:, 4]
+                | jnp.left_shift(sel[:, 5], 8)
+                | jnp.left_shift(sel[:, 6], 16)
+                | jnp.left_shift(sel[:, 7], 24)
+            ).astype(jnp.int32)
+            pos = (pos_sel + pair_rank).reshape(t_local, topk)
+            mirror_pos = (mirror_sel + pair_rank).reshape(t_local, topk)
+        else:
+            my_blocks = gathered.local_blocks
+            my_hist = gathered.block_hist
+            my_off = jnp.cumsum(my_hist, axis=0) - my_hist
+            pos_table = my_off + my_recv_base[None, :]
+            mirror_table = my_off + mirror_base[None, :]
+            on_bin = my_blocks[:, :, None] == bins[None, None, :]
+            my_rank = _rank_within_block(my_blocks, block)
+            pos = (
+                jnp.sum(jnp.where(on_bin, pos_table[:, None, :], 0), axis=2)
+                + my_rank
+            ).reshape(t_local, topk)
+            mirror_pos = (
+                jnp.sum(jnp.where(on_bin, mirror_table[:, None, :], 0), axis=2)
+                + my_rank
+            ).reshape(t_local, topk)
+
+    return ShardKernelTables(
+        pos=pos,
+        mirror_pos=mirror_pos,
+        kernel_tables=kernel_tables,
+        expert_rows=exp_rows,
+        slab_base=slab_base,
+        counts=counts,
+        run_start_me=rs_me.astype(jnp.int32),
+        rbd_me=rbd_me.astype(jnp.int32),
+    )
 
 
 def vmem_limit(info=None):

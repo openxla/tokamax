@@ -52,27 +52,41 @@ WeightSlots = fused_host.WeightSlots
 TAIL_HEIGHT_RUNGS = 2
 
 
-def tail_height_rungs(tile_m):
+def tail_height_rungs(tile_m, rungs=TAIL_HEIGHT_RUNGS):
   """The ascending static tile heights a build emits, ending at tile_m.
 
-  TAIL_HEIGHT_RUNGS equally spaced heights, so the tail tile of every
-  expert computes only the smallest one covering its live rows (with 2:
-  tile_m / 2 or tile_m rows). A tile height must be a whole number of
-  ROWBLK -- it is the unit every commit offset is in -- so a tile_m that
-  does not divide into whole ROWBLK steps keeps the single full height.
-  Same bits either way: rows past the live ones are never committed.
+  `rungs` equally spaced heights, so the tail tile of every expert computes
+  only the smallest one covering its live rows (with 2: tile_m / 2 or tile_m
+  rows; with 4 at decode: tile_m / 4, tile_m / 2, 3 * tile_m / 4, or tile_m).
+  A tile height must be a whole number of ROWBLK -- it is the unit every
+  commit offset is in -- so a tile_m that does not divide into whole ROWBLK
+  steps keeps the single full height. Same bits either way: rows past the live
+  ones are never committed.
 
   Args:
     tile_m: Tile height in rows.
+    rungs: Number of height rungs to emit (default TAIL_HEIGHT_RUNGS).
 
   Returns:
     Ascending tile heights ending at `tile_m`.
   """
-  rungs = TAIL_HEIGHT_RUNGS
+  if rungs < 1:
+    return (tile_m,)
   step = tile_m // rungs
   if step < 1 or step % ROWBLK or step * rungs != tile_m:
     return (tile_m,)
   return tuple(range(step, tile_m + 1, step))
+
+
+# Lane blocks (each 128 cols) per W2 output chunk in `chunked_epilogue`:
+# 16 matches bf16's T(16, 128) sublane tile on dim -2 of `down_vm`, so each
+# chunk of 2048 output cols has zero VMEM padding and lowers to hardware ss:$8
+# scatter overlapped with W2 MXU.
+DOWN_CHUNK_LANE_BLOCKS = 16
+# Inner 2D N sub-chunk width (in lane blocks, dividing DOWN_CHUNK_LANE_BLOCKS)
+# for W2 inside `chunked_epilogue`: 4 lane blocks (512 cols = 128 f32 VREGS at
+# tile_m=256) cuts RA spills before 2D concat -> 3D reshape (zero vrot).
+DOWN_SUBCHUNK_LANE_BLOCKS = 4
 
 
 def vmem_scratch_arrays(
@@ -85,10 +99,12 @@ def vmem_scratch_arrays(
     weight_format=arg.WeightFormat.FP8,
     has_w1_bias=False,
     has_w2_bias=False,
+    wire_dtype=None,
+    chunked_epilogue=False,
 ):
   """The kernel's VMEM scratch buffers, as (name, shape, dtype).
 
-  _build_fused_ep_moe_kernel declares its scratch from this list, in this
+  _build_dedup_moe_kernel declares its scratch from this list, in this
   order, and the VMEM accounting below sums this same list, so a buffer
   cannot be resized on one side only.
 
@@ -114,11 +130,16 @@ def vmem_scratch_arrays(
     weight_format: fp8 or bf16.
     has_w1_bias: Whether the gate/up bias is resident.
     has_w2_bias: Whether the down bias is resident.
+    wire_dtype: Optional override of the return-wire / combine dtype (e.g.
+      `jnp.bfloat16` on `fp8` weights).
+    chunked_epilogue: Whether the chunked W2 epilogue scratch (`down_vm` and its
+      row-scale buffers) is allocated.
 
   Returns:
     A list of (name, shape, dtype).
   """
   form = arg.weight_form(weight_format)
+  out_wire_dtype = form.wire_dtype if wire_dtype is None else wire_dtype
   lane_blocks = row_lane_blocks(hidden)
   # The tile height IS the capacity, and the out pair is in tile units.
   tile_m = capacity
@@ -157,6 +178,24 @@ def vmem_scratch_arrays(
         (OUT_PARITIES, act_scale_window_rows(capacity), HIDDEN_LANE_BLOCK),
         jnp.float32,
     ))
+  epilogue_scratch = []
+  if chunked_epilogue:
+    epilogue_scratch = [
+        ("mid_q_vm", (tile_m, inter), arg.FP8),
+        (
+            "down_vm",
+            (
+                lane_blocks // DOWN_CHUNK_LANE_BLOCKS,
+                tile_m,
+                DOWN_CHUNK_LANE_BLOCKS,
+                HIDDEN_LANE_BLOCK,
+            ),
+            arg.BF16,
+        ),
+        # Stored in f32 (holding bf16-rounded values) so Pass 2 avoids 16-bit
+        # sublane-packed broadcast/unpack overhead while staying bit-exact.
+        ("sinv_vm", (tile_m, HIDDEN_LANE_BLOCK), jnp.float32),
+    ]
   return [
       # The indirect form keeps each token row as one lane-block row.
       # Parity-deep for the same reason ls_vm is.
@@ -171,14 +210,31 @@ def vmem_scratch_arrays(
       (
           "out_vm",
           (OUT_PARITIES, tile_m, lane_blocks, HIDDEN_LANE_BLOCK),
-          form.wire_dtype,
+          out_wire_dtype,
       ),
-      ("oscl_vm", (OUT_PARITIES, 1, capacity), jnp.float32),
+      (
+          "oscl_vm",
+          (
+              OUT_PARITIES,
+              max(1, capacity // HIDDEN_LANE_BLOCK),
+              min(capacity, HIDDEN_LANE_BLOCK)
+              if capacity < HIDDEN_LANE_BLOCK
+              else HIDDEN_LANE_BLOCK,
+          ),
+          jnp.float32,
+      ),
+      *epilogue_scratch,
   ]
 
 
 def vmem_tile_body_arrays(
-    capacity, hidden, inter, *, weight_format=arg.WeightFormat.FP8
+    capacity,
+    hidden,
+    inter,
+    *,
+    weight_format=arg.WeightFormat.FP8,
+    wire_dtype=None,
+    chunked_epilogue=False,
 ):
   """What one tile body keeps live, as (name, shape, dtype).
 
@@ -198,12 +254,26 @@ def vmem_tile_body_arrays(
     hidden: Model width.
     inter: Expert FFN width.
     weight_format: fp8 or bf16.
+    wire_dtype: Optional override of the return-wire dtype.
+    chunked_epilogue: Whether the chunked W2 epilogue scratch (`down_vm` and its
+      row-scale buffers) is allocated.
 
   Returns:
     A list of (name, shape, dtype).
   """
   form = arg.weight_form(weight_format)
+  out_wire_dtype = form.wire_dtype if wire_dtype is None else wire_dtype
   tile_m = capacity
+  if chunked_epilogue:
+    sub_n = DOWN_SUBCHUNK_LANE_BLOCKS * HIDDEN_LANE_BLOCK
+    chunk_n = DOWN_CHUNK_LANE_BLOCKS * HIDDEN_LANE_BLOCK
+    return [
+        ("acc1", (tile_m, 2 * inter), jnp.float32),
+        ("mid_chunks", (tile_m, inter), jnp.bfloat16),
+        ("acc2_subchunk", (tile_m, sub_n), jnp.float32),
+        ("down_bf16_chunk", (tile_m, chunk_n), jnp.bfloat16),
+        ("wire_rows_chunk", (16, 32, HIDDEN_LANE_BLOCK), arg.FP8),
+    ]
   arrays = [
       ("acc1", (tile_m, 2 * inter), jnp.float32),
       ("mid_chunks", (tile_m, inter), jnp.bfloat16),
@@ -225,7 +295,7 @@ def vmem_tile_body_arrays(
   # An eight-bit wire quantizes the down projection into a fresh array
   # while down_bf16, the bf16 source it reduces over, is still live. A
   # sixteen-bit wire ships down_bf16 itself and materializes nothing.
-  if form.wire_dtype is arg.FP8:
+  if out_wire_dtype is arg.FP8:
     arrays.append(("wire_rows", (tile_m, hidden), arg.FP8))
   return arrays
 
@@ -240,6 +310,8 @@ def vmem_estimate_bytes(
     has_w1_bias=False,
     has_w2_bias=False,
     info=None,
+    wire_dtype=None,
+    chunked_epilogue=False,
 ):
   """VMEM one built kernel occupies, from the arrays it declares.
 
@@ -263,6 +335,9 @@ def vmem_estimate_bytes(
     has_w1_bias: Whether the gate/up bias is resident.
     has_w2_bias: Whether the down bias is resident.
     info: Device record, or None to query it.
+    wire_dtype: Optional override of the return-wire dtype.
+    chunked_epilogue: Whether the chunked W2 epilogue scratch (`down_vm` and its
+      row-scale buffers) is allocated.
 
   Returns:
     An upper bound on the VMEM bytes.
@@ -278,9 +353,16 @@ def vmem_estimate_bytes(
       weight_format=weight_format,
       has_w1_bias=has_w1_bias,
       has_w2_bias=has_w2_bias,
+      wire_dtype=wire_dtype,
+      chunked_epilogue=chunked_epilogue,
   )
   arrays += vmem_tile_body_arrays(
-      capacity, hidden, inter, weight_format=weight_format
+      capacity,
+      hidden,
+      inter,
+      weight_format=weight_format,
+      wire_dtype=wire_dtype,
+      chunked_epilogue=chunked_epilogue,
   )
   return sum(array_vmem_bytes(shape, dtype, info) for _, shape, dtype in arrays)
 
@@ -297,7 +379,9 @@ def fit_weight_slots(
     has_w2_bias=False,
     info=None,
     limit=None,
-):
+    wire_dtype=None,
+    chunked_epilogue=False,
+) -> WeightSlots:
   """The deepest prefetch schedule this shape's VMEM leaves room for.
 
   The weight slabs are the only buffer sized by the schedule rather than
@@ -323,6 +407,9 @@ def fit_weight_slots(
     has_w2_bias: Whether the down bias is resident.
     info: Device record, or None to query it.
     limit: VMEM budget in bytes, or None for vmem_limit(info).
+    wire_dtype: Optional override of the return-wire dtype.
+    chunked_epilogue: Whether the chunked W2 epilogue scratch (`down_vm` and its
+      row-scale buffers) is allocated.
 
   Returns:
     The WeightSlots of the deepest fitting distance, or the distance-zero
@@ -357,6 +444,8 @@ def fit_weight_slots(
             has_w1_bias=has_w1_bias,
             has_w2_bias=has_w2_bias,
             info=info,
+            wire_dtype=wire_dtype,
+            chunked_epilogue=chunked_epilogue,
         ),
         limit,
     )
@@ -364,4 +453,5 @@ def fit_weight_slots(
       break
   # The first depth that fits, or distance zero over budget for the
   # caller to refuse by name.
+  assert slots is not None
   return slots

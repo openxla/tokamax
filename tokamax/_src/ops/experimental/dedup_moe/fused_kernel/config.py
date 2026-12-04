@@ -47,6 +47,8 @@ COLLECTIVE_ID = fused_kernel.COLLECTIVE_ID
 # behind, and every shard's drain waits for it. Read at build time; the
 # VMEM-push builds (small buckets) already ship every tile as it finishes.
 PROGRESSIVE_PUSH = True
+# Orders of the per-expert return pushes (FusedKernelConfig.return_order).
+RETURN_ORDERS = ("ring", "rot", "board_stripe")
 # The scalar-prefetch and HBM operand counts, in the order the kernel body
 # unpacks them (see `fused_moe.kernel`). The two totals and the visit count
 # are rows of the count table, and the push source is the same table as the
@@ -158,6 +160,85 @@ class FusedKernelConfig:
   wave_bounds_base: int
   nb: int
   fwd_slots: int
+  evenly_distribute_critical_nodes: bool = False
+  annotate_no_hazard: bool = False
+  defer_remote_push: bool = False
+  branchless_gather_window: bool = False
+  loop_ep_push: bool = False
+  epilogue_barrier: bool = True
+  num_height_rungs: int = plan_lib.TAIL_HEIGHT_RUNGS
+  early_weight_refill: bool = False
+  # fuse_tg_assemble: the token-gather image is assembled in the prologue
+  # from the landed sender lists (fused_kernel.tg_fused). tg_land_rows is the
+  # landed-list buffer's height and tg_n_tokens the clip bound.
+  fuse_tg_assemble: bool = False
+  tg_land_rows: int = 0
+  tg_n_tokens: int = 0
+  # EXPERIMENTAL: a gateway also forwards the staged rows of the next
+  # `fwd_lookahead` waves whenever it waits for a wave (0: forward wave w only
+  # when it waits for w itself).
+  fwd_lookahead: int = 0
+  # EXPERIMENTAL: wrap the kernel's phases (dispatch waits, gateway forwards,
+  # expert compute, return pushes, drain) in jax.named_scope regions, which
+  # Mosaic lowers to device trace markers (visible in xprof when compiled
+  # with --xla_tpu_enable_llo_profiling). Region boundaries constrain
+  # scheduling, so this is for profiling only.
+  trace_scopes: bool = False
+  # EXPERIMENTAL: order of the per-expert return pushes over destinations
+  # (RETURN_ORDERS): "ring" 0..ep-1; "rot" me+1, me+2, ...; "board_stripe"
+  # one destination per remote board in turn (stride return_board_size),
+  # then the own board. Each push lands in its own region, so any order is
+  # bit-identical.
+  return_order: str = "ring"
+  return_board_size: int = 0
+  # Return-wire / combine dtype (e.g. arg.BF16 on fp8 weights so return pushes
+  # and combine_arrivals run in bf16 without wire requantization or scale
+  # mirror DMAs).
+  wire_dtype: object = None
+  # Return-push schedule options (opt-in, bit-exact):
+  # push_from_vmem_forced: push_from_vmem came from an explicit override (the
+  # kernel name only tags `_pv` then, so default names are unchanged).
+  push_from_vmem_forced: bool = False
+  # progressive_push_lag: a progressive-push tile t pushes the runs ending in
+  # tile t - lag (2: default; 1: tighter overlap, waiting the other parity's
+  # commits first) and the tail push starts at tile n_tiles - lag.
+  progressive_push_lag: int = 2
+  # lhs_issue_unroll: issue a tile's activation-row DMAs from a lax.switch over
+  # live_blocks (each branch fully unrolled) instead of a fori_loop.
+  lhs_issue_unroll: bool = False
+  # Decode prologue / weight-prefetch optimizations (opt-in, strictly
+  # bit-exact):
+  # prologue_full_prefetch: start min(nbuf, g_local) weight slots in prologue
+  # instead of min(prefetch_distance, g_local) so all 3 slots stream during
+  # tg_fused + barrier + wave-0 wait.
+  prologue_full_prefetch: bool = False
+  # fuse_tg_copy: fuse tg_vm and scale_vm _copy_run loops in tg_fused.assemble.
+  fuse_tg_copy: bool = False
+  # split_weight_waits: wait w1+w1s before w1 matmul and w2+w2s right before
+  # w2 matmul so w1 matmul + activation + requant overlap the w2 DMA tail.
+  split_weight_waits: bool = False
+  # Decode expert-priming and prologue-sync optimizations (opt-in, strictly
+  # bit-exact):
+  # prime_before_ship: on push_from_vmem (decode), prime the next expert
+  # (weight_refill + lhs_issue_tile) before ship_tile's remote DMAs while
+  # remaining compatible with progressive_push_lag=1 on push_from_vmem=False.
+  prime_before_ship: bool = False
+  # overlap_prologue_sync: overlap disp_tab HBM->SMEM and tg_fused VMEM->SMEM
+  # across tg_fused + all_pairs_barrier, hoist single-wave wait_wave(0), and
+  # inline <=2-tile short runs in tg_fused._copy_run_pair.
+  overlap_prologue_sync: bool = False
+  # decode_only_opts: when True in a global kernel_options dict, scope the
+  # decode optimizations above (early_weight_refill, prologue_full_prefetch,
+  # fuse_tg_copy, split_weight_waits, prime_before_ship,
+  # overlap_prologue_sync) strictly to decode (push_from_vmem and waves <= 2),
+  # keeping W>=4 prefill free of their overhead, and disable prefill-oriented
+  # chunked_epilogue on decode (unless chunked_epilogue_decode=True, which
+  # keeps chunked_epilogue on every bucket).
+  decode_only_opts: bool = False
+  # chunked_epilogue: N-chunk W2 into 3D VMEM `down_vm` (overlapping amax +
+  # 3D layout repack with W2 MXU) and fuse FP8 rowquant directly into `out_vm`
+  # in 16-row contiguous chunks (strictly bit-exact).
+  chunked_epilogue: bool = False
 
   @property
   def dedup(self) -> bool:
@@ -169,24 +250,59 @@ class FusedKernelConfig:
 
   @property
   def kernel_name(self) -> str:
+    """The Pallas kernel name encoding this configuration."""
     format_tag = {
         arg.WeightFormat.FP8: "",
         arg.WeightFormat.BF16: "_bf16w",
     }[self.weight_format]
+    is_bf16_wire_on_fp8 = (
+        self.weight_format == arg.WeightFormat.FP8
+        and self.wire_dtype is arg.BF16
+    )
+    wire_tag = "_bf16c" if is_bf16_wire_on_fp8 else ""
     bias_tag = ("_w13bias" if self.has_w1_bias else "") + (
         "_w2bias" if self.has_w2_bias else ""
     )
+    opt_tag = (
+        ("_edcn" if self.evenly_distribute_critical_nodes else "")
+        + ("_nh" if self.annotate_no_hazard else "")
+        + ("_drp" if self.defer_remote_push else "")
+        + ("_bgw" if self.branchless_gather_window else "")
+        + ("_lpep" if self.loop_ep_push else "")
+        + ("" if self.epilogue_barrier else "_noeb")
+        + (
+            ""
+            if self.num_height_rungs == plan_lib.TAIL_HEIGHT_RUNGS
+            else f"_hr{self.num_height_rungs}"
+        )
+        + ("_ewr" if self.early_weight_refill else "")
+        + ("_ftg" if self.fuse_tg_assemble else "")
+    )
     return (
-        f"fused_ep_moe_v2_w{self.waves}"
+        f"dedup_moe_w{self.waves}"
         f"{'' if self.wait_for_exchange else '_landed'}"
         f"{f'_dd{self.dedup_slots}' if self.dedup else ''}"
         f"{f'_fr{self.fwd_max_runs}' if self.dedup and self.fwd_max_runs != dedup_plan_mod.MAX_FWD_RUNS else ''}"
         f"{f'_bs{self.dedup_board_size}' if self.dedup else ''}"
         f"{'_pp' if self.progressive_push else ''}"
+        f"{'_pv' if self.push_from_vmem_forced and self.push_from_vmem else ''}"
         f"{format_tag}"
+        f"{wire_tag}"
         f"{'' if self.act_fn == 'silu' else '_' + self.act_fn}"
         f"{bias_tag}"
+        f"{opt_tag}"
         f"_g{self.g_local}_c{self.capacity}_nb{self.nbuf}"
+        f"{f'_la{self.fwd_lookahead}' if self.dedup and self.fwd_lookahead else ''}"
+        f"{'_ts' if self.trace_scopes else ''}"
+        f"{'' if self.return_order == 'ring' else '_ret' + self.return_order}"
+        f"{'' if self.progressive_push_lag == 2 else f'_ppl{self.progressive_push_lag}'}"
+        f"{'_lhsu' if self.lhs_issue_unroll else ''}"
+        f"{'_pf3' if self.prologue_full_prefetch else ''}"
+        f"{'_ftc' if self.fuse_tg_copy else ''}"
+        f"{'_sww' if self.split_weight_waits else ''}"
+        f"{'_pbs' if self.prime_before_ship and self.push_from_vmem else ''}"
+        f"{'_ops' if self.overlap_prologue_sync else ''}"
+        f"{'_ce' if self.chunked_epilogue else ''}"
     )
 
   @classmethod
@@ -208,6 +324,33 @@ class FusedKernelConfig:
       dedup_fwd_max_runs: int = dedup_plan_mod.MAX_FWD_RUNS,
       dedup_board_size: int = dedup_plan_mod.MAX_BOARD_SIZE,
       wait_for_exchange: bool = True,
+      evenly_distribute_critical_nodes: bool = False,
+      annotate_no_hazard: bool = False,
+      defer_remote_push: bool = False,
+      branchless_gather_window: bool = False,
+      loop_ep_push: bool = False,
+      epilogue_barrier: bool = True,
+      num_height_rungs: int = plan_lib.TAIL_HEIGHT_RUNGS,
+      early_weight_refill: bool = False,
+      fuse_tg_assemble: bool = False,
+      tg_land_rows: int = 0,
+      tg_n_tokens: int = 0,
+      fwd_lookahead: int = 0,
+      trace_scopes: bool = False,
+      return_order: str = "ring",
+      return_board_size: int = 0,
+      combine_dtype: str | None = None,
+      push_from_vmem_override: bool | None = None,
+      progressive_push_lag: int = 2,
+      lhs_issue_unroll: bool = False,
+      prologue_full_prefetch: bool = False,
+      fuse_tg_copy: bool = False,
+      split_weight_waits: bool = False,
+      prime_before_ship: bool = False,
+      overlap_prologue_sync: bool = False,
+      decode_only_opts: bool = False,
+      chunked_epilogue: bool = False,
+      chunked_epilogue_decode: bool = False,
   ) -> "FusedKernelConfig":
     """Validates build parameters, resolves the weight slots and builds the config.
 
@@ -230,6 +373,17 @@ class FusedKernelConfig:
         multiple of it.
       wait_for_exchange: False for builds on an already complete token buffer
         (CPU interpret tests).
+      fwd_lookahead: Gateway forwarding wave lookahead.
+      trace_scopes: Emit named_scope trace regions.
+      return_order: Order of per-expert return pushes.
+      return_board_size: Board size for board_stripe return order.
+      combine_dtype: Optional return-wire / combine dtype ("fp8" or "bf16"; None
+        uses the weight format's default wire_dtype).
+      push_from_vmem_override: Optional override for `push_from_vmem`.
+      progressive_push_lag: Tiles a progressive push trails compute by (2 or
+        1; bit-exact either way).
+      lhs_issue_unroll: Issue activation-row DMAs from an unrolled lax.switch
+        over the live blocks (bit-exact).
 
     Returns:
       The FusedKernelConfig.
@@ -239,9 +393,29 @@ class FusedKernelConfig:
       ValueError: If a parameter is out of range or the buffers do not fit in
         VMEM.
     """
+    if progressive_push_lag not in (1, 2):
+      raise ValueError(
+          f"progressive_push_lag must be 1 or 2; got {progressive_push_lag}"
+      )
+    if progressive_push_lag == 1 and defer_remote_push:
+      raise ValueError("progressive_push_lag=1 needs defer_remote_push=False")
+    if return_order != "ring" and loop_ep_push:
+      raise ValueError("return_order != 'ring' needs loop_ep_push=False")
+    if return_order not in RETURN_ORDERS:
+      raise ValueError(f"return_order {return_order!r} not in {RETURN_ORDERS}")
+    if return_order == "board_stripe" and (
+        return_board_size <= 0
+        or ep % return_board_size
+        or ep == return_board_size
+    ):
+      raise ValueError(
+          "return_order='board_stripe' needs >= 2 boards"
+          f" of return_board_size devices (ep={ep},"
+          f" return_board_size={return_board_size})"
+      )
     if act_fn not in ACT_FNS:
       raise NotImplementedError(
-          f"the fused EP MoE kernel fuses {ACT_FNS}; got {act_fn!r}"
+          f"the dedup_moe kernel fuses {ACT_FNS}; got {act_fn!r}"
       )
     dedup = dedup_slots > 0
     if dedup and not wait_for_exchange:
@@ -275,7 +449,20 @@ class FusedKernelConfig:
     wave_bounds_base = (3 * ep + 2) * waves
     form = arg.weight_form(weight_format)
     weight_format = form.name
-    skip_scale_mirror = form.wire_dtype is not arg.FP8
+    if combine_dtype is None:
+      # Our FP8 return wire is kept under De-Dup Combine too (the gateway
+      # combine takes FP8 arrivals + the scale mirror); pass
+      # combine_dtype="bf16" for a bf16 gateway wire.
+      wire_dtype = form.wire_dtype
+    elif combine_dtype == "bf16":
+      wire_dtype = arg.BF16
+    elif combine_dtype == "fp8":
+      wire_dtype = arg.FP8
+    else:
+      raise ValueError(
+          f"combine_dtype must be None, 'fp8' or 'bf16'; got {combine_dtype!r}"
+      )
+    skip_scale_mirror = wire_dtype is not arg.FP8
 
     if capacity % fused_host.ROWBLK:
       raise ValueError(
@@ -305,6 +492,38 @@ class FusedKernelConfig:
     has_scales = form.has_scales
     has_act_scale = form.quantized_activations
     has_ls_vm = has_act_scale
+    if (
+        ragged_rows_alloc is None
+        or ragged_rows_alloc % fused_host.ROWBLK
+        or ragged_rows_alloc % capacity
+    ):
+      raise ValueError(
+          f"ragged_rows_alloc {ragged_rows_alloc} must be a whole number of"
+          f" both {fused_host.ROWBLK}-row blocks and {capacity}-row tiles,"
+          " because a tail tile reads a full window past the shard's last row"
+      )
+    tile_m = capacity
+    tile_blocks = tile_m // fused_host.ROWBLK
+    tile_block_shift = fused_host.pow2_shift(tile_blocks, "tile_m // ROWBLK")
+    tile_shift = fused_host.pow2_shift(tile_m, "tile_m")
+    if push_from_vmem_override is not None:
+      push_from_vmem = bool(push_from_vmem_override)
+      progressive_push = PROGRESSIVE_PUSH and not push_from_vmem
+    else:
+      push_from_vmem = ragged_rows_alloc <= ep * g_local * tile_m
+      progressive_push = PROGRESSIVE_PUSH and not push_from_vmem
+    is_decode = push_from_vmem and waves <= 2
+    height_rungs = plan_lib.tail_height_rungs(tile_m, rungs=num_height_rungs)
+    use_chunked_epilogue = (
+        bool(chunked_epilogue)
+        and not (decode_only_opts and is_decode and not chunked_epilogue_decode)
+        and weight_format == arg.WeightFormat.FP8
+        and wire_dtype is arg.FP8
+        and lane_blocks % plan_lib.DOWN_CHUNK_LANE_BLOCKS == 0
+        and inter % fused_host.HIDDEN_LANE_BLOCK == 0
+        and capacity % 32 == 0
+        and all(h % 32 == 0 for h in height_rungs)
+    )
     slots = plan_lib.fit_weight_slots(
         g_local,
         capacity,
@@ -313,6 +532,8 @@ class FusedKernelConfig:
         weight_format=weight_format,
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
+        wire_dtype=wire_dtype,
+        chunked_epilogue=use_chunked_epilogue,
     )
     prefetch_distance = slots.distance
     nbuf = slots.nbuf
@@ -335,7 +556,7 @@ class FusedKernelConfig:
       )
     if prefetch_distance < plan_lib.MAX_WEIGHT_PREFETCH_DISTANCE:
       logger.info(
-          "fused EP MoE: %d local experts of %dx%d at capacity=%d fit at "
+          "dedup_moe: %d local experts of %dx%d at capacity=%d fit at "
           "prefetch distance %d (%d weight slots, %.1fMiB of a %.1fMiB "
           "budget), below the ceiling of %d",
           g_local,
@@ -348,27 +569,17 @@ class FusedKernelConfig:
           slots.limit / 2**20,
           plan_lib.MAX_WEIGHT_PREFETCH_DISTANCE,
       )
-    if (
-        ragged_rows_alloc is None
-        or ragged_rows_alloc % fused_host.ROWBLK
-        or ragged_rows_alloc % capacity
-    ):
-      raise ValueError(
-          f"ragged_rows_alloc {ragged_rows_alloc} must be a whole number of"
-          f" both {fused_host.ROWBLK}-row blocks and {capacity}-row tiles,"
-          " because a tail tile reads a full window past the shard's last row"
-      )
-    tile_m = capacity
-    tile_blocks = tile_m // fused_host.ROWBLK
-    tile_block_shift = fused_host.pow2_shift(tile_blocks, "tile_m // ROWBLK")
-    tile_shift = fused_host.pow2_shift(tile_m, "tile_m")
-    height_rungs = plan_lib.tail_height_rungs(tile_m)
-    push_from_vmem = ragged_rows_alloc <= ep * g_local * tile_m
-    progressive_push = PROGRESSIVE_PUSH and not push_from_vmem
     ls_window_rows = fused_host.act_scale_window_rows(tile_m)
     gather_tiles = fused_host.TOKEN_GATHER_TILES_PER_WINDOW
     gather_payload_rows = gather_tiles * tile_m
     gather_window_rows = fused_host.token_gather_window_rows(tile_m)
+    if decode_only_opts and not is_decode:
+      early_weight_refill = False
+      prologue_full_prefetch = False
+      fuse_tg_copy = False
+      split_weight_waits = False
+      prime_before_ship = False
+      overlap_prologue_sync = False
     return cls(
         g_local=g_local,
         capacity=capacity,
@@ -409,4 +620,32 @@ class FusedKernelConfig:
         wave_bounds_base=wave_bounds_base,
         nb=nb,
         fwd_slots=fwd_slots,
+        evenly_distribute_critical_nodes=bool(
+            evenly_distribute_critical_nodes
+        ),
+        annotate_no_hazard=bool(annotate_no_hazard),
+        defer_remote_push=bool(defer_remote_push),
+        branchless_gather_window=bool(branchless_gather_window),
+        loop_ep_push=bool(loop_ep_push),
+        epilogue_barrier=bool(epilogue_barrier),
+        num_height_rungs=int(num_height_rungs),
+        early_weight_refill=bool(early_weight_refill),
+        fuse_tg_assemble=bool(fuse_tg_assemble),
+        tg_land_rows=int(tg_land_rows),
+        tg_n_tokens=int(tg_n_tokens),
+        fwd_lookahead=int(fwd_lookahead) if dedup else 0,
+        trace_scopes=bool(trace_scopes),
+        return_order=return_order,
+        return_board_size=int(return_board_size),
+        wire_dtype=wire_dtype,
+        push_from_vmem_forced=push_from_vmem_override is not None,
+        progressive_push_lag=int(progressive_push_lag),
+        lhs_issue_unroll=bool(lhs_issue_unroll),
+        prologue_full_prefetch=bool(prologue_full_prefetch),
+        fuse_tg_copy=bool(fuse_tg_copy),
+        split_weight_waits=bool(split_weight_waits),
+        prime_before_ship=bool(prime_before_ship),
+        overlap_prologue_sync=bool(overlap_prologue_sync),
+        decode_only_opts=bool(decode_only_opts),
+        chunked_epilogue=use_chunked_epilogue,
     )

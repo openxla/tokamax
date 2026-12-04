@@ -38,10 +38,12 @@ rounded up to a t bucket, and the layer is `monolithic.dedup_ep_moe` with
 the plan's keyword arguments.
 """
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import jax
 import jax.numpy as jnp
+from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 from tokamax._src.ops.experimental.dedup_moe.common import arg
 from tokamax._src.ops.experimental.dedup_moe.layer import config as layer_config
@@ -52,13 +54,165 @@ AXIS = layer_config.AXIS
 
 # Re-export config and plan symbols so `layer.modular` is a complete surface.
 DEFAULT_T_BUCKETS = layer_config.DEFAULT_T_BUCKETS
+REP_BUCKETS = monolithic.REP_BUCKETS
+build_rep_lut = monolithic.build_rep_lut
 UnifiedRules = layer_config.UnifiedRules
 DedupMoeConfig = layer_config.DedupMoeConfig
 Config = layer_config.Config
 PreparedMoe = layer_config.PreparedMoe
-prepare_weights = layer_config.prepare_weights
+PreparedWeights = layer_config.PreparedMoe
 UnifiedPlan = layer_plan.UnifiedPlan
 plan = layer_plan.plan
+
+
+def _rep_lut(self):
+  """The replica lookup table carried in `orig_to_slot` (>= 2-D), or None."""
+  o2s = self.orig_to_slot
+  if o2s is not None and getattr(o2s, "ndim", 1) >= 2:
+    return o2s
+  return None
+
+
+PreparedMoe.rep_lut = property(_rep_lut)  # type: ignore[attr-defined]
+
+
+def prepare_weights(
+    mesh: Any,
+    w1: Any,
+    w2: Any,
+    w1_scale: Any = None,
+    w2_scale: Any = None,
+    *,
+    cfg: DedupMoeConfig,
+    ws1: Any = None,
+    ws2: Any = None,
+    placement: Sequence[int] | Any | None = None,
+    rep_lut: Any | None = None,
+    rep_offsets: Any | None = None,
+    rep_slots: Any | None = None,
+    logical_to_physical_map: Any | None = None,
+) -> PreparedMoe:
+  """One-time offline step: weights into slot order plus placement/replica maps.
+
+  Applies the slot -> original expert mapping (`placement`, default
+  cfg.placement) to the expert axis of w1, w2 and their scales, and keeps
+  the maps `modular.dedup_moe` uses to route logical expert selections to
+  physical slots (including quota-balanced replica LUT routing when experts
+  are replicated via `lpt_rep` / `hca_rep`). Identity without a placement.
+
+  Args:
+    mesh: One-axis EP mesh; expert stacks are sharded on it.
+    w1: [E, D, 2F] expert gate+up weights (original expert order).
+    w2: [E, F, D].
+    w1_scale: [E, 2F] f32 per-channel scales (fp8), or None (bf16).
+    w2_scale: [E, D] or None.
+    cfg: The layer config.
+    ws1: Optional shared expert [D, 2Fs] (replicated).
+    ws2: Optional shared expert [Fs, D].
+    placement: [E_slots] slot -> original expert id, or None for cfg.placement.
+    rep_lut: Optional [E, nb, REP_BUCKETS] int32 quota-balanced replica LUT.
+    rep_offsets: Optional [E + 1] int32 CSR offsets into `rep_slots`.
+    rep_slots: Optional [N_slots] int32 physical replica slots per expert.
+    logical_to_physical_map: Optional [E], [E, B], or [E, nb, B] int32 map from
+      logical expert id to physical slot id.
+
+  Returns:
+    The prepared weights.
+
+  Raises:
+    ValueError: If cfg.include_shared_expert does not match ws1 and ws2, or if
+      the placement / replica maps have invalid shapes or indices.
+  """
+  if cfg.include_shared_expert != (ws1 is not None):
+    raise ValueError("cfg.include_shared_expert must match passing ws1/ws2")
+  e_total = cfg.num_experts
+  p_raw = cfg.placement if placement is None else placement
+  has_rep_args = (
+      rep_lut is not None
+      or (rep_offsets is not None and rep_slots is not None)
+      or logical_to_physical_map is not None
+  )
+  if p_raw is None and not has_rep_args:
+    return layer_config.prepare_weights(
+        mesh,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        cfg=cfg,
+        ws1=ws1,
+        ws2=ws2,
+        placement=None,
+    )
+  shard = NamedSharding(mesh, P(AXIS))
+  rep = NamedSharding(mesh, P())
+  ident = jnp.arange(e_total, dtype=jnp.int32)
+  if p_raw is not None:
+    p = jnp.asarray(p_raw, dtype=jnp.int32)
+    if p.ndim != 1:
+      raise ValueError(f"placement must be 1-D; got {p.shape}")
+    if len(p) % cfg.ep != 0:
+      raise ValueError(
+          f"placement length {len(p)} must be divisible by ep={cfg.ep}"
+      )
+    if bool(jnp.any((p < 0) | (p >= e_total))):
+      raise ValueError(f"placement entries must be in [0, {e_total}); got {p}")
+    is_perm = p.shape == (e_total,) and bool(
+        jnp.array_equal(jnp.sort(p), ident)
+    )
+    if is_perm and not has_rep_args:
+      return layer_config.prepare_weights(
+          mesh,
+          w1,
+          w2,
+          w1_scale,
+          w2_scale,
+          cfg=cfg,
+          ws1=ws1,
+          ws2=ws2,
+          placement=tuple(int(i) for i in p.tolist()),
+      )
+    if bool(jnp.array_equal(p, ident)):
+      w1_s, w2_s, w1_scale_s, w2_scale_s = w1, w2, w1_scale, w2_scale
+      s2o = None
+    else:
+      idx = jax.device_put(p, rep)
+      take = jax.jit(lambda w, i: jnp.take(w, i, axis=0), out_shardings=shard)
+      w1_s, w2_s, w1_scale_s, w2_scale_s = (
+          None if w is None else take(w, idx)
+          for w in (w1, w2, w1_scale, w2_scale)
+      )
+      s2o = idx
+  else:
+    p = ident
+    w1_s, w2_s, w1_scale_s, w2_scale_s = w1, w2, w1_scale, w2_scale
+    s2o = None
+
+  if logical_to_physical_map is not None:
+    lut_arr = jnp.asarray(logical_to_physical_map, dtype=jnp.int32)
+  elif rep_lut is not None:
+    lut_arr = jnp.asarray(rep_lut, dtype=jnp.int32)
+  else:
+    board_size = (
+        cfg.topology.board_size
+        if cfg.topology is not None
+        else min(8, cfg.ep)
+    )
+    lut_arr = jnp.asarray(
+        build_rep_lut(
+            p,
+            ep=cfg.ep,
+            e_total=e_total,
+            board_size=board_size,
+            rep_offsets=rep_offsets,
+            rep_slots=rep_slots,
+        ),
+        dtype=jnp.int32,
+    )
+  o2s = jax.device_put(lut_arr, rep)
+  return PreparedMoe(
+      w1_s, w2_s, w1_scale_s, w2_scale_s, ws1, ws2, s2o, o2s, mesh
+  )
 
 # A pad row of the gating logits: 0 at the row's K chosen (local) experts,
 # this elsewhere, so softmax top-k picks exactly those K.
@@ -102,6 +256,8 @@ def dedup_moe(
     cfg: DedupMoeConfig,
     *,
     topk_ids: jax.Array | None = None,
+    kernel_options: Mapping[str, Any] | None = None,
+    combine_options: Mapping[str, Any] | None = None,
 ) -> jax.Array:
   """One MoE layer: [T, D] tokens -> [T, D], T = ep * t_local.
 
@@ -117,6 +273,10 @@ def dedup_moe(
     cfg: The layer config.
     topk_ids: Optional [T, K] expert ids (original order) chosen by the caller;
       the weights are then the softmax scores at those ids.
+    kernel_options: Optional mapping of `FusedKernelConfig` options forwarded to
+      `monolithic.dedup_ep_moe`.
+    combine_options: Optional mapping of `output_reduce.Config` options
+      forwarded to `monolithic.dedup_ep_moe`.
 
   Returns:
     [T, D], sharded like x.
@@ -130,45 +290,85 @@ def dedup_moe(
     raise ValueError(f"{n} tokens do not split over ep={ep}")
   t_local = n // ep
   p = plan(cfg, t_local)
-  return _run_plan(x, router_logits, prepared, cfg, p, t_local, topk_ids)
+  return _run_plan(
+      x,
+      router_logits,
+      prepared,
+      cfg,
+      p,
+      t_local,
+      topk_ids,
+      kernel_options=kernel_options,
+      combine_options=combine_options,
+  )
 
 
-def _run_plan(x, gating, prepared, cfg, p, t_local, topk_ids):
+def _run_plan(
+    x,
+    gating,
+    prepared,
+    cfg,
+    p,
+    t_local,
+    topk_ids,
+    *,
+    kernel_options=None,
+    combine_options=None,
+):
   """Pads to the bucket, remaps to slot order, runs the plan, unpads."""
   mesh, ep, k = prepared.mesh, cfg.ep, cfg.top_k
-  tb, g_local = p.t_bucket, cfg.g_local
+  num_slots = int(prepared.w1.shape[0])
+  tb, g_local = p.t_bucket, num_slots // ep
   board = cfg.topology.board_size if cfg.topology is not None else ep
   n_pad = tb - t_local
-  remap = prepared.slot_to_orig is not None
-  canonical = (
-      remap if cfg.canonical_routing is None else bool(cfg.canonical_routing)
+  l2p = prepared.orig_to_slot
+  has_l2p = l2p is not None
+  has_rep_lut = has_l2p and getattr(l2p, "ndim", 1) >= 2
+  # When canonical_routing is True or None (default), `monolithic.dedup_ep_moe`
+  # scores `gating` in original expert order and remaps the selected top-k
+  # logical expert ids to physical slots via `logical_to_physical_map`, making
+  # any expert placement or replication bit-for-bit identical to unplaced
+  # weights without extra full-logit gathers or sigmoid conversions.
+  explicit_off = (
+      isinstance(cfg.canonical_routing, bool) and not cfg.canonical_routing
+  )
+  use_in_kernel_l2p = has_l2p and (has_rep_lut or not explicit_off)
+  remap_logits = (
+      prepared.slot_to_orig is not None and not use_in_kernel_l2p
   )
   # ------------------------------------------------------------------
-  # Step 1: Canonical softmax scoring, slot remap, and bucket pad.
+  # Step 1: Optional legacy logit remap and bucket pad.
   # ------------------------------------------------------------------
-  if n_pad or remap or canonical:
+  if n_pad or remap_logits:
     has_ids = topk_ids is not None
+    need_s2o_for_pad = (
+        n_pad > 0
+        and use_in_kernel_l2p
+        and not has_rep_lut
+        and prepared.slot_to_orig is not None
+    )
 
     def prep(x_l, g_l, *rest):
       ids_l = rest[0] if has_ids else None
       maps = rest[1 if has_ids else 0 :]
-      if canonical:
-        # Softmax in original expert order (the reduction order of the
-        # placement-free layer), then the logits whose sigmoid is that
-        # probability; the layer scores them elementwise (scoring_fn
-        # "sigmoid"), so the slot order no longer matters.
-        prob = jax.nn.softmax(g_l.astype(jnp.float32), axis=-1)
-        g_l = jnp.log(prob) - jnp.log1p(-prob)
-      if remap:
+      if remap_logits:
         s2o, o2s = maps[0], maps[1]
         g_l = jnp.take(g_l, s2o, axis=1)
         if ids_l is not None:
           ids_l = jnp.take(o2s, ids_l.astype(jnp.int32), axis=0)
       if n_pad:
         me = jax.lax.axis_index(AXIS)
-        pad_ids = _pad_expert_ids(
+        pad_slot_ids = _pad_expert_ids(
             me, n_pad, g_local=g_local, board=board, topk=k
         )
+        if need_s2o_for_pad:
+          pad_ids = jnp.take(maps[0], pad_slot_ids, axis=0)
+        elif has_rep_lut:
+          pad_ids = jnp.broadcast_to(
+              jnp.arange(k, dtype=jnp.int32)[None, :], (n_pad, k)
+          )
+        else:
+          pad_ids = pad_slot_ids
         x_l = jnp.concatenate(
             [x_l, jnp.zeros((n_pad, x_l.shape[1]), x_l.dtype)], axis=0
         )
@@ -181,9 +381,12 @@ def _run_plan(x, gating, prepared, cfg, p, t_local, topk_ids):
 
     args = (x, gating) + ((topk_ids,) if has_ids else ())
     specs = (P(AXIS),) * len(args)
-    if remap:
+    if remap_logits:
       args += (prepared.slot_to_orig, prepared.orig_to_slot)
       specs += (P(), P())
+    elif need_s2o_for_pad:
+      args += (prepared.slot_to_orig,)
+      specs += (P(),)
     out = jax.shard_map(
         prep,
         mesh=mesh,
@@ -198,12 +401,48 @@ def _run_plan(x, gating, prepared, cfg, p, t_local, topk_ids):
   # Step 2: Run the monolithic layer with the plan's arguments.
   # ------------------------------------------------------------------
   kwargs = dict(p.kwargs)
-  if canonical:
-    kwargs["scoring_fn"] = "sigmoid"
+  if use_in_kernel_l2p:
+    kwargs["logical_to_physical_map"] = l2p
   if topk_ids is not None:
     kwargs["hash_topk_ids"] = topk_ids
   if prepared.ws1 is not None:
     kwargs.update(ws1=prepared.ws1, ws2=prepared.ws2)
+  if kernel_options is not None:
+    kwargs["kernel_options"] = kernel_options
+  if combine_options is not None:
+    kwargs["combine_options"] = combine_options
+  # The tuned auto-policy De-Dup schedule only with cfg.tuned_auto, so the
+  # default auto plan keeps its program.
+  auto_dedup = (
+      cfg.tuned_auto
+      and cfg.policy == "auto"
+      and kwargs.get("dedup_topology") is not None
+  )
+  ramp = -1.0 if auto_dedup and cfg.ramp_ratio == 2.0 else cfg.ramp_ratio
+  hoist = "w01" if auto_dedup and cfg.stage_hoist == "none" else cfg.stage_hoist
+  lookahead = 1 if auto_dedup and not cfg.fwd_lookahead else cfg.fwd_lookahead
+  if cfg.direct_order != "ring" or cfg.wave_order != "rows" or ramp != 2.0:
+    kwargs.update(
+        direct_order=cfg.direct_order,
+        wave_order=cfg.wave_order,
+        ramp_ratio=ramp,
+        topology_board_size=cfg.scheduling_board_size,
+    )
+  if hoist != "none" or lookahead:
+    kwargs.update(stage_hoist=hoist, dedup_fwd_lookahead=lookahead)
+  if cfg.trace_scopes:
+    kwargs.update(dedup_trace_scopes=True)
+  if cfg.return_order != "ring":
+    kwargs.update(
+        return_order=cfg.return_order,
+        topology_board_size=cfg.scheduling_board_size,
+    )
+  if cfg.combine_dtype is not None:
+    kwargs["combine_dtype"] = cfg.combine_dtype
+  if cfg.push_from_vmem is not None:
+    kwargs["push_from_vmem"] = cfg.push_from_vmem
+  if auto_dedup and g_local >= 16 and tb >= 512:
+    kwargs["dedup_min_fanout"] = 0
   y = monolithic.dedup_ep_moe(
       x,
       prepared.w1,
