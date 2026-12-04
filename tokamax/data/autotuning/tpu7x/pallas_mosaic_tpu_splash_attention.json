@@ -1498,5 +1498,65 @@
       "metadata": {},
       "peak_memory_mb": 174.102048
     }
+  },
+  "{\"q\":\"bf16[2,16,8192,512]\",\"k\":\"bf16[2,2,8192,512]\",\"v\":\"bf16[2,2,8192,512]\",\"mask\":{\"bool_mask\":null,\"is_causal\":true,\"offset\":0,\"q_seq_axis\":null},\"segment_ids\":{\"q\":\"i32[2,8192]\",\"kv\":\"i32[2,8192]\"},\"sinks\":null,\"is_mqa\":false,\"mask_value\":-2.381976426469702e+38,\"attn_logits_soft_cap\":null,\"dropout_rate\":0.0,\"prng_key\":null,\"return_residuals\":false}": {
+    "{\"block_q\":1024,\"block_kv\":1024,\"block_kv_compute\":512,\"dropout_block_q\":null,\"dropout_block_kv\":null,\"q_layout\":1,\"k_layout\":2,\"v_layout\":1,\"use_experimental_scheduler\":false,\"use_base2_exp\":true,\"qk_diag_skip\":true,\"qk_diag_grid\":2,\"sv_diag_skip\":false,\"diag_band_skip\":false}": {
+      "compile_time_ms": 13635.931166936643,
+      "lower_time_ms": 10791.381089948118,
+      "evaluation_times_ms": [
+        3.143,
+        3.142,
+        3.147,
+        3.141,
+        3.144
+      ],
+      "metadata": {},
+      "peak_memory_mb": 906.136576
+    }
+  },
+  "{\"q\":\"bf16[2,16,8192,512]\",\"k\":\"bf16[2,2,8192,512]\",\"v\":\"bf16[2,2,8192,512]\",\"mask\":{\"bool_mask\":null,\"is_causal\":true,\"offset\":0,\"q_seq_axis\":null},\"segment_ids\":{\"q\":\"i32[2,8192]\",\"kv\":\"i32[2,8192]\"},\"sinks\":null,\"is_mqa\":false,\"mask_value\":-2.381976426469702e+38,\"attn_logits_soft_cap\":null,\"dropout_rate\":0.0,\"prng_key\":null,\"return_residuals\":true}": {
+    "{\"block_q\":1024,\"block_kv\":1024,\"block_kv_compute\":512,\"dropout_block_q\":null,\"dropout_block_kv\":null,\"q_layout\":1,\"k_layout\":2,\"v_layout\":1,\"use_experimental_scheduler\":true,\"use_base2_exp\":true,\"qk_diag_skip\":true,\"qk_diag_grid\":2,\"sv_diag_skip\":false,\"diag_band_skip\":false}": {
+      "compile_time_ms": 13914.519867044874,
+      "lower_time_ms": 16677.94424504973,
+      "evaluation_times_ms": [
+        3.159,
+        3.162,
+        3.161,
+        3.158,
+        3.161
+      ],
+      "metadata": {},
+      "peak_memory_mb": 916.62288
+    }
+  },
+  "{\"q\":\"bf16[2,16,8192,256]\",\"k\":\"bf16[2,8,8192,256]\",\"v\":\"bf16[2,8,8192,256]\",\"mask\":{\"bool_mask\":null,\"is_causal\":true,\"offset\":0,\"q_seq_axis\":null},\"segment_ids\":{\"q\":\"i32[2,8192]\",\"kv\":\"i32[2,8192]\"},\"sinks\":null,\"is_mqa\":false,\"mask_value\":-2.381976426469702e+38,\"attn_logits_soft_cap\":null,\"dropout_rate\":0.0,\"prng_key\":null,\"return_residuals\":false}": {
+    "{\"block_q\":2048,\"block_kv\":2048,\"block_kv_compute\":512,\"dropout_block_q\":null,\"dropout_block_kv\":null,\"q_layout\":1,\"k_layout\":1,\"v_layout\":1,\"use_experimental_scheduler\":true,\"use_base2_exp\":true,\"qk_diag_skip\":true,\"qk_diag_grid\":2,\"sv_diag_skip\":false,\"diag_band_skip\":false}": {
+      "compile_time_ms": 15571.314014028758,
+      "lower_time_ms": 9516.590251936577,
+      "evaluation_times_ms": [
+        2.219,
+        2.22,
+        2.22,
+        2.221,
+        2.219
+      ],
+      "metadata": {},
+      "peak_memory_mb": 537.037824
+    }
+  },
+  "{\"q\":\"bf16[2,16,8192,256]\",\"k\":\"bf16[2,8,8192,256]\",\"v\":\"bf16[2,8,8192,256]\",\"mask\":{\"bool_mask\":null,\"is_causal\":true,\"offset\":0,\"q_seq_axis\":null},\"segment_ids\":{\"q\":\"i32[2,8192]\",\"kv\":\"i32[2,8192]\"},\"sinks\":null,\"is_mqa\":false,\"mask_value\":-2.381976426469702e+38,\"attn_logits_soft_cap\":null,\"dropout_rate\":0.0,\"prng_key\":null,\"return_residuals\":true}": {
+    "{\"block_q\":2048,\"block_kv\":2048,\"block_kv_compute\":512,\"dropout_block_q\":null,\"dropout_block_kv\":null,\"q_layout\":1,\"k_layout\":2,\"v_layout\":1,\"use_experimental_scheduler\":true,\"use_base2_exp\":true,\"qk_diag_skip\":true,\"qk_diag_grid\":2,\"sv_diag_skip\":false,\"diag_band_skip\":false}": {
+      "compile_time_ms": 12142.220256035216,
+      "lower_time_ms": 8229.639912955463,
+      "evaluation_times_ms": [
+        2.165,
+        2.163,
+        2.164,
+        2.165,
+        2.164
+      ],
+      "metadata": {},
+      "peak_memory_mb": 614.632992
+    }
   }
 }
