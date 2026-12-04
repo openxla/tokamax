@@ -47,8 +47,7 @@ class _FlashAttentionV2(torch_op.TorchOp[_Config]):
       v_scale: torch.Tensor | None = None,
       attention_sink: torch.Tensor | None = None,
       causal: bool = True,
-      window_left: int = -1,
-      window_right: int = -1,
+      window_size: Sequence[int] = (-1, -1),
       sm_scale: float | None = None,
       logits_soft_cap: float = 0.0,
       mask_value: float | None = None,
@@ -56,7 +55,7 @@ class _FlashAttentionV2(torch_op.TorchOp[_Config]):
   ) -> torch.Tensor:
     """Meta/fake implementation for symbolic shape tracing in torch.compile."""
     del k, v, cu_seqlens_q, cu_seqlens_kv, q_scale, k_scale, v_scale
-    del attention_sink, causal, window_left, window_right, sm_scale
+    del attention_sink, causal, window_size, sm_scale
     del logits_soft_cap, mask_value, config
     return torch.empty_like(q)
 
@@ -97,8 +96,7 @@ class _FlashAttentionV2(torch_op.TorchOp[_Config]):
         v_scale=v_scale,
         attention_sink=attention_sink,
         causal=causal,
-        window_left=int(window_size[0]),
-        window_right=int(window_size[1]),
+        window_size=(int(window_size[0]), int(window_size[1])),
         sm_scale=sm_scale,
         logits_soft_cap=float(logits_soft_cap),
         mask_value=None if mask_value is None else float(mask_value),
@@ -118,8 +116,7 @@ class _FlashAttentionV2(torch_op.TorchOp[_Config]):
       v_scale: jax.Array | None = None,
       attention_sink: jax.Array | None = None,
       causal: bool = True,
-      window_left: int = -1,
-      window_right: int = -1,
+      window_size: Sequence[int] = (-1, -1),
       sm_scale: float | None = None,
       logits_soft_cap: float = 0.0,
       mask_value: float | None = None,
@@ -137,7 +134,7 @@ class _FlashAttentionV2(torch_op.TorchOp[_Config]):
         cu_seqlens_q,
         cu_seqlens_kv,
         causal=causal,
-        window_size=(window_left, window_right),
+        window_size=(int(window_size[0]), int(window_size[1])),
         sm_scale=sm_scale,
         logits_soft_cap=logits_soft_cap,
         mask_value=mask_value,

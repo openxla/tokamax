@@ -14,6 +14,7 @@
 # ==============================================================================
 """Base class and plain-JAX reference for varlen Flash Attention v2."""
 
+from collections.abc import Sequence
 import math
 from typing import Any, override
 
@@ -189,7 +190,7 @@ class FlashAttentionV2[C](
       cu_seqlens_kv: Int[Array, "B_plus_1"],
       *,
       causal: bool = True,
-      window_size: tuple[int, int] = (-1, -1),
+      window_size: Sequence[int] = (-1, -1),
       sm_scale: float | None = None,
       logits_soft_cap: float = 0.0,
       mask_value: float | None = None,
@@ -230,6 +231,7 @@ class FlashAttentionV2[C](
       raise ValueError(
           f"window_size must be a 2-tuple of integers >= -1, got {window_size}."
       )
+    window_size = (int(window_size[0]), int(window_size[1]))
     if sm_scale is not None and (not math.isfinite(sm_scale) or sm_scale <= 0):
       raise ValueError(f"sm_scale must be finite and positive, got {sm_scale}.")
     if not math.isfinite(logits_soft_cap) or logits_soft_cap < 0:
@@ -274,7 +276,7 @@ class FlashAttentionV2[C](
       cu_seqlens_kv: Int[Array, "B_plus_1"],
       *,
       causal: bool = True,
-      window_size: tuple[int, int] = (-1, -1),
+      window_size: Sequence[int] = (-1, -1),
       sm_scale: float | None = None,
       logits_soft_cap: float = 0.0,
       mask_value: float | None = None,

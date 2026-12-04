@@ -14,6 +14,7 @@
 # ==============================================================================
 """Tokamax PyTorch wrapper for Pallas Mosaic TPU v7x Flash Attention v2."""
 
+from collections.abc import Sequence
 import dataclasses
 from typing import Any, Literal, override
 
@@ -123,8 +124,7 @@ class _PallasMosaicTpuFlashAttentionV2(
         v_scale=v_scale,
         attention_sink=attention_sink,
         causal=causal,
-        window_left=int(window_size[0]),
-        window_right=int(window_size[1]),
+        window_size=(int(window_size[0]), int(window_size[1])),
         sm_scale=sm_scale,
         logits_soft_cap=float(logits_soft_cap),
         mask_value=None if mask_value is None else float(mask_value),
@@ -144,8 +144,7 @@ class _PallasMosaicTpuFlashAttentionV2(
       v_scale: jax.Array | None = None,
       attention_sink: jax.Array | None = None,
       causal: bool = True,
-      window_left: int = -1,
-      window_right: int = -1,
+      window_size: Sequence[int] = (-1, -1),
       sm_scale: float | None = None,
       logits_soft_cap: float = 0.0,
       mask_value: float | None = None,
@@ -164,7 +163,7 @@ class _PallasMosaicTpuFlashAttentionV2(
         cu_seqlens_q,
         cu_seqlens_kv,
         causal=causal,
-        window_size=(window_left, window_right),
+        window_size=(int(window_size[0]), int(window_size[1])),
         sm_scale=sm_scale,
         logits_soft_cap=logits_soft_cap,
         mask_value=mask_value,
