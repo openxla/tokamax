@@ -53,4 +53,6 @@ for usage examples.
 
 Please see documentation on
 [how to contribute](https://openxla.org/tokamax/contributing) and our
-[code style guide](https://openxla.org/tokamax/code_style).
+[code style guide](https://openxla.org/tokamax/code_style). For changes that can
+affect an op's performance or numerics, include a
+[benchmark diff](https://openxla.org/tokamax/benchmark_diff) in your PR.

@@ -771,6 +771,8 @@ SHARDS: ShardMap = {
         paths=(
             'tokamax/_src/ad_test.py',
             'tokamax/_src/batching_test.py',
+            'tokamax/_src/bench_diff_lib_test.py',
+            'tokamax/_src/benchmark_numerics_test.py',
             'tokamax/_src/benchmarking_test.py',
             'tokamax/_src/config_test.py',
             'tokamax/_src/gpu_utils_test.py',
@@ -785,6 +787,7 @@ SHARDS: ShardMap = {
             'tokamax/_src/pydantic_test.py',
             'tokamax/_src/shape_test.py',
             'tokamax/_src/test_utils_test.py',
+            'tokamax/benchmarks/bench_diff_test.py',
             'tokamax/ops/experimental/tpu_test.py',
         ),
         minutes=1,
