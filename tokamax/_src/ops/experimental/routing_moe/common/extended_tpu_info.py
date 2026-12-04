@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Extended TPU hardware info, memory budgets, and capability queries."""
 
 import dataclasses

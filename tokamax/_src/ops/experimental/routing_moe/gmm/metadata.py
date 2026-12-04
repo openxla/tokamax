@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Module that encapsulates metadata used for DMA and scheduling."""
 
 import abc
@@ -61,7 +60,7 @@ class MetadataInputs[T]:
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class AbstractMetadataRef(abc.ABC):
-  """Stores scalar data used for routing and pipeline scheudling."""
+  """Stores scalar data used for routing and pipeline scheduling."""
 
   gm_id_to_group_id: hijax.TransformedRef
   gm_id_to_m_offset: hijax.TransformedRef
@@ -128,9 +127,9 @@ class AbstractMetadataRef(abc.ABC):
     valid = jnp.logical_and(0 <= step, step < self.num_steps)
     # TODO: Add equivalent logic for K tiling when the feature lands.
     if self.cfg.num_n > 1:
-      # Because of trucated division, if signed integer is used, compiler
+      # Because of truncated division, if signed integer is used, compiler
       # introduces various additional costly instructions to ensure division
-      # returns correct number. This can be avoid if unsighed integer is used.
+      # returns correct number. This can be avoided if unsigned integer is used.
       num_gm_u32 = self.num_gm[0].astype(jnp.uint32)
       step_u32 = step.astype(jnp.uint32)
       # Even if step_u32 is negative and returns incorrect n_id, it will not
@@ -200,7 +199,7 @@ class SortedMetadataRef(AbstractMetadataRef):
   def fill_metadata_and_return_num_gm(
       self, metadata_in: MetadataInputs[hijax.TransformedRef]
   ) -> jax.Array:
-    """Iterate group sizes to metadata about DMA and pipeline schedule logic."""
+    """Iterate group sizes to compute metadata about DMA & pipelining logic."""
 
     # NOTE: Unlike GMM v2, there is no need for complex sublane alignment logic
     # as issuing one dma per row avoids any shared chunk or non-zero starting
@@ -297,7 +296,7 @@ class LiveGroupMetadataRef(SortedMetadataRef):
 
 
 # Not a fan of return type Any but despite metadataref being flattened using
-# register_dataclass, linter complains mismatch with scratch_typess :(
+# register_dataclass, linter complains mismatch with scratch_types :(
 def create_metadata(
     group_sizes: jax.Array,
     group_offset: jax.Array,

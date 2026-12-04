@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Monolithic MoE entry point that computes routing and invokes modular MoE."""
 
 import jax
@@ -72,7 +71,7 @@ def gated_routing_moe(
     gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
     ep_shard_idx: jax.Array | None = None,
 ) -> jax.Array:
-  """Route tokens in hidden_states into each experts based on routing.
+  """Route tokens in hidden_state into each experts based on routing.
 
   Args:
     hidden_states: [num_tokens, hidden_size]

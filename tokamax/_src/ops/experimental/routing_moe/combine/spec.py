@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Validated problem specification of the output_reduce kernel."""
 
 import dataclasses

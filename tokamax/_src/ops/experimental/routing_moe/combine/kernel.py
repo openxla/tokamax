@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Output relayout and top-k reduction helper from compact to large layout."""
 
 import dataclasses

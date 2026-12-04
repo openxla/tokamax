@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Module that encapsulates memory references, BlockSpecs, and DMA logic."""
 
 import abc
@@ -326,10 +325,10 @@ class IndexBufferedRef(pltpu.BufferedRef):
   """Streams per-row routing indices from HBM into an SMEM ring buffer.
 
   This class is carefully designed to ensure downstream consumer object does
-  not need to know about implementations details about how indices are buffered.
+  not need to know about implementation details about how indices are buffered.
   To do so, we implement following core ideas.
 
-  1: Beside semaphore management, there is no concrete concept of "slots".
+  1: Besides semaphore management, there is no concrete concept of "slots".
     Each copy_in treats the buffer as a continuous memory space and performs
     write with respect to its global memory space without concerning which step
     that this copy_in is being invoked.
@@ -350,7 +349,7 @@ class IndexBufferedRef(pltpu.BufferedRef):
   Here is more concrete example:
 
   In below example, the maximum DMA transfer size is 2 elements and each
-  number indicate indices needed for each step.
+  number indicates indices needed for each step.
   | 0 1 | 1 2 | 2 3 | 3 4 | 4 5 |
 
   If we implement a naive ring buffer, at step 2, the data in SMEM will be
@@ -361,11 +360,11 @@ class IndexBufferedRef(pltpu.BufferedRef):
   1: When copy_in for the step 3 is being done in parallel, it will attempt
     to overwrite the data in "| 1 2 |" into "| 3 4 |" and cause numeric issues.
   2: To ensure local_row_offset + i does not trigger out-of-bound read, it
-    need to introduce idx[(offset + i) % total_buffer_size]
+    needs to introduce idx[(offset + i) % total_buffer_size]
 
   To combat this, we slightly overallocate the buffer than what is strictly
   necessary. For instance, at step 4, the data will look like this (note:
-  acutal allocation introduces even more padding but it was ultimately choosen
+  actual allocation introduces even more padding but it was ultimately chosen
   as it simplified many of the other core logics.)
   | 0 1 | 1 2 | 2 3 || 3 4 |
 
@@ -476,7 +475,7 @@ class IndexBufferedRef(pltpu.BufferedRef):
     pltpu.make_async_copy(copied, copied, sem_recvs.at[slot]).wait()
 
     if self.fetch_offset < 0:
-      # One of the unfortunate side-effect of piggy-backing on emit_pipeline
+      # One of the unfortunate side effect of piggy-backing on emit_pipeline
       # is that it fails to fetch a data for gm_id step because the last fetch
       # ends at (num_gm - 1) - fetch_offset. Therefore, we have to manually
       # perform fetch for the last gm_id.
@@ -667,7 +666,7 @@ class BranchlessBufferedRef(RoutingBufferedRef):
     window = self.cfg.idx_window
     n_id, *_ = self.metadata_ref.resolve(*grid_indices, dtype=jnp.uint32)
     # Buffer is divided into two where only even/odd n_id can use to avoid
-    # first step of n_id oveerwriting value of last step at n_id - 1.
+    # first step of n_id overwriting value of last step at n_id - 1.
     n_offset = lax.rem(n_id, jnp.uint32(window.num_buffers)) * jnp.uint32(
         window.buffer_size
     )
@@ -1186,7 +1185,7 @@ class PipelineBlockSpecs:
 
   def get_index_spec(self) -> pl.BlockSpec:
     """Returns the BlockSpec for the routing index."""
-    # Single index buffer can houses not just one, but up-to entire
+    # Single index buffer can house not just one, but up-to entire
     # num_xo_buffers amount of data. Despite this, the consumer does not need
     # to know about this kind of additional padded allocation.
     block_shape = (self.cfg.plan.idx_buffer_size,)
@@ -1324,7 +1323,7 @@ def _make_index_bref(
       spec=block_specs.get_index_spec(),
       dtype_or_type=idx_ref.dtype,
       # IndexBufferedRef alternates two buffers by n. This ensures first tile
-      # of n + 1 never overwrites the last tile's n.
+      # of n + 1 never overwrites the last tile of n.
       buffer_count=cfg.plan.num_idx_buffers,
       cfg=cfg,
       metadata_ref=metadata_ref,

@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Resolved static configuration of the output_reduce kernel.
 
 Config is the single source of truth that the kernel reads. It assembles the

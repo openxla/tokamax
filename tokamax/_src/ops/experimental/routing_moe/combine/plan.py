@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Tunable parameters and heuristic planner of the output_reduce kernel.
 
 `OutputReducePlan` exposes optional overrides where `None` delegates to the

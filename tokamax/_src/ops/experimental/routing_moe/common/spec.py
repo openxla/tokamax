@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Static specifications of materialized kernel inputs and outputs.
 
 A spec describes the concrete shape, dtype, and layout of a tensor and is

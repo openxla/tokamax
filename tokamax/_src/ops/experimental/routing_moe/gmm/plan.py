@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Tunable parameters and heuristic planner of the routing GMM kernel.
 
 `RoutingGmmPlan` exposes optional overrides where `None` delegates to the
@@ -77,7 +76,7 @@ class RoutingGmmPlan:
   # Keep small x in VMEM outside the kernel so rows gather in VMEM.
   prefetched_x: bool | None = None
 
-  # Meta tuning fields that influences how other tuning fields are choosen.
+  # Meta tuning fields that influence how other tuning fields are chosen.
   # ----------------------------------------------------------------------------
   # These fields bound the heuristic search and are omitted once resolved.
   vmem_usage_fraction: float | None = None
@@ -324,7 +323,7 @@ class ResolvedGmmPlan:
 
   @property
   def idx_buffer_size(self) -> int:
-    # Add tile_m_idx for "runaway" mentioned in IndexBufferedRef docstring.
+    # Add tile_m_idx for "runway" mentioned in IndexBufferedRef docstring.
     return self.idx_ring_size + self.tile_m_idx
 
   @property
@@ -1164,8 +1163,8 @@ def _fused_tiling(
 
   # Step 1: Try fusion + largest possible tile_m.
   # tile_m has more impact on performance than fusion based on some experiments.
-  # Heuristic: It may not worth to use fusion with a smaller tile_m vs unfused
-  # with a larger tile_m.
+  # Heuristic: It may not be worth to use fusion with a smaller tile_m vs.
+  # unfused with a larger tile_m.
   for cand_m, cand_bucket_base in _unsliced_fused_tile_candidates(
       plan,
       largest_tile_m=largest_tile_m,

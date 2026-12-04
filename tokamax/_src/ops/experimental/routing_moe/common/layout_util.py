@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Functions relevant to layouts. See https://openxla.org/xla/tiled_layout."""
 
 from collections.abc import Sequence
@@ -76,7 +75,7 @@ def to_bank_conflict_aware_stride(
   # If the last log(threshold) bits of the stride contains the threshold value,
   # it is guaranteed that there will not be any conflict for num_steps.
   threshold = bank_size // num_steps
-  # To check if last log(threshold) bits of the stride contains thereshold
+  # To check if last log(threshold) bits of the stride contains threshold
   # value, we create bitmask (1 << threshold) - 1 and check against stride. This
   # is equivalent to performing stride % (2 * threshold). If this value is zero,
   # we simply add 1 to ensure the condition is satisfied.

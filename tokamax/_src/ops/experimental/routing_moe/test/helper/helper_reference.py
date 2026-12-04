@@ -160,11 +160,11 @@ def _avoid_fp8_nan_bytes(scales: jax.Array) -> jax.Array:
   # XLA has a weird bug where bitcast isn't just bitcast, instead, it attempts
   # to convert fp8 -NaN (0xFF) into fp8 +NaN (0x7F). This means, a scale value
   # with 8-bits of 0xFF will be "bitcasted" into a wrong value. To prevent this,
-  # if a group of 8-bits have a value of 0xFF, we increment them by exactly 1
+  # if a group of 8-bits has a value of 0xFF, we increment them by exactly 1
   # and zero out right bits to minimize the diff. The trailing 1 is carried
   # to the next group of 8-bits.
   bits = jax.lax.bitcast_convert_type(scales.astype(jnp.float32), jnp.uint32)
-  # 32-bits / 8-bits = 4 group of 8-bits.
+  # 32-bits / 8-bits = 4 groups of 8-bits.
   for byte_idx in range(4):
     shift = byte_idx * 8
     val = bits >> shift

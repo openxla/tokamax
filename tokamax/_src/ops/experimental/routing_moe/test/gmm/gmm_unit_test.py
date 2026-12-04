@@ -945,8 +945,8 @@ class RoutingGmmUnitTest(parameterized.TestCase):
   def test_metadata_plan_matches_default(
       self, custom_plan: gmm_plan.RoutingGmmPlan
   ):
-    # The walks themselves are checked in metadata_unit_test. This checks that
-    # the kernel plumbs row_group and the plan through to the same output.
+    # The walks themselves are checked in gmm_metadata_unit_test. This checks
+    # that the kernel plumbs row_group and the plan through to the same output.
     case = gmm_test_lib.GmmCase.make_case(
         helper_cases.DECODE_64_EP8, group_offset=128
     )

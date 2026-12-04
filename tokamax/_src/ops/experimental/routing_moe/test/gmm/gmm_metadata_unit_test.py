@@ -21,7 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
-from tokamax._src.ops.experimental.routing_moe.test.gmm import metadata_test_lib
+from tokamax._src.ops.experimental.routing_moe.test.gmm import gmm_metadata_test_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 
@@ -35,11 +35,12 @@ class MetadataUnitTest(parameterized.TestCase):
     super().setUp()
 
   @parameterized.product(
-      routing_case=metadata_test_lib.ROUTINGS, plan=metadata_test_lib.PLANS
+      routing_case=gmm_metadata_test_lib.ROUTINGS,
+      plan=gmm_metadata_test_lib.PLANS,
   )
   def test_walk_matches_numpy(
       self,
-      routing_case: metadata_test_lib.RoutingCase,
+      routing_case: gmm_metadata_test_lib.RoutingCase,
       plan: gmm_plan.RoutingGmmPlan,
   ):
     case = routing_case.case
@@ -62,7 +63,7 @@ class MetadataUnitTest(parameterized.TestCase):
     if plan.live_group_walk and 4 * case.num_rows > tpu_info.smem_budget_bytes:
       # A forced walk whose row_group overflows the SMEM budget is rejected.
       with self.assertRaisesRegex(ValueError, "row_group"):
-        metadata_test_lib.make_gmm_config(
+        gmm_metadata_test_lib.make_gmm_config(
             num_rows=case.num_rows,
             num_global_groups=shape.num_experts,
             num_local_groups=case.num_local_experts,
@@ -71,7 +72,7 @@ class MetadataUnitTest(parameterized.TestCase):
             custom_plan=plan,
         )
       return
-    cfg = metadata_test_lib.make_gmm_config(
+    cfg = gmm_metadata_test_lib.make_gmm_config(
         num_rows=case.num_rows,
         num_global_groups=shape.num_experts,
         num_local_groups=case.num_local_experts,
@@ -79,8 +80,8 @@ class MetadataUnitTest(parameterized.TestCase):
         size_n=2 * shape.intermediate_size,
         custom_plan=plan,
     )
-    actual = metadata_test_lib.fill_metadata(routing, cfg)
-    expected = metadata_test_lib.expected_metadata(routing, cfg.plan.tile_m)
+    actual = gmm_metadata_test_lib.fill_metadata(routing, cfg)
+    expected = gmm_metadata_test_lib.expected_metadata(routing, cfg.plan.tile_m)
     self.assertLess(len(actual), cfg.max_num_gm)
     np.testing.assert_array_equal(actual, expected)
 
@@ -100,7 +101,7 @@ class MetadataUnitTest(parameterized.TestCase):
     # depends on the global group count, not the shard's.
     num_experts, topk, size_k, size_n = 512, 10, 512, 1024
     rows = num_tokens * topk
-    cfg = metadata_test_lib.make_gmm_config(
+    cfg = gmm_metadata_test_lib.make_gmm_config(
         num_rows=rows,
         num_global_groups=num_experts,
         num_local_groups=num_local_experts,
@@ -126,7 +127,7 @@ class MetadataUnitTest(parameterized.TestCase):
           # Non-power-of-two size_out_m=13 on the final EP shard [12, 16).
           ([0, 2, 3, 5, 7, 9, 11, 12, 12, 13, 15, 15, 15], 12, 4),
       ],
-      plan=metadata_test_lib.PLANS,
+      plan=gmm_metadata_test_lib.PLANS,
   )
   def test_ep_shard_boundaries_match_numpy(
       self,
@@ -142,7 +143,7 @@ class MetadataUnitTest(parameterized.TestCase):
         group_offset=group_offset,
         num_local_experts=num_local,
     )
-    cfg = metadata_test_lib.make_gmm_config(
+    cfg = gmm_metadata_test_lib.make_gmm_config(
         num_rows=topk_indices.size,
         num_global_groups=num_experts,
         num_local_groups=num_local,
@@ -150,8 +151,8 @@ class MetadataUnitTest(parameterized.TestCase):
         size_n=512,
         custom_plan=plan,
     )
-    actual = metadata_test_lib.fill_metadata(routing, cfg)
-    expected = metadata_test_lib.expected_metadata(routing, cfg.plan.tile_m)
+    actual = gmm_metadata_test_lib.fill_metadata(routing, cfg)
+    expected = gmm_metadata_test_lib.expected_metadata(routing, cfg.plan.tile_m)
     np.testing.assert_array_equal(actual, expected)
 
   def test_empty_routing_falls_back_to_sorted_metadata(self):
@@ -161,7 +162,7 @@ class MetadataUnitTest(parameterized.TestCase):
         group_offset=4,
         num_local_experts=4,
     )
-    cfg = metadata_test_lib.make_gmm_config(
+    cfg = gmm_metadata_test_lib.make_gmm_config(
         num_rows=0,
         num_global_groups=16,
         num_local_groups=4,
@@ -172,7 +173,7 @@ class MetadataUnitTest(parameterized.TestCase):
     # Fewer routed rows than groups picks the live walk, but an empty row_group
     # falls back to the sorted walk.
     self.assertFalse(cfg.plan.live_group_walk)
-    actual = metadata_test_lib.fill_metadata(routing, cfg)
+    actual = gmm_metadata_test_lib.fill_metadata(routing, cfg)
     self.assertEqual(actual.shape, (0, 3))
 
 

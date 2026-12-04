@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Modular MoE entry point accepting pre-computed top-k weights and indices."""
 
 import dataclasses
@@ -260,7 +259,7 @@ def routing_moe(
     gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
     ep_shard_idx: jax.Array | None = None,
 ) -> jax.Array:
-  """Route tokens in hidden_states into each experts based on routing.
+  """Route tokens in hidden_states into each expert based on routing.
 
   Args:
     hidden_states: [num_tokens, hidden_size]

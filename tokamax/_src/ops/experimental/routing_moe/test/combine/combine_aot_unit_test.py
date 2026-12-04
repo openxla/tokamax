@@ -50,7 +50,7 @@ _FP8_FORMAT = out_format.ResolvedActivationFormat(
     quant=out_format.ResolvedLaneStrided(block_col_size=out_format.tile_size),
 )
 # NOTE: Empirically chosen value based on tracing and compilation overhead.
-# Runtime performance implications has not been considered.
+# Runtime performance implications have not been considered.
 _MAX_JAXPR_EQNS = 60_000
 # Allowed error of the planner's VMEM estimate against the measured usage.
 _MAX_VMEM_UNDERESTIMATE = 0.10

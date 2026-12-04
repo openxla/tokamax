@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Input relayout helper from large to compact layout."""
 
 import dataclasses
@@ -267,7 +266,7 @@ class _InputPackConfig:
       case _:
         raise NotImplementedError(
             "input_pack only supports no output quantization or"
-            f" SubChannelQuant. Got {quant_spec}."
+            f" SubChannelQuantSpec. Got {quant_spec}."
         )
 
     chunk_cols = layout_util.get_packing(out_dtype) * tpu_info.num_lanes
