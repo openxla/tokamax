@@ -3427,5 +3427,162 @@ class GDNArgSpecsTest(absltest.TestCase):
           )
 
 
+class ChunkedGDNComputeTest(parameterized.TestCase):
+  """Unit tests for precision and sublane-guarded chunked GDN helpers."""
+
+  @parameterized.named_parameters(
+      dict(testcase_name="none", precision=None, expected_bf16=True),
+      dict(testcase_name="default", precision="default", expected_bf16=True),
+      dict(testcase_name="bfloat16", precision="bfloat16", expected_bf16=True),
+      dict(
+          testcase_name="bf16_bf16_f32",
+          precision="BF16_BF16_F32",
+          expected_bf16=True,
+      ),
+      dict(
+          testcase_name="bf16_bf16_bf16",
+          precision="BF16_BF16_BF16",
+          expected_bf16=True,
+      ),
+      dict(testcase_name="highest", precision="highest", expected_bf16=False),
+      dict(testcase_name="high", precision="high", expected_bf16=False),
+      dict(
+          testcase_name="tensorfloat32",
+          precision="tensorfloat32",
+          expected_bf16=False,
+      ),
+      dict(testcase_name="float32", precision="float32", expected_bf16=False),
+      dict(
+          testcase_name="bf16_bf16_f32_x3",
+          precision="BF16_BF16_F32_X3",
+          expected_bf16=False,
+      ),
+      dict(
+          testcase_name="bf16_bf16_f32_x6",
+          precision="BF16_BF16_F32_X6",
+          expected_bf16=False,
+      ),
+      dict(
+          testcase_name="bf16_bf16_f32_x9",
+          precision="BF16_BF16_F32_X9",
+          expected_bf16=False,
+      ),
+      dict(
+          testcase_name="tf32_tf32_f32",
+          precision="TF32_TF32_F32",
+          expected_bf16=False,
+      ),
+      dict(
+          testcase_name="f32_f32_f32",
+          precision="F32_F32_F32",
+          expected_bf16=False,
+      ),
+  )
+  def test_mxu_operand_dtype_respects_matmul_precision(
+      self, precision, expected_bf16
+  ):
+    f32 = jnp.dtype(jnp.float32)
+    bf16 = jnp.dtype(jnp.bfloat16)
+    expected = bf16 if expected_bf16 else f32
+    with jax.default_matmul_precision(precision):
+      self.assertEqual(compute_gdn._mxu_operand_dtype(f32), expected)
+      self.assertEqual(compute_gdn._mxu_operand_dtype(bf16), bf16)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="chunk_1_sublanes_8",
+          chunk_size=1,
+          num_sublanes=8,
+          mxu_dtype=None,
+          tol=1e-5,
+      ),
+      dict(
+          testcase_name="chunk_16_sublanes_8",
+          chunk_size=16,
+          num_sublanes=8,
+          mxu_dtype=None,
+          tol=1e-4,
+      ),
+      dict(
+          testcase_name="chunk_16_sublanes_16",
+          chunk_size=16,
+          num_sublanes=16,
+          mxu_dtype=None,
+          tol=1e-4,
+      ),
+      dict(
+          testcase_name="chunk_32_sublanes_16",
+          chunk_size=32,
+          num_sublanes=16,
+          mxu_dtype=None,
+          tol=1e-4,
+      ),
+      dict(
+          testcase_name="chunk_32_sublanes_16_bf16",
+          chunk_size=32,
+          num_sublanes=16,
+          mxu_dtype=jnp.bfloat16,
+          tol=2e-2,
+      ),
+  )
+  def test_invert_triangular_matrix_doubling_matches_reference(
+      self, chunk_size, num_sublanes, mxu_dtype, tol
+  ):
+    key = jax.random.key(77 + chunk_size + num_sublanes)
+    raw = (
+        jax.random.normal(key, (4, chunk_size, chunk_size), dtype=jnp.float32)
+        * 0.1
+    )
+    tril_mask = jnp.tril(
+        jnp.ones((1, chunk_size, chunk_size), dtype=jnp.bool_), k=-1
+    )
+    t = jnp.where(tril_mask, raw, 0.0)
+    eye = np.broadcast_to(np.eye(chunk_size, dtype=np.float32), t.shape)
+    t_inv_ref = np.linalg.inv(eye + np.asarray(t))
+    with jax.default_matmul_precision("highest"):
+      t_inv = compute_gdn.invert_triangular_matrix_doubling(
+          t, mxu_dtype=mxu_dtype, num_sublanes=num_sublanes
+      )
+    np.testing.assert_allclose(
+        np.asarray(t_inv, dtype=np.float32), t_inv_ref, rtol=tol, atol=tol
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="chunk_3", chunk_size=3),
+      dict(testcase_name="chunk_6", chunk_size=6),
+      dict(testcase_name="chunk_12", chunk_size=12),
+  )
+  def test_invert_triangular_matrix_doubling_rejects_non_power_of_two(
+      self, chunk_size
+  ):
+    t = jnp.zeros((2, chunk_size, chunk_size), dtype=jnp.float32)
+    with self.assertRaisesRegex(ValueError, "must be a power of 2"):
+      compute_gdn.invert_triangular_matrix_doubling(t)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="chunk_4_sublanes_8", chunk_size=4, num_sublanes=8),
+      dict(testcase_name="chunk_8_sublanes_8", chunk_size=8, num_sublanes=8),
+      dict(testcase_name="chunk_8_sublanes_16", chunk_size=8, num_sublanes=16),
+      dict(
+          testcase_name="chunk_16_sublanes_16", chunk_size=16, num_sublanes=16
+      ),
+      dict(
+          testcase_name="chunk_32_sublanes_16", chunk_size=32, num_sublanes=16
+      ),
+  )
+  def test_cumsum_log2_matches_reference(self, chunk_size, num_sublanes):
+    key = jax.random.key(177 + chunk_size + num_sublanes)
+    gating_log = -jnp.abs(
+        jax.random.normal(key, (1, chunk_size, 32), dtype=jnp.float32)
+    )
+    cumsum_ref = np.cumsum(np.asarray(gating_log), axis=1) * math.log2(math.e)
+    cumsum_got = compute_gdn._cumsum_log2(
+        gating_log, chunk_size=chunk_size, num_sublanes=num_sublanes
+    )
+    np.testing.assert_allclose(
+        np.asarray(cumsum_got), cumsum_ref, rtol=1e-5, atol=1e-5
+    )
+
+
 if __name__ == "__main__":
   absltest.main()

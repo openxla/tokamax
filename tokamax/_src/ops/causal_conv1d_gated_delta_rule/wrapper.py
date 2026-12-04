@@ -179,9 +179,14 @@ def inner_kernel(
     )
 
   else:
-    chunked_fn = (
-        compute_kda.chunked_kda if cfg.is_kda else compute_gdn.chunked_gdn
-    )
+    if cfg.is_kda:
+      chunked_fn = compute_kda.chunked_kda
+    else:
+      chunked_fn = functools.partial(
+          compute_gdn.chunked_gdn,
+          roll_fn=pltpu.roll,
+          num_sublanes=pltpu.get_tpu_info().num_sublanes,
+      )
     q_large, k_large, v_large, b_large, a_large = (
         vmem_ldst.load_activation_as_large(
             qkv_vreg=qkv_out_compact,

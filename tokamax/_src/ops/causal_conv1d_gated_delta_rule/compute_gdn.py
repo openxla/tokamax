@@ -13,9 +13,62 @@
 # limitations under the License.
 # ==============================================================================
 
+"""Pure array Gated Delta Network (GDN) compute kernels."""
+
+# Dimensions.
+# B: sequence tile size.
+# C: chunk size (tokens per tile).
+# D_k: key/query head dimension.
+# D_v: value head dimension.
+# H_kq: number of key/query heads.
+# H_v: number of value heads.
+
+from collections.abc import Callable
+import dataclasses
+
 import jax
 import jax.numpy as jnp
+from tokamax._src import precision as precision_lib
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import config
+
+_LOG2_E = 1.4426950408889634
+_SINGLE_PASS_BF16_PRECISIONS = (
+    (precision_lib.Precision.DEFAULT, precision_lib.Precision.DEFAULT),
+    precision_lib.DotAlgorithmPreset.DEFAULT,
+    precision_lib.DotAlgorithmPreset.BF16_BF16_F32,
+    precision_lib.DotAlgorithmPreset.BF16_BF16_BF16,
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class ChunkMasks:
+  """Precomputed triangular masks and iotas for chunked GDN."""
+
+  iota_r: jax.Array
+  iota_c: jax.Array
+  identity_mask: jax.Array
+  strictly_lower_mask: jax.Array
+  lower_mask: jax.Array
+
+
+def make_chunk_masks(chunk_size: int, compute_dtype: jnp.dtype) -> ChunkMasks:
+  """Builds constant `[1, C, C]` masks and int32 iotas once per tile."""
+  mask_dtype = get_mask_dtype(compute_dtype)
+  iota_r_m = jax.lax.broadcasted_iota(
+      mask_dtype, (1, chunk_size, chunk_size), 1
+  )
+  iota_c_m = jax.lax.broadcasted_iota(
+      mask_dtype, (1, chunk_size, chunk_size), 2
+  )
+  iota_r = jax.lax.broadcasted_iota(jnp.int32, (1, chunk_size, chunk_size), 1)
+  iota_c = jax.lax.broadcasted_iota(jnp.int32, (1, chunk_size, chunk_size), 2)
+  return ChunkMasks(
+      iota_r=iota_r,
+      iota_c=iota_c,
+      identity_mask=iota_r_m == iota_c_m,
+      strictly_lower_mask=iota_r_m > iota_c_m,
+      lower_mask=iota_r_m >= iota_c_m,
+  )
 
 
 def l2_norm(x: jax.Array, eps: float = 1e-6) -> jax.Array:
@@ -35,215 +88,295 @@ def get_mask_dtype(dtype: jnp.dtype) -> jnp.dtype:
       raise ValueError(f"Unsupported dtype: {dtype}")
 
 
-# NOTE: Fork of recurrent_scan_v2.py but applied various optimizations.
-def invert_triangular_matrix(t: jax.Array, block_size: int) -> jax.Array:
-  """Inverts a unit lower-triangular matrix in blocks of block_size rows."""
+def _is_power_of_two(n: int) -> bool:
+  return n > 0 and (n & (n - 1)) == 0
 
-  # NOTE: if chunk_size=1, compiler will perform DCE.
-  out_dtype = t.dtype
-  chunk = t.shape[-1]
-  block_size = min(block_size, chunk)
-  assert (
-      chunk % block_size == 0
-  ), f"chunk ({chunk}) must be divisible by block_size ({block_size})"
-  num_blocks = chunk // block_size
 
-  def local_forward_sub(t_mat: jax.Array, b_mat: jax.Array) -> jax.Array:
-    x_list = []
-    for i in range(block_size):
-      b_i = b_mat[:, i, :]
-      if i == 0:
-        x_i = b_i
-      else:
-        stacked_x = jnp.stack(x_list, axis=1)
-        all_prev_t = t_mat[:, i, :i]
-        prev_sum = jnp.sum(all_prev_t[..., None] * stacked_x, axis=1)
-        x_i = b_i - prev_sum
-      x_list.append(x_i)
-    return jnp.stack(x_list, axis=1)
+def _mxu_operand_dtype(compute_dtype: jnp.dtype) -> jnp.dtype:
+  """Returns bf16 for MXU operands under default/single-pass bf16 precision."""
+  if jnp.dtype(compute_dtype) != jnp.float32:
+    return compute_dtype
+  prec = precision_lib.canonicalize_precision(None)
+  if prec in _SINGLE_PASS_BF16_PRECISIONS:
+    return jnp.dtype(jnp.bfloat16)
+  return compute_dtype
 
-  x_blocks = []
-  iota_r = jax.lax.broadcasted_iota(jnp.int32, t.shape, 1)
-  iota_c = jax.lax.broadcasted_iota(jnp.int32, t.shape, 2)
-  identity_mask = jnp.where(iota_r == iota_c, 1.0, 0.0)
-  for i in range(num_blocks):
-    start, end = i * block_size, (i + 1) * block_size
-    e_block = identity_mask[:, start:end, :]
 
-    if i == 0:
-      target_b = e_block
-    else:
-      interaction_t = t[:, start:end, :start]
-      solved_x = jnp.concatenate(x_blocks, axis=1)
-      prev_sum = jax.lax.dot(
-          interaction_t,
-          solved_x,
+def invert_triangular_matrix_doubling(
+    t: jax.Array,
+    chunk_masks: ChunkMasks | None = None,
+    mxu_dtype: jnp.dtype | None = None,
+    num_sublanes: int = 8,
+) -> jax.Array:
+  """Inverts unit lower-triangular [H, C, C] via Schur block-doubling.
+
+  Args:
+    t: Strictly lower-triangular matrix of shape `[H, C, C]` (unit diagonal is
+      implicit).
+    chunk_masks: Optional precomputed chunk iotas and triangular masks.
+    mxu_dtype: Optional dtype for MXU operands; defaults to `t.dtype`.
+    num_sublanes: TPU sublane count used to guard half-chunk slicing.
+
+  Returns:
+    Inverse `(I + t)^-1` of shape `[H, C, C]` in `mxu_dtype` (or `t.dtype`).
+  """
+  out_dtype = t.dtype if mxu_dtype is None else mxu_dtype
+  _, _, chunk = t.shape
+  if chunk == 1:
+    return jnp.ones_like(t, dtype=out_dtype)
+  if not _is_power_of_two(chunk):
+    raise ValueError(f"chunk ({chunk}) must be a power of 2")
+
+  t_mxu = t.astype(out_dtype)
+  if chunk_masks is not None:
+    iota_r = chunk_masks.iota_r
+    iota_c = chunk_masks.iota_c
+    identity_mask = chunk_masks.identity_mask
+  else:
+    iota_r = jax.lax.broadcasted_iota(jnp.int32, (1, chunk, chunk), 1)
+    iota_c = jax.lax.broadcasted_iota(jnp.int32, (1, chunk, chunk), 2)
+    identity_mask = iota_r == iota_c
+  # Base step b = 2: inverse of [[1, 0], [t10, 1]] is [[1, 0], [-t10, 1]].
+  diag_2x2_lower = ((iota_r >> 1) == (iota_c >> 1)) & (iota_r > iota_c)
+  d_inv = jnp.where(
+      diag_2x2_lower,
+      -t_mxu,
+      jnp.where(identity_mask, jnp.ones_like(t_mxu), jnp.zeros_like(t_mxu)),
+  )
+
+  block = 2
+  shift = 1
+  while block < chunk:
+    if (
+        block == chunk // 2
+        and block >= num_sublanes
+        and block % num_sublanes == 0
+    ):
+      half = chunk // 2
+      in_left = iota_c[:, :1, :] < half
+      td_bot = jax.lax.dot(
+          jnp.where(in_left, t_mxu[:, half:, :], 0),
+          d_inv,
           dimension_numbers=(((2,), (1,)), ((0,), (0,))),
           preferred_element_type=jnp.float32,
+      ).astype(out_dtype)
+      td_full = jnp.concat([jnp.zeros_like(td_bot), td_bot], axis=1)
+      dtd_bot = jax.lax.dot(
+          d_inv[:, half:, :],
+          td_full,
+          dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+          preferred_element_type=jnp.float32,
+      ).astype(out_dtype)
+      d_inv = jnp.concat(
+          [d_inv[:, :half, :], d_inv[:, half:, :] - dtd_bot], axis=1
       )
-      target_b = e_block - prev_sum
+    else:
+      off_mask = ((iota_r >> (shift + 1)) == (iota_c >> (shift + 1))) & (
+          (iota_r >> shift) > (iota_c >> shift)
+      )
+      t_off = jnp.where(off_mask, t_mxu, 0)
+      td = jax.lax.dot(
+          t_off,
+          d_inv,
+          dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+          preferred_element_type=jnp.float32,
+      ).astype(out_dtype)
+      dtd = jax.lax.dot(
+          d_inv,
+          td,
+          dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+          preferred_element_type=jnp.float32,
+      ).astype(out_dtype)
+      d_inv = d_inv - dtd
+    block *= 2
+    shift += 1
 
-    # NOTE: Utilize fp32 to minimize cost of sublane rolling.
-    local_t = t[:, start:end, start:end].astype(jnp.float32)
-    x_block = local_forward_sub(local_t, target_b)
-    x_blocks.append(x_block.astype(out_dtype))
-
-  return jnp.concatenate(x_blocks, axis=1)
+  return d_inv
 
 
 def fused_transpose_broadcast(
-    x: jax.Array, src_dim: int, dst_dim: int
+    x: jax.Array,
+    src_dim: int,
+    dst_dim: int,
+    dst_start: int = 0,
+    dst_size: int | None = None,
 ) -> jax.Array:
   """Perform 1D transpose where results are broadcasted along src_dim."""
   assert x.shape[dst_dim] == 1
 
   dtype = x.dtype
   mask_dtype = get_mask_dtype(dtype)
-  mask_shape = list(x.shape)
-  mask_size = mask_shape[src_dim]
-  mask_shape[dst_dim] = mask_size
+  mask_shape = [1] * x.ndim
+  out_size = x.shape[src_dim] if dst_size is None else dst_size
+  mask_shape[src_dim] = x.shape[src_dim]
+  mask_shape[dst_dim] = out_size
   src_mask = jax.lax.broadcasted_iota(mask_dtype, mask_shape, src_dim)
-  dst_mask = jax.lax.broadcasted_iota(mask_dtype, mask_shape, dst_dim)
+  dst_mask = (
+      jax.lax.broadcasted_iota(mask_dtype, mask_shape, dst_dim) + dst_start
+  )
   mask = src_mask == dst_mask
   return jnp.where(mask, x, 0).sum(axis=src_dim, keepdims=True, dtype=dtype)
+
+
+def _cumsum_log2(
+    gating_log: jax.Array,
+    chunk_size: int,
+    roll_fn: Callable[[jax.Array, int, int], jax.Array] = jnp.roll,
+    num_sublanes: int = 8,
+) -> jax.Array:
+  """Computes log2 cumulative sum along axis 1 of `[1, C, D]`."""
+  if chunk_size >= num_sublanes:
+    # Kogge-Stone parallel prefix sum on [C, D] avoids a C-way concat
+    # (https://en.wikipedia.org/wiki/Kogge%E2%80%93Stone_adder).
+    g_cs = gating_log[0]
+    row_iota = jax.lax.broadcasted_iota(jnp.int32, (chunk_size, 1), 0)
+    step = 1
+    while step < chunk_size:
+      shifted = roll_fn(g_cs, step, 0)
+      g_cs = g_cs + jnp.where(row_iota >= step, shifted, 0)
+      step *= 2
+    return (g_cs * _LOG2_E)[None, :, :]
+  g_cum_sum_list = [gating_log[:, :1]]
+  for row in range(1, chunk_size):
+    g_cum_sum_list.append(g_cum_sum_list[-1] + gating_log[:, row : row + 1])
+  return jnp.concat(g_cum_sum_list, axis=1) * _LOG2_E
 
 
 def chunked_gdn_per_seq(
     q_large: jax.Array,  # [num_kq_heads, chunk, kq_head_dim]
     k_large: jax.Array,  # [num_kq_heads, chunk, kq_head_dim]
     v_large: jax.Array,  # [num_v_heads, chunk, v_head_dim]
-    gating_log: jax.Array,  # [1, 1, num_v_heads]
-    beta: jax.Array,  # [1, 1, num_v_heads]
+    gating_log: jax.Array,  # [1, chunk, aligned_num_v_heads]
+    beta: jax.Array,  # [1, chunk, aligned_num_v_heads]
     state_prev: jax.Array,  # [num_v_heads, kq_head_dim, v_head_dim]
     cfg: config.GDNConfig,
+    chunk_masks: ChunkMasks | None = None,
+    roll_fn: Callable[[jax.Array, int, int], jax.Array] = jnp.roll,
+    num_sublanes: int = 8,
 ) -> tuple[jax.Array, jax.Array]:
   """Perform chunked GDN over input [num_heads, chunk, head_dim]."""
+  chunk_size = cfg.chunk_size
+  compute_dtype = cfg.dtypes.compute
+  if chunk_masks is None:
+    chunk_masks = make_chunk_masks(chunk_size, compute_dtype)
 
-  # Compute cumulative sum of decay.
-  # [1, 1, num_v_heads]
-  g_cum_sum_list = [gating_log[:, :1]]
-  for row in range(1, cfg.chunk_size):
-    g_cum_sum_list.append(g_cum_sum_list[-1] + gating_log[:, row : row + 1])
-  # [1, chunk, num_v_heads]
-  g_cum_sum_log = jnp.concat(g_cum_sum_list, axis=1)
-
-  # [num_v_heads, chunk, 1]
-  g_cum_sum_log = fused_transpose_broadcast(g_cum_sum_log, src_dim=2, dst_dim=0)
-  g_cum_sum_log = g_cum_sum_log[: cfg.num_v_heads]
-  beta = fused_transpose_broadcast(beta, src_dim=2, dst_dim=0)
-  beta_large = beta[: cfg.num_v_heads]
-
-  # [num_v_heads, 1, chunk]
-  g_cum_sum_log_t = fused_transpose_broadcast(
-      g_cum_sum_log, src_dim=1, dst_dim=2
+  g_cum_sum_log2_all = _cumsum_log2(
+      gating_log, chunk_size, roll_fn=roll_fn, num_sublanes=num_sublanes
   )
-  # Transpose beta upfront alongside g_cum_sum_log_t so column-scaling k_k_t
+
+  # [H_v, C, 1]
+  g_cum_sum_log2 = fused_transpose_broadcast(
+      g_cum_sum_log2_all,
+      src_dim=2,
+      dst_dim=0,
+      dst_start=0,
+      dst_size=cfg.num_v_heads,
+  )
+  beta_large = fused_transpose_broadcast(
+      beta,
+      src_dim=2,
+      dst_dim=0,
+      dst_start=0,
+      dst_size=cfg.num_v_heads,
+  )
+
+  # [H_v, 1, C]
+  g_cum_sum_log2_t = fused_transpose_broadcast(
+      g_cum_sum_log2, src_dim=1, dst_dim=2
+  )
+  # Transpose beta upfront alongside g_cum_sum_log2_t so column-scaling k_k_t
   # stays lane-local on the VPU instead of row-scaling via XLU broadcasts.
   beta_t = fused_transpose_broadcast(beta_large, src_dim=1, dst_dim=2)
-  # [num_v_heads, chunk, chunk]
-  g_cum_sum_diff_log = g_cum_sum_log - g_cum_sum_log_t
-  gating_map = jnp.exp(g_cum_sum_diff_log)
-  # [num_v_heads, chunk, 1]
-  gating_backward = jnp.exp(-g_cum_sum_diff_log[..., -1:])
-  # [num_v_heads, chunk, 1]
-  gating_forward = jnp.exp(g_cum_sum_log)
-  # [num_v_heads, 1, 1]
+  # [H_v, C, C]
+  g_cum_sum_diff_log2 = g_cum_sum_log2 - g_cum_sum_log2_t
+  # [H_v, 1, C] — transposed backward decay for K^T without repeating K^T.
+  gating_backward_t = jnp.exp2(g_cum_sum_log2[:, -1:] - g_cum_sum_log2_t)
+  # [H_v, C, 1]
+  gating_forward = jnp.exp2(g_cum_sum_log2)
+  # [H_v, 1, 1]
   gating_last = gating_forward[:, -1:]
 
-  mask_dtype = get_mask_dtype(cfg.dtypes.compute)
-  iota_r = jax.lax.broadcasted_iota(mask_dtype, gating_map.shape, 1)
-  iota_c = jax.lax.broadcasted_iota(mask_dtype, gating_map.shape, 2)
-  identity_mask = iota_r == iota_c
-  strictly_lower_mask = iota_r > iota_c
-  lower_mask = iota_r >= iota_c
-  # [num_v_heads, chunk, chunk]
+  strictly_lower_mask = chunk_masks.strictly_lower_mask
+  lower_mask = chunk_masks.lower_mask
+  # [H_v, C, C] — zero upper triangle before exp2 so masked entries stay 0.
+  gating_map = jnp.where(
+      lower_mask,
+      jnp.exp2(jnp.where(lower_mask, g_cum_sum_diff_log2, 0)),
+      0,
+  )
   gating_map_masked = jnp.where(strictly_lower_mask, gating_map, 0)
 
-  # Contract K @ K^T once per KQ head before repeating across V heads.
-  # [num_kq_heads, chunk, chunk]
-  k_k_t = jax.lax.dot(
-      k_large,
-      k_large,
+  mxu_dtype = _mxu_operand_dtype(compute_dtype)
+
+  # Fuse [K; Q] @ K^T per KQ head into one shared-RHS MXU push before
+  # broadcasting across value heads.
+  q_mxu = q_large.astype(mxu_dtype)
+  k_mxu = k_large.astype(mxu_dtype)
+  kq_group = jnp.concat([k_mxu, q_mxu], axis=1)
+  kq_k_t = jax.lax.dot(
+      kq_group,
+      k_mxu,
       dimension_numbers=(((2,), (2,)), ((0,), (0,))),
       preferred_element_type=jnp.float32,
-  ).astype(cfg.dtypes.compute)
+  ).astype(compute_dtype)
+  k_k_t, out_qk = jnp.split(kq_k_t, 2, axis=1)
 
-  # [num_v_heads, chunk, chunk]
+  # [H_v, C, C]
   beta_k_k_t = jnp.repeat(k_k_t, cfg.v_per_kq_head, axis=0) * beta_t
   gating_beta_k_k_t = gating_map_masked * beta_k_k_t
-  t = jnp.where(identity_mask, 1, gating_beta_k_k_t)
 
-  # [num_v_heads, chunk, chunk]
-  t_inv = invert_triangular_matrix(t, block_size=cfg.triangular_block_size)
+  # [H_v, C, C]
+  t_inv = invert_triangular_matrix_doubling(
+      gating_beta_k_k_t,
+      chunk_masks=chunk_masks,
+      mxu_dtype=mxu_dtype,
+      num_sublanes=num_sublanes,
+  )
 
   # Contract unscaled [K; Q] against state_prev before the triangular solve so
   # the solve operates on the single v_head_dim-wide residual v_diff.
-  # [num_kq_heads, 2 * chunk, kq_head_dim]
-  merged_kq = jnp.concat([k_large, q_large], axis=1)
-  # [num_v_heads, 2 * chunk, kq_head_dim]
-  merged_kq_rep = jnp.repeat(merged_kq, cfg.v_per_kq_head, axis=0)
-  # [num_v_heads, 2 * chunk, v_head_dim]
+  merged_kq_rep = jnp.repeat(kq_group, cfg.v_per_kq_head, axis=0)
   kq_state = jax.lax.dot(
       merged_kq_rep,
-      state_prev,
+      state_prev.astype(mxu_dtype),
       dimension_numbers=(((2,), (1,)), ((0,), (0,))),
       preferred_element_type=jnp.float32,
   )
-
-  # [num_v_heads, chunk, v_head_dim]
   k_state, q_state = jnp.split(kq_state, 2, axis=1)
   out_updated = q_state * gating_forward
 
   # Form unscaled innovation residual v_diff = V - gf * (K @ S_prev), apply the
   # column-scaled T^-1, and post-multiply by beta_large.
-  # [num_v_heads, chunk, v_head_dim]
-  v_diff = (v_large - k_state * gating_forward).astype(cfg.dtypes.compute)
+  v_diff = (v_large - k_state * gating_forward).astype(mxu_dtype)
   u_ws = (
       jax.lax.dot(
           t_inv,
           v_diff,
           dimension_numbers=(((2,), (1,)), ((0,), (0,))),
           preferred_element_type=jnp.float32,
-      ).astype(cfg.dtypes.compute)
+      ).astype(compute_dtype)
       * beta_large
+  ).astype(mxu_dtype)
+
+  # Transpose K once per KQ head, scale by backward decay, and fuse
+  # [K^T; out_qk] @ u_ws into one shared-RHS matmul.
+  k_t_gating = (
+      jnp.repeat(k_large.swapaxes(1, 2), cfg.v_per_kq_head, axis=0)
+      * gating_backward_t
+  ).astype(mxu_dtype)
+  out_qk = (jnp.repeat(out_qk, cfg.v_per_kq_head, axis=0) * gating_map).astype(
+      mxu_dtype
   )
-
-  # Absorb gating_backward into u_ws so the unscaled K (transposed once per KQ
-  # head) is shared by all of its V heads.
-  # [num_v_heads, chunk, v_head_dim]
-  u_ws_gated = u_ws * gating_backward
-  k_rep = jnp.repeat(k_large, cfg.v_per_kq_head, axis=0)
-  state_new = jax.lax.dot(
-      k_rep,
-      u_ws_gated,
-      dimension_numbers=(((1,), (1,)), ((0,), (0,))),
-      preferred_element_type=jnp.float32,
-  )
-
-  # [num_v_heads, kq_head_dim, v_head_dim]
-  state_updated = state_prev * gating_last
-  state = state_updated + state_new
-
-  # [num_kq_heads, chunk, chunk]
-  out_qk = jax.lax.dot(
-      q_large,
-      k_large,
-      dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-      preferred_element_type=jnp.float32,
-  ).astype(cfg.dtypes.compute)
-  # NOTE: must perform repeat after matmul to reduce required compute.
-  # [num_v_heads, chunk, chunk]
-  out_qk = jnp.repeat(out_qk, cfg.v_per_kq_head, axis=0)
-  out_qk *= gating_map
-  out_qk = jnp.where(lower_mask, out_qk, 0)
-
-  # [num_v_heads, chunk, v_head_dim]
-  out_new = jax.lax.dot(
-      out_qk,
+  k_t_and_out_qk = jnp.concat([k_t_gating, out_qk], axis=1)
+  merged_state_out = jax.lax.dot(
+      k_t_and_out_qk,
       u_ws,
       dimension_numbers=(((2,), (1,)), ((0,), (0,))),
       preferred_element_type=jnp.float32,
   )
+  state_new, out_new = jnp.split(merged_state_out, [cfg.kq_head_dim], axis=1)
+
+  state = state_prev * gating_last + state_new
   out = out_updated + out_new
 
   return out, state
@@ -260,6 +393,8 @@ def chunked_gdn(
     a_log: jax.Array,
     dt_bias: jax.Array,
     cfg: config.GDNConfig,
+    roll_fn: Callable[[jax.Array, int, int], jax.Array] = jnp.roll,
+    num_sublanes: int = 8,
 ) -> tuple[jax.Array, jax.Array]:
   """Perform chunked GDN over input [seq, num_heads, chunk, head_dim].
 
@@ -288,7 +423,7 @@ def chunked_gdn(
   a_log = a_log.reshape(1, 1, 1, -1).astype(cfg.dtypes.compute)
   dt_bias = dt_bias.reshape(1, 1, 1, -1).astype(cfg.dtypes.compute)
 
-  # NOTE: Any element-wise computations should occur before repeat.
+  # Any element-wise computations should occur before repeat.
   q_large = l2_norm(q_large)
   q_scale = cfg.kq_head_dim**-0.5
   q_large *= q_scale
@@ -299,11 +434,10 @@ def chunked_gdn(
   gating_log = -jnp.exp(a_log) * jax.nn.softplus(a_large + dt_bias)
 
   beta = jnp.where(mask, beta, 0)
-  # NOTE: Masked gating_log will evaluate to jnp.exp(0)=1. gating (decay) must
-  # be masked to 1 since it signifies that strength of state from previous row
-  # will be 1 (i.e., no decay) if current row is invalid.
+  # Masked gating_log evaluates to exp(0)=1 (no decay for invalid rows).
   gating_log = jnp.where(mask, gating_log, 0)
 
+  chunk_masks = make_chunk_masks(cfg.chunk_size, cfg.dtypes.compute)
   out_list = []
   state_list = []
   for idx in range(cfg.seq_tile_size):
@@ -315,6 +449,9 @@ def chunked_gdn(
         beta[idx],
         state_prev[idx],
         cfg,
+        chunk_masks=chunk_masks,
+        roll_fn=roll_fn,
+        num_sublanes=num_sublanes,
     )
     out_list.append(out.swapaxes(0, 1))
     state_list.append(state)
@@ -381,9 +518,7 @@ def recurrent_gdn(
     b_c = b_compact[:, :, c_idx].astype(cfg.dtypes.compute)
     a_c = a_compact[:, :, c_idx].astype(cfg.dtypes.compute)
     beta_c = jnp.where(mask_c, jax.nn.sigmoid(b_c), 0)
-    # NOTE: Masked gating_c will evaluate to jnp.exp(0)=1. gating (decay)
-    # must be masked to 1 since it signifies that strength of state from
-    # previous row will be 1 (i.e., no decay) if current row is invalid.
+    # Masked gating_c evaluates to exp(0)=1 (no decay for invalid rows).
     gating_c = jnp.where(
         mask_c, -jnp.exp(a_log) * jax.nn.softplus(a_c + dt_bias), 0
     )
