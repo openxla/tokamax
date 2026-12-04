@@ -566,6 +566,15 @@ SHARDS: ShardMap = {
         minutes=4,
         compat_minutes=1,
     ),
+    'experimental-flash-attention-v2': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/flash_attention_v2/api_test.py',
+            'tokamax/_src/ops/experimental/flash_attention_v2/base_test.py',
+            'tokamax/_src/ops/experimental/flash_attention_v2/pallas_mosaic_tpu_test.py',
+        ),
+        minutes=4,
+        compat_minutes=3,
+    ),
     'experimental-mla-swa': Spec(
         paths=(
             'tokamax/_src/ops/experimental/mla_swa/api_test.py',
