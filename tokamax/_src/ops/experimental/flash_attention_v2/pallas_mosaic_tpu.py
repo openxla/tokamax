@@ -88,7 +88,7 @@ class PallasMosaicTpuFlashAttentionV2(base.FlashAttentionV2[Config]):
       window_size: tuple[int, int] = (-1, -1),
       sm_scale: float | None = None,
       logits_soft_cap: float = 0.0,
-      mask_value: float = -math.inf,
+      mask_value: float | None = None,
       q_scale: base.HeadValue | None = None,
       k_scale: base.HeadValue | None = None,
       v_scale: base.HeadValue | None = None,
@@ -125,6 +125,7 @@ class PallasMosaicTpuFlashAttentionV2(base.FlashAttentionV2[Config]):
           f" {head_dim}."
       )
 
+    effective_mask_value = -math.inf if mask_value is None else mask_value
     out = kernel_api.flash_attention(
         q,
         k,
@@ -135,7 +136,7 @@ class PallasMosaicTpuFlashAttentionV2(base.FlashAttentionV2[Config]):
         window_size=window_size,
         sm_scale=sm_scale,
         logits_soft_cap=logits_soft_cap,
-        mask_value=mask_value,
+        mask_value=effective_mask_value,
         q_scale=q_scale,
         k_scale=k_scale,
         v_scale=v_scale,
@@ -152,6 +153,7 @@ class PallasMosaicTpuFlashAttentionV2(base.FlashAttentionV2[Config]):
     q = ba.arguments["q"]
     k = ba.arguments["k"]
     cu_seqlens_q = ba.arguments["cu_seqlens_q"]
+    mask_val = ba.arguments["mask_value"]
     tuning = kernel_config.select_tuning(
         q.shape[0],
         k.shape[0],
@@ -160,7 +162,7 @@ class PallasMosaicTpuFlashAttentionV2(base.FlashAttentionV2[Config]):
         k.shape[1],
         causal=ba.arguments["causal"],
         window_size=ba.arguments["window_size"],
-        mask_value=ba.arguments["mask_value"],
+        mask_value=-math.inf if mask_val is None else mask_val,
     )
     return Config(
         kv_lookahead=tuning.kv_lookahead,

@@ -15,7 +15,6 @@
 """Pipelined variable-length Flash Attention v2 API."""
 
 from collections.abc import Callable, Sequence
-import math
 from typing import Any, Final, Literal
 
 import immutabledict
@@ -59,7 +58,7 @@ def flash_attention_v2(
     window_size: tuple[int, int] = (-1, -1),
     sm_scale: float | None = None,
     logits_soft_cap: float = 0.0,
-    mask_value: float = -math.inf,
+    mask_value: float | None = None,
     q_scale: base.HeadValue | None = None,
     k_scale: base.HeadValue | None = None,
     v_scale: base.HeadValue | None = None,
@@ -86,7 +85,8 @@ def flash_attention_v2(
     window_size: `(left, right)` sliding window radii; `-1` disables a bound.
     sm_scale: Optional softmax scale; defaults to `D ** -0.5`.
     logits_soft_cap: Optional tanh logit soft-cap (`0.0` disables).
-    mask_value: Fill value for masked intra-sequence logits (finite or `-inf`).
+    mask_value: Fill value for masked intra-sequence logits (finite or `None`
+      for `-inf`).
     q_scale: Optional scalar or per-head query scale multiplier.
     k_scale: Optional scalar or per-head key scale multiplier.
     v_scale: Optional scalar or per-head value scale multiplier.

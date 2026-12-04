@@ -15,7 +15,6 @@
 """Tokamax PyTorch wrapper for Pallas Mosaic TPU v7x Flash Attention v2."""
 
 import dataclasses
-import math
 from typing import Any, Literal, override
 
 import jax
@@ -100,7 +99,7 @@ class _PallasMosaicTpuFlashAttentionV2(
       window_size: tuple[int, int] = (-1, -1),
       sm_scale: float | None = None,
       logits_soft_cap: float = 0.0,
-      mask_value: float = -math.inf,
+      mask_value: float | None = None,
       q_scale: torch.Tensor | None = None,
       k_scale: torch.Tensor | None = None,
       v_scale: torch.Tensor | None = None,
@@ -128,7 +127,7 @@ class _PallasMosaicTpuFlashAttentionV2(
         window_right=int(window_size[1]),
         sm_scale=sm_scale,
         logits_soft_cap=float(logits_soft_cap),
-        mask_value=float(mask_value),
+        mask_value=None if mask_value is None else float(mask_value),
         config=self.deconstruct_config(fwd_config),
     )
 
@@ -149,7 +148,7 @@ class _PallasMosaicTpuFlashAttentionV2(
       window_right: int = -1,
       sm_scale: float | None = None,
       logits_soft_cap: float = 0.0,
-      mask_value: float = -math.inf,
+      mask_value: float | None = None,
       config: tuple[int, ...] | None = None,
   ) -> jax.Array:
     assert self.op_impl_jax is not None, (

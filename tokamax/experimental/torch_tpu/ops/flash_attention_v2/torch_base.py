@@ -15,7 +15,6 @@
 """Base class for PyTorch interfaces to Tokamax Flash Attention v2."""
 
 from collections.abc import Sequence
-import math
 from typing import Any, TypeVar, override
 
 import jax
@@ -52,7 +51,7 @@ class _FlashAttentionV2(torch_op.TorchOp[_Config]):
       window_right: int = -1,
       sm_scale: float | None = None,
       logits_soft_cap: float = 0.0,
-      mask_value: float = -math.inf,
+      mask_value: float | None = None,
       config: Sequence[int] | None = None,
   ) -> torch.Tensor:
     """Meta/fake implementation for symbolic shape tracing in torch.compile."""
@@ -74,7 +73,7 @@ class _FlashAttentionV2(torch_op.TorchOp[_Config]):
       window_size: tuple[int, int] = (-1, -1),
       sm_scale: float | None = None,
       logits_soft_cap: float = 0.0,
-      mask_value: float = -math.inf,
+      mask_value: float | None = None,
       q_scale: torch.Tensor | None = None,
       k_scale: torch.Tensor | None = None,
       v_scale: torch.Tensor | None = None,
@@ -102,7 +101,7 @@ class _FlashAttentionV2(torch_op.TorchOp[_Config]):
         window_right=int(window_size[1]),
         sm_scale=sm_scale,
         logits_soft_cap=float(logits_soft_cap),
-        mask_value=float(mask_value),
+        mask_value=None if mask_value is None else float(mask_value),
         config=None,
     )
 
@@ -123,7 +122,7 @@ class _FlashAttentionV2(torch_op.TorchOp[_Config]):
       window_right: int = -1,
       sm_scale: float | None = None,
       logits_soft_cap: float = 0.0,
-      mask_value: float = -math.inf,
+      mask_value: float | None = None,
       config: tuple[int, ...] | None = None,
   ) -> jax.Array:
     del config

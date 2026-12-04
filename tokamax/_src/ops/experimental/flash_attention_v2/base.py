@@ -62,7 +62,7 @@ def reference_flash_attention_v2(
     window_size: tuple[int, int] = (-1, -1),
     sm_scale: float | None = None,
     logits_soft_cap: float = 0.0,
-    mask_value: float = -math.inf,
+    mask_value: float | None = None,
     q_scale: HeadValue | None = None,
     k_scale: HeadValue | None = None,
     v_scale: HeadValue | None = None,
@@ -136,11 +136,12 @@ def reference_flash_attention_v2(
     visible = visible & (kv_rel[None, :] <= center + window_right)
 
   # Cross-sequence positions are always -inf; intra-sequence masked positions
-  # receive `mask_value` (which may be finite or -inf).
+  # receive `mask_value` (None defaults to -inf).
+  fill_value = -math.inf if mask_value is None else mask_value
   masked_scores = jnp.where(
       visible[None, :, :],
       scores,
-      jnp.asarray(mask_value, dtype=jnp.float32),
+      jnp.asarray(fill_value, dtype=jnp.float32),
   )
   masked_scores = jnp.where(same_seq[None, :, :], masked_scores, -jnp.inf)
 
@@ -235,9 +236,11 @@ class FlashAttentionV2[C](
       raise ValueError(
           f"logits_soft_cap must be finite and nonnegative, got {logits_soft_cap}."
       )
-    if math.isnan(mask_value) or mask_value == math.inf:
+    if mask_value is not None and (
+        math.isnan(mask_value) or mask_value == math.inf
+    ):
       raise ValueError(
-          f"mask_value must be finite or -inf, got {mask_value}."
+          f"mask_value must be None, finite, or -inf, got {mask_value}."
       )
     if return_residuals:
       raise NotImplementedError("return_residuals=True is not supported.")
