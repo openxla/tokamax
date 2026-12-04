@@ -146,7 +146,7 @@ def subcore_vmem_bytes(
   words = (
       # Float32 accumulator of one destination block.
       TOKEN_BLOCK * col_chunk_size
-      # Two row-packed bf16 output tiles.
+      # Two native bf16 output tiles of 16 rows (two bf16 values per word).
       + 2 * (TOKEN_SUBCHUNK // 2) * col_chunk_size
       # Double-buffered indirect gather of 16 int32 row pairs.
       + 2 * TOKEN_SUBCHUNK * col_chunk_size
@@ -263,7 +263,6 @@ def main_kernel(
   metadata_block_size = reduce_group_size * TOKEN_BLOCK
   # bf16 rows 2r and 2r + 1 are the low and high halves of int32 row r.
   x_32b_hbm_ref = x_hbm_ref.bitcast(jnp.int32)
-  out_32b_hbm_ref = out_hbm_ref.bitcast(jnp.uint32)
 
   def metadata_block_index(block_id):
     return (row_partition_id * blocks_per_row_partition + block_id,)
@@ -413,7 +412,7 @@ def main_kernel(
 
       route_pipeline(x_32b_hbm_ref)
 
-      # Convert pairs of FP32 destination rows to row-packed BF16 and write
+      # Cast FP32 destination rows into native bfloat16 output tiles and write
       # four complete, tile-aligned 16-row output tiles.
       for token_subchunk_pair in range(NUM_TOKEN_SUBCHUNKS // 2):
         copies = []
@@ -427,27 +426,22 @@ def main_kernel(
               accum_row_start=accum_row_start,
           ):
             col_slice = pl.ds(col_offset, TOKEN_SUBCHUNK)
-            rows_bf16 = accum_vmem_ref[
+            out_tile_vmem_ref[output_buffer, :, col_slice] = accum_vmem_ref[
                 pl.ds(accum_row_start, TOKEN_SUBCHUNK), col_slice
             ].astype(jnp.bfloat16)
-            out_tile_vmem_ref[output_buffer, :, col_slice] = pltpu.bitcast(
-                rows_bf16, jnp.uint32
-            )
 
           plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(
               cast_column
           )
 
-          output_row = (
-              global_block_id * TOKEN_BLOCK + token_subchunk * TOKEN_SUBCHUNK
-          )
-          output_row_packed = pl.multiple_of(
-              output_row // 2, TOKEN_SUBCHUNK // 2
+          output_row = pl.multiple_of(
+              global_block_id * TOKEN_BLOCK + token_subchunk * TOKEN_SUBCHUNK,
+              TOKEN_SUBCHUNK,
           )
           copy = pltpu.make_async_copy(
               out_tile_vmem_ref.at[output_buffer],
-              out_32b_hbm_ref.at[
-                  pl.ds(output_row_packed, TOKEN_SUBCHUNK // 2),
+              out_hbm_ref.at[
+                  pl.ds(output_row, TOKEN_SUBCHUNK),
                   pl.ds(chunk_start, col_chunk_size),
               ],
               output_sem_ref.at[output_buffer],
@@ -679,8 +673,8 @@ def ragged_gather_reduce(
       scratch_types=(
           # FP32 accumulator of one destination block.
           pltpu.VMEM((TOKEN_BLOCK, col_chunk_size), jnp.float32),
-          # Two row-packed bf16 output tiles, double-buffered for the DMA.
-          pltpu.VMEM((2, TOKEN_SUBCHUNK // 2, col_chunk_size), jnp.uint32),
+          # Two bf16 output tiles, double-buffered for the DMA.
+          pltpu.VMEM((2, TOKEN_SUBCHUNK, col_chunk_size), jnp.bfloat16),
           pltpu.SemaphoreType.DMA((2,)),
       ),
       compiler_params=pltpu.CompilerParams(
