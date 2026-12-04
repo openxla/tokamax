@@ -233,4 +233,8 @@ class PallasMosaicGpuFlashAttentionVjp(
 
   @override
   def supported_on(self, device: jax.Device) -> bool:
-    return gpu_utils.has_mosaic_gpu_support(device)
+    return gpu_utils.has_mosaic_gpu_support(device) and (
+        gpu_utils.is_sm80(device)
+        or gpu_utils.is_sm90(device)
+        or gpu_utils.is_sm100(device)
+    )

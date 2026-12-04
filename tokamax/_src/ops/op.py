@@ -157,6 +157,8 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
     - Override the `_fwd` method, providing a backend-specific implementation.
     - Optionally, override `_get_heuristics_config` and
       `_get_autotuning_configs`.
+    - Optionally, override `supported_on` to specify which devices the backend
+      supports.
     - Optionally, set a default `vjp` function.
   """
 

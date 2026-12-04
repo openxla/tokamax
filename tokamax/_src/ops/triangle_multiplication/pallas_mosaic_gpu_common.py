@@ -23,7 +23,6 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 import jax.numpy as jnp
 import pydantic
-from tokamax._src import gpu_utils
 from tokamax._src import mosaic_gpu as mgpu_lib
 from tokamax._src import precision as precision_lib
 from tokamax._src import pydantic as pydantic_lib
@@ -79,21 +78,6 @@ def is_interpret_mode() -> bool:
   )
 
 
-def infer_device(x: Any) -> jax.Device | None:
-  """Infers the target device from a concrete or traced JAX array."""
-  sharding = getattr(x, "sharding", None)
-  if sharding is not None:
-    device_set = getattr(sharding, "device_set", None)
-    if device_set:
-      return next(iter(device_set))
-  if isinstance(x, jax.Array):
-    try:
-      return next(iter(x.devices()), None)
-    except jax.errors.ConcretizationTypeError:
-      pass
-  return None
-
-
 def validate_fwd_inputs(
     x: jax.Array,
     projection_in_weights: jax.Array,
@@ -107,12 +91,6 @@ def validate_fwd_inputs(
     precision: base.CanonicalPrecision,
 ) -> None:
   """Validates inputs for Pallas Mosaic GPU forward pass."""
-  device = infer_device(x)
-  if not gpu_utils.has_mosaic_gpu_support(device):
-    raise NotImplementedError("Mosaic GPU is not supported on this platform.")
-  if not (gpu_utils.is_sm90(device) or gpu_utils.is_sm100(device)):
-    raise NotImplementedError("Only supported for sm90 and sm100 GPUs.")
-
   if not precision_lib.is_default(
       x.dtype, projection_in_weights.dtype, precision
   ):

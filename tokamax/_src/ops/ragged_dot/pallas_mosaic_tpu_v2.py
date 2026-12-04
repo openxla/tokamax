@@ -598,4 +598,7 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
 
   @override
   def supported_on(self, device: jax.Device) -> bool:
-    return device.platform == "tpu" and pltpu.get_tpu_info().generation >= 5
+    if device.platform != "tpu":
+      return False
+    with jax.default_device(device):
+      return pltpu.get_tpu_info().generation >= 5
