@@ -3902,7 +3902,11 @@ def _bf16_input_configs(is_transposed: bool = False) -> gmm_v2.InputConfigs:
   )
 
 
-def _mock_tpu_info(num_cores: int, generation: int = 5) -> mock.Mock:
+def _mock_tpu_info(
+    num_cores: int,
+    generation: int = 5,
+    chip_version: gmm_v2.pltpu.ChipVersion | None = None,
+) -> mock.Mock:
   mock_tpu_info = mock.create_autospec(
       gmm_v2.pltpu.TpuInfo, instance=True, spec_set=False
   )
@@ -3910,6 +3914,7 @@ def _mock_tpu_info(num_cores: int, generation: int = 5) -> mock.Mock:
   mock_tpu_info.mxu_column_size = 128
   mock_tpu_info.generation = generation
   mock_tpu_info.num_cores = num_cores
+  mock_tpu_info.chip_version = chip_version
   mock.seal(mock_tpu_info)
   return mock_tpu_info
 
@@ -4338,6 +4343,99 @@ class GmmV2CalculateTilingTest(parameterized.TestCase):
     self.assertEqual(tiles.tile_m, 512)
     self.assertEqual(tiles.bucket_base, 128)
     self.assertEqual(tiles.tile_n, 640)
+
+  @parameterized.product(
+      size_m=(512, 4096, 16384),
+      chip_version=(None, gmm_v2.pltpu.ChipVersion.TPU_V5E),
+  )
+  def test_calculate_tiling_v5e_caps_tile_m(
+      self, size_m: int, chip_version: gmm_v2.pltpu.ChipVersion | None
+  ) -> None:
+    # MoE forward call with int8 weights and online int8 LHS quantization.
+    dims = gmm_v2.Dimensions(
+        size_m=size_m,
+        size_k=4096,
+        size_n=2048,
+        size_group=64,
+        size_lhs_group=64,
+        size_lhs_sublane=32,
+    )
+    lhs_cfgs = gmm_v2.InputConfigs(
+        dtype=jnp.dtype(jnp.bfloat16),
+        quant_dtype=jnp.dtype(jnp.int8),
+        has_scale=False,
+        has_bias=False,
+        quant_block_size=None,
+    )
+    rhs_cfgs = gmm_v2.InputConfigs(
+        dtype=jnp.dtype(jnp.int8),
+        quant_dtype=jnp.dtype(jnp.int8),
+        has_scale=True,
+        has_bias=False,
+        quant_block_size=4096,
+        is_transposed=False,
+    )
+    with mock.patch.object(
+        gmm_v2.pltpu,
+        "get_tpu_info",
+        return_value=_mock_tpu_info(1, chip_version=chip_version),
+    ):
+      tiles = gmm_v2.calculate_tiling(
+          dims=dims,
+          lhs_cfgs=lhs_cfgs,
+          rhs_cfgs=rhs_cfgs,
+          vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+      )
+    self.assertEqual(tiles.bucket_base, 128)
+    self.assertEqual(tiles.tile_m, 256 if chip_version else 512)
+
+  @parameterized.product(
+      shape=(
+          # (size_k, size_n, rhs dtype, v5e tile_m)
+          (1408, 1664, jnp.float32, 512),
+          (2048, 2048, jnp.bfloat16, 512),
+          (2176, 2048, jnp.bfloat16, 256),
+      ),
+      chip_version=(None, gmm_v2.pltpu.ChipVersion.TPU_V5E),
+  )
+  def test_calculate_tiling_v5e_weight_tile_size(
+      self,
+      shape: tuple[int, int, jax.typing.DTypeLike, int],
+      chip_version: gmm_v2.pltpu.ChipVersion | None,
+  ) -> None:
+    # MoE forward call with bf16 LHS, ~1k rows per group. On v5e, tile_m is
+    # capped at 256 only when tile_k * tile_n is above 2**22.
+    size_k, size_n, rhs_dtype, v5e_tile_m = shape
+    dims = gmm_v2.Dimensions(
+        size_m=65536,
+        size_k=size_k,
+        size_n=size_n,
+        size_group=64,
+        size_lhs_group=64,
+        size_lhs_sublane=16,
+    )
+    rhs_cfgs = gmm_v2.InputConfigs(
+        dtype=jnp.dtype(rhs_dtype),
+        quant_dtype=None,
+        has_scale=False,
+        has_bias=False,
+        quant_block_size=None,
+        is_transposed=False,
+    )
+    with mock.patch.object(
+        gmm_v2.pltpu,
+        "get_tpu_info",
+        return_value=_mock_tpu_info(1, chip_version=chip_version),
+    ):
+      tiles = gmm_v2.calculate_tiling(
+          dims=dims,
+          lhs_cfgs=_bf16_input_configs(),
+          rhs_cfgs=rhs_cfgs,
+          vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+      )
+    self.assertEqual((tiles.tile_k, tiles.tile_n), (size_k, size_n))
+    self.assertEqual(tiles.bucket_base, 128)
+    self.assertEqual(tiles.tile_m, v5e_tile_m if chip_version else 512)
 
 
 class SplitForCoresTest(parameterized.TestCase):
