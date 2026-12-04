@@ -78,6 +78,8 @@ class AutotuningCache(dict[DeviceKind, DeviceAutotuningCache]):
       device_kind: DeviceKind,
   ) -> DeviceAutotuningCache:
     """Loads autotuning cache from corresponding JSON files."""
+    if not self.op._use_on_disk_autotuning_cache:  # pylint: disable=protected-access
+      return {}
 
     device_kind = device_kind.lower().replace(" ", "_")
     # Convert to snake case.
