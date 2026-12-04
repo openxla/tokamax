@@ -99,6 +99,34 @@ class ExtendedTpuInfo:
     return self.tpu_info.hbm_capacity_bytes
 
   @property
+  def mem_bw_bytes_per_second(self) -> int:
+    """Per-core HBM bandwidth in bytes per second."""
+    return self.tpu_info.mem_bw_bytes_per_second
+
+  def mxu_ops_per_second(
+      self, lhs_dtype: jnp.dtype, rhs_dtype: jnp.dtype
+  ) -> int:
+    """Peak per-core MXU ops/s for `lhs_dtype @ rhs_dtype`."""
+    bits = max(
+        jax.dtypes.itemsize_bits(lhs_dtype),
+        jax.dtypes.itemsize_bits(rhs_dtype),
+    )
+    if bits <= 4 and self.tpu_info.int4_ops_per_second:
+      return self.tpu_info.int4_ops_per_second
+    if bits <= 8:
+      both_int = jnp.issubdtype(lhs_dtype, jnp.integer) and jnp.issubdtype(
+          rhs_dtype, jnp.integer
+      )
+      rate = (
+          self.tpu_info.int8_ops_per_second
+          if both_int
+          else self.tpu_info.fp8_ops_per_second
+      )
+      if rate:
+        return rate
+    return self.tpu_info.bf16_ops_per_second
+
+  @property
   def num_vmem_banks(self) -> int:
     """The number of VMEM memory banks."""
     return 32

@@ -1028,7 +1028,7 @@ class PrequantizedXConfigTest(parameterized.TestCase):
     self.assertIsNone(decode_cfg.compute2.dynamic_quant)
     self.assertIsNone(decode_cfg.compute2.static_quant)
 
-    prefill_spec = self._make_prequant_spec(128, with_w2=True)
+    prefill_spec = self._make_prequant_spec(512, with_w2=True)
     prefill_plan = gmm_plan.ResolvedGmmPlan.create(
         None, spec=prefill_spec, out_format=out_fmt, tpu_info=tpu
     )
@@ -1186,9 +1186,7 @@ class PrequantizedXConfigTest(parameterized.TestCase):
   def test_separate_x_scale_raises(self):
     good_spec = self._make_prequant_spec(16)
     x = arg.ActivationWrapper(
-        data=jnp.zeros(
-            good_spec.x.physical_compact_shape, good_spec.x.dtype
-        ),
+        data=jnp.zeros(good_spec.x.physical_compact_shape, good_spec.x.dtype),
         scale=jnp.ones((16, 1), jnp.float32),
         spec=good_spec.x,
     )
