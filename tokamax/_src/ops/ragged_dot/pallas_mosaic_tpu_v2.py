@@ -124,6 +124,10 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
   num_actual_groups: int | None = None
   dlhs_config: Config | None = None
   drhs_config: Config | None = None
+  # Opt-in flag for TPU8t native strided block-scaled (float8_e8m0fnu) matmul.
+  # Callers must provide strided RHS weights (e.g. from `block_scaled.quantize`
+  # or `block_scaled.decontiguize_rhs`).
+  use_block_scaled_matmul: bool = False
 
   def __post_init__(self):
     qdtype: str | None = (
@@ -312,6 +316,7 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
         )
     )
     if ragged_dot_dimension_numbers == DEFAULT_RAGGED_DOT_DIM_NUMS:  # gmm fwd
+      rhs_is_block_scaled = False
       if isinstance(rhs, AsQArray):
         rhs = rhs.as_qarray()
       if isinstance(rhs, QArray):
@@ -319,28 +324,44 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
           raise NotImplementedError("Zero point quantization is not supported.")
         rhs_val = rhs.qvalue
         rhs_scale = rhs.scale
-        if rhs_scale.ndim == 3:
-          rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
-        elif rhs_scale.ndim == 2:
-          rhs_scale = rhs_scale[:, None, None, :]
         rhs_quant_dtype = (
             jnp.dtype(rhs.qtype) if rhs.qtype is not None else rhs.qvalue.dtype
         )
-        packing_factor = gmm_backend.get_packing_factor(
-            rhs_val.dtype, rhs_quant_dtype
-        )
-        size_group, size_k, size_n = rhs_val.shape
-        size_k *= packing_factor
-        if (
-            rhs_scale.ndim != 4
-            or rhs_scale.shape != (size_group, rhs_scale.shape[1], 1, size_n)
-            or size_k % rhs_scale.shape[1] != 0
+        if self.use_block_scaled_matmul and gmm_backend.is_block_scaled_scale(
+            rhs_scale
         ):
+          rhs_is_block_scaled = True
+          if rhs_scale.ndim == 4 and rhs_scale.shape[2] == 1:
+            rhs_scale = rhs_scale[:, :, 0, :]
+        elif self.use_block_scaled_matmul:
           raise NotImplementedError(
-              f"Unsupported rhs_scale shape {rhs.scale.shape} for rhs shape"
-              f" {rhs.shape}."
+              "use_block_scaled_matmul=True requires float8_e8m0fnu rhs.scale."
           )
+        else:
+          if rhs_scale.ndim == 3:
+            rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+          elif rhs_scale.ndim == 2:
+            rhs_scale = rhs_scale[:, None, None, :]
+          packing_factor = gmm_backend.get_packing_factor(
+              rhs_val.dtype, rhs_quant_dtype
+          )
+          size_group, size_k, size_n = rhs_val.shape
+          size_k *= packing_factor
+          if (
+              rhs_scale.ndim != 4
+              or rhs_scale.shape != (size_group, rhs_scale.shape[1], 1, size_n)
+              or size_k % rhs_scale.shape[1] != 0
+          ):
+            raise NotImplementedError(
+                f"Unsupported rhs_scale shape {rhs.scale.shape} for rhs shape"
+                f" {rhs.shape}."
+            )
       else:
+        if self.use_block_scaled_matmul:
+          raise NotImplementedError(
+              "use_block_scaled_matmul=True requires a quantized QArray rhs"
+              " with float8_e8m0fnu scale."
+          )
         rhs_val = rhs
         rhs_scale = None
         rhs_quant_dtype = None
@@ -363,7 +384,7 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
             if lhs_qtype not in (jnp.float32, jnp.bfloat16, jnp.float16)
             else None
         )
-        if lhs_quant_dtype is not None:
+        if lhs_quant_dtype is not None and not rhs_is_block_scaled:
           tpu_info = pltpu.get_tpu_info()
           if not tpu_info.is_matmul_supported(
               lhs_quant_dtype, rhs_val.dtype
@@ -375,6 +396,11 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
                 f" ({rhs_val.dtype}) are not a supported combination."
             )
         if lhs.calibration_method.lower().startswith("fixed"):
+          if rhs_is_block_scaled:
+            raise NotImplementedError(
+                "Fixed-calibration AsQArray lhs is not supported with"
+                " block-scaled rhs."
+            )
           _, *args = lhs.calibration_method.lower().split(",")
           float_args = [float(a) for a in args]
           bound = abs(float_args[-1])
@@ -390,60 +416,81 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
       elif isinstance(lhs, QArray):
         if lhs.zero_point is not None:
           raise NotImplementedError("Zero point quantization is not supported.")
-        if lhs.scale is not None and lhs.scale.size != 1:
-          raise NotImplementedError(
-              "Only per-tensor lhs_scale of size 1 is supported for QArray lhs,"
-              f" got {lhs.scale.shape}."
-          )
-        lhs_val = quantization.as_array(lhs)
-        maybe_quantize_lhs = True
-        lhs_scale = lhs.scale
-        if lhs_scale is not None and lhs_scale.ndim != 2:
-          lhs_scale = lhs_scale.reshape(1, 1)
-        lhs_qtype = jnp.dtype(lhs.qtype) if lhs.qtype is not None else None
-        lhs_quant_dtype = (
-            lhs_qtype
-            if lhs_qtype not in (jnp.float32, jnp.bfloat16, jnp.float16)
-            else None
-        )
-        if lhs_quant_dtype is not None:
-          tpu_info = pltpu.get_tpu_info()
-          if not tpu_info.is_matmul_supported(
-              lhs_quant_dtype, rhs_val.dtype
-          ) and not gmm_backend.is_manually_cast_matmul_dtype_combo(
-              lhs_quant_dtype, rhs_val.dtype
-          ):
+        if gmm_backend.is_block_scaled_scale(lhs.scale):
+          if not rhs_is_block_scaled:
             raise NotImplementedError(
-                f"lhs_quant_dtype ({lhs_quant_dtype}) and rhs dtype"
-                f" ({rhs_val.dtype}) are not a supported combination."
+                "Block-scaled float8_e8m0fnu lhs.scale requires block-scaled"
+                " rhs.scale."
             )
+          lhs_val = lhs.qvalue
+          lhs_scale = lhs.scale
+          maybe_quantize_lhs = False
+          lhs_quant_dtype = (
+              jnp.dtype(lhs.qtype) if lhs.qtype is not None else None
+          )
+          if preferred_element_type is None and lhs.dequant_dtype is not None:
+            preferred_element_type = jnp.dtype(lhs.dequant_dtype)
+        else:
+          if lhs.scale is not None and lhs.scale.size != 1:
+            raise NotImplementedError(
+                "Only per-tensor lhs_scale of size 1 is supported for QArray"
+                f" lhs, got {lhs.scale.shape}."
+            )
+          lhs_val = quantization.as_array(lhs)
+          maybe_quantize_lhs = True
+          lhs_scale = lhs.scale
+          if lhs_scale is not None and lhs_scale.ndim != 2:
+            lhs_scale = lhs_scale.reshape(1, 1)
+          lhs_qtype = jnp.dtype(lhs.qtype) if lhs.qtype is not None else None
+          lhs_quant_dtype = (
+              lhs_qtype
+              if lhs_qtype not in (jnp.float32, jnp.bfloat16, jnp.float16)
+              else None
+          )
+          if lhs_quant_dtype is not None:
+            tpu_info = pltpu.get_tpu_info()
+            if not tpu_info.is_matmul_supported(
+                lhs_quant_dtype, rhs_val.dtype
+            ) and not gmm_backend.is_manually_cast_matmul_dtype_combo(
+                lhs_quant_dtype, rhs_val.dtype
+            ):
+              raise NotImplementedError(
+                  f"lhs_quant_dtype ({lhs_quant_dtype}) and rhs dtype"
+                  f" ({rhs_val.dtype}) are not a supported combination."
+              )
       else:
         lhs_val = lhs
-        maybe_quantize_lhs = False
+        maybe_quantize_lhs = rhs_is_block_scaled
         lhs_scale = None
         lhs_quant_dtype = None
 
-      out = gmm_fn(
-          lhs_val,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
-          rhs_val,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
-          group_sizes,
-          rhs_scale,
-          None,  # rhs_bias
-          group_offset,
-          lhs_scale,
-          tile_info=explicit_tiles
-          if explicit_tiles is not None
-          else gmm_backend.calculate_tiling_from_request,
-          vmem_limit_bytes=vmem_limit_bytes,
-          precision=precision,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
-          preferred_element_type=preferred_element_type,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
-          acc_dtype=acc_dtype,
-          maybe_quantize_lhs=maybe_quantize_lhs,
-          zero_initialize=zero_initialize,
-          fuse_act=fuse_gateup_activation,
-          lhs_quant_dtype=lhs_quant_dtype,
-          rhs_quant_dtype=rhs_quant_dtype,
-      )
+      try:
+        out = gmm_fn(
+            lhs_val,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+            rhs_val,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+            group_sizes,
+            rhs_scale,
+            None,  # rhs_bias
+            group_offset,
+            lhs_scale,
+            tile_info=explicit_tiles
+            if explicit_tiles is not None
+            else gmm_backend.calculate_tiling_from_request,
+            vmem_limit_bytes=vmem_limit_bytes,
+            precision=precision,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+            preferred_element_type=preferred_element_type,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+            acc_dtype=acc_dtype,
+            maybe_quantize_lhs=maybe_quantize_lhs,
+            zero_initialize=zero_initialize,
+            fuse_act=fuse_gateup_activation,
+            lhs_quant_dtype=lhs_quant_dtype,
+            rhs_quant_dtype=rhs_quant_dtype,
+            use_block_scaled_matmul=rhs_is_block_scaled,
+        )
+      except ValueError as e:
+        if rhs_is_block_scaled:
+          raise NotImplementedError(str(e)) from e
+        raise
     elif ragged_dot_dimension_numbers == DLHS_RAGGED_DOT_DIM_NUMS:  # dlhs
       if isinstance(lhs, AsQArray):
         lhs_val = lhs.value
@@ -451,6 +498,10 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
         lhs_scale = None
         lhs_quant_dtype = lhs.qtype
       elif isinstance(lhs, QArray):
+        if gmm_backend.is_block_scaled_scale(lhs.scale):
+          raise NotImplementedError(
+              "Block-scaled lhs is not supported in dlhs backward pass."
+          )
         lhs_val = lhs.qvalue
         maybe_quantize_lhs = True
         lhs_scale = lhs.scale
@@ -463,6 +514,12 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
         lhs_scale = None
         lhs_quant_dtype = None
 
+      if isinstance(rhs, QArray) and gmm_backend.is_block_scaled_scale(
+          rhs.scale
+      ):
+        raise NotImplementedError(
+            "Block-scaled rhs is not supported in dlhs backward pass."
+        )
       rhs_val = (
           quantization.as_array(rhs)
           if isinstance(rhs, (QArray, AsQArray))
@@ -504,6 +561,12 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
         )
       num_actual_groups = self.num_actual_groups
 
+      if isinstance(lhs, QArray) and gmm_backend.is_block_scaled_scale(
+          lhs.scale
+      ):
+        raise NotImplementedError(
+            "Block-scaled lhs is not supported in drhs backward pass."
+        )
       lhs_val = (
           quantization.as_array(lhs)
           if isinstance(lhs, (QArray, AsQArray))
