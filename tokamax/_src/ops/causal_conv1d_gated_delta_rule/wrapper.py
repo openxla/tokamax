@@ -603,11 +603,7 @@ def fused_conv1d_gdn(
   hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
   weights_spec = jax.tree.map(lambda _: vmem_spec, weights)
 
-  def call_kernel(
-      in_states: jax.Array | tuple[jax.Array, jax.Array],
-      in_act: jax.Array | None,
-      mode: config.GDNMode,
-  ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+  def make_cfg(mode: config.GDNMode) -> tuple[config.GDNConfig, int]:
     if mode == config.GDNMode.PER_SEQ:
       tile_size = mixed_tile_size
       # Prefill / mixed sequences keep a single state checkpoint.
@@ -640,32 +636,68 @@ def fused_conv1d_gdn(
             conv_state=conv_dtype,
         ),
     )
+    return cfg, vmem_limit_bytes
 
-    # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
-    # but will be CSEed by compiler.
-    if mode != config.GDNMode.PER_SEQ:
-      metadata_obj = metadata.compute_batched_seq_metadata(
-          cfg=cfg,
-          seq_lens=seq_lens,
-          query_start_loc=query_start_loc,
-          state_indices=state_indices,
-          read_offsets=read_offsets,
-          end_seq=distribution[0],
-          read_indices=read_state_indices,
-          ckpt_indices=ckpt_indices,
-      )
+  # Step 6: Hoist phase metadata preprocessing outside `lax.switch` so XLA
+  # HloCSE deduplicates it across layers while skipping inactive phases.
+  has_batched = distribution[0] > 0
+  has_per_seq = distribution[-1] > distribution[0]
+  batched_cfg, batched_vmem_limit_bytes = make_cfg(config.GDNMode.BATCHED)
+  per_seq_cfg, per_seq_vmem_limit_bytes = make_cfg(config.GDNMode.PER_SEQ)
+
+  def _compute_batched_metadata() -> memory_ref.MetadataRef:
+    return metadata.compute_batched_seq_metadata(
+        cfg=batched_cfg,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+        state_indices=state_indices,
+        read_offsets=read_offsets,
+        end_seq=distribution[0],
+        read_indices=read_state_indices,
+        ckpt_indices=ckpt_indices,
+    )
+
+  def _compute_per_seq_metadata() -> memory_ref.MetadataRef:
+    return metadata.compute_per_seq_metadata(
+        cfg=per_seq_cfg,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+        state_indices=state_indices,
+        start_seq=distribution[0],
+        end_seq=distribution[-1],
+        read_indices=read_state_indices,
+        read_offsets=read_offsets,
+        ckpt_indices=ckpt_indices,
+    )
+
+  batched_meta_struct = jax.eval_shape(_compute_batched_metadata)
+  per_seq_meta_struct = jax.eval_shape(_compute_per_seq_metadata)
+  batched_metadata = jax.lax.cond(
+      has_batched,
+      _compute_batched_metadata,
+      lambda: jax.tree.map(jnp.zeros_like, batched_meta_struct),
+  )
+  per_seq_metadata = jax.lax.cond(
+      has_per_seq,
+      _compute_per_seq_metadata,
+      lambda: jax.tree.map(jnp.zeros_like, per_seq_meta_struct),
+  )
+
+  def call_kernel(
+      in_states: jax.Array | tuple[jax.Array, jax.Array],
+      in_act: jax.Array | None,
+      mode: config.GDNMode,
+      *,
+      zero_init: bool,
+  ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+    if mode == config.GDNMode.PER_SEQ:
+      cfg = per_seq_cfg
+      vmem_limit_bytes = per_seq_vmem_limit_bytes
+      metadata_obj = per_seq_metadata
     else:
-      metadata_obj = metadata.compute_per_seq_metadata(
-          cfg=cfg,
-          seq_lens=seq_lens,
-          query_start_loc=query_start_loc,
-          state_indices=state_indices,
-          start_seq=distribution[0],
-          end_seq=distribution[-1],
-          read_indices=read_state_indices,
-          read_offsets=read_offsets,
-          ckpt_indices=ckpt_indices,
-      )
+      cfg = batched_cfg
+      vmem_limit_bytes = batched_vmem_limit_bytes
+      metadata_obj = batched_metadata
 
     metadata_spec = jax.tree.map(lambda _: smem_spec, metadata_obj)
     states_spec = jax.tree.map(lambda _: hbm_spec, in_states)
@@ -683,7 +715,7 @@ def fused_conv1d_gdn(
       }
       in_act_idx = len(metadata_obj) + 5
 
-    if in_act is None and zero_initialize_out:
+    if in_act is None and zero_init:
       in_act = jnp.zeros_like(out_shape)
     if in_act is not None:
       out_shape = in_act
@@ -721,18 +753,74 @@ def fused_conv1d_gdn(
         weights,
     )
 
-  # Phase 1: The first segment holds verify windows of up to
-  # `num_spec_tokens + 1` tokens, or plain 1-token decodes without
-  # speculative decoding.
-  out_act, out_states = call_kernel(states, None, config.GDNMode.BATCHED)
-
-  # Phase 2: Prefill/mixed pass over sequences
-  # [distribution[0], distribution[-1])
-  out_act, out_states = call_kernel(
-      out_states,
-      out_act,
-      config.GDNMode.PER_SEQ,
+  # Dispatch only active phases while threading `states` as the explicit
+  # `lax.switch` operand so buffer donation aliases `states` with zero copies.
+  clamped_end = jnp.clip(distribution[2], 0, num_seqs)
+  active_tokens = query_start_loc[clamped_end]
+  full_batch = (
+      (distribution[0] >= 0)
+      & (query_start_loc[0] == 0)
+      & (active_tokens == batch_size)
   )
+  out_shape_struct = jax.ShapeDtypeStruct(
+      (padded_batch_size, n_v, d_v),
+      act_out_dtype,
+  )
+
+  def _run_empty(in_states):
+    return jnp.zeros_like(out_shape_struct), in_states
+
+  def _run_both(in_states):
+    out_act, mid_states = call_kernel(
+        in_states,
+        None,
+        config.GDNMode.BATCHED,
+        zero_init=zero_initialize_out,
+    )
+    return call_kernel(
+        mid_states, out_act, config.GDNMode.PER_SEQ, zero_init=False
+    )
+
+  if zero_initialize_out:
+    branch_idx = jnp.where(
+        has_batched,
+        jnp.where(has_per_seq, 5, jnp.where(full_batch, 1, 2)),
+        jnp.where(has_per_seq, jnp.where(full_batch, 3, 4), 0),
+    )
+    branches = (
+        _run_empty,
+        lambda in_states: call_kernel(
+            in_states, None, config.GDNMode.BATCHED, zero_init=False
+        ),
+        lambda in_states: call_kernel(
+            in_states, None, config.GDNMode.BATCHED, zero_init=True
+        ),
+        lambda in_states: call_kernel(
+            in_states, None, config.GDNMode.PER_SEQ, zero_init=False
+        ),
+        lambda in_states: call_kernel(
+            in_states, None, config.GDNMode.PER_SEQ, zero_init=True
+        ),
+        _run_both,
+    )
+  else:
+    branch_idx = jnp.where(
+        has_batched,
+        jnp.where(has_per_seq, 3, 1),
+        jnp.where(has_per_seq, 2, 0),
+    )
+    branches = (
+        _run_empty,
+        lambda in_states: call_kernel(
+            in_states, None, config.GDNMode.BATCHED, zero_init=False
+        ),
+        lambda in_states: call_kernel(
+            in_states, None, config.GDNMode.PER_SEQ, zero_init=False
+        ),
+        _run_both,
+    )
+
+  out_act, out_states = jax.lax.switch(branch_idx, branches, states)
 
   out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
   if not is_shared:

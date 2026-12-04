@@ -407,6 +407,29 @@ class StateInBufferedRef(_GranuleStateRef):
     vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2])
     state_granules = vmem_ref.shape[2]
 
+    if self.cfg.seq_tile_size == 1:
+      record = self.metadata_ref.get_record(p_id, 0)
+      is_first_tile = record.is_first_tile
+      s_idx = record.s_idx
+      has_initial_state = self.metadata_ref.s_idx_has_initial_state[s_idx]
+      should_read = jnp.logical_and(is_first_tile, has_initial_state)
+
+      @pl.when(should_read)
+      def _():
+        read_ckpt = self.metadata_ref.s_idx_to_read_offset[s_idx]
+        state_idx = self._read_ckpt_state_idx(s_idx, read_ckpt)
+        dst_vmem = vmem_ref.at[0, 0:1]  # pyrefly: ignore[missing-attribute]
+        pltpu.make_async_copy(
+            src_ref.at[
+                pl.ds(state_idx, 1),
+                self.offset : self.offset + state_granules,
+            ],
+            dst_vmem,
+            sem,
+        ).start()
+
+      return
+
     for idx in range(self.cfg.seq_tile_size):
       record = self.metadata_ref.get_record(p_id, idx)
       is_first_tile = record.is_first_tile
@@ -422,7 +445,7 @@ class StateInBufferedRef(_GranuleStateRef):
       pltpu.make_async_copy(
           src_ref.at[
               pl.ds(state_idx, dma_size),
-              pl.ds(self.offset, state_granules),
+              self.offset : self.offset + state_granules,
           ],
           vmem_ref.at[idx, pl.ds(0, dma_size)],  # pyrefly: ignore[missing-attribute]
           sem,
@@ -435,6 +458,20 @@ class StateInBufferedRef(_GranuleStateRef):
     sem = self.sem_recvs.at[slot]
     vmem_ref = self.window_ref.at[slot]
     p_id = grid_indices[0]
+
+    if self.cfg.seq_tile_size == 1:
+      record = self.metadata_ref.get_record(p_id, 0)
+      is_first_tile = record.is_first_tile
+      s_idx = record.s_idx
+      has_initial_state = self.metadata_ref.s_idx_has_initial_state[s_idx]
+      should_read = jnp.logical_and(is_first_tile, has_initial_state)
+
+      @pl.when(should_read)
+      def _():
+        wait_ref = vmem_ref.at[0, 0:1]  # pyrefly: ignore[missing-attribute]
+        pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+
+      return
 
     dma_size = 0
     for idx in range(self.cfg.seq_tile_size):
@@ -477,6 +514,27 @@ class StateOutBufferedRef(_GranuleStateRef):
     vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2])
     state_granules = vmem_ref.shape[2]
 
+    if self.cfg.seq_tile_size == 1 and self.cfg.window_size == 1:
+      record = self.metadata_ref.get_record(p_id, 0)
+      is_last_tile = record.is_last_tile
+      s_idx = record.s_idx
+      should_write = jnp.logical_and(is_last_tile, record.r_size > 0)
+
+      @pl.when(should_write)
+      def _():
+        state_idx = self._write_ckpt_state_idx(s_idx, 0)
+        src_vmem = vmem_ref.at[0:1, 0]  # pyrefly: ignore[missing-attribute]
+        pltpu.make_async_copy(
+            src_vmem,
+            dst_ref.at[
+                pl.ds(state_idx, 1),
+                self.offset : self.offset + state_granules,
+            ],
+            sem,
+        ).start()
+
+      return
+
     for idx in range(self.cfg.seq_tile_size):
       record = self.metadata_ref.get_record(p_id, idx)
       is_last_tile = record.is_last_tile
@@ -495,7 +553,7 @@ class StateOutBufferedRef(_GranuleStateRef):
             vmem_ref.at[pl.ds(idx, dma_size), t],  # pyrefly: ignore[missing-attribute]
             dst_ref.at[
                 pl.ds(state_idx, dma_size),
-                pl.ds(self.offset, state_granules),
+                self.offset : self.offset + state_granules,
             ],
             sem,
         ).start()
@@ -507,6 +565,17 @@ class StateOutBufferedRef(_GranuleStateRef):
     sem = self.sem_sends.at[slot]
     vmem_ref = self.window_ref.at[slot]
     p_id = grid_indices[0]
+
+    if self.cfg.seq_tile_size == 1 and self.cfg.window_size == 1:
+      record = self.metadata_ref.get_record(p_id, 0)
+      should_write = jnp.logical_and(record.is_last_tile, record.r_size > 0)
+
+      @pl.when(should_write)
+      def _():
+        wait_ref = vmem_ref.at[0, 0:1]  # pyrefly: ignore[missing-attribute]
+        pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+
+      return
 
     dma_size = 0
     for idx in range(self.cfg.seq_tile_size):
