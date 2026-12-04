@@ -410,7 +410,6 @@ class TileSizes:
   tile_n: int
   bucket_base: int
   lhs_buffer_count: int = 2
-  rhs_buffer_count: int = 3
 
 
 @dataclasses.dataclass(frozen=True)
@@ -517,8 +516,6 @@ class TilingRequest:
   fuse_act: str | None = None
   has_partial_sum: bool = False
   is_out_fused: bool = False
-  zero_initialize: bool = False
-  out_dtype: jnp.dtype | None = None
 
 
 TileFn = Callable[[TilingRequest], TileSizes]
@@ -717,13 +714,13 @@ def generate_block_specs(
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_n, cfgs.tiles.tile_k),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=cfgs.tiles.rhs_buffer_count),
+        pipeline_mode=pl.Buffered(buffer_count=3),
     )
   else:
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=cfgs.tiles.rhs_buffer_count),
+        pipeline_mode=pl.Buffered(buffer_count=3),
     )
   rhs_scale_block_spec = rhs_bias_block_spec = partial_sum_block_spec = None
   if cfgs.rhs_cfgs.has_bias:
@@ -1666,13 +1663,10 @@ def calculate_tiling_from_request(req: TilingRequest) -> TileSizes:
       req.fuse_act,
       req.has_partial_sum,
       req.is_out_fused,
-      zero_initialize=req.zero_initialize,
-      out_dtype=req.out_dtype,
   )
 
 
-
-def _default_tiling(
+def calculate_tiling(
     dims: Dimensions,
     lhs_cfgs: InputConfigs,
     rhs_cfgs: InputConfigs,
@@ -1681,7 +1675,7 @@ def _default_tiling(
     has_partial_sum: bool = False,
     is_out_fused: bool = False,
 ) -> TileSizes:
-  """Returns the default tile sizes for the GMM kernel."""
+  """Calculate optimal tile sizes for GMM kernel."""
 
   lhs_dtype = lhs_cfgs.dtype
   rhs_dtype = rhs_cfgs.quant_dtype or rhs_cfgs.dtype
@@ -1850,6 +1844,10 @@ def _default_tiling(
       if rhs_cfgs.is_transposed
       else dims.size_m
   )
+  # On TPU v5e, tile_m above 256 makes the kernel up to 2.5x slower, even with
+  # a single bucket or under skewed routing.
+  if getattr(tpu_info, "chip_version", None) == pltpu.ChipVersion.TPU_V5E:
+    max_tile_m = min(max_tile_m, 256)
   for _ in range(1, max_num_buckets):
     new_tile_m = tile_m + bucket_base
     if new_tile_m > max_tile_m:
@@ -1877,261 +1875,6 @@ def _default_tiling(
       tile_n=tile_n,
       bucket_base=bucket_base,
       lhs_buffer_count=lhs_buffer_count,
-  )
-
-
-def calculate_tiling(
-    dims: Dimensions,
-    lhs_cfgs: InputConfigs,
-    rhs_cfgs: InputConfigs,
-    vmem_limit_bytes: int,
-    fuse_act: str | None = None,
-    has_partial_sum: bool = False,
-    is_out_fused: bool = False,
-    *,
-    zero_initialize: bool = False,
-    out_dtype: jax.typing.DTypeLike | None = None,
-) -> TileSizes:
-  """Calculate optimal tile sizes for GMM kernel.
-
-  Low-batch MoE decode calls start from the default tiling and shrink its M
-  buckets (see `_decode_tiling`). All other calls use the default tiling.
-  """
-  tiles = _default_tiling(
-      dims,
-      lhs_cfgs,
-      rhs_cfgs,
-      vmem_limit_bytes,
-      fuse_act,
-      has_partial_sum,
-      is_out_fused,
-  )
-  if not _is_low_batch_decode(dims, rhs_cfgs.is_transposed):
-    return tiles
-  return _decode_tiling(
-      tiles,
-      dims,
-      lhs_cfgs,
-      rhs_cfgs,
-      vmem_limit_bytes,
-      fuse_act=fuse_act,
-      has_partial_sum=has_partial_sum,
-      zero_initialize=zero_initialize,
-      out_dtype=out_dtype,
-  )
-
-
-# Forward calls averaging at most this many rows per group use decode tiling.
-_DECODE_MAX_ROWS_PER_GROUP = 8
-
-
-def _is_low_batch_decode(dims: Dimensions, is_transposed: bool) -> bool:
-  """Whether a forward call averages at most a few rows per group."""
-  num_groups = max(1, dims.size_group, dims.size_lhs_group)
-  return (
-      not is_transposed
-      and num_groups > 1
-      and dims.size_m <= _DECODE_MAX_ROWS_PER_GROUP * num_groups
-  )
-
-
-def _decode_tiling(
-    default: TileSizes,
-    dims: Dimensions,
-    lhs_cfgs: InputConfigs,
-    rhs_cfgs: InputConfigs,
-    vmem_limit_bytes: int,
-    *,
-    fuse_act: str | None,
-    has_partial_sum: bool,
-    zero_initialize: bool,
-    out_dtype: jax.typing.DTypeLike | None,
-) -> TileSizes:
-  """Shrinks the M buckets of the default tiling for low-batch MoE decode.
-
-  With few rows per group, a large `bucket_base` makes every small group run
-  an oversized matmul and online LHS quantization, which exposes VPU and MXU
-  time past the weight DMA.
-
-  Args:
-    default: The default tiling for the call.
-    dims: Problem dimensions.
-    lhs_cfgs: LHS input configs.
-    rhs_cfgs: RHS input configs.
-    vmem_limit_bytes: Scoped VMEM limit.
-    fuse_act: Fused activation, if any.
-    has_partial_sum: Whether a partial sum is accumulated into the output.
-    zero_initialize: Whether unvisited output rows are zeroed.
-    out_dtype: Output dtype.
-  """
-  gen = getattr(pltpu.get_tpu_info(), "generation", None)
-  tpu_generation = gen if type(gen) is int else 0
-  max_num_buckets = 2 if tpu_generation >= 8 else 4
-  max_lhs_buffers = 4 if tpu_generation >= 8 else 3
-  sublane = dims.size_lhs_sublane
-  num_groups = max(1, dims.size_group, dims.size_lhs_group)
-  decode_bucket_base = align_to(
-      max(16, pl.cdiv(dims.size_m, num_groups) + sublane - 1), sublane
-  )
-  # Leave room for the largest bucket to cover a hot expert in at most four M
-  # tiles.
-  min_hot_expert_base = align_to(
-      pl.cdiv(dims.size_m, max_num_buckets * 4), sublane
-  )
-  decode_base = max(decode_bucket_base, min_hot_expert_base)
-  bucket_base = decode_base
-  if (
-      decode_bucket_base < min_hot_expert_base
-      and pl.cdiv(dims.size_k, default.tile_k) > 1
-  ):
-    # With split K, every M tile streams the hot expert's weights again, so
-    # prefer the default tile_m and only split it into smaller buckets. The
-    # estimate below can still fall back to a smaller tile_m.
-    bucket_base = next(
-        (
-            base
-            for base in range(bucket_base, default.tile_m + 1, sublane)
-            if default.tile_m % base == 0
-            and default.tile_m // base <= max_num_buckets
-        ),
-        default.bucket_base,
-    )
-  if bucket_base >= default.bucket_base:
-    return default
-  tile_m = bucket_base * min(max_num_buckets, default.tile_m // bucket_base)
-  # If nothing fits at the preferred tile_m, smaller tile_m with decode_base
-  # buckets come next.
-  m_tiles = [(bucket_base, tile_m)] + [
-      (decode_base, decode_base * count)
-      for count in range(default.tile_m // decode_base, 0, -1)
-      if decode_base * count < tile_m and count <= max_num_buckets
-  ]
-
-  # No choice below exceeds the default tiling's LHS bytes or RHS buffer
-  # count, so the estimate only ranks tiles whose explicit buffers are no
-  # larger than the default ones. Within each tile_m it prefers more LHS
-  # buffers, then three RHS buffers. If the estimate rejects everything, the
-  # first choice, which is closest to the default tiles, is kept.
-  choices = []
-  for bucket_base, tile_m in m_tiles:
-    max_lhs = min(
-        max_lhs_buffers, default.lhs_buffer_count * default.tile_m // tile_m
-    )
-    choices += [(bucket_base, tile_m, lhs, 3) for lhs in range(max_lhs, 1, -1)]
-    choices.append((bucket_base, tile_m, 2, 2))
-
-  def fits(choice):
-    _, tm, lhs_buffer_count, rhs_buffer_count = choice
-    estimate = _decode_vmem_estimate(
-        dims,
-        lhs_cfgs,
-        rhs_cfgs,
-        tile_m=tm,
-        tile_k=default.tile_k,
-        tile_n=default.tile_n,
-        lhs_buffer_count=lhs_buffer_count,
-        rhs_buffer_count=rhs_buffer_count,
-        fuse_act=fuse_act,
-        has_partial_sum=has_partial_sum,
-        zero_initialize=zero_initialize,
-        out_dtype=out_dtype,
-    )
-    return estimate <= vmem_limit_bytes
-
-  bucket_base, tile_m, lhs_buffer_count, rhs_buffer_count = next(
-      filter(fits, choices), choices[0]
-  )
-  return TileSizes(
-      tile_m=tile_m,
-      tile_k=default.tile_k,
-      tile_n=default.tile_n,
-      bucket_base=bucket_base,
-      lhs_buffer_count=lhs_buffer_count,
-      rhs_buffer_count=rhs_buffer_count,
-  )
-
-
-def _decode_vmem_estimate(
-    dims: Dimensions,
-    lhs_cfgs: InputConfigs,
-    rhs_cfgs: InputConfigs,
-    *,
-    tile_m: int,
-    tile_k: int,
-    tile_n: int,
-    lhs_buffer_count: int,
-    rhs_buffer_count: int,
-    fuse_act: str | None,
-    has_partial_sum: bool,
-    zero_initialize: bool,
-    out_dtype: jax.typing.DTypeLike | None,
-) -> int:
-  """Estimates the scoped VMEM of decode tiles, in bytes.
-
-  Beyond the default estimate, this counts the zero-init scratch, scale and
-  bias rows padded to 8 sublanes, and compiler scratch for the MXU LHS operand
-  and the 32-bit matmul result. On v5e the compiler scratch stayed below one
-  such LHS tile plus one f32 result tile.
-
-  Args:
-    dims: Problem dimensions.
-    lhs_cfgs: LHS input configs.
-    rhs_cfgs: RHS input configs.
-    tile_m: M tile.
-    tile_k: K tile.
-    tile_n: N tile of each RHS.
-    lhs_buffer_count: LHS pipeline depth.
-    rhs_buffer_count: RHS weight pipeline depth.
-    fuse_act: Fused activation, if any.
-    has_partial_sum: Whether a partial sum is accumulated into the output.
-    zero_initialize: Whether unvisited output rows are zeroed.
-    out_dtype: Output dtype.
-  """
-  lhs_bytes = jnp.dtype(lhs_cfgs.dtype).itemsize
-  matmul_lhs_bytes = lhs_bytes
-  lhs_vmem = lhs_buffer_count * tile_m * tile_k * lhs_bytes
-  if lhs_cfgs.should_quantize:
-    assert lhs_cfgs.quant_dtype is not None
-    matmul_lhs_bytes = jnp.dtype(lhs_cfgs.quant_dtype).itemsize
-    lhs_vmem += tile_m * tile_k * matmul_lhs_bytes
-
-  rhs_bits = jax.dtypes.itemsize_bits(rhs_cfgs.quant_dtype or rhs_cfgs.dtype)
-  scale_rows = 0
-  if rhs_cfgs.has_scale and rhs_cfgs.quant_block_size is not None:
-    scale_rows = pl.cdiv(tile_k, rhs_cfgs.quant_block_size)
-  num_rhs = 1 if fuse_act is None else 2
-  rhs_vmem = num_rhs * (
-      rhs_buffer_count * tile_k * tile_n * rhs_bits // 8
-      + 2 * scale_rows * 8 * tile_n * 4
-      + (2 * 8 * tile_n * 4 if rhs_cfgs.has_bias else 0)
-  )
-
-  acc_cols = num_rhs * tile_n
-  acc_bytes = 2 if lhs_cfgs.quant_dtype is not None else 4
-  out_bytes = lhs_bytes
-  if out_dtype is not None:
-    out_bytes = max(out_bytes, jnp.dtype(out_dtype).itemsize)
-  out_vmem = (4 if has_partial_sum else 2) * tile_m * tile_n * out_bytes
-
-  zero_init_vmem = 0
-  if zero_initialize:
-    zero_dtype = lhs_cfgs.dtype if out_dtype is None else out_dtype
-    # At most `target_zero_ref_bytes` in `gmm_v2`, shared by all outputs.
-    zero_init_vmem = min(
-        2 * 1024 * 1024,
-        dims.size_m
-        * pltpu.get_tpu_info().num_lanes
-        * jnp.dtype(zero_dtype).itemsize,
-    )
-
-  compiler_vmem = tile_m * tile_k * matmul_lhs_bytes + tile_m * acc_cols * 4
-  return (
-      lhs_vmem
-      + rhs_vmem
-      + tile_m * acc_cols * acc_bytes
-      + out_vmem
-      + zero_init_vmem
-      + compiler_vmem
   )
 
 
@@ -2463,8 +2206,6 @@ def make_gmm_configs(
             fuse_act=fuse_act,
             has_partial_sum=partial_sum is not None,
             is_out_fused=is_out_fused,
-            zero_initialize=zero_initialize,
-            out_dtype=jnp.dtype(out_dtype),
         )
     )
 

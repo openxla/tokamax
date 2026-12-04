@@ -248,38 +248,10 @@ class GmmPerfTest(parameterized.TestCase):
     logging.info("Benchmark time (ms): %s", res.median_evaluation_time_ms)
     self.assertLessEqual(res.median_evaluation_time_ms, threshold)
 
-  # Low-batch MoE decode (vllm-project/tpu-inference#3520): a few rows routed
-  # to each of a subset of the experts, the regime that `_decode_tiling`
-  # targets. Thresholds are 110% of the measured median latency in ms, per TPU
-  # generation.
+  # MoE forward calls with int8 weights and online int8 LHS quantization,
+  # `rows_per_group` rows routed to each of `touched_groups` experts. Thresholds
+  # are 110% of the measured median latency in ms, per TPU chip.
   @parameterized.named_parameters(
-      dict(
-          testcase_name="e512_k4096_n256_72x1",
-          num_groups=512,
-          k=4096,
-          n=256,
-          touched_groups=72,
-          rows_per_group=1,
-          thresholds={5: 0.1243},
-      ),
-      dict(
-          testcase_name="e512_k512_n4096_72x1",
-          num_groups=512,
-          k=512,
-          n=4096,
-          touched_groups=72,
-          rows_per_group=1,
-          thresholds={5: 0.2354},
-      ),
-      dict(
-          testcase_name="e64_k4096_n2048_30x3",
-          num_groups=64,
-          k=4096,
-          n=2048,
-          touched_groups=30,
-          rows_per_group=3,
-          thresholds={5: 0.3751},
-      ),
       dict(
           testcase_name="e64_k4096_n2048_64x8",
           num_groups=64,
@@ -287,15 +259,42 @@ class GmmPerfTest(parameterized.TestCase):
           n=2048,
           touched_groups=64,
           rows_per_group=8,
-          thresholds={5: 0.7931},
+          thresholds={"v5e": 0.7986},
+      ),
+      dict(
+          testcase_name="e64_k4096_n2048_64x32",
+          num_groups=64,
+          k=4096,
+          n=2048,
+          touched_groups=64,
+          rows_per_group=32,
+          thresholds={"v5e": 0.8283},
+      ),
+      dict(
+          testcase_name="e64_k4096_n2048_64x256",
+          num_groups=64,
+          k=4096,
+          n=2048,
+          touched_groups=64,
+          rows_per_group=256,
+          thresholds={"v5e": 1.1154},
+      ),
+      dict(
+          testcase_name="e8_k4096_n4096_8x1024",
+          num_groups=8,
+          k=4096,
+          n=4096,
+          touched_groups=8,
+          rows_per_group=1024,
+          thresholds={"v5e": 0.9262},
       ),
   )
-  def test_gmm_perf_low_batch_decode(
+  def test_gmm_perf_moe_forward(
       self, num_groups, k, n, touched_groups, rows_per_group, thresholds
   ):
-    tpu_gen = pltpu.get_tpu_info().generation
-    if tpu_gen not in thresholds:
-      self.skipTest(f"No measured threshold for TPU generation {tpu_gen}")
+    chip = str(pltpu.get_tpu_info().chip_version)
+    if chip not in thresholds:
+      self.skipTest(f"No measured threshold for TPU {chip}")
     m = touched_groups * rows_per_group
     k0, k1 = jax.random.split(jax.random.key(0), 2)
     lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
@@ -325,7 +324,7 @@ class GmmPerfTest(parameterized.TestCase):
     fn = jax.jit(fn)
     res = benchmarking.benchmark(fn, args, method="hermetic_xprof")
     logging.info("Benchmark time (ms): %s", res.median_evaluation_time_ms)
-    self.assertLessEqual(res.median_evaluation_time_ms, thresholds[tpu_gen])
+    self.assertLessEqual(res.median_evaluation_time_ms, thresholds[chip])
 
 
 class GmmCompilePerfTest(parameterized.TestCase):
