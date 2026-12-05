@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from . import sc_routing
 from .host import (
     HIDDEN_LANE_BLOCK,
     MAX_ROUTING_BLOCK,
@@ -37,6 +38,7 @@ from .host import (
     build_routing_tables,
     build_routing_tables_sharded,
     expert_visit_list,
+    gather_clamp_bounds,
     local_slab_rows,
     pair_block_hist,
     pow2_shift,
@@ -47,6 +49,7 @@ from .host import (
     shard_push_tables_in_rows,
     shard_token_gather,
     shard_transport_tables_in_blocks,
+    slab_scatter_mode,
     token_gather_window_rows,
     weight_form,
     weight_format_of_dtype,
@@ -80,7 +83,13 @@ def _apply_scoring_fn(logits, scoring_fn):
 
 
 def _combine_arrivals(
-    arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype
+    arrivals,
+    arrival_scales,
+    pos,
+    mirror_pos,
+    topk_weights,
+    out_dtype,
+    use_sc=False,
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
 
@@ -102,6 +111,9 @@ def _combine_arrivals(
     Both paths fold the arrival row's scale and the router weight into one
     coefficient over K * t_local values, so each of the K * t_local * hidden
     elements is multiplied once rather than twice.
+
+    use_sc gathers the K * t_local row scales with SparseCore indirect DMAs
+    (sc_routing.sc_gather_scales) instead of an XLA gather; same values.
     """
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
@@ -111,9 +123,16 @@ def _combine_arrivals(
     # and a sublane index clamped on its own would pair the last sublane with
     # the wrong lane. Neither position is ever negative.
     rows = jnp.minimum(pos, recv_rows - 1)
-    shift = pow2_shift(tile_m, "the mirror's lane count")
     scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
-    row_scales = arrival_scales[jnp.right_shift(scl, shift), scl & (tile_m - 1)]
+    if use_sc:
+        # The mirror is row-major [sublanes, tile_m], so the flat position is
+        # the mirror position itself.
+        row_scales = sc_routing.sc_gather_scales(arrival_scales, scl)
+    else:
+        shift = pow2_shift(tile_m, "the mirror's lane count")
+        row_scales = arrival_scales[
+            jnp.right_shift(scl, shift), scl & (tile_m - 1)
+        ]
     coef = row_scales * topk_weights.astype(jnp.float32)
     if combine_step_tokens(t_local):
         combine = build_combine_kernel(
@@ -259,6 +278,7 @@ def fused_ep_moe_v2(
     score_bias=None,
     routed_scaling_factor=1.0,
     token_replica_groups=None,
+    slab_scatter=None,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -306,8 +326,19 @@ def fused_ep_moe_v2(
     mesh_ep_ranks names the EP rank at every device-mesh index. A non-identity
     order relabels only the selected expert ids after top-k, keeping the full
     router-logit tensor in its original order.
+
+    slab_scatter names how the routing glue around the kernel runs: one of
+    host.SLAB_SCATTER_MODES. "scatter" is the TensorCore path; "sc" moves
+    the per-slab table build, the per-pair scale gather in the combine and,
+    under sharded_plan at prefill sizes, the per-pair plan lookups and
+    slab-row ranking onto SparseCore Pallas kernels (sc_routing.py). It is a
+    no-op on chips without HBM4B SparseCore streams (sc_routing.supports_hbm4b_sc)
+    and the output is bit-identical either way. None reads
+    FUSED_EP_MOE_V2_SLAB_SCATTER, default "scatter".
     """
     form = weight_form(weight_format)
+    slab_mode = slab_scatter_mode(slab_scatter)
+    use_sc = slab_mode == "sc" and sc_routing.supports_hbm4b_sc()
     rhs_qb = QB4 if rhs_qb is None else int(rhs_qb)
     # The weights themselves, against the format they were named as. This
     # validated only that the SCALES matched, which was largely
@@ -553,7 +584,7 @@ def fused_ep_moe_v2(
         )
         if sharded_plan:
             routing = build_routing_tables_sharded(
-                None, me, gathered=gathered, **plan_kw
+                None, me, gathered=gathered, slab_scatter=slab_mode, **plan_kw
             )
         else:
             routing = build_routing_tables(pairs_g.reshape(T, topk), **plan_kw)
@@ -574,40 +605,78 @@ def fused_ep_moe_v2(
         # either way; only the queue moves.
         if t_local >= AGQ_MIN_LOCAL_TOKENS:
             slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
-        token_gather = shard_token_gather(
-            routing, me, shard_stride=ragged_stride, rows=slab_row
-        )
-        # The kernel DMA-aligns each logical expert window down by as much as
-        # 127 int32 rows and always copies a full fixed window. Pad after the
-        # scatter (rather than enlarging its destination) so the off-shard
-        # sentinel remains out of range and cannot write a live padding row.
-        token_gather = jnp.pad(token_gather, (0, token_gather_window_rows(capacity)))
-        # The activation row scale, scattered onto the slab row each routed
-        # pair computes on. It exists only where the rows were quantized.
-        #
-        # The slab is built flat and handed over in the dense lane-block
-        # view, which is the same bytes in the same order and so costs
-        # nothing. A column would cost a copy of the whole slab: [rows, 1]
-        # is padded out to a full lane block on the way to the kernel, and
-        # that copy is the largest single piece of glue above a thousand
-        # rows. The kernel rebuilds the column a tile at a time instead.
-        #
-        # The scatter runs the length of the view rather than of the slab.
-        # Those extra elements are past the slab's last row, so a pair the
-        # rebase sent past the end lands on one of them instead of being
-        # dropped; nothing reads them, and the slab's own rows are the same
-        # either way.
-        if form.quantized_activations:
-            scale_bits = jnp.repeat(scale_bits_g, topk)
-            scale_rows = act_scale_slab_rows(ragged_stride)
-            scale_slab = lax.bitcast_convert_type(
-                jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
-                .at[slab_row]
-                .add(scale_bits, mode="drop"),
-                jnp.float32,
-            ).reshape(scale_rows, HIDDEN_LANE_BLOCK)
+        if use_sc:
+            # Both tables in one SparseCore pass: the token numbers are made
+            # in VMEM and the row scales gathered per token, so neither the
+            # [T * K] token-of-pair table nor the repeated scales are
+            # materialized, and off-shard pairs are filtered out of the
+            # indirect stream rather than dropped by a serialized scatter.
+            # The trailing scale rows the scatter-add path fills with
+            # off-shard pairs' scales are never read and stay zero here.
+            n_tok, n_k = routing.pair_grid
+            gather_lo, gather_hi = gather_clamp_bounds(n_tok)
+            if form.quantized_activations:
+                scale_rows = act_scale_slab_rows(ragged_stride)
+                scale_len = scale_rows * HIDDEN_LANE_BLOCK
+                scale_bits_in = scale_bits_g
+            else:
+                scale_bits_in, scale_len = None, None
+            token_gather, scale_table = sc_routing.sc_build_slab_tables(
+                slab_row,
+                None,
+                scale_bits_in,
+                token_len=ragged_stride,
+                scale_len=scale_len,
+                tok_pad_tail=token_gather_window_rows(capacity),
+                gather_lo=gather_lo,
+                gather_hi=gather_hi,
+                n_tok=n_tok,
+                topk=n_k,
+            )
+            if form.quantized_activations:
+                scale_slab = lax.bitcast_convert_type(
+                    scale_table, jnp.float32
+                ).reshape(scale_rows, HIDDEN_LANE_BLOCK)
+            else:
+                scale_slab = None
         else:
-            scale_slab = None
+            token_gather = shard_token_gather(
+                routing, me, shard_stride=ragged_stride, rows=slab_row
+            )
+            # The kernel DMA-aligns each logical expert window down by as much
+            # as 127 int32 rows and always copies a full fixed window. Pad
+            # after the scatter (rather than enlarging its destination) so the
+            # off-shard sentinel remains out of range and cannot write a live
+            # padding row.
+            token_gather = jnp.pad(
+                token_gather, (0, token_gather_window_rows(capacity))
+            )
+            # The activation row scale, scattered onto the slab row each routed
+            # pair computes on. It exists only where the rows were quantized.
+            #
+            # The slab is built flat and handed over in the dense lane-block
+            # view, which is the same bytes in the same order and so costs
+            # nothing. A column would cost a copy of the whole slab: [rows, 1]
+            # is padded out to a full lane block on the way to the kernel, and
+            # that copy is the largest single piece of glue above a thousand
+            # rows. The kernel rebuilds the column a tile at a time instead.
+            #
+            # The scatter runs the length of the view rather than of the slab.
+            # Those extra elements are past the slab's last row, so a pair the
+            # rebase sent past the end lands on one of them instead of being
+            # dropped; nothing reads them, and the slab's own rows are the same
+            # either way.
+            if form.quantized_activations:
+                scale_bits = jnp.repeat(scale_bits_g, topk)
+                scale_rows = act_scale_slab_rows(ragged_stride)
+                scale_slab = lax.bitcast_convert_type(
+                    jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
+                    .at[slab_row]
+                    .add(scale_bits, mode="drop"),
+                    jnp.float32,
+                ).reshape(scale_rows, HIDDEN_LANE_BLOCK)
+            else:
+                scale_slab = None
         expert_rows, slab_base = shard_expert_slabs(routing, me, e_total=e_total, ep=ep)
         recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
         # The bias tables are per expert and per output channel on every
@@ -669,7 +738,13 @@ def fused_ep_moe_v2(
             )
         )
         combined = _combine_arrivals(
-            arrivals, arrival_scales, pos, mirror_pos, topk_weights, x_l.dtype
+            arrivals,
+            arrival_scales,
+            pos,
+            mirror_pos,
+            topk_weights,
+            x_l.dtype,
+            use_sc=use_sc,
         )
         return token_layout.restore(combined, ax)
 
@@ -741,6 +816,7 @@ def fused_ep_moe_v2(
         scoring_fn,
         has_score_bias and score_bias.dtype,
         float(routed_scaling_factor),
+        use_sc,
     )
     sm = _LAYER_SM_CACHE.get(key)
     if sm is None:
