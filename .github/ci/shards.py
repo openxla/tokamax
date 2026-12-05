@@ -755,6 +755,7 @@ SHARDS: ShardMap = {
     'core-autotuning': Spec(
         paths=(
             'tokamax/_src/autotuning/api_test.py',
+            'tokamax/_src/autotuning/arg_spec_test.py',
             'tokamax/_src/autotuning/cache_test.py',
         ),
         minutes=2,
