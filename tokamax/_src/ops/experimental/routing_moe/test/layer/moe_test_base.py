@@ -14,6 +14,7 @@
 # ==============================================================================
 """Shared test base classes for the MoE layer entries."""
 
+import contextlib
 import dataclasses
 
 from absl.testing import parameterized
@@ -67,13 +68,6 @@ class MoETestCase(parameterized.TestCase):
     sharding = case.sharding if layout is None else layout.sharding
     helper_util.skip_unless_supported(self, min_devices=sharding.num_cores)
     moe_case = moe_test_lib.MoECase.make_case(case, layout, moe_plan=moe_plan)
-    actual = moe_case.run(
-        self.mode,
-        reduce_output=reduce_output,
-        moe_plan=moe_plan,
-        gmm_plan=gmm_plan,
-    )
-    moe_case.assert_close(actual, moe_plan=moe_plan)
     if capture_xprof:
       _, topk_indices = helper_reference.compute_topk(moe_case.raw, case.shape)
       routing = helper_inputs.Routing.make_routing(
@@ -82,13 +76,18 @@ class MoETestCase(parameterized.TestCase):
       helper_util.log_expert_load(
           case.name, routing.group_sizes, ep=sharding.ep
       )
-      with helper_util.XprofTrace():
-        moe_case.run(
-            self.mode,
-            reduce_output=reduce_output,
-            moe_plan=moe_plan,
-            gmm_plan=gmm_plan,
-        )
+    # The numerics check uses the same run as the XProf trace.
+    xprof = (
+        helper_util.XprofTrace() if capture_xprof else contextlib.nullcontext()
+    )
+    with xprof:
+      actual = moe_case.run(
+          self.mode,
+          reduce_output=reduce_output,
+          moe_plan=moe_plan,
+          gmm_plan=gmm_plan,
+      )
+    moe_case.assert_close(actual, moe_plan=moe_plan)
 
   def check_matches_reference(
       self,

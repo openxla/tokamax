@@ -52,11 +52,10 @@ class OutputReduceProdTest(parameterized.TestCase):
         case_inputs.group_offset,
         num_local_experts=case_inputs.num_local_experts,
     )
-    case_inputs.assert_close(timed_kernel.fn(timed_kernel.args))
-    logging.info("xla: %.1f us", xla.latency_us())
-    logging.info(
-        "kernel: %.1f us %s", timed_kernel.latency_us(), timed_kernel.trace()
-    )
+    actual, kernel_us = timed_kernel.profile()
+    case_inputs.assert_close(actual)
+    logging.info("xla: %.1f us", xla.profile(trace=False)[1])
+    logging.info("kernel: %.1f us", kernel_us)
 
 
 if __name__ == "__main__":

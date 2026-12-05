@@ -16,6 +16,7 @@
 
 from collections.abc import Callable, Sequence
 import dataclasses
+import datetime
 from typing import Any, Self
 
 from absl import logging
@@ -221,6 +222,21 @@ class Timed:
     """Benchmarks `fn(args)` and returns the median latency in microseconds."""
     result = benchmarking.benchmark(self.fn, self.args, method="hermetic_xprof")
     return 1e3 * result.median_evaluation_time_ms
+
+  def profile(self, *, trace: bool = True) -> tuple[Any, float]:
+    """Runs `fn(args)` once under XProf for both numerics and latency.
+
+    Args:
+      trace: Whether to upload the XProf session and log its links.
+
+    Returns:
+      The output of `fn(args)`, to check numerics on, and its device time in
+      microseconds.
+    """
+    compiled = jax.jit(self.fn).lower(self.args).compile()
+    with benchmarking.XprofProfileSession(hermetic=not trace) as profile:
+      out = jax.block_until_ready(compiled(self.args))
+    return out, profile.total_op_time / datetime.timedelta(microseconds=1)
 
   def trace(self) -> str:
     """Runs `fn(args)` once under XProf and returns the trace links."""
