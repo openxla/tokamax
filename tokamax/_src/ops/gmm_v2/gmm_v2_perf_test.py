@@ -326,6 +326,41 @@ class GmmPerfTest(parameterized.TestCase):
     logging.info("Benchmark time (ms): %s", res.median_evaluation_time_ms)
     self.assertLessEqual(res.median_evaluation_time_ms, thresholds[chip])
 
+  # MoE forward calls with f32 weights and bf16 LHS, `m` rows routed uniformly
+  # at random over `num_groups` experts (~1k rows per expert). Thresholds are
+  # 110% of the measured median latency in ms, per TPU chip.
+  @parameterized.named_parameters(
+      ("g64_m65536_k1408_n1664", 64, 65536, 1408, 1664, {"v5e": 2.068}),
+      ("g64_m65536_k1664_n1408", 64, 65536, 1664, 1408, {"v5e": 2.0493}),
+  )
+  def test_gmm_perf_moe_forward_f32_rhs(self, num_groups, m, k, n, thresholds):
+    chip = str(pltpu.get_tpu_info().chip_version)
+    if chip not in thresholds:
+      self.skipTest(f"No measured threshold for TPU {chip}")
+    k0, k1 = jax.random.split(jax.random.key(0))
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
+    rhs = jax.random.normal(k1, (num_groups, k, n), jnp.float32)
+    rng = np.random.default_rng(0)
+    group_sizes = np.bincount(
+        rng.choice(num_groups, (m,), replace=True), minlength=num_groups
+    )
+
+    gmm_op = pallas_mosaic_tpu_v2.PallasMosaicTpuV2RaggedDot()
+    fn, args = benchmarking.standardize_function(
+        gmm_op,
+        kwargs=dict(
+            lhs=lhs,
+            rhs=rhs,
+            group_sizes=jnp.asarray(group_sizes, jnp.int32),
+            preferred_element_type=jnp.bfloat16,
+        ),
+        mode="forward",
+    )
+    fn = jax.jit(fn)
+    res = benchmarking.benchmark(fn, args, method="hermetic_xprof")
+    logging.info("Benchmark time (ms): %s", res.median_evaluation_time_ms)
+    self.assertLessEqual(res.median_evaluation_time_ms, thresholds[chip])
+
 
 class GmmCompilePerfTest(parameterized.TestCase):
 
