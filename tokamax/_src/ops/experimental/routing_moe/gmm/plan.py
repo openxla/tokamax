@@ -686,7 +686,7 @@ def preferred_matmul_x_dtype(
     w: tensor_spec.WeightSpec,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
     x_quant: tensor_spec.QuantSpec | None = None,
-) -> jnp.dtype | None:
+) -> jnp.dtype:
   """Returns the MXU LHS dtype `routing_gmm` uses for `(x_dtype, x_quant, w)`.
 
   Args:
@@ -698,10 +698,17 @@ def preferred_matmul_x_dtype(
       `None` if activations are unquantized.
 
   Returns:
-    The MXU activation dtype `routing_gmm` uses, or `None` when `w` uses
-    subchannel quantization without a supported quantized activation dtype on
+    The MXU activation dtype `routing_gmm` uses, falling back to `x_dtype` when
+    no supported quantized MXU activation dtype exists for `w.dtype` on
     `tpu_info`.
+
+  Raises:
+    NotImplementedError: If `w.dtype` is not supported on `tpu_info`.
   """
+  if not tpu_info.is_dtype_supported(w.dtype):
+    raise NotImplementedError(
+        f"{w.dtype} weights are not supported on {tpu_info.chip_version}."
+    )
   resolved_x_dtype = jnp.dtype(x_dtype)
   if plan is not None and plan.matmul_dtype is not None:
     return jnp.dtype(plan.matmul_dtype)
@@ -713,7 +720,10 @@ def preferred_matmul_x_dtype(
     case tensor_spec.SubchannelQuantSpec():
       if _w_has_small_quant_block(w, tpu_info):
         return resolved_x_dtype
-      return tpu_info.preferred_quantized_matmul_dtype(w.dtype)
+      matmul_dtype = tpu_info.preferred_quantized_matmul_dtype(w.dtype)
+      if matmul_dtype is None:
+        return resolved_x_dtype
+      return matmul_dtype
 
 
 def preferred_prequant_x_dtype(
@@ -741,14 +751,14 @@ def preferred_prequant_x_dtype(
       w is None
       or (plan is not None and plan.x_quant_block_size is not None)
       or not isinstance(w.quant, tensor_spec.SubchannelQuantSpec)
+      or not tpu_info.is_dtype_supported(w.dtype)
   ):
     return None
   matmul_dtype = preferred_matmul_x_dtype(
       plan, x_dtype=x_dtype, w=w, tpu_info=tpu_info
   )
   if (
-      matmul_dtype is None
-      or matmul_dtype == jnp.dtype(x_dtype)
+      matmul_dtype == jnp.dtype(x_dtype)
       or jax.dtypes.itemsize_bits(matmul_dtype) != 8
       or tpu_info.preferred_quantized_matmul_dtype(w.dtype) is None
   ):
@@ -822,11 +832,6 @@ def _resolve_dtypes(
   matmul_dtype = preferred_matmul_x_dtype(
       plan, x_dtype=x.dtype, w=w, tpu_info=tpu_info, x_quant=x.quant
   )
-  if matmul_dtype is None:
-    raise NotImplementedError(
-        f"No supported fp8 activation dtype for {w.dtype} weights on"
-        f" {tpu_info.chip_version}"
-    )
   x_quant_block_size = _default_x_quant_block_size(
       x_quant_block_size,
       enabled=x.quant is None,

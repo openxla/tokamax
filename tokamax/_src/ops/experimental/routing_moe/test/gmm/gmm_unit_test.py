@@ -697,22 +697,28 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         timed.trace(),
     )
 
-  @parameterized.product(fuse_up_and_down=[None, False])
-  def test_w4a8(self, fuse_up_and_down: bool | None):
+  @parameterized.product(
+      fuse_up_and_down=[None, False],
+      w_dtype=[jnp.float4_e2m1fn, jnp.int4],
+  )
+  def test_w4a8(
+      self,
+      fuse_up_and_down: bool | None,
+      w_dtype: jax.typing.DTypeLike,
+  ):
     # We pass bf16 activations to the kernel. The kernel sees that matmul_dtype
-    # != x.dtype and quantizes the activations to matmul_dtype (fp8)
-    # dynamically.
+    # != x.dtype and quantizes the activations to matmul_dtype dynamically.
     shape = helper_shapes.MoEShape(
-        "dsv4_fp4",
+        "dsv4_w4",
         num_experts=8,
         top_k=2,
         hidden_size=7168,
         intermediate_size=2048,
-        w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+        w_dtype=jnp.dtype(w_dtype),
         w_quant_block_size=512,
     )
     case = gmm_test_lib.GmmCase.make_case(
-        helper_cases.Case("dsv4_fp4_256", shape, 256)
+        helper_cases.Case("dsv4_w4_256", shape, 256)
     )
     routing = case.routing
     kwargs = dict(
@@ -741,9 +747,8 @@ class RoutingGmmUnitTest(parameterized.TestCase):
 
   @parameterized.product(fuse_up_and_down=[None, False])
   def test_w8a8_int8(self, fuse_up_and_down: bool | None):
-    # We pass bf16 activations to the kernel. For int8 weights, matmul_dtype
-    # is int8, so the kernel quantizes the activations to int8 dynamically and
-    # accumulates in int32.
+    # Setting matmul_dtype=int8 explicitly tests dynamic int8 activation
+    # quantization and int32 accumulation across TPU generations.
     shape = helper_shapes.MoEShape(
         "int8",
         num_experts=8,
@@ -767,7 +772,10 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     actual = kernel.routing_gmm(
         case.x_compact,
         case.w1,
-        custom_plan=gmm_plan.RoutingGmmPlan(fuse_up_and_down=fuse_up_and_down),
+        custom_plan=gmm_plan.RoutingGmmPlan(
+            fuse_up_and_down=fuse_up_and_down,
+            matmul_dtype=jnp.int8,
+        ),
         **kwargs,
     )
     expected = helper_reference.reference_routing_gmm(
@@ -1502,6 +1510,9 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         x_bf16,
         case.w1,
         custom_plan=gmm_plan.RoutingGmmPlan(
+            matmul_dtype=(
+                x_dtype if jnp.issubdtype(x_dtype, jnp.integer) else None
+            ),
             prefetched_x=prefetched_x,
             x_quant_block_size=hidden_size,
             fuse_up_and_down=fuse_up_and_down if with_w2 else None,
@@ -1681,6 +1692,9 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         x_bf16,
         case.w1,
         custom_plan=gmm_plan.RoutingGmmPlan(
+            matmul_dtype=(
+                x_dtype if jnp.issubdtype(x_dtype, jnp.integer) else None
+            ),
             prefetched_x=prefetched_x,
             x_quant_block_size=block_size,
             fuse_up_and_down=fuse_up_and_down if with_w2 else None,
