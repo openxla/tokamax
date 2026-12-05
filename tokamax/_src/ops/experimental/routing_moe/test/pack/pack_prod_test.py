@@ -21,6 +21,7 @@ import jax
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel
+from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 from tokamax._src.ops.experimental.routing_moe.test.pack import pack_test_lib
@@ -65,7 +66,7 @@ class InputPackProdTest(parameterized.TestCase):
         tile_size: helper_util.Timed.create(
             kernel.input_pack,
             case.x,
-            plan=kernel.InputPackPlan(tile_rows=tile_size),
+            plan=pack_plan.InputPackPlan(tile_rows=tile_size),
         )
         for tile_size in tile_sizes
     }

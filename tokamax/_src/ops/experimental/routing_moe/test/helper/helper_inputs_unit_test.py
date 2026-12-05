@@ -27,7 +27,7 @@ from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
-from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack_kernel
+from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
@@ -480,7 +480,7 @@ class ReferenceInputPackTest(parameterized.TestCase):
     else:
       x = jax.random.normal(jax.random.key(0), shape, jnp.float32).astype(dtype)
     packed = helper_reference.reference_input_pack(
-        x, plan=pack_kernel.InputPackPlan(tile_rows=16)
+        x, plan=pack_plan.InputPackPlan(tile_rows=16)
     )
     expected_shape = layout_util.to_compact_shape(shape, x.dtype)
     self.assertEqual(packed.data.shape, expected_shape)

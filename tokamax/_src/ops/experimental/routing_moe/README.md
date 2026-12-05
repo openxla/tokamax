@@ -61,7 +61,10 @@ routing_moe/
 │   ├── monolithic.py: Monolithic MoE entry point computing routing + MoE.
 │   └── plan.py: Tunable MoE execution parameters with no impact on outputs.
 ├── pack/
-│   └── kernel.py: Handles large -> compact layout transformation.
+│   ├── config.py: Compile-time static configuration object for input_pack.
+│   ├── kernel.py: Handles large -> compact layout transformation.
+│   ├── plan.py: Tunable input_pack execution parameters and heuristics.
+│   └── spec.py: Validated problem specification of the input_pack kernel.
 └── test/
     ├── ast/
     │   ├── ast_test_lib.py: Shared source discovery and AST helpers.

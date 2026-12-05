@@ -31,6 +31,7 @@ from tokamax._src.ops.experimental.routing_moe.gmm import kernel as gmm_kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack_kernel
+from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
 
@@ -222,7 +223,7 @@ def reference_input_pack(
     x: jax.Array,
     out_format: out_format_lib.ActivationFormatLike | None = None,
     *,
-    plan: pack_kernel.InputPackPlan | None = None,
+    plan: pack_plan.InputPackPlan | None = None,
 ) -> arg.ActivationWrapper[jax.Array]:
   """Relayouts 2D `x` to 4D compact layout in pure XLA."""
   del plan

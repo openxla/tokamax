@@ -20,6 +20,7 @@ import jax
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel
+from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 from tokamax._src.ops.experimental.routing_moe.test.pack import pack_test_lib
 
@@ -261,7 +262,7 @@ class InputPackUnitTest(parameterized.TestCase):
         batch_size, dim_size, dtype=dtype, seed=1
     )
     actual = kernel.input_pack(
-        case.x, plan=kernel.InputPackPlan(tile_rows=tile_size)
+        case.x, plan=pack_plan.InputPackPlan(tile_rows=tile_size)
     )
     case.assert_close(actual)
 
@@ -277,7 +278,7 @@ class InputPackUnitTest(parameterized.TestCase):
     )
     for _ in range(2):
       actual = kernel.input_pack(
-          case.x, plan=kernel.InputPackPlan(tile_rows=256)
+          case.x, plan=pack_plan.InputPackPlan(tile_rows=256)
       )
       case.assert_close(actual)
 
@@ -300,7 +301,7 @@ class InputPackUnitTest(parameterized.TestCase):
         batch_size, dim_size, dtype=dtype, seed=11
     )
     actual = kernel.input_pack(
-        case.x, plan=kernel.InputPackPlan(tile_rows=tile_size)
+        case.x, plan=pack_plan.InputPackPlan(tile_rows=tile_size)
     )
     case.assert_close(actual)
 
@@ -383,7 +384,7 @@ class InputPackUnitTest(parameterized.TestCase):
     actual = kernel.input_pack(
         case.x,
         pack_test_lib.QUANT_OUT_FORMAT,
-        plan=kernel.InputPackPlan(tile_rows=tile_size),
+        plan=pack_plan.InputPackPlan(tile_rows=tile_size),
     )
 
     case.assert_close(actual)
