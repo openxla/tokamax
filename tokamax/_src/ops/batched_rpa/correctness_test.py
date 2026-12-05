@@ -699,6 +699,54 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         kv_layout=kv_layout,
     )
 
+  def test_ragged_paged_attention_decode_schedule_past_default_size(self):
+    # 256 sequences of 64 K/V blocks each. With 32 pages per K/V block a step is
+    # large (max_steps_ub=384), so 8,192 steps need 22 chunks (> default 16).
+    if not jtu.is_device_tpu_at_least(version=7):
+      self.skipTest("Expect TPUv7+")
+    seq_lens = [(1, 16383)] * 256
+    page_size = 8
+    self._test_ragged_paged_attention(
+        seq_lens,
+        (4, 1),
+        128,
+        page_size,
+        jnp.bfloat16.dtype,
+        jnp.bfloat16.dtype,
+        cdiv(16384, page_size) * len(seq_lens) + 32,
+        bq_sz=1,
+        bkv_sz=256,
+        bq_csz=1,
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        distribution=jnp.array([len(seq_lens)] * 3, dtype=jnp.int32),
+    )
+
+  def test_ragged_paged_attention_mixed_small_page_past_default_schedule_size(
+      self,
+  ):
+    # 256 sequences of 16 query tokens over 20 K/V blocks each. With 128 pages
+    # per K/V block a step is large, so this mixed schedule needs more than the
+    # default 16 chunks.
+    if not jtu.is_device_tpu_at_least(version=7):
+      self.skipTest("Expect TPUv7+")
+    seq_lens = [(16, 10240)] * 256
+    page_size = 4
+    self._test_ragged_paged_attention(
+        seq_lens,
+        (12, 1),
+        256,
+        page_size,
+        jnp.bfloat16,
+        jnp.bfloat16,
+        cdiv(10240, page_size) * len(seq_lens) + 32,
+        bq_sz=16,
+        bkv_sz=512,
+        bq_csz=16,
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        distribution=jnp.array([0, 0, len(seq_lens)], dtype=jnp.int32),
+        skip_kv_update=True,
+    )
+
   @parameterized.named_parameters(
       # Small-page prefill: page_size=4, bq_sz=16, bkv_sz=512 (128 pages),
       # 12:1 heads, head_dim=256 fp8 KV folded into 2 lane slots.

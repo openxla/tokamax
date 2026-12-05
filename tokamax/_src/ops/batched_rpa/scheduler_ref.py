@@ -105,12 +105,20 @@ def _enumerate_tiles(
   start_seq, end_seq = (
       int(x) for x in cfgs.seq_range(jnp.asarray(distribution, dtype=jnp.int32))
   )
+  end_seq = min(max(end_seq, 0), cfgs.serve.num_seqs)
+  start_seq = min(max(start_seq, 0), end_seq)
+  max_kv_tokens = schedule.RpaSchedule.max_kv_tokens_per_seq(cfgs)
   tiles: list[_Tile] = []
   for s in range(start_seq, end_seq):
-    q_seq_start, q_seq_end = cu_q[s], cu_q[s + 1]
+    q_seq_start = min(max(cu_q[s], 0), cfgs.serve.total_q_tokens)
+    q_seq_end = min(max(cu_q[s + 1], q_seq_start), cfgs.serve.total_q_tokens)
+    if cfgs.mode == configs.RpaCase.DECODE:
+      q_seq_end = min(q_seq_end, q_seq_start + cfgs.serve.decode_query_size)
     q_len = q_seq_end - q_seq_start
-    kv_cache_len = kv_cache_lens[s]
-    kv_len = kv_cache_len + kv_new_lens[s]
+    min_kv_cache_len = -q_len if cfgs.serve.skip_kv_update else 0
+    kv_cache_len = min(max(kv_cache_lens[s], min_kv_cache_len), max_kv_tokens)
+    kv_new_len = min(max(kv_new_lens[s], 0), q_len)
+    kv_len = min(max(kv_cache_len + kv_new_len, 0), max_kv_tokens)
     num_q = _cdiv(q_len, cfgs.bq_sz)
     num_k = _cdiv(kv_len, cfgs.bkv_sz)
     for q_block in range(num_q):

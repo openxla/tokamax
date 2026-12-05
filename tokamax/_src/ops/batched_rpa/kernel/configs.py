@@ -204,6 +204,9 @@ class ServingConfigs:
   has_page_bitmask: bool = False
   kv_compute_size: int | None = None
   is_zero_tim: bool = False
+  # Optional cap, in bytes, on the HBM schedule of each planner call. A larger
+  # schedule raises at trace time.
+  max_schedule_hbm_bytes: int | None = None
 
   @property
   def matmuls_are_8bit(self) -> bool:
