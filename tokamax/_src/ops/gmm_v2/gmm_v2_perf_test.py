@@ -20,6 +20,7 @@ from absl.testing import parameterized
 import jax
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+import numpy as np
 import qwix
 from tokamax._src import benchmarking
 from tokamax._src import quantization
@@ -246,6 +247,119 @@ class GmmPerfTest(parameterized.TestCase):
     res = benchmarking.benchmark(fn, args, method="hermetic_xprof")
     logging.info("Benchmark time (ms): %s", res.median_evaluation_time_ms)
     self.assertLessEqual(res.median_evaluation_time_ms, threshold)
+
+  # MoE forward calls with int8 weights and online int8 LHS quantization,
+  # `rows_per_group` rows routed to each of `touched_groups` experts. Thresholds
+  # are 110% of the measured median latency in ms, per TPU chip.
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="e64_k4096_n2048_64x8",
+          num_groups=64,
+          k=4096,
+          n=2048,
+          touched_groups=64,
+          rows_per_group=8,
+          thresholds={"v5e": 0.7986},
+      ),
+      dict(
+          testcase_name="e64_k4096_n2048_64x32",
+          num_groups=64,
+          k=4096,
+          n=2048,
+          touched_groups=64,
+          rows_per_group=32,
+          thresholds={"v5e": 0.8283},
+      ),
+      dict(
+          testcase_name="e64_k4096_n2048_64x256",
+          num_groups=64,
+          k=4096,
+          n=2048,
+          touched_groups=64,
+          rows_per_group=256,
+          thresholds={"v5e": 1.1154},
+      ),
+      dict(
+          testcase_name="e8_k4096_n4096_8x1024",
+          num_groups=8,
+          k=4096,
+          n=4096,
+          touched_groups=8,
+          rows_per_group=1024,
+          thresholds={"v5e": 0.9262},
+      ),
+  )
+  def test_gmm_perf_moe_forward(
+      self, num_groups, k, n, touched_groups, rows_per_group, thresholds
+  ):
+    chip = str(pltpu.get_tpu_info().chip_version)
+    if chip not in thresholds:
+      self.skipTest(f"No measured threshold for TPU {chip}")
+    m = touched_groups * rows_per_group
+    k0, k1 = jax.random.split(jax.random.key(0), 2)
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
+    rhs = jax.random.normal(k1, (num_groups, k, n), jnp.bfloat16)
+    touched = np.linspace(0, num_groups - 1, touched_groups, dtype=np.int32)
+    group_sizes = np.zeros((num_groups,), np.int32)
+    group_sizes[touched] = rows_per_group
+
+    rhs_q, rhs_scale = gmm_util.quantize_tensor(
+        rhs, jnp.int8, axis=1, block_size=k
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+
+    gmm_op = pallas_mosaic_tpu_v2.PallasMosaicTpuV2RaggedDot()
+    benchmark_config = dict(
+        lhs=quantization.AsQArray(lhs, jnp.int8),
+        rhs=qwix.QArray(rhs_q, rhs_scale),
+        group_sizes=jnp.asarray(group_sizes),
+        zero_initialize=False,
+        preferred_element_type=jnp.bfloat16,
+    )
+    fn, args = benchmarking.standardize_function(
+        gmm_op,
+        kwargs=benchmark_config,
+        mode="forward",
+    )
+    fn = jax.jit(fn)
+    res = benchmarking.benchmark(fn, args, method="hermetic_xprof")
+    logging.info("Benchmark time (ms): %s", res.median_evaluation_time_ms)
+    self.assertLessEqual(res.median_evaluation_time_ms, thresholds[chip])
+
+  # MoE forward calls with f32 weights and bf16 LHS, `m` rows routed uniformly
+  # at random over `num_groups` experts (~1k rows per expert). Thresholds are
+  # 110% of the measured median latency in ms, per TPU chip.
+  @parameterized.named_parameters(
+      ("g64_m65536_k1408_n1664", 64, 65536, 1408, 1664, {"v5e": 2.068}),
+      ("g64_m65536_k1664_n1408", 64, 65536, 1664, 1408, {"v5e": 2.0493}),
+  )
+  def test_gmm_perf_moe_forward_f32_rhs(self, num_groups, m, k, n, thresholds):
+    chip = str(pltpu.get_tpu_info().chip_version)
+    if chip not in thresholds:
+      self.skipTest(f"No measured threshold for TPU {chip}")
+    k0, k1 = jax.random.split(jax.random.key(0))
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
+    rhs = jax.random.normal(k1, (num_groups, k, n), jnp.float32)
+    rng = np.random.default_rng(0)
+    group_sizes = np.bincount(
+        rng.choice(num_groups, (m,), replace=True), minlength=num_groups
+    )
+
+    gmm_op = pallas_mosaic_tpu_v2.PallasMosaicTpuV2RaggedDot()
+    fn, args = benchmarking.standardize_function(
+        gmm_op,
+        kwargs=dict(
+            lhs=lhs,
+            rhs=rhs,
+            group_sizes=jnp.asarray(group_sizes, jnp.int32),
+            preferred_element_type=jnp.bfloat16,
+        ),
+        mode="forward",
+    )
+    fn = jax.jit(fn)
+    res = benchmarking.benchmark(fn, args, method="hermetic_xprof")
+    logging.info("Benchmark time (ms): %s", res.median_evaluation_time_ms)
+    self.assertLessEqual(res.median_evaluation_time_ms, thresholds[chip])
 
 
 class GmmCompilePerfTest(parameterized.TestCase):
