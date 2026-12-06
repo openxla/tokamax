@@ -26,6 +26,90 @@ import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 
 
+_ExpectedDtypePairs = tuple[
+    tuple[jax.typing.DTypeLike, jax.typing.DTypeLike | None], ...
+]
+
+_PRE_V5_EXPECTED: _ExpectedDtypePairs = (
+    (jnp.float8_e4m3fn, None),
+    (jnp.float8_e4m3b11fnuz, None),
+    (jnp.float8_e5m2, None),
+    (jnp.float8_e4m3fnuz, None),
+    (jnp.float8_e5m2fnuz, None),
+    (jnp.float8_e3m4, None),
+    *(((jnp.float8_e5m3fnu, None),) if hasattr(jnp, "float8_e5m3fnu") else ()),
+    (jnp.float8_e8m0fnu, None),
+    (jnp.float4_e2m1fn, None),
+    (jnp.int8, None),
+    (jnp.uint8, None),
+    (jnp.int4, None),
+    (jnp.uint4, None),
+    (jnp.int16, None),
+    (jnp.uint16, None),
+    (jnp.int32, None),
+    (jnp.uint32, None),
+)
+
+_V5_V6_EXPECTED: _ExpectedDtypePairs = (
+    (jnp.float8_e4m3fn, None),
+    (jnp.float8_e4m3b11fnuz, jnp.float8_e4m3b11fnuz),
+    (jnp.float8_e5m2, jnp.float8_e4m3b11fnuz),
+    (jnp.float8_e4m3fnuz, None),
+    (jnp.float8_e5m2fnuz, None),
+    (jnp.float8_e3m4, None),
+    *(((jnp.float8_e5m3fnu, None),) if hasattr(jnp, "float8_e5m3fnu") else ()),
+    (jnp.float8_e8m0fnu, None),
+    (jnp.float4_e2m1fn, None),
+    (jnp.int8, jnp.int8),
+    (jnp.uint8, jnp.int8),
+    (jnp.int4, jnp.int8),
+    (jnp.uint4, jnp.int8),
+    (jnp.int16, None),
+    (jnp.uint16, None),
+    (jnp.int32, None),
+    (jnp.uint32, None),
+)
+
+_V7_V8_EXPECTED: _ExpectedDtypePairs = (
+    (jnp.float8_e4m3fn, jnp.float8_e4m3fn),
+    (jnp.float8_e4m3b11fnuz, None),
+    (jnp.float8_e5m2, jnp.float8_e4m3fn),
+    (jnp.float8_e4m3fnuz, None),
+    (jnp.float8_e5m2fnuz, None),
+    (jnp.float8_e3m4, None),
+    *(((jnp.float8_e5m3fnu, None),) if hasattr(jnp, "float8_e5m3fnu") else ()),
+    (jnp.float8_e8m0fnu, None),
+    (jnp.float4_e2m1fn, jnp.float8_e4m3fn),
+    (jnp.int8, None),
+    (jnp.uint8, None),
+    (jnp.int4, jnp.float8_e4m3fn),
+    (jnp.uint4, jnp.float8_e4m3fn),
+    (jnp.int16, None),
+    (jnp.uint16, None),
+    (jnp.int32, None),
+    (jnp.uint32, None),
+)
+
+if hasattr(jnp, "float8_e5m3fnu"):
+  _FITS_IN_FLOAT8_E5M3FNU_CASES = (
+      (
+          "signed_int4_below_unsigned_fp8_min",
+          jnp.int4,
+          jnp.float8_e5m3fnu,
+          False,
+      ),
+      ("uint4_in_unsigned_fp8", jnp.uint4, jnp.float8_e5m3fnu, True),
+      (
+          "fp4_below_unsigned_fp8_min",
+          jnp.float4_e2m1fn,
+          jnp.float8_e5m3fnu,
+          False,
+      ),
+  )
+else:
+  _FITS_IN_FLOAT8_E5M3FNU_CASES = ()
+
+
 class ExtendedTpuInfoTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
@@ -116,56 +200,110 @@ class ExtendedTpuInfoTest(parameterized.TestCase):
     self.assertEqual(info.is_dtype_supported(dtype), expected)
 
   @parameterized.named_parameters(
+      ("int4_in_fp8_e4m3fn", jnp.int4, jnp.float8_e4m3fn, True),
+      ("uint4_in_fp8_e4m3fn", jnp.uint4, jnp.float8_e4m3fn, True),
+      ("int4_in_fp8_fnuz", jnp.int4, jnp.float8_e4m3b11fnuz, True),
+      ("uint4_in_fp8_fnuz", jnp.uint4, jnp.float8_e4m3b11fnuz, True),
+      ("int4_in_fp8_e5m2", jnp.int4, jnp.float8_e5m2, True),
+      ("uint4_not_in_fp8_e5m2", jnp.uint4, jnp.float8_e5m2, False),
+      ("int8_not_in_fp8_e4m3fn", jnp.int8, jnp.float8_e4m3fn, False),
+      ("uint8_not_in_fp8_e4m3fn", jnp.uint8, jnp.float8_e4m3fn, False),
+      ("int16_not_in_fp8_e4m3fn", jnp.int16, jnp.float8_e4m3fn, False),
+      ("int32_not_in_fp8_e4m3fn", jnp.int32, jnp.float8_e4m3fn, False),
+      ("int8_not_in_fp8_fnuz", jnp.int8, jnp.float8_e4m3b11fnuz, False),
+      ("int2_below_e8m0_min", jnp.int2, jnp.float8_e8m0fnu, False),
+      ("uint2_not_in_e8m0", jnp.uint2, jnp.float8_e8m0fnu, False),
+      ("int4_in_int8", jnp.int4, jnp.int8, True),
+      ("uint4_in_int8", jnp.uint4, jnp.int8, True),
+      ("int8_in_int8", jnp.int8, jnp.int8, True),
+      ("uint8_not_in_int8", jnp.uint8, jnp.int8, False),
+      ("int16_not_in_int8", jnp.int16, jnp.int8, False),
+      ("int4_not_in_uint8", jnp.int4, jnp.uint8, False),
+      ("uint4_in_uint8", jnp.uint4, jnp.uint8, True),
+      ("fp4_not_in_int8", jnp.float4_e2m1fn, jnp.int8, False),
+      ("fp8_e4m3fn_not_in_int8", jnp.float8_e4m3fn, jnp.int8, False),
+      ("fp8_fnuz_not_in_int8", jnp.float8_e4m3b11fnuz, jnp.int8, False),
+      ("fp4_in_fp8_e4m3fn", jnp.float4_e2m1fn, jnp.float8_e4m3fn, True),
+      ("fp4_in_fp8_e5m2", jnp.float4_e2m1fn, jnp.float8_e5m2, True),
+      *_FITS_IN_FLOAT8_E5M3FNU_CASES,
       (
-          "v6e_fp8_fnuz",
-          pltpu.ChipVersion.TPU_V6E,
+          "fp8_e4m3fn_not_in_fnuz",
+          jnp.float8_e4m3fn,
           jnp.float8_e4m3b11fnuz,
+          False,
+      ),
+      (
+          "fp8_fnuz_not_in_e4m3fn",
           jnp.float8_e4m3b11fnuz,
-      ),
-      (
-          "v6e_fp8_e4m3fn_unsupported",
-          pltpu.ChipVersion.TPU_V6E,
           jnp.float8_e4m3fn,
-          None,
+          False,
       ),
-      (
-          "v6e_fp4_unsupported",
-          pltpu.ChipVersion.TPU_V6E,
-          jnp.float4_e2m1fn,
-          None,
-      ),
-      ("v6e_int8", pltpu.ChipVersion.TPU_V6E, jnp.int8, jnp.int8),
-      (
-          "tpu_7x_fp8_e4m3fn",
-          pltpu.ChipVersion.TPU_7X,
-          jnp.float8_e4m3fn,
-          jnp.float8_e4m3fn,
-      ),
-      (
-          "tpu_7x_fp8_e5m2",
-          pltpu.ChipVersion.TPU_7X,
-          jnp.float8_e5m2,
-          jnp.float8_e4m3fn,
-      ),
-      (
-          "tpu_7x_fp4_upcasts",
-          pltpu.ChipVersion.TPU_7X,
-          jnp.float4_e2m1fn,
-          jnp.float8_e4m3fn,
-      ),
-      ("tpu_7x_int8", pltpu.ChipVersion.TPU_7X, jnp.int8, jnp.int8),
+      ("fp8_e4m3fn_not_in_e5m2", jnp.float8_e4m3fn, jnp.float8_e5m2, False),
+      ("fp8_e5m2_in_e5m2", jnp.float8_e5m2, jnp.float8_e5m2, True),
+  )
+  def test_fits_in(
+      self,
+      src: jax.typing.DTypeLike,
+      dst: jax.typing.DTypeLike,
+      expected: bool,
+  ):
+    self.assertEqual(
+        extended_tpu_info.fits_in(jnp.dtype(src), jnp.dtype(dst)), expected
+    )
+
+  @parameterized.named_parameters(
+      ("v2", pltpu.ChipVersion.TPU_V2, _PRE_V5_EXPECTED),
+      ("v3", pltpu.ChipVersion.TPU_V3, _PRE_V5_EXPECTED),
+      ("v4i", pltpu.ChipVersion.TPU_V4I, _PRE_V5_EXPECTED),
+      ("v4", pltpu.ChipVersion.TPU_V4, _PRE_V5_EXPECTED),
+      ("v5e", pltpu.ChipVersion.TPU_V5E, _V5_V6_EXPECTED),
+      ("v5p", pltpu.ChipVersion.TPU_V5P, _V5_V6_EXPECTED),
+      ("v6e", pltpu.ChipVersion.TPU_V6E, _V5_V6_EXPECTED),
+      ("tpu_7", pltpu.ChipVersion.TPU_7, _V7_V8_EXPECTED),
+      ("tpu_7x", pltpu.ChipVersion.TPU_7X, _V7_V8_EXPECTED),
+      ("tpu_8i", pltpu.ChipVersion.TPU_8I, _V7_V8_EXPECTED),
+      ("tpu_8t", pltpu.ChipVersion.TPU_8T, _V7_V8_EXPECTED),
   )
   def test_preferred_quantized_matmul_dtype(
       self,
       chip: pltpu.ChipVersion,
-      w_dtype: jax.typing.DTypeLike,
-      expected: jax.typing.DTypeLike | None,
+      expected_by_dtype: _ExpectedDtypePairs,
   ):
     info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
-    expected_dtype = None if expected is None else jnp.dtype(expected)
-    self.assertEqual(
-        info.preferred_quantized_matmul_dtype(w_dtype), expected_dtype
-    )
+    for w_dtype, expected in expected_by_dtype:
+      expected_dtype = None if expected is None else jnp.dtype(expected)
+      with self.subTest(w_dtype=jnp.dtype(w_dtype).name):
+        self.assertEqual(
+            info.preferred_quantized_matmul_dtype(w_dtype), expected_dtype
+        )
+
+  def test_preferred_quantized_matmul_dtype_e5m2_only_chip(self):
+    info = extended_tpu_info.ExtendedTpuInfo.from_chip(pltpu.ChipVersion.TPU_7X)
+    with mock.patch.object(
+        extended_tpu_info.ExtendedTpuInfo,
+        "is_matmul_supported",
+        autospec=True,
+        side_effect=lambda _self, lhs, rhs: (
+            jnp.dtype(lhs) == jnp.float8_e5m2
+            and jnp.dtype(rhs) == jnp.float8_e5m2
+        ),
+    ):
+      self.assertEqual(
+          info.preferred_quantized_matmul_dtype(jnp.float8_e5m2),
+          jnp.dtype(jnp.float8_e5m2),
+      )
+      self.assertEqual(
+          info.preferred_quantized_matmul_dtype(jnp.float4_e2m1fn),
+          jnp.dtype(jnp.float8_e5m2),
+      )
+      self.assertEqual(
+          info.preferred_quantized_matmul_dtype(jnp.int4),
+          jnp.dtype(jnp.float8_e5m2),
+      )
+      self.assertIsNone(info.preferred_quantized_matmul_dtype(jnp.uint4))
+      self.assertIsNone(
+          info.preferred_quantized_matmul_dtype(jnp.float8_e4m3fn)
+      )
 
   def test_geometry_properties(self):
     info_7x = extended_tpu_info.ExtendedTpuInfo.from_chip(

@@ -25,10 +25,28 @@ from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
 
 
 def fits_in(src: jnp.dtype, dst: jnp.dtype) -> bool:
-  """Returns whether every value of floating-point `src` is exact in `dst`."""
-  s, d = jnp.finfo(src), jnp.finfo(dst)
+  """Returns whether every value of `src` is exact in `dst`."""
+  if jnp.issubdtype(dst, jnp.integer):
+    if not jnp.issubdtype(src, jnp.integer):
+      return False
+    s, d = jnp.iinfo(src), jnp.iinfo(dst)
+    return s.min >= d.min and s.max <= d.max
+  d = jnp.finfo(dst)
+  if jnp.issubdtype(src, jnp.integer):
+    s = jnp.iinfo(src)
+    # A float with `nmant` mantissa bits (+1 implicit leading bit) represents
+    # every consecutive integer exactly up to 2 ** (nmant + 1).
+    max_exact_int = 2 ** (d.nmant + 1)
+    max_abs = max(abs(s.min), s.max)
+    return (
+        s.min >= float(d.min)
+        and s.max <= float(d.max)
+        and max_abs <= max_exact_int
+    )
+  s = jnp.finfo(src)
   return (
       d.nmant >= s.nmant
+      and float(d.min) <= float(s.min)
       and float(d.max) >= float(s.max)
       and float(d.smallest_subnormal) <= float(s.smallest_subnormal)
   )
@@ -183,15 +201,22 @@ class ExtendedTpuInfo:
 
     Returns:
       The narrowest activation dtype supported by the MXU for `w_dtype`, or
-      None if `w_dtype` or a compatible floating-point activation dtype is not
-      supported on this chip.
+      None if `w_dtype` or a compatible 8-bit activation dtype is not supported
+      on this chip.
     """
     w_dtype = jnp.dtype(w_dtype)
     if not self.is_dtype_supported(w_dtype):
       return None
-    if not jnp.issubdtype(w_dtype, jnp.floating):
-      return w_dtype
-    for dtype in (jnp.float8_e4m3fn, jnp.float8_e4m3b11fnuz):
+    # Unless explicitly specified, only 8-bit activations are considered rather
+    # than 4-bit due to numeric instability.
+    # TODO: Pick the fastest valid 8-bit candidate dynamically
+    # using `mxu_ops_per_second` once available.
+    for dtype in (
+        jnp.float8_e4m3fn,
+        jnp.int8,
+        jnp.float8_e4m3b11fnuz,
+        jnp.float8_e5m2,
+    ):
       dtype = jnp.dtype(dtype)
       if self.is_matmul_supported(dtype, w_dtype) or (
           fits_in(w_dtype, dtype) and self.is_matmul_supported(dtype, dtype)

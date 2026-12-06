@@ -108,7 +108,12 @@ def _check_weight_dtype_supported(
       block_size is not None and block_size < tpu_info.mxu_column_size
   ):
     return
-  if tpu_info.preferred_quantized_matmul_dtype(w_dtype) is None:
+  # TODO: Remove this skip once quantized-FP8 activation tests skip
+  # directly.
+  if (
+      not jnp.issubdtype(w_dtype, jnp.integer)
+      and tpu_info.preferred_quantized_matmul_dtype(w_dtype) is None
+  ):
     raise absltest.SkipTest(
         f"{w_dtype} matmul is not supported on {tpu_info.chip_version}."
     )
