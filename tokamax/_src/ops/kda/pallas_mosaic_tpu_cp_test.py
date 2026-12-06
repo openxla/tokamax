@@ -47,6 +47,12 @@ def _count_primitive(jaxpr_or_closed, prim_name: str) -> int:
   return count
 
 
+def _max_abs_diff(a, b) -> float:
+  return float(
+      np.max(np.abs(np.asarray(a, np.float32) - np.asarray(b, np.float32)))
+  )
+
+
 class SequenceContextParallelMosaicTest(parameterized.TestCase):
 
   def setUp(self):
@@ -160,8 +166,8 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
       return jnp.sum(out * do), out
 
     args = (qkv, gate, beta, conv_w, conv_b, a_log, dt_bias)
-    (loss_ref, out_ref), grads_ref = jax.value_and_grad(
-        ref_loss, argnums=tuple(range(7)), has_aux=True
+    (loss_ref, out_ref), grads_ref = jax.jit(
+        jax.value_and_grad(ref_loss, argnums=tuple(range(7)), has_aux=True)
     )(*args)
     with jax.set_mesh(self.mesh):
       (loss_cp, out_cp), grads_cp = jax.jit(
@@ -171,10 +177,10 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
     out_atol = 1e-3 if jax.default_backend() == "cpu" else 1e-2
     grad_atol = 2e-3 if jax.default_backend() == "cpu" else 2e-2
     loss_places = 2 if jax.default_backend() == "cpu" else 1
-    self.assertLess(float(jnp.max(jnp.abs(out_cp - out_ref))), out_atol)
+    self.assertLess(_max_abs_diff(out_cp, out_ref), out_atol)
     self.assertAlmostEqual(float(loss_cp), float(loss_ref), places=loss_places)
     for g_cp, g_ref in zip(grads_cp, grads_ref):
-      self.assertLess(float(jnp.max(jnp.abs(g_cp - g_ref))), grad_atol)
+      self.assertLess(_max_abs_diff(g_cp, g_ref), grad_atol)
 
   @parameterized.parameters((64,), (128,))
   def test_gdn_seq_cp_packed_matches_xla(self, chunk_size: int):
@@ -289,36 +295,26 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
       return jnp.sum(out * do), out
 
     args = (qkv, gate, beta, conv_w, conv_b, a_log, dt_bias)
-    (loss_ref, out_ref), grads_ref = jax.value_and_grad(
-        ref_loss, argnums=tuple(range(7)), has_aux=True
+    (loss_ref, out_ref), grads_ref = jax.jit(
+        jax.value_and_grad(ref_loss, argnums=tuple(range(7)), has_aux=True)
     )(*args)
     with jax.set_mesh(self.mesh):
       (loss_cp, out_cp), grads_cp = jax.jit(
           jax.value_and_grad(cp_loss, argnums=tuple(range(7)), has_aux=True)
       )(*args)
 
-    pad_mask = segment_ids == 0
+    pad_mask = np.asarray(segment_ids) == 0
+    self.assertEqual(float(np.max(np.abs(np.asarray(out_cp)[pad_mask]))), 0.0)
     self.assertEqual(
-        float(
-            jnp.max(
-                jnp.abs(jnp.where(pad_mask[:, :, None, None], out_cp, 0.0))
-            )
-        ),
-        0.0,
-    )
-    self.assertEqual(
-        float(
-            jnp.max(jnp.abs(jnp.where(pad_mask[:, :, None], grads_cp[0], 0.0)))
-        ),
-        0.0,
+        float(np.max(np.abs(np.asarray(grads_cp[0])[pad_mask]))), 0.0
     )
     out_atol = 1e-3 if jax.default_backend() == "cpu" else 1e-2
     grad_atol = 2e-3 if jax.default_backend() == "cpu" else 2e-2
     loss_places = 2 if jax.default_backend() == "cpu" else 1
-    self.assertLess(float(jnp.max(jnp.abs(out_cp - out_ref))), out_atol)
+    self.assertLess(_max_abs_diff(out_cp, out_ref), out_atol)
     self.assertAlmostEqual(float(loss_cp), float(loss_ref), places=loss_places)
     for g_cp, g_ref in zip(grads_cp, grads_ref):
-      self.assertLess(float(jnp.max(jnp.abs(g_cp - g_ref))), grad_atol)
+      self.assertLess(_max_abs_diff(g_cp, g_ref), grad_atol)
 
   @parameterized.parameters((64, False), (128, False), (64, True), (128, True))
   def test_kda_seq_cp_unpacked_and_packed_matches_xla(
@@ -513,8 +509,8 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
       return jnp.sum(out * do), out
 
     args = (q, k, v, g, beta, a_log, dt_bias, cw_q, cw_k, cw_v)
-    (loss_ref, out_ref), grads_ref = jax.value_and_grad(
-        ref_loss, argnums=tuple(range(10)), has_aux=True
+    (loss_ref, out_ref), grads_ref = jax.jit(
+        jax.value_and_grad(ref_loss, argnums=tuple(range(10)), has_aux=True)
     )(*args)
     with jax.set_mesh(self.mesh):
       (loss_cp, out_cp), grads_cp = jax.jit(
@@ -524,10 +520,10 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
     out_atol = 1e-3 if jax.default_backend() == "cpu" else 1e-2
     grad_atol = 2e-3 if jax.default_backend() == "cpu" else 2e-2
     loss_places = 2 if jax.default_backend() == "cpu" else 1
-    self.assertLess(float(jnp.max(jnp.abs(out_cp - out_ref))), out_atol)
+    self.assertLess(_max_abs_diff(out_cp, out_ref), out_atol)
     self.assertAlmostEqual(float(loss_cp), float(loss_ref), places=loss_places)
     for g_cp, g_ref in zip(grads_cp, grads_ref):
-      self.assertLess(float(jnp.max(jnp.abs(g_cp - g_ref))), grad_atol)
+      self.assertLess(_max_abs_diff(g_cp, g_ref), grad_atol)
 
   def test_cp_residual_checkpoint_name_saves_boundary_collectives(self):
     b, t_global, h_qk, h_v, d = 1, 256, 1, 2, 128
@@ -904,8 +900,8 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
       return jnp.sum(out * do), out
 
     args = (qkv, gate, beta, conv_w, conv_b, a_log, dt_bias)
-    (loss_ref, out_ref), grads_ref = jax.value_and_grad(
-        ref_loss, argnums=tuple(range(7)), has_aux=True
+    (loss_ref, out_ref), grads_ref = jax.jit(
+        jax.value_and_grad(ref_loss, argnums=tuple(range(7)), has_aux=True)
     )(*args)
     with jax.set_mesh(submesh):
       (loss_cp, out_cp), grads_cp = jax.jit(
@@ -915,10 +911,10 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
     out_atol = 1e-3 if jax.default_backend() == "cpu" else 1e-2
     grad_atol = 2e-3 if jax.default_backend() == "cpu" else 2e-2
     loss_places = 2 if jax.default_backend() == "cpu" else 1
-    self.assertLess(float(jnp.max(jnp.abs(out_cp - out_ref))), out_atol)
+    self.assertLess(_max_abs_diff(out_cp, out_ref), out_atol)
     self.assertAlmostEqual(float(loss_cp), float(loss_ref), places=loss_places)
     for g_cp, g_ref in zip(grads_cp, grads_ref):
-      self.assertLess(float(jnp.max(jnp.abs(g_cp - g_ref))), grad_atol)
+      self.assertLess(_max_abs_diff(g_cp, g_ref), grad_atol)
 
   @parameterized.parameters((64,), (128,))
   def test_kda_seq_cp_packed_reused_ids_and_gqa_conv_matches_xla(
@@ -1073,8 +1069,8 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
       return jnp.sum(out * do), out
 
     args = (q_gqa, k_gqa, v, g, beta, a_log, dt_bias, cw_q, cw_k, cw_v)
-    (loss_ref, out_ref), grads_ref = jax.value_and_grad(
-        ref_loss, argnums=tuple(range(10)), has_aux=True
+    (loss_ref, out_ref), grads_ref = jax.jit(
+        jax.value_and_grad(ref_loss, argnums=tuple(range(10)), has_aux=True)
     )(*args)
     with jax.set_mesh(self.mesh):
       (loss_cp, out_cp), grads_cp = jax.jit(
@@ -1084,10 +1080,10 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
     out_atol = 1e-3 if jax.default_backend() == "cpu" else 1e-2
     grad_atol = 2e-3 if jax.default_backend() == "cpu" else 2e-2
     loss_places = 2 if jax.default_backend() == "cpu" else 1
-    self.assertLess(float(jnp.max(jnp.abs(out_cp - out_ref))), out_atol)
+    self.assertLess(_max_abs_diff(out_cp, out_ref), out_atol)
     self.assertAlmostEqual(float(loss_cp), float(loss_ref), places=loss_places)
     for g_cp, g_ref in zip(grads_cp, grads_ref):
-      self.assertLess(float(jnp.max(jnp.abs(g_cp - g_ref))), grad_atol)
+      self.assertLess(_max_abs_diff(g_cp, g_ref), grad_atol)
 
   def test_packed_cp_remat_and_checkpoint_name_avoid_extra_ppermutes(self):
     b, t_global, d = 1, 256, 128
@@ -1103,7 +1099,9 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
     h_qk, h_v = 1, 2
     c_qkv = 2 * h_qk * d + h_v * d
     gdn_keys = jax.random.split(jax.random.PRNGKey(6500), 6)
-    qkv = jax.random.normal(gdn_keys[0], (b, t_global, c_qkv), jnp.float32) * 0.3
+    qkv = (
+        jax.random.normal(gdn_keys[0], (b, t_global, c_qkv), jnp.float32) * 0.3
+    )
     conv_w = jax.random.normal(gdn_keys[1], (4, c_qkv), jnp.float32) * 0.15
     gate = jax.random.normal(gdn_keys[2], (b, t_global, h_v), jnp.float32) * 0.3
     beta = jax.random.normal(gdn_keys[3], (b, t_global, h_v), jnp.float32)
@@ -1346,7 +1344,9 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
         return out
 
       return lambda ql, kl, vl, gl, bl: jnp.sum(
-          sharded_kda(ql, kl, vl, gl, bl, segment_ids, a_log_k, cw_q, cw_k, cw_v)
+          sharded_kda(
+              ql, kl, vl, gl, bl, segment_ids, a_log_k, cw_q, cw_k, cw_v
+          )
           * do_kda
       )
 
@@ -1397,7 +1397,9 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
         return jax.checkpoint(step, policy=policy)(ql, kl, vl, gl, bl)
 
       return lambda ql, kl, vl, gl, bl: jnp.sum(
-          sharded_kda(ql, kl, vl, gl, bl, segment_ids, a_log_k, cw_q, cw_k, cw_v)
+          sharded_kda(
+              ql, kl, vl, gl, bl, segment_ids, a_log_k, cw_q, cw_k, cw_v
+          )
           * do_kda
       )
 
@@ -1562,14 +1564,16 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
       )
       return jnp.sum(out * do)
 
-    val_ref, grad_ref = jax.value_and_grad(ref_loss_w1)(q, k, v, g, beta)
+    val_ref, grad_ref = jax.jit(jax.value_and_grad(ref_loss_w1))(
+        q, k, v, g, beta
+    )
     grad_atol = 2e-3 if jax.default_backend() == "cpu" else 2e-2
     self.assertAlmostEqual(
         float(val_w1),
         float(val_ref),
         places=2 if jax.default_backend() == "cpu" else 1,
     )
-    self.assertLess(float(jnp.max(jnp.abs(grad_w1 - grad_ref))), grad_atol)
+    self.assertLess(_max_abs_diff(grad_w1, grad_ref), grad_atol)
 
   def test_gdn_cp_split_qkv_bf16_and_hv16_chunk128_matches_xla(self):
     b, t_global, h_qk, h_v, d, chunk_size = 1, 512, 4, 16, 128, 128
@@ -1624,8 +1628,8 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
       )
       return jnp.sum(out * do.astype(jnp.float32)), out
 
-    (loss_ref, out_ref), grads_ref = jax.value_and_grad(
-        ref_loss, argnums=(0, 1, 2, 3, 4), has_aux=True
+    (loss_ref, out_ref), grads_ref = jax.jit(
+        jax.value_and_grad(ref_loss, argnums=(0, 1, 2, 3, 4), has_aux=True)
     )(
         q.astype(jnp.float32),
         k.astype(jnp.float32),
@@ -1688,15 +1692,13 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
 
     err_loss_1p = abs(float(loss_1p) - float(loss_ref))
     err_loss_2p = abs(float(loss_2p) - float(loss_ref))
-    err_out_1p = float(jnp.max(jnp.abs(out_1p.astype(jnp.float32) - out_ref)))
-    err_out_2p = float(jnp.max(jnp.abs(out_2p.astype(jnp.float32) - out_ref)))
+    err_out_1p = _max_abs_diff(out_1p, out_ref)
+    err_out_2p = _max_abs_diff(out_2p, out_ref)
     err_grad_1p = max(
-        float(jnp.max(jnp.abs(g_b.astype(jnp.float32) - g_r)))
-        for g_b, g_r in zip(grads_1p, grads_ref)
+        _max_abs_diff(g_b, g_r) for g_b, g_r in zip(grads_1p, grads_ref)
     )
     err_grad_2p = max(
-        float(jnp.max(jnp.abs(g_b.astype(jnp.float32) - g_r)))
-        for g_b, g_r in zip(grads_2p, grads_ref)
+        _max_abs_diff(g_b, g_r) for g_b, g_r in zip(grads_2p, grads_ref)
     )
     self.assertLess(err_out_1p, 5e-2)
     self.assertLess(err_out_2p, 2e-2)
@@ -1924,8 +1926,8 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
       diff_args.extend([a_log, dt_bias])
     argnums = tuple(range(len(diff_args)))
 
-    (loss_ref, out_ref), grads_ref = jax.value_and_grad(
-        ref_loss, argnums=argnums, has_aux=True
+    (loss_ref, out_ref), grads_ref = jax.jit(
+        jax.value_and_grad(ref_loss, argnums=argnums, has_aux=True)
     )(*diff_args)
     with jax.set_mesh(self.mesh):
       (loss_cp, out_cp), grads_cp = jax.jit(
@@ -1933,14 +1935,14 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
       )(*diff_args)
 
     for leaf in jax.tree.leaves((out_cp, grads_cp)):
-      self.assertTrue(bool(jnp.all(jnp.isfinite(leaf))))
+      self.assertTrue(bool(np.all(np.isfinite(np.asarray(leaf)))))
     out_atol = 1e-3 if jax.default_backend() == "cpu" else 1e-2
     grad_atol = 2e-3 if jax.default_backend() == "cpu" else 2e-2
     loss_places = 2 if jax.default_backend() == "cpu" else 1
-    self.assertLess(float(jnp.max(jnp.abs(out_cp - out_ref))), out_atol)
+    self.assertLess(_max_abs_diff(out_cp, out_ref), out_atol)
     self.assertAlmostEqual(float(loss_cp), float(loss_ref), places=loss_places)
     for g_cp, g_ref in zip(grads_cp, grads_ref):
-      self.assertLess(float(jnp.max(jnp.abs(g_cp - g_ref))), grad_atol)
+      self.assertLess(_max_abs_diff(g_cp, g_ref), grad_atol)
 
   def test_cp_chain_precision_context_retraces(self):
     b, t_global, h_qk, h_v, d, chunk_size = 1, 512, 2, 2, 128, 64
@@ -2156,8 +2158,8 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
 
     args = (qkv, gate, beta, conv_w, conv_b, a_log, dt_bias)
     ref_args = tuple(x.astype(jnp.float32) for x in args)
-    (_, out_ref), grads_ref = jax.value_and_grad(
-        _ref_loss, argnums=tuple(range(7)), has_aux=True
+    (_, out_ref), grads_ref = jax.jit(
+        jax.value_and_grad(_ref_loss, argnums=tuple(range(7)), has_aux=True)
     )(*ref_args)
     with jax.set_mesh(self.mesh):
       (_, out_cp), grads_cp = jax.jit(
@@ -2165,12 +2167,12 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
       )(*args)
 
     def _rel_err(a, b_):
-      a_f = jnp.asarray(a, jnp.float32)
-      b_f = jnp.asarray(b_, jnp.float32)
-      return float(jnp.linalg.norm(a_f - b_f) / (jnp.linalg.norm(b_f) + 1e-30))
+      a_f = np.asarray(a, np.float32)
+      b_f = np.asarray(b_, np.float32)
+      return float(np.linalg.norm(a_f - b_f) / (np.linalg.norm(b_f) + 1e-30))
 
     for leaf in jax.tree.leaves((out_cp, grads_cp)):
-      self.assertTrue(bool(jnp.all(jnp.isfinite(leaf.astype(jnp.float32)))))
+      self.assertTrue(bool(np.all(np.isfinite(np.asarray(leaf, np.float32)))))
     self.assertLess(_rel_err(out_cp, out_ref), 5e-2)
     for g_cp, g_ref in zip(grads_cp, grads_ref):
       self.assertLess(_rel_err(g_cp, g_ref), 1e-1)
@@ -2318,8 +2320,8 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
       return jnp.sum(out * do), out
 
     args = (q, k, v, g, beta)
-    (loss_ref, out_ref), grads_ref = jax.value_and_grad(
-        _ref_loss, argnums=tuple(range(5)), has_aux=True
+    (loss_ref, out_ref), grads_ref = jax.jit(
+        jax.value_and_grad(_ref_loss, argnums=tuple(range(5)), has_aux=True)
     )(*args)
     with jax.set_mesh(self.mesh):
       (loss_cp, out_cp), grads_cp = jax.jit(
@@ -2327,14 +2329,14 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
       )(*args)
 
     for leaf in jax.tree.leaves((out_cp, grads_cp)):
-      self.assertTrue(bool(jnp.all(jnp.isfinite(leaf))))
+      self.assertTrue(bool(np.all(np.isfinite(np.asarray(leaf)))))
     out_atol = 1e-3 if jax.default_backend() == "cpu" else 1e-2
     grad_atol = 2e-3 if jax.default_backend() == "cpu" else 2e-2
     loss_places = 2 if jax.default_backend() == "cpu" else 1
-    self.assertLess(float(jnp.max(jnp.abs(out_cp - out_ref))), out_atol)
+    self.assertLess(_max_abs_diff(out_cp, out_ref), out_atol)
     self.assertAlmostEqual(float(loss_cp), float(loss_ref), places=loss_places)
     for g_cp, g_ref in zip(grads_cp, grads_ref):
-      self.assertLess(float(jnp.max(jnp.abs(g_cp - g_ref))), grad_atol)
+      self.assertLess(_max_abs_diff(g_cp, g_ref), grad_atol)
 
   def test_reference_kda_cp_conv1d_matches_unsharded(self):
     h, b, t_local, d, w_conv = 2, 2, 16, 32, 4
@@ -2429,18 +2431,18 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
       return jnp.sum(out * do), out
 
     args = (q, k, v, g, beta, cw_q, cw_k, cw_v)
-    (loss_ref, out_ref), grads_ref = jax.value_and_grad(
-        ref_loss, argnums=tuple(range(8)), has_aux=True
+    (loss_ref, out_ref), grads_ref = jax.jit(
+        jax.value_and_grad(ref_loss, argnums=tuple(range(8)), has_aux=True)
     )(*args)
     with jax.set_mesh(self.mesh):
       (loss_cp, out_cp), grads_cp = jax.jit(
           jax.value_and_grad(cp_loss, argnums=tuple(range(8)), has_aux=True)
       )(*args)
 
-    self.assertLess(float(jnp.max(jnp.abs(out_cp - out_ref))), 1e-5)
+    self.assertLess(_max_abs_diff(out_cp, out_ref), 1e-5)
     self.assertAlmostEqual(float(loss_cp), float(loss_ref), places=4)
     for g_cp, g_ref in zip(grads_cp, grads_ref):
-      self.assertLess(float(jnp.max(jnp.abs(g_cp - g_ref))), 1e-4)
+      self.assertLess(_max_abs_diff(g_cp, g_ref), 1e-4)
 
   def test_kda_unpacked_cp_remat_matches_xla(self):
     h, b, t_local, d = 2, 2, 128, 128
@@ -2511,8 +2513,8 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
       return jnp.sum(out * do), out
 
     args = (q, k, v, g, beta)
-    (loss_ref, out_ref), grads_ref = jax.value_and_grad(
-        ref_loss, argnums=tuple(range(5)), has_aux=True
+    (loss_ref, out_ref), grads_ref = jax.jit(
+        jax.value_and_grad(ref_loss, argnums=tuple(range(5)), has_aux=True)
     )(*args)
     with jax.set_mesh(self.mesh):
       (loss_cp, out_cp), grads_cp = jax.jit(
@@ -2522,10 +2524,10 @@ class SequenceContextParallelMosaicTest(parameterized.TestCase):
     out_atol = 1e-3 if jax.default_backend() == "cpu" else 1e-2
     grad_atol = 2e-3 if jax.default_backend() == "cpu" else 2e-2
     loss_places = 2 if jax.default_backend() == "cpu" else 1
-    self.assertLess(float(jnp.max(jnp.abs(out_cp - out_ref))), out_atol)
+    self.assertLess(_max_abs_diff(out_cp, out_ref), out_atol)
     self.assertAlmostEqual(float(loss_cp), float(loss_ref), places=loss_places)
     for g_cp, g_ref in zip(grads_cp, grads_ref):
-      self.assertLess(float(jnp.max(jnp.abs(g_cp - g_ref))), grad_atol)
+      self.assertLess(_max_abs_diff(g_cp, g_ref), grad_atol)
 
 
 if __name__ == "__main__":
