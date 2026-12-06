@@ -2910,6 +2910,41 @@ class GmmTest(parameterized.TestCase):
     )
     assert_arrays_all_close(actual, expected)
 
+  def test_partial_k_tile_pre_matmul_dequant_skips_stale_rhs_scale(self):
+    """Sub-MXU pre-matmul dequant masks trailing K-blocks in rhs_scale."""
+    in_size, block_size = 640, 64  # block_size < mxu_column_size (128/256)
+    num_scale_blocks = in_size // block_size
+    batch_size, out_size, num_groups = 256, 256, 4
+    k0, k1 = jax.random.split(jax.random.key(7), 2)
+    lhs = jax.random.normal(k0, (batch_size, in_size), jnp.bfloat16) * 0.5
+    rhs = jax.random.normal(
+        k1, (num_groups, in_size, out_size), jnp.bfloat16
+    ) * 0.1
+    rhs_q, rhs_scale = quantize_tensor(
+        rhs, jnp.float8_e4m3fn, axis=1, block_size=block_size
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+    group_sizes = jnp.array([61, 67, 63, 65], dtype=jnp.int32)
+    # tile_k=512 -> valid_k=128 on step 1, leaving trailing scale blocks stale.
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=512, tile_n=256, bucket_base=128
+    )
+    _poison_vmem_all_cores()
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_q,
+        group_sizes,
+        rhs_scale=rhs_scale,
+        tile_info=tiles,
+        maybe_quantize_lhs=False,
+        preferred_element_type=jnp.bfloat16,
+    )
+    self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
+    expected = reference_gmm(
+        lhs, rhs_q, group_sizes, rhs_scale=rhs_scale
+    ).astype(jnp.bfloat16)
+    assert_arrays_all_close(actual, expected)
+
   def test_int8_lhs_rejects_pre_matmul_rhs_dequant(self):
     """Integer lhs with sub-MXU rhs quant blocks raises ValueError."""
     batch_size, in_size, out_size, num_groups = 128, 256, 256, 4
@@ -3913,6 +3948,50 @@ class TgmmV2CalculateTilingTest(parameterized.TestCase):
     )
     self.assertEqual(tiles.tile_m, tiles.bucket_base * expected_buckets)
     self.assertEqual(tiles.bucket_base, 256)
+
+  @mock.patch.object(gmm_v2.pltpu, "get_tpu_info")
+  def test_calculate_tiling_caps_blockwise_subblocks_and_buckets(
+      self, mock_get_tpu_info
+  ):
+    """Blockwise-128 on deep K=7168 caps unrolled sub-blocks and M-buckets."""
+    mock_tpu_info = mock.create_autospec(
+        gmm_v2.pltpu.TpuInfo, instance=True, spec_set=False
+    )
+    mock_tpu_info.num_lanes = 128
+    mock_tpu_info.mxu_column_size = 128
+    mock_tpu_info.generation = 5
+    mock_tpu_info.num_cores = 1
+    mock.seal(mock_tpu_info)
+    mock_get_tpu_info.return_value = mock_tpu_info
+
+    dims = gmm_v2.Dimensions(
+        size_m=8192,
+        size_k=7168,
+        size_n=2048,
+        size_group=32,
+        size_lhs_group=32,
+        size_lhs_sublane=8,
+    )
+    lhs_cfgs = gmm_v2.InputConfigs(
+        dtype=jnp.dtype(jnp.bfloat16),
+        quant_dtype=jnp.dtype(jnp.int8),
+        has_scale=False,
+        quant_block_size=512,
+    )
+    rhs_cfgs = gmm_v2.InputConfigs(
+        dtype=jnp.dtype(jnp.int8),
+        quant_dtype=jnp.dtype(jnp.int8),
+        has_scale=True,
+        quant_block_size=128,
+    )
+    tiles = gmm_v2.calculate_tiling(
+        dims=dims,
+        lhs_cfgs=lhs_cfgs,
+        rhs_cfgs=rhs_cfgs,
+        vmem_limit_bytes=32 * 1024 * 1024,
+    )
+    self.assertLessEqual(tiles.tile_k // 128, 8)
+    self.assertLessEqual(tiles.tile_m // tiles.bucket_base, 2)
 
   @parameterized.named_parameters(
       dict(testcase_name="tpu7", generation=7, expected_num_buckets=4),
