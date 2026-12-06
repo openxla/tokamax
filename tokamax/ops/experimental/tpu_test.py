@@ -15,6 +15,7 @@
 """Tests for tokamax.ops.experimental.tpu exports."""
 
 from absl.testing import absltest
+from tokamax._src.ops.experimental.flash_attention_v2 import pallas_mosaic_tpu as flash_attention_v2_tpu
 from tokamax._src.ops.experimental.routing_moe.adaptor import pallas_mosaic_tpu as routing_moe_tpu
 from tokamax.ops.experimental import tpu as experimental_tpu
 
@@ -33,6 +34,16 @@ class ExperimentalTpuExportsTest(absltest.TestCase):
     self.assertIs(
         experimental_tpu.RoutingMoeConfig,
         routing_moe_tpu.Config,
+    )
+
+  def test_flash_attention_v2_exports(self):
+    self.assertIs(
+        experimental_tpu.FlashAttentionV2,
+        flash_attention_v2_tpu.PallasMosaicTpuFlashAttentionV2,
+    )
+    self.assertIs(
+        experimental_tpu.FlashAttentionV2Config,
+        flash_attention_v2_tpu.Config,
     )
 
 
