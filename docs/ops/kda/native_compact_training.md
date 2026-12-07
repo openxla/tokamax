@@ -71,4 +71,4 @@ analysis, HLO and XProf captures; report full device-module time separately
 from host wall time and individual Pallas events. Repeat any measured gain
 with a second independent capture before making a performance claim.
 
-Results and exact measurement contracts: [compact training results](compact_training_results.md).
+Results and exact measurement contracts: [compact training results](https://github.com/antgroup/tokamax/blob/d8194fb87d5845f645c17ccb24f523de90aba421/docs/ops/kda/compact_training_results.md).
