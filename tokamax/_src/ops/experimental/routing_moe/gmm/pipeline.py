@@ -264,27 +264,41 @@ def _epilogue(
 
 
 def outer_pipeline(
-    metadata_in_ref: metadata.MetadataInputs[hijax.TransformedRef],
+    metadata_in_ref: (
+        metadata.MetadataInputs[hijax.TransformedRef]
+        | metadata.PrecomputedMetadataInputs[hijax.TransformedRef]
+    ),
     in_hbm_ref: memory_ref.PipelineInputs[hijax.TransformedRef],
     out_hbm_ref: hijax.TransformedRef,
-    metadata_ref: metadata.SortedMetadataRef,
+    metadata_ref: metadata.SortedMetadataRef | None = None,
     *,
     cfg: config.RoutingGmmConfig,
 ) -> None:
   """Allocates scoped buffers and schedules the routing GMM pipeline.
 
   Args:
-    metadata_in_ref: SMEM references for inputs required for metadata compute.
+    metadata_in_ref: SMEM references for metadata inputs or pre-computed tile
+      tables.
     in_hbm_ref: HBM references for kernel inputs (or SMEM for unstreamed
       indices).
     out_hbm_ref: HBM reference for the kernel output.
-    metadata_ref: SMEM scratch reference for routing and tile scheduling.
+    metadata_ref: SMEM scratch reference when computing metadata in-kernel, or
+      None when `metadata_in_ref` is `PrecomputedMetadataInputs`.
     cfg: Static configuration for the routing GMM kernel.
   """
+  if isinstance(metadata_in_ref, metadata.PrecomputedMetadataInputs):
+    active_metadata_ref: metadata.AbstractMetadataRef = (
+        metadata.PrecomputedMetadataRef.from_inputs(metadata_in_ref, cfg=cfg)
+    )
+    num_gm = active_metadata_ref.num_gm[0]
+  else:
+    assert metadata_ref is not None
+    active_metadata_ref = metadata_ref
+    num_gm = metadata_ref.fill_metadata_and_return_num_gm(metadata_in_ref)
 
-  num_gm = metadata_ref.fill_metadata_and_return_num_gm(metadata_in_ref)
-
-  allocs = memory_ref.PipelineAllocs.create(in_hbm_ref, metadata_ref, cfg)
+  allocs = memory_ref.PipelineAllocs.create(
+      in_hbm_ref, active_metadata_ref, cfg
+  )
   in_hbm_ref = in_hbm_ref.transform_for_pipeline(cfg)
 
   @functools.partial(pl.run_scoped, final_allocs=allocs)
@@ -305,7 +319,7 @@ def outer_pipeline(
         functools.partial(
             _inner_pipeline,
             cfg=cfg,
-            metadata_ref=metadata_ref,
+            metadata_ref=active_metadata_ref,
             x_bref=final_allocs.x_bref,
             out_bref=final_allocs.out,
             x_hbm_ref=in_hbm_ref.x,

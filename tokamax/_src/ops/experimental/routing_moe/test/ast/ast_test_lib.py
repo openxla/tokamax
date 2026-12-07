@@ -20,7 +20,7 @@ import pathlib
 
 from absl.testing import absltest
 
-PACKAGES = ("combine", "common", "gmm", "layer", "pack")
+PACKAGES = ("combine", "common", "gmm", "layer", "pack", "route")
 
 
 def load_routing_moe_sources(

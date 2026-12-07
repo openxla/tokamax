@@ -33,6 +33,7 @@ from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan_lib
+from tokamax._src.ops.experimental.routing_moe.route import kernel as route_kernel
 
 
 def _auto_scatter_dtype(
@@ -79,6 +80,7 @@ class RoutingMoEPlan:
   gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None
   pack_plan: pack_plan_lib.InputPackPlan | None = None
   combine_plan: combine_plan_lib.OutputReducePlan | None = None
+  route_plan: route_kernel.RoutePlan | None = None
   # Minimum per-shard tokens to auto-enable quantized activation all-gather.
   quant_gather_min_local_tokens: int | None = None
 
@@ -158,6 +160,7 @@ class ResolvedMoEPlan:
   gmm_plan: gmm_plan_lib.RoutingGmmPlan | None
   pack_plan: pack_plan_lib.InputPackPlan | None
   combine_plan: combine_plan_lib.OutputReducePlan | None
+  route_plan: route_kernel.RoutePlan
 
   @classmethod
   def create(
@@ -239,6 +242,9 @@ class ResolvedMoEPlan:
             block_col_size=out_format.tile_size
         ),
     )
+    route_plan = (
+        route_kernel.RoutePlan() if plan.route_plan is None else plan.route_plan
+    )
 
     return cls(
         remote_scatter=remote_scatter,
@@ -247,4 +253,5 @@ class ResolvedMoEPlan:
         gmm_plan=plan.gmm_plan,
         pack_plan=plan.pack_plan,
         combine_plan=plan.combine_plan,
+        route_plan=route_plan,
     )

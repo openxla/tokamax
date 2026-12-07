@@ -65,6 +65,8 @@ routing_moe/
 │   ├── kernel.py: Handles large -> compact layout transformation.
 │   ├── plan.py: Tunable input_pack execution parameters and heuristics.
 │   └── spec.py: Validated problem specification of the input_pack kernel.
+├── route/
+│   └── kernel.py: Handles top-k index sorting and GMM tile-metadata generation.
 └── test/
     ├── ast/
     │   ├── ast_test_lib.py: Shared source discovery and AST helpers.
@@ -76,7 +78,7 @@ routing_moe/
     │   ├── helper_reference.py: Pure-XLA reference implementations.
     │   ├── helper_util.py: Feature-support checks and benchmarking helpers.
     │   └── *_unit_test.py: Unit tests for shared test helpers.
-    └── {adaptor, combine, common, gmm, layer, pack}/
+    └── {adaptor, combine, common, gmm, layer, pack, route}/
         ├── *_test_lib.py: Case generation and reference validation helpers.
         ├── *_unit_test.py: Synthetic edge-case and stress tests.
         ├── *_prod_test.py: Production model shapes and benchmarks.
