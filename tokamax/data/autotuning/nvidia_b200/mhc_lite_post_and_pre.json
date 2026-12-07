@@ -1,0 +1,47 @@
+{
+  "{\"layer_output\":\"bf16[512,256]\",\"x\":\"bf16[512,1024]\",\"h_post\":\"f32[512,4]\",\"residual\":\"bf16[512,16]\",\"next_weights\":{\"norm_scale\":\"bf16[1024]\",\"w_pre\":\"bf16[1024,4]\",\"b_pre\":\"bf16[4]\",\"alpha_pre\":\"bf16[1]\",\"w_post\":\"bf16[1024,4]\",\"b_post\":\"bf16[4]\",\"alpha_post\":\"bf16[1]\",\"w_res\":\"bf16[1024,24]\",\"b_res\":\"bf16[24]\",\"alpha_res\":\"bf16[1]\"},\"permutations\":\"f32[24,4,4]\",\"rms_epsilon\":1e-6,\"pre_mapping_epsilon\":1e-6,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 381.45410399999946,
+      "lower_time_ms": 93.71139099994252,
+      "evaluation_times_ms": [
+        0.020768,
+        0.020861,
+        0.020768,
+        0.020928,
+        0.020832
+      ],
+      "metadata": {},
+      "peak_memory_mb": 7.458406
+    }
+  },
+  "{\"layer_output\":\"bf16[8192,512]\",\"x\":\"bf16[8192,2048]\",\"h_post\":\"f32[8192,4]\",\"residual\":\"bf16[8192,16]\",\"next_weights\":{\"norm_scale\":\"bf16[2048]\",\"w_pre\":\"bf16[2048,4]\",\"b_pre\":\"bf16[4]\",\"alpha_pre\":\"bf16[1]\",\"w_post\":\"bf16[2048,4]\",\"b_post\":\"bf16[4]\",\"alpha_post\":\"bf16[1]\",\"w_res\":\"bf16[2048,24]\",\"b_res\":\"bf16[24]\",\"alpha_res\":\"bf16[1]\"},\"permutations\":\"f32[24,4,4]\",\"rms_epsilon\":1e-6,\"pre_mapping_epsilon\":1e-6,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 612.7149220000092,
+      "lower_time_ms": 86.64903299995785,
+      "evaluation_times_ms": [
+        0.14153300000000002,
+        0.142749,
+        0.14323,
+        0.142684,
+        0.143068
+      ],
+      "metadata": {},
+      "peak_memory_mb": 223.22135
+    }
+  },
+  "{\"layer_output\":\"bf16[196608,512]\",\"x\":\"bf16[196608,2048]\",\"h_post\":\"f32[196608,4]\",\"residual\":\"bf16[196608,16]\",\"next_weights\":{\"norm_scale\":\"bf16[2048]\",\"w_pre\":\"bf16[2048,4]\",\"b_pre\":\"bf16[4]\",\"alpha_pre\":\"bf16[1]\",\"w_post\":\"bf16[2048,4]\",\"b_post\":\"bf16[4]\",\"alpha_post\":\"bf16[1]\",\"w_res\":\"bf16[2048,24]\",\"b_res\":\"bf16[24]\",\"alpha_res\":\"bf16[1]\"},\"permutations\":\"f32[24,4,4]\",\"rms_epsilon\":1e-6,\"pre_mapping_epsilon\":1e-6,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 342.64542700009315,
+      "lower_time_ms": 84.41965500003334,
+      "evaluation_times_ms": [
+        2.961752,
+        2.959962,
+        2.960891,
+        2.964538,
+        2.965049
+      ],
+      "metadata": {},
+      "peak_memory_mb": 5278.66839
+    }
+  }
+}

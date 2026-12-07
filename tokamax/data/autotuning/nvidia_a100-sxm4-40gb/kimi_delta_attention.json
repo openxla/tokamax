@@ -1,0 +1,257 @@
+{
+  "{\"query\":\"bf16[32,1,8192,128]\",\"key\":\"bf16[32,1,8192,128]\",\"value\":\"bf16[32,1,8192,128]\",\"gate\":\"bf16[32,1,8192,128]\",\"beta\":\"bf16[32,1,8192]\",\"a_log\":\"f32[32]\",\"delta_time_bias\":\"f32[4096]\",\"scale\":0.08838834764831845,\"initial_state\":null,\"output_final_state\":false,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":null,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":null,\"conv_weight_k\":null,\"conv_weight_v\":null,\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":false}": {
+    "{}": {
+      "compile_time_ms": 626.9779310096055,
+      "lower_time_ms": 88.27750198543072,
+      "evaluation_times_ms": [
+        4866.714005,
+        4866.519234,
+        4866.686288,
+        4866.781878,
+        4866.733286
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1008.354485
+    }
+  },
+  "{\"query\":\"bf16[32,1,8192,128]\",\"key\":\"bf16[32,1,8192,128]\",\"value\":\"bf16[32,1,8192,128]\",\"gate\":\"bf16[32,1,8192,128]\",\"beta\":\"bf16[32,1,8192]\",\"a_log\":\"f32[32]\",\"delta_time_bias\":\"f32[4096]\",\"scale\":0.08838834764831845,\"initial_state\":null,\"output_final_state\":false,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":null,\"residual_checkpoint_name\":null,\"return_residuals\":true,\"conv_weight_q\":null,\"conv_weight_k\":null,\"conv_weight_v\":null,\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":false}": {
+    "{}": {
+      "compile_time_ms": 612.8395770210773,
+      "lower_time_ms": 82.37943705171347,
+      "evaluation_times_ms": [
+        4817.9107539999995,
+        4817.971314,
+        4817.843706,
+        4817.7909819999995,
+        4817.907123
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1008.354485
+    }
+  },
+  "{\"query\":\"bf16[6,1,1024,128]\",\"key\":\"bf16[6,1,1024,128]\",\"value\":\"bf16[6,1,1024,128]\",\"gate\":\"bf16[6,1,1024,128]\",\"beta\":\"bf16[6,1,1024]\",\"a_log\":\"f32[6]\",\"delta_time_bias\":\"f32[768]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,1,6,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":1,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":\"f32[6,4,128]\",\"conv_weight_k\":\"f32[6,4,128]\",\"conv_weight_v\":\"f32[6,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true}": {
+    "{}": {
+      "compile_time_ms": 527.6945440564305,
+      "lower_time_ms": 99.3235888890922,
+      "evaluation_times_ms": [
+        108.710426,
+        108.557351,
+        108.620125,
+        108.549756,
+        108.520755
+      ],
+      "metadata": {},
+      "peak_memory_mb": 25.267288
+    }
+  },
+  "{\"query\":\"bf16[12,1,2048,128]\",\"key\":\"bf16[12,1,2048,128]\",\"value\":\"bf16[12,1,2048,128]\",\"gate\":\"bf16[12,1,2048,128]\",\"beta\":\"bf16[12,1,2048]\",\"a_log\":\"f32[12]\",\"delta_time_bias\":\"f32[1536]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,1,12,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":1,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":\"f32[12,4,128]\",\"conv_weight_k\":\"f32[12,4,128]\",\"conv_weight_v\":\"f32[12,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true}": {
+    "{}": {
+      "compile_time_ms": 705.7198649272323,
+      "lower_time_ms": 99.53348292037845,
+      "evaluation_times_ms": [
+        446.913785,
+        446.955381,
+        446.934355,
+        446.922814,
+        446.887447
+      ],
+      "metadata": {},
+      "peak_memory_mb": 96.270448
+    }
+  },
+  "{\"query\":\"bf16[3,1,1,128]\",\"key\":\"bf16[3,1,1,128]\",\"value\":\"bf16[3,1,1,128]\",\"gate\":\"bf16[3,1,1,128]\",\"beta\":\"bf16[3,1,1]\",\"a_log\":\"f32[3]\",\"delta_time_bias\":\"f32[384]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,1,3,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,1]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":1,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":\"f32[3,4,128]\",\"conv_weight_k\":\"f32[3,4,128]\",\"conv_weight_v\":\"f32[3,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true}": {
+    "{}": {
+      "compile_time_ms": 588.7757081072778,
+      "lower_time_ms": 112.48626583255827,
+      "evaluation_times_ms": [
+        0.071106,
+        0.070622,
+        0.07069,
+        0.070564,
+        0.070594
+      ],
+      "metadata": {},
+      "peak_memory_mb": 0.621923
+    }
+  },
+  "{\"query\":\"bf16[3,1,8,128]\",\"key\":\"bf16[3,1,8,128]\",\"value\":\"bf16[3,1,8,128]\",\"gate\":\"bf16[3,1,8,128]\",\"beta\":\"bf16[3,1,8]\",\"a_log\":\"f32[3]\",\"delta_time_bias\":\"f32[384]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,1,3,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,8]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":1,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":\"f32[3,4,128]\",\"conv_weight_k\":\"f32[3,4,128]\",\"conv_weight_v\":\"f32[3,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true}": {
+    "{}": {
+      "compile_time_ms": 782.4812769540586,
+      "lower_time_ms": 138.91786796739325,
+      "evaluation_times_ms": [
+        0.559869,
+        0.559204,
+        0.558975,
+        0.559072,
+        0.559196
+      ],
+      "metadata": {},
+      "peak_memory_mb": 0.702721
+    }
+  },
+  "{\"query\":\"bf16[3,1,64,128]\",\"key\":\"bf16[3,1,64,128]\",\"value\":\"bf16[3,1,64,128]\",\"gate\":\"bf16[3,1,64,128]\",\"beta\":\"bf16[3,1,64]\",\"a_log\":\"f32[3]\",\"delta_time_bias\":\"f32[384]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,16,3,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,64]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":16,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":\"f32[3,4,128]\",\"conv_weight_k\":\"f32[3,4,128]\",\"conv_weight_v\":\"f32[3,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true}": {
+    "{}": {
+      "compile_time_ms": 732.0602699765004,
+      "lower_time_ms": 148.93272297922522,
+      "evaluation_times_ms": [
+        4.393021,
+        4.393473,
+        4.393283,
+        4.393075,
+        4.393383
+      ],
+      "metadata": {},
+      "peak_memory_mb": 7.247313
+    }
+  },
+  "{\"query\":\"bf16[3,1,64,128]\",\"key\":\"bf16[3,1,64,128]\",\"value\":\"bf16[3,1,64,128]\",\"gate\":\"bf16[3,1,64,128]\",\"beta\":\"bf16[3,1,64]\",\"a_log\":\"f32[3]\",\"delta_time_bias\":\"f32[384]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,64,3,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,64]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":64,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":\"f32[3,4,128]\",\"conv_weight_k\":\"f32[3,4,128]\",\"conv_weight_v\":\"f32[3,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true}": {
+    "{}": {
+      "compile_time_ms": 873.5864518675953,
+      "lower_time_ms": 146.07505989260972,
+      "evaluation_times_ms": [
+        4.454707,
+        4.456085,
+        4.455818,
+        4.4551490000000005,
+        4.454654
+      ],
+      "metadata": {},
+      "peak_memory_mb": 26.121681
+    }
+  },
+  "{\"query\":\"bf16[6,1,64,128]\",\"key\":\"bf16[6,1,64,128]\",\"value\":\"bf16[6,1,64,128]\",\"gate\":\"bf16[6,1,64,128]\",\"beta\":\"bf16[6,1,64]\",\"a_log\":\"f32[6]\",\"delta_time_bias\":\"f32[768]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,16,6,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,64]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":16,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":\"f32[6,4,128]\",\"conv_weight_k\":\"f32[6,4,128]\",\"conv_weight_v\":\"f32[6,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true}": {
+    "{}": {
+      "compile_time_ms": 711.2673209630884,
+      "lower_time_ms": 140.4379240120761,
+      "evaluation_times_ms": [
+        8.9161,
+        8.914309,
+        8.912888,
+        8.915406,
+        8.915558
+      ],
+      "metadata": {},
+      "peak_memory_mb": 14.2982
+    }
+  },
+  "{\"query\":\"bf16[6,1,64,128]\",\"key\":\"bf16[6,1,64,128]\",\"value\":\"bf16[6,1,64,128]\",\"gate\":\"bf16[6,1,64,128]\",\"beta\":\"bf16[6,1,64]\",\"a_log\":\"f32[6]\",\"delta_time_bias\":\"f32[768]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,64,6,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,64]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":64,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":\"f32[6,4,128]\",\"conv_weight_k\":\"f32[6,4,128]\",\"conv_weight_v\":\"f32[6,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true}": {
+    "{}": {
+      "compile_time_ms": 746.044495026581,
+      "lower_time_ms": 172.12387797189876,
+      "evaluation_times_ms": [
+        8.927909,
+        8.924458,
+        8.924253,
+        8.929758,
+        8.926777
+      ],
+      "metadata": {},
+      "peak_memory_mb": 52.046936
+    }
+  },
+  "{\"query\":\"bf16[32,1,8192,128]\",\"key\":\"bf16[32,1,8192,128]\",\"value\":\"bf16[32,1,8192,128]\",\"gate\":\"bf16[32,1,8192,128]\",\"beta\":\"bf16[32,1,8192]\",\"a_log\":\"f32[32]\",\"delta_time_bias\":\"f32[4096]\",\"scale\":0.08838834764831845,\"initial_state\":null,\"output_final_state\":false,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,8192]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":25,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":null,\"conv_weight_k\":null,\"conv_weight_v\":null,\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":false}": {
+    "{}": {
+      "compile_time_ms": 1424.7660390101373,
+      "lower_time_ms": 215.42747505009174,
+      "evaluation_times_ms": [
+        4557.286682,
+        4557.058997,
+        4556.673207,
+        4556.692021,
+        4557.07978
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1008.485558
+    }
+  },
+  "{\"query\":\"bf16[32,1,8192,128]\",\"key\":\"bf16[32,1,8192,128]\",\"value\":\"bf16[32,1,8192,128]\",\"gate\":\"bf16[32,1,8192,128]\",\"beta\":\"bf16[32,1,8192]\",\"a_log\":\"f32[32]\",\"delta_time_bias\":\"f32[4096]\",\"scale\":0.08838834764831845,\"initial_state\":null,\"output_final_state\":false,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,8192]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":25,\"residual_checkpoint_name\":null,\"return_residuals\":true,\"conv_weight_q\":null,\"conv_weight_k\":null,\"conv_weight_v\":null,\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":false}": {
+    "{}": {
+      "compile_time_ms": 1714.2897320445627,
+      "lower_time_ms": 220.889694057405,
+      "evaluation_times_ms": [
+        4605.163549,
+        4605.350784,
+        4605.3503869999995,
+        4605.2120589999995,
+        4605.424848
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1008.485558
+    }
+  },
+  "{\"query\":\"bf16[32,1,8192,128]\",\"key\":\"bf16[32,1,8192,128]\",\"value\":\"bf16[32,1,8192,128]\",\"gate\":\"bf16[32,1,8192,1]\",\"beta\":\"bf16[32,1,8192]\",\"a_log\":null,\"delta_time_bias\":null,\"scale\":0.08838834764831845,\"initial_state\":null,\"output_final_state\":false,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":false,\"per_channel_gate\":false,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":null,\"context_parallel_metadata\":null,\"max_num_segments\":null,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":null,\"conv_weight_k\":null,\"conv_weight_v\":null,\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":false}": {
+    "{}": {
+      "compile_time_ms": 643.6077409889549,
+      "lower_time_ms": 77.9066439718008,
+      "evaluation_times_ms": [
+        4802.774453,
+        4802.974337,
+        4802.939353,
+        4802.9289,
+        4803.139433
+      ],
+      "metadata": {},
+      "peak_memory_mb": 941.753397
+    }
+  },
+  "{\"query\":\"bf16[3,1,128,128]\",\"key\":\"bf16[3,1,128,128]\",\"value\":\"bf16[3,1,128,128]\",\"gate\":\"bf16[3,1,128,128]\",\"beta\":\"bf16[3,1,128]\",\"a_log\":\"f32[3]\",\"delta_time_bias\":\"f32[384]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,1,3,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":1,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":\"f32[3,4,128]\",\"conv_weight_k\":\"f32[3,4,128]\",\"conv_weight_v\":\"f32[3,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true}": {
+    "{}": {
+      "compile_time_ms": 779.2797079309821,
+      "lower_time_ms": 105.80524895340204,
+      "evaluation_times_ms": [
+        8.43909,
+        8.438191,
+        8.437234,
+        8.437224,
+        8.436244
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2.088268
+    }
+  },
+  "{\"query\":\"bf16[3,1,512,128]\",\"key\":\"bf16[3,1,512,128]\",\"value\":\"bf16[3,1,512,128]\",\"gate\":\"bf16[3,1,512,128]\",\"beta\":\"bf16[3,1,512]\",\"a_log\":\"f32[3]\",\"delta_time_bias\":\"f32[384]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,1,3,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":1,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":\"f32[3,4,128]\",\"conv_weight_k\":\"f32[3,4,128]\",\"conv_weight_v\":\"f32[3,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true}": {
+    "{}": {
+      "compile_time_ms": 690.0061750784516,
+      "lower_time_ms": 120.00681203790009,
+      "evaluation_times_ms": [
+        35.417326,
+        29.222466,
+        28.601383,
+        27.741592,
+        27.74087
+      ],
+      "metadata": {},
+      "peak_memory_mb": 6.387281
+    }
+  },
+  "{\"query\":\"bf16[3,1,1024,128]\",\"key\":\"bf16[3,1,1024,128]\",\"value\":\"bf16[3,1,1024,128]\",\"gate\":\"bf16[3,1,1024,128]\",\"beta\":\"bf16[3,1,1024]\",\"a_log\":\"f32[3]\",\"delta_time_bias\":\"f32[384]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,1,3,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":null,\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":1,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":\"f32[3,4,128]\",\"conv_weight_k\":\"f32[3,4,128]\",\"conv_weight_v\":\"f32[3,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true}": {
+    "{}": {
+      "compile_time_ms": 774.4598889839835,
+      "lower_time_ms": 103.9363699965179,
+      "evaluation_times_ms": [
+        67.791862,
+        53.964591999999996,
+        53.953518,
+        53.958532,
+        53.952993
+      ],
+      "metadata": {},
+      "peak_memory_mb": 12.294737
+    }
+  },
+  "{\"query\":\"bf16[3,1,64,128]\",\"key\":\"bf16[3,1,64,128]\",\"value\":\"bf16[3,1,64,128]\",\"gate\":\"bf16[3,1,64,128]\",\"beta\":\"bf16[3,1,64]\",\"a_log\":\"f32[3]\",\"delta_time_bias\":\"f32[384]\",\"scale\":0.08838834764831845,\"initial_state\":\"f32[1,8,3,128,128]\",\"output_final_state\":true,\"use_qk_l2norm\":true,\"use_gate_in_kernel\":true,\"per_channel_gate\":true,\"chunk_size\":null,\"segment_ids\":\"i32[1,64]\",\"lower_bound\":-5.0,\"context_parallel_metadata\":null,\"max_num_segments\":8,\"residual_checkpoint_name\":null,\"return_residuals\":false,\"conv_weight_q\":\"f32[3,4,128]\",\"conv_weight_k\":\"f32[3,4,128]\",\"conv_weight_v\":\"f32[3,4,128]\",\"conv_bias_q\":null,\"conv_bias_k\":null,\"conv_bias_v\":null,\"use_conv1d_in_kernel\":true}": {
+    "{}": {
+      "compile_time_ms": 945.9327219519764,
+      "lower_time_ms": 140.5637450516224,
+      "evaluation_times_ms": [
+        4.380253,
+        4.379487,
+        4.380433,
+        4.37945,
+        4.380128
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4.101585
+    }
+  }
+}
