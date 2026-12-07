@@ -15,9 +15,11 @@
 """Utilities for numerics."""
 
 import abc
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent import futures
 import dataclasses
+import functools
+import math
 from typing import Any, cast
 
 import jax
@@ -57,6 +59,145 @@ class DiffSummary:
     return abs(a - b)
 
 
+# Element threshold and max chunk size for bounding float64 host copies.
+_DIFF_SUMMARY_CHUNK_SIZE = 16 * 1024 * 1024
+
+
+@jax.jit
+def _slice_axis0_index(x: jax.Array, idx: int) -> jax.Array:
+  return jax.lax.dynamic_slice_in_dim(x, idx, 1, axis=0).squeeze(0)
+
+
+@functools.partial(jax.jit, static_argnames=('rows_per_chunk',))
+def _slice_axis0_chunk(
+    x: jax.Array, chunk_idx: int, rows_per_chunk: int
+) -> jax.Array:
+  """Slices a chunk by index rather than element offset to stay within int32."""
+  if rows_per_chunk == 1:
+    return jax.lax.dynamic_slice_in_dim(x, chunk_idx, 1, axis=0)
+  n_rows = (x.shape[0] // rows_per_chunk) * rows_per_chunk
+  prefix = (
+      x if n_rows == x.shape[0] else jax.lax.slice_in_dim(x, 0, n_rows, axis=0)
+  )
+  grouped = prefix.reshape(-1, rows_per_chunk, *x.shape[1:])
+  return jax.lax.dynamic_slice_in_dim(grouped, chunk_idx, 1, axis=0)
+
+
+@functools.partial(jax.jit, static_argnames=('start',))
+def _slice_axis0_tail(x: jax.Array, start: int) -> jax.Array:
+  return jax.lax.slice_in_dim(x, start, x.shape[0], axis=0)
+
+
+def _iter_float64_chunks(
+    x: jax.Array | np.ndarray, chunk_size: int
+) -> Iterator[np.ndarray]:
+  """Yields flattened float64 chunks of `x` in row-major order."""
+  if x.size <= chunk_size:
+    yield np.asarray(x).astype(np.float64, copy=False).ravel()
+    return
+  row_size = math.prod(x.shape[1:])
+  if row_size > chunk_size:
+    for i in range(x.shape[0]):
+      sub = _slice_axis0_index(x, i) if isinstance(x, jax.Array) else x[i]
+      yield from _iter_float64_chunks(sub, chunk_size)
+    return
+  rows_per_chunk = chunk_size // row_size
+  n_chunks, remainder = divmod(x.shape[0], rows_per_chunk)
+  for chunk_idx in range(n_chunks):
+    if isinstance(x, jax.Array):
+      chunk = _slice_axis0_chunk(x, chunk_idx, rows_per_chunk)
+    else:
+      start = chunk_idx * rows_per_chunk
+      chunk = x[start : start + rows_per_chunk]
+    yield np.asarray(chunk).astype(np.float64, copy=False).ravel()
+  if remainder:
+    start = n_chunks * rows_per_chunk
+    chunk = (
+        _slice_axis0_tail(x, start) if isinstance(x, jax.Array) else x[start:]
+    )
+    yield np.asarray(chunk).astype(np.float64, copy=False).ravel()
+
+
+def _chunk_max_diff(
+    exp_chunk: np.ndarray,
+    act_chunk: np.ndarray,
+    abs_diff: np.ndarray,
+    equal_nan: bool,
+) -> tuple[float, float, float] | None:
+  """Returns `(max_abs_diff, expected_val, actual_val)` or `None` if all NaN."""
+  if equal_nan:
+    try:
+      idx = int(np.nanargmax(abs_diff))
+    except ValueError:
+      return None
+  else:
+    idx = int(np.argmax(abs_diff))
+  return float(abs_diff[idx]), float(exp_chunk[idx]), float(act_chunk[idx])
+
+
+def _array_diff_summary_chunked(
+    expected: jax.Array | np.ndarray,
+    actual: jax.Array | np.ndarray,
+    rtol: float,
+    atol: float,
+    equal_nan: bool,
+    chunk_size: int,
+) -> DiffSummary:
+  """Computes `DiffSummary` across bounded float64 chunks."""
+  l2_diff = 0.0
+  has_max = False
+  max_abs_diff = -1.0
+  expected_max_val = 0.0
+  actual_max_val = 0.0
+  num_close = 0
+
+  for exp_chunk, act_chunk in zip(
+      _iter_float64_chunks(expected, chunk_size),
+      _iter_float64_chunks(actual, chunk_size),
+      strict=True,
+  ):
+    diff = exp_chunk - act_chunk
+    abs_diff = np.abs(diff)
+    chunk_l2 = float(np.linalg.norm(diff))
+    if math.isnan(chunk_l2) or math.isnan(l2_diff):
+      l2_diff = math.nan
+    else:
+      l2_diff = math.hypot(l2_diff, chunk_l2)
+
+    if equal_nan or not (has_max and math.isnan(max_abs_diff)):
+      candidate = _chunk_max_diff(exp_chunk, act_chunk, abs_diff, equal_nan)
+      if candidate is not None:
+        chunk_max, exp_val, act_val = candidate
+        if not has_max or math.isnan(chunk_max) or chunk_max > max_abs_diff:
+          has_max = True
+          max_abs_diff = chunk_max
+          expected_max_val = exp_val
+          actual_max_val = act_val
+
+    del diff, abs_diff
+    num_close += int(
+        np.sum(
+            np.isclose(
+                act_chunk,
+                exp_chunk,
+                rtol=rtol,
+                atol=atol,
+                equal_nan=equal_nan,
+            )
+        )
+    )
+
+  if not has_max:
+    raise ValueError('All-NaN slice encountered')
+
+  return DiffSummary(
+      max_absolute_diff_values=(expected_max_val, actual_max_val),
+      percent_close=num_close / actual.size,
+      allclose=num_close == actual.size,
+      l2_diff=l2_diff,
+  )
+
+
 # Defaults taken from:
 # https://jax.readthedocs.io/en/latest/_autosummary/jax.numpy.isclose.html
 def array_diff_summary(
@@ -72,6 +213,10 @@ def array_diff_summary(
     raise ValueError('Arrays x and y must have the same shape.')
   if expected.dtype.name != actual.dtype.name:
     raise ValueError('Arrays x and y must have the same dtype.')
+  if expected.size > _DIFF_SUMMARY_CHUNK_SIZE:
+    return _array_diff_summary_chunked(
+        expected, actual, rtol, atol, equal_nan, _DIFF_SUMMARY_CHUNK_SIZE
+    )
 
   # Calculate statistics with increased precision.
   expected = np.array(expected).astype(np.float64)
