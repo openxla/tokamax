@@ -921,6 +921,11 @@ class PallasMosaicTpuKimiDeltaAttention(base.KimiDeltaAttention[Config, Any]):
           ]
       )
 
+    if local_state_indices and aligned_segment_ids is not None:
+      active = aligned_segment_ids > 0
+      starts = active & (aligned_segment_ids != jnp.pad(aligned_segment_ids[:, :-1], ((0, 0), (1, 0))))
+      aligned_segment_ids = jnp.where(active, jnp.cumsum(starts, axis=1), 0)
+
     if use_qk_l2norm and not use_conv1d_in_kernel:
       if use_inplace_packed and seg_prepared is not None:
         valid_4d = (seg_prepared > 0)[None, :, :, None]
