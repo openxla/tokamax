@@ -97,7 +97,10 @@ class PallasMosaicTpuRoutingMoe(base.RoutingMoe[Config]):
         num_xo_buffers=config.num_xo_buffers,
         num_w_buffers=config.num_w_buffers,
     )
-    moe_plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=config.remote_scatter)
+    plan = moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=config.remote_scatter,
+        gmm_plan=gmm_plan,
+    )
 
     out = modular.routing_moe(
         hidden_states=hidden_states,
@@ -115,8 +118,7 @@ class PallasMosaicTpuRoutingMoe(base.RoutingMoe[Config]):
         ep_axis=ep_axis,
         use_sp=use_sp,
         reduce_output=reduce_output,
-        moe_plan=moe_plan,
-        gmm_plan=gmm_plan,
+        plan=plan,
     )
     return out, None
 

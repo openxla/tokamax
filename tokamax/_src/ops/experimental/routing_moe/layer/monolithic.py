@@ -16,7 +16,6 @@
 
 import jax
 from jax import sharding
-from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import modular
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 
@@ -45,8 +44,7 @@ def apply_scoring_fn(scoring_fn: str, x: jax.Array) -> jax.Array:
         "ep_axis",
         "use_sp",
         "reduce_output",
-        "moe_plan",
-        "gmm_plan",
+        "plan",
     )
 )
 def gated_routing_moe(
@@ -67,8 +65,7 @@ def gated_routing_moe(
     ep_axis: str | None,
     use_sp: bool = False,
     reduce_output: bool = True,
-    moe_plan: moe_plan_lib.RoutingMoEPlan | None = None,
-    gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
+    plan: moe_plan_lib.RoutingMoEPlan | None = None,
     ep_shard_idx: jax.Array | None = None,
 ) -> jax.Array:
   """Route tokens in hidden_state into each experts based on routing.
@@ -94,8 +91,7 @@ def gated_routing_moe(
     ep_axis: expert parallelism axis name.
     use_sp: use sequence parallelism.
     reduce_output: reduce output across devices.
-    moe_plan: optional MoE layer execution plan.
-    gmm_plan: optional GMM kernel execution plan.
+    plan: optional MoE layer execution plan.
     ep_shard_idx: optional int32 [num_shards] that holds each ep_shard's index.
 
   Returns:
@@ -123,7 +119,6 @@ def gated_routing_moe(
       ep_axis=ep_axis,
       use_sp=use_sp,
       reduce_output=reduce_output,
-      moe_plan=moe_plan,
-      gmm_plan=gmm_plan,
+      plan=plan,
       ep_shard_idx=ep_shard_idx,
   )

@@ -25,7 +25,6 @@ from tokamax._src.ops.experimental.routing_moe.combine import kernel as combine
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel as gmm
-from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import config
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
@@ -126,7 +125,6 @@ def _routing_moe_local(
     ep_shard_idx: jax.Array | None,
     *,
     cfg: config.RoutingMoEConfig,
-    gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
 ) -> jax.Array:
   """MPMD MoE function that invokes io kernels and routing gmm."""
 
@@ -149,7 +147,7 @@ def _routing_moe_local(
 
   # Step 2: Preprocess inputs for routing gmm.
   # If SP is used, this must be done before all-gather to reduce cost.
-  x_compact = pack.input_pack(x, cfg.gmm_in_format)
+  x_compact = pack.input_pack(x, cfg.gmm_in_format, plan=cfg.plan.pack_plan)
 
   if cfg.use_sp:
     # Step 3: If input is not replicated (SP), perform all-gather.
@@ -195,13 +193,15 @@ def _routing_moe_local(
       out_format=cfg.gmm_out_format,
       group_offset=group_offset,
       row_group=row_group,
-      custom_plan=gmm_plan,
+      custom_plan=cfg.plan.gmm_plan,
   )
 
   # Step 6: Postprocess outputs from routing gmm. With remote_scatter or
   # without EP sharding, every row in gmm_res is valid on this shard.
   if cfg.plan.remote_scatter or cfg.ep_axis is None:
-    out = combine.output_reduce_unpack(gmm_res, topk_weights)
+    out = combine.output_reduce_unpack(
+        gmm_res, topk_weights, plan=cfg.plan.combine_plan
+    )
   else:
     out = combine.output_reduce_unpack(
         gmm_res,
@@ -209,6 +209,7 @@ def _routing_moe_local(
         topk_indices,
         group_offset,
         local_num_experts,
+        plan=cfg.plan.combine_plan,
     )
 
   # Step 7: Combine across devices.
@@ -235,8 +236,7 @@ def _routing_moe_local(
         "ep_axis",
         "use_sp",
         "reduce_output",
-        "moe_plan",
-        "gmm_plan",
+        "plan",
     )
 )
 def routing_moe(
@@ -255,8 +255,7 @@ def routing_moe(
     ep_axis: str | None,
     use_sp: bool = False,
     reduce_output: bool = True,
-    moe_plan: moe_plan_lib.RoutingMoEPlan | None = None,
-    gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
+    plan: moe_plan_lib.RoutingMoEPlan | None = None,
     ep_shard_idx: jax.Array | None = None,
 ) -> jax.Array:
   """Route tokens in hidden_states into each expert based on routing.
@@ -280,8 +279,7 @@ def routing_moe(
     ep_axis: expert parallelism axis name.
     use_sp: use sequence parallelism.
     reduce_output: reduce output across devices.
-    moe_plan: optional MoE layer execution plan.
-    gmm_plan: optional GMM kernel execution plan.
+    plan: optional MoE layer execution plan.
     ep_shard_idx: optional int32 [num_shards] that holds each ep_shard's index.
 
   Returns:
@@ -299,12 +297,11 @@ def routing_moe(
   ).spec
   w2_spec = arg.SingleWeightWrapper.create(w2, w2_scale, w2_bias).spec
   resolved_plan = moe_plan_lib.ResolvedMoEPlan.create(
-      moe_plan,
+      plan,
       x_dtype=hidden_states.dtype,
       local_num_tokens=hidden_states.shape[0] // num_gather_shards,
       w1_spec=w1_spec,
       num_gather_shards=num_gather_shards,
-      gmm_plan=gmm_plan,
       w2_spec=w2_spec,
       tpu_info=extended_tpu_info.get_extended_tpu_info(mesh=mesh),
   )
@@ -325,7 +322,6 @@ def routing_moe(
       functools.partial(
           _routing_moe_local,
           cfg=cfg,
-          gmm_plan=gmm_plan,
       ),
       mesh=mesh,
       in_specs=(

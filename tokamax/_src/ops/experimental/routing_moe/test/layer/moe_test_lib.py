@@ -23,7 +23,6 @@ import jax
 from jax import sharding
 import jax.numpy as jnp
 from tokamax._src import test_utils
-from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import config as layer_config
 from tokamax._src.ops.experimental.routing_moe.layer import modular
 from tokamax._src.ops.experimental.routing_moe.layer import monolithic
@@ -349,8 +348,7 @@ def _reduce(out: jax.Array, *, mesh: Mesh, layout: WeightLayout) -> jax.Array:
         "layout",
         "mesh",
         "reduce_output",
-        "moe_plan",
-        "gmm_plan",
+        "plan",
     )
 )
 def _run_moe(
@@ -361,8 +359,7 @@ def _run_moe(
     layout: WeightLayout,
     mesh: Mesh,
     reduce_output: bool = True,
-    moe_plan: moe_plan_lib.RoutingMoEPlan | None = None,
-    gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
+    plan: moe_plan_lib.RoutingMoEPlan | None = None,
 ) -> jax.Array:
   """Runs execution mode on routed and optional shared experts, then reduces."""
   routed_kwargs = dict(
@@ -378,8 +375,7 @@ def _run_moe(
       ep_axis=layout.sharding.ep_axis,
       use_sp=layout.use_sp,
       reduce_output=reduce_output,
-      moe_plan=moe_plan,
-      gmm_plan=gmm_plan,
+      plan=plan,
   )
 
   match mode:
@@ -448,8 +444,7 @@ class MoECase:
       mode: Mode,
       *,
       reduce_output: bool = True,
-      moe_plan: moe_plan_lib.RoutingMoEPlan | None = None,
-      gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
+      plan: moe_plan_lib.RoutingMoEPlan | None = None,
   ) -> jax.Array:
     """Runs `mode` on `sharded` and blocks until the output is ready."""
     out = _run_moe(
@@ -459,8 +454,7 @@ class MoECase:
         layout=self.layout,
         mesh=self.mesh,
         reduce_output=reduce_output,
-        moe_plan=moe_plan,
-        gmm_plan=gmm_plan,
+        plan=plan,
     )
     return jax.block_until_ready(out)
 
@@ -468,16 +462,16 @@ class MoECase:
       self,
       actual: jax.Array,
       *,
-      moe_plan: moe_plan_lib.RoutingMoEPlan | None = None,
+      plan: moe_plan_lib.RoutingMoEPlan | None = None,
   ) -> None:
     """Asserts that `actual` matches `reference_moe` on `raw`."""
     expected = helper_reference.reference_moe(
         self.raw, self.shape, fold_shared_expert=self.layout.fold_shared_expert
     )
     is_scatter_quant = (
-        moe_plan is not None
-        and moe_plan.scatter_format is not None
-        and moe_plan.scatter_format.quant is not None
+        plan is not None
+        and plan.scatter_format is not None
+        and plan.scatter_format.quant is not None
     )
     is_quant = self.shape.w_dtype is not None or is_scatter_quant
     if self.shape.w_block_scaled and self.shape.w_dtype == jnp.dtype(
@@ -499,7 +493,7 @@ class MoECase:
       case: helper_cases.Case,
       layout: WeightLayout | None = None,
       *,
-      moe_plan: moe_plan_lib.RoutingMoEPlan | None = None,
+      plan: moe_plan_lib.RoutingMoEPlan | None = None,
       seed: int = 1234,
   ) -> Self:
     """Builds and shards the layer inputs of `case` for `layout`."""
@@ -507,7 +501,7 @@ class MoECase:
       layout = WeightLayout(case.sharding)
     else:
       case = dataclasses.replace(case, sharding=layout.sharding)
-    remote_scatter = moe_plan is not None and bool(moe_plan.remote_scatter)
+    remote_scatter = plan is not None and bool(plan.remote_scatter)
     helper_util.check_moe_supported(case, remote_scatter=remote_scatter)
     aligned = dataclasses.replace(
         case.shape,

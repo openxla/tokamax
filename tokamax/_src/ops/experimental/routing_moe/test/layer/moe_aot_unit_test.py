@@ -28,12 +28,15 @@ from jax.experimental import topologies
 import jax.numpy as jnp
 from tokamax._src import config as config_lib
 from tokamax._src.ops.experimental.routing_moe.adaptor import pallas_mosaic_tpu
+from tokamax._src.ops.experimental.routing_moe.combine import plan as combine_plan_lib
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import modular
+from tokamax._src.ops.experimental.routing_moe.layer import monolithic
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
+from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_hlo
 
 jax.config.parse_flags_with_absl()
@@ -667,8 +670,10 @@ class MoEAotUnitTest(parameterized.TestCase):
         tp_axis=None,
         ep_axis="ep",
         use_sp=True,
-        moe_plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter),
-        gmm_plan=gmm_plan,
+        plan=moe_plan_lib.RoutingMoEPlan(
+            remote_scatter=remote_scatter,
+            gmm_plan=gmm_plan,
+        ),
     )
     hlo_text = lowered.as_text("hlo")
     local_routed_rows = (
@@ -685,6 +690,106 @@ class MoEAotUnitTest(parameterized.TestCase):
       )
     else:
       self.assertIsNone(match, msg=hlo_text)
+
+  @parameterized.product(
+      mode=["modular", "monolithic"],
+      remote_scatter=[False, True],
+  )
+  def test_routing_moe_forwards_kernel_plans_aot(
+      self,
+      mode: str,
+      remote_scatter: bool,
+  ):
+    """Verifies pack, gmm, and combine plans are forwarded to each kernel."""
+    (
+        mesh,
+        ep_sharding,
+        hidden_states,
+        topk_weights,
+        topk_indices,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+    ) = self._make_ep_aot_inputs(
+        topology_name="tpu7x=2x2x1",
+        local_num_tokens=64,
+        hidden=512,
+    )
+    gating_output = jax.ShapeDtypeStruct(
+        (hidden_states.shape[0], w1.shape[0]),
+        jnp.bfloat16,
+        sharding=ep_sharding,
+    )
+
+    def _lower(plan: moe_plan_lib.RoutingMoEPlan):
+      if mode == "modular":
+        return modular.routing_moe.lower(
+            hidden_states,
+            topk_weights,
+            topk_indices,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            None,
+            None,
+            mesh=mesh,
+            activation="silu",
+            tp_axis=None,
+            ep_axis="ep",
+            use_sp=True,
+            plan=plan,
+        )
+      return monolithic.gated_routing_moe.lower(
+          hidden_states,
+          gating_output,
+          w1,
+          w2,
+          w1_scale,
+          w2_scale,
+          None,
+          None,
+          topk=topk_indices.shape[-1],
+          renormalize=True,
+          mesh=mesh,
+          activation="silu",
+          scoring_fn="softmax",
+          tp_axis=None,
+          ep_axis="ep",
+          use_sp=True,
+          plan=plan,
+      )
+
+    lowered = _lower(
+        moe_plan_lib.RoutingMoEPlan(
+            remote_scatter=remote_scatter,
+            gmm_plan=gmm_plan_lib.RoutingGmmPlan(tile_m=32),
+            pack_plan=pack_plan_lib.InputPackPlan(tile_rows=16),
+            combine_plan=combine_plan_lib.OutputReducePlan(tokens_per_batch=16),
+        )
+    )
+    self.assertIn("tpu_custom_call", lowered.as_text("hlo"))
+
+    with self.assertRaisesRegex(ValueError, "num_buffers .* must be positive"):
+      _lower(
+          moe_plan_lib.RoutingMoEPlan(
+              remote_scatter=remote_scatter,
+              pack_plan=pack_plan_lib.InputPackPlan(num_buffers=0),
+          )
+      )
+
+    with self.assertRaisesRegex(
+        ValueError, "num_input_buffers .* must be at least 2"
+    ):
+      _lower(
+          moe_plan_lib.RoutingMoEPlan(
+              remote_scatter=remote_scatter,
+              combine_plan=combine_plan_lib.OutputReducePlan(
+                  num_input_buffers=1
+              ),
+          )
+      )
 
 
 if __name__ == "__main__":

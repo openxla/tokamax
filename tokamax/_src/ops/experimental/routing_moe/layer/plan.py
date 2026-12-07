@@ -25,12 +25,14 @@ from typing import Self
 
 import jax
 import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.combine import plan as combine_plan_lib
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
+from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan_lib
 
 
 def _auto_scatter_dtype(
@@ -73,6 +75,10 @@ class RoutingMoEPlan:
   gather_format: out_format.ActivationFormat | None = None
   # Output format of routing_gmm fed into output_reduce_unpack.
   scatter_format: out_format.ActivationFormat | None = None
+  # Unresolved sub-kernel plans are forwarded to each kernel to resolve locally.
+  gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None
+  pack_plan: pack_plan_lib.InputPackPlan | None = None
+  combine_plan: combine_plan_lib.OutputReducePlan | None = None
   # Minimum per-shard tokens to auto-enable quantized activation all-gather.
   quant_gather_min_local_tokens: int | None = None
 
@@ -94,7 +100,6 @@ def _should_use_quant_gather(
     local_num_tokens: int | None,
     w1_spec: tensor_spec.WeightSpec | None,
     num_gather_shards: int,
-    gmm_plan: gmm_plan_lib.RoutingGmmPlan | None,
     tpu_info: extended_tpu_info.ExtendedTpuInfo | None,
 ) -> jnp.dtype | None:
   """Returns quantized `gather_format` dtype when auto-enabled, else None."""
@@ -114,7 +119,7 @@ def _should_use_quant_gather(
     return None
 
   gather_dtype = gmm_plan_lib.preferred_prequant_x_dtype(
-      gmm_plan, x_dtype=x_dtype, w=w1_spec, tpu_info=tpu_info
+      plan.gmm_plan, x_dtype=x_dtype, w=w1_spec, tpu_info=tpu_info
   )
   fp8_dtype = jnp.dtype(jnp.float8_e4m3fn)
   # pack.input_pack currently quantizes only to float8_e4m3fn.
@@ -149,6 +154,10 @@ class ResolvedMoEPlan:
   remote_scatter: bool
   gather_format: out_format.ResolvedActivationFormat
   scatter_format: out_format.ResolvedActivationFormat
+  # Sub-kernel plans remain unresolved so each kernel resolves its own locally.
+  gmm_plan: gmm_plan_lib.RoutingGmmPlan | None
+  pack_plan: pack_plan_lib.InputPackPlan | None
+  combine_plan: combine_plan_lib.OutputReducePlan | None
 
   @classmethod
   def create(
@@ -159,7 +168,6 @@ class ResolvedMoEPlan:
       local_num_tokens: int | None = None,
       w1_spec: tensor_spec.WeightSpec | None = None,
       num_gather_shards: int = 1,
-      gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
       w2_spec: tensor_spec.WeightSpec | None = None,
       tpu_info: extended_tpu_info.ExtendedTpuInfo | None = None,
   ) -> Self:
@@ -173,8 +181,6 @@ class ResolvedMoEPlan:
       w1_spec: Gate/up weight spec, or `None` to disable auto quant gather.
       num_gather_shards: Number of shards participating in activation all-gather
         (`1` when inputs are already replicated).
-      gmm_plan: Optional GMM plan override, or `None` to use default GMM
-        planning heuristics.
       w2_spec: Down weight spec, or `None` to disable auto quant scatter.
       tpu_info: Target TPU hardware info, or `None` to disable auto quant gather
         and auto quant scatter.
@@ -196,7 +202,6 @@ class ResolvedMoEPlan:
             local_num_tokens=local_num_tokens,
             w1_spec=w1_spec,
             num_gather_shards=num_gather_shards,
-            gmm_plan=gmm_plan,
             tpu_info=tpu_info,
         )
     ) is not None:
@@ -219,7 +224,7 @@ class ResolvedMoEPlan:
             remote_scatter=remote_scatter,
             x_dtype=jnp.dtype(x_dtype),
             w2_spec=w2_spec,
-            gmm_plan=gmm_plan,
+            gmm_plan=plan.gmm_plan,
             tpu_info=tpu_info,
         )
     ) is not None:
@@ -239,4 +244,7 @@ class ResolvedMoEPlan:
         remote_scatter=remote_scatter,
         gather_format=gather_format,
         scatter_format=scatter_format,
+        gmm_plan=plan.gmm_plan,
+        pack_plan=plan.pack_plan,
+        combine_plan=plan.combine_plan,
     )

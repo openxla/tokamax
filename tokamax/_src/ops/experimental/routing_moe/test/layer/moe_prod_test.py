@@ -77,7 +77,7 @@ class MoEProdTest(moe_test_base.MoETestCase):
         layout,
         reduce_output=remote_scatter,
         capture_xprof=True,
-        moe_plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter),
+        plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter),
     )
 
   @parameterized.product(
@@ -106,14 +106,14 @@ class MoEProdTest(moe_test_base.MoETestCase):
         helper_cases.MoESharding(ep=4),
     )
     layout = moe_test_lib.WeightLayout(case.sharding, use_sp=use_sp)
-    moe_plan = moe_plan_lib.RoutingMoEPlan(
+    plan = moe_plan_lib.RoutingMoEPlan(
         remote_scatter=remote_scatter, scatter_format=scatter_format
     )
     self.check_case(
         case,
         layout,
         capture_xprof=True,
-        moe_plan=moe_plan,
+        plan=plan,
     )
 
   @parameterized.named_parameters(
@@ -132,7 +132,7 @@ class MoEProdTest(moe_test_base.MoETestCase):
         helper_cases.QWEN_38_FLASH_NEXT_8,
         reduce_output=False,
         capture_xprof=True,
-        gmm_plan=gmm_plan,
+        plan=moe_plan_lib.RoutingMoEPlan(gmm_plan=gmm_plan),
     )
 
 

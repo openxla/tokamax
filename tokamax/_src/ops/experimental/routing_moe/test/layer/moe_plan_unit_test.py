@@ -19,11 +19,13 @@ from absl.testing import parameterized
 import jax
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.combine import plan as combine_plan
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan
+from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
 
 _DEFAULT_SUBCHANNEL = tensor_spec.SubchannelQuantSpec(
     block_size=512, is_replicated_scale=False
@@ -312,19 +314,24 @@ class MoEPlanTest(parameterized.TestCase):
       expected_fp8: bool,
       expected_dtype: jax.typing.DTypeLike | None = None,
   ):
-    if gather_format is None and quant_gather_min_local_tokens is None:
+    if matmul_dtype is None and x_quant_block_size is None:
+      user_gmm_plan = None
+    else:
+      user_gmm_plan = gmm_plan.RoutingGmmPlan(
+          matmul_dtype=matmul_dtype,
+          x_quant_block_size=x_quant_block_size,
+      )
+    if (
+        gather_format is None
+        and quant_gather_min_local_tokens is None
+        and user_gmm_plan is None
+    ):
       plan = None
     else:
       plan = moe_plan.RoutingMoEPlan(
           gather_format=gather_format,
+          gmm_plan=user_gmm_plan,
           quant_gather_min_local_tokens=quant_gather_min_local_tokens,
-      )
-    if matmul_dtype is None and x_quant_block_size is None:
-      resolved_gmm_plan = None
-    else:
-      resolved_gmm_plan = gmm_plan.RoutingGmmPlan(
-          matmul_dtype=matmul_dtype,
-          x_quant_block_size=x_quant_block_size,
       )
     if w1_dtype is None:
       w1_spec = None
@@ -344,7 +351,6 @@ class MoEPlanTest(parameterized.TestCase):
         local_num_tokens=local_num_tokens,
         w1_spec=w1_spec,
         num_gather_shards=num_gather_shards,
-        gmm_plan=resolved_gmm_plan,
         tpu_info=None if chip is None else _tpu_info(chip),
     )
     if expected_fp8:
@@ -484,13 +490,15 @@ class MoEPlanTest(parameterized.TestCase):
       scatter_format: out_format_lib.ActivationFormat | None = None,
       expected: out_format_lib.ResolvedActivationFormat,
   ):
-    plan = moe_plan.RoutingMoEPlan(
-        remote_scatter=remote_scatter, scatter_format=scatter_format
-    )
-    resolved_gmm_plan = (
+    user_gmm_plan = (
         None
         if gmm_tile_n is None
         else gmm_plan.RoutingGmmPlan(tile_n=gmm_tile_n)
+    )
+    plan = moe_plan.RoutingMoEPlan(
+        remote_scatter=remote_scatter,
+        scatter_format=scatter_format,
+        gmm_plan=user_gmm_plan,
     )
     if w2_dtype is None:
       w2_spec = None
@@ -508,10 +516,32 @@ class MoEPlanTest(parameterized.TestCase):
         plan,
         x_dtype=x_dtype,
         w2_spec=w2_spec,
-        gmm_plan=resolved_gmm_plan,
         tpu_info=None if chip is None else _tpu_info(chip),
     )
     self.assertEqual(resolved.scatter_format, expected)
+
+  def test_resolved_moe_plan_preserves_unresolved_kernel_plans(self):
+    default_resolved = moe_plan.ResolvedMoEPlan.create(
+        None, x_dtype=jnp.bfloat16
+    )
+    self.assertIsNone(default_resolved.gmm_plan)
+    self.assertIsNone(default_resolved.pack_plan)
+    self.assertIsNone(default_resolved.combine_plan)
+
+    user_gmm_plan = gmm_plan.RoutingGmmPlan(tile_m=32)
+    user_pack_plan = pack_plan.InputPackPlan(tile_rows=16)
+    user_combine_plan = combine_plan.OutputReducePlan(tokens_per_batch=16)
+    resolved = moe_plan.ResolvedMoEPlan.create(
+        moe_plan.RoutingMoEPlan(
+            gmm_plan=user_gmm_plan,
+            pack_plan=user_pack_plan,
+            combine_plan=user_combine_plan,
+        ),
+        x_dtype=jnp.bfloat16,
+    )
+    self.assertIs(resolved.gmm_plan, user_gmm_plan)
+    self.assertIs(resolved.pack_plan, user_pack_plan)
+    self.assertIs(resolved.combine_plan, user_combine_plan)
 
 
 if __name__ == "__main__":
