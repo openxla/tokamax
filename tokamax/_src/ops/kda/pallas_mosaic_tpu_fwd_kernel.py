@@ -1285,12 +1285,16 @@ def _fused_gate_intra_kernel(
     kg = k_f32 * exp2(g_last - g_cumsum)
 
   # --- Store all MB heads ---
-  u_out_ref[:, 0, 0] = u.astype(u_out_ref.dtype)
-  w_out_ref[:, 0, 0] = w.astype(w_out_ref.dtype)
-  kg_out_ref[:, 0, 0] = kg.astype(kg_out_ref.dtype)
-  Aqk_out_ref[:, 0, 0] = Aqk.astype(Aqk_out_ref.dtype)
+  def bridge(value, dtype):
+    rounded = value.astype(dtype)
+    return jax.lax.optimization_barrier(rounded) if get_interpret() else rounded
+
+  u_out_ref[:, 0, 0] = bridge(u, u_out_ref.dtype)
+  w_out_ref[:, 0, 0] = bridge(w, w_out_ref.dtype)
+  kg_out_ref[:, 0, 0] = bridge(kg, kg_out_ref.dtype)
+  Aqk_out_ref[:, 0, 0] = bridge(Aqk, Aqk_out_ref.dtype)
   if Akk_inv_out_ref is not None:
-    Akk_inv_out_ref[:, 0, 0] = A_inv.astype(Akk_inv_out_ref.dtype)
+    Akk_inv_out_ref[:, 0, 0] = bridge(A_inv, Akk_inv_out_ref.dtype)
   g_cumsum_out_ref[:, 0, 0] = g_cumsum
 
 
