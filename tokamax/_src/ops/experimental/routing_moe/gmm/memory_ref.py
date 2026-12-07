@@ -854,6 +854,7 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
   """
 
   recv_sem: hijax.TransformedRef
+  sync_sem: hijax.TransformedRef
 
   @classmethod
   @override
@@ -863,7 +864,12 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
   @classmethod
   @override
   def output(cls, *args: Any, **kwargs: Any) -> Self:
-    return super().output(*args, recv_sem=pltpu.SemaphoreType.DMA(()), **kwargs)
+    return super().output(
+        *args,
+        recv_sem=pltpu.SemaphoreType.DMA(()),
+        sync_sem=pltpu.SemaphoreType.REGULAR,
+        **kwargs,
+    )
 
   @override
   def _copy_out_row(
@@ -903,19 +909,22 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
     axis, ep = self.cfg.spec.scatter.remote_axis, self.cfg.spec.size_ep
     assert axis is not None
 
-    def signal_all(sem):
-      for i in range(ep):
-        pl.semaphore_signal(sem, 1, device_id={axis: jnp.int32(i)})
-      pl.semaphore_wait(sem, ep)
+    barrier_sem = pltpu.get_barrier_semaphore()
+    for i in range(ep):
+      pl.semaphore_signal(barrier_sem, 1, device_id={axis: jnp.int32(i)})
+    # TODO: Perform wait just before first copy out and
+    # allow the wait to be overlapped with compute.
+    pl.semaphore_wait(barrier_sem, ep)
 
-    signal_all(pltpu.get_barrier_semaphore())
-    pl.run_scoped(signal_all, pltpu.SemaphoreType.REGULAR)
+    for i in range(ep):
+      pl.semaphore_signal(self.sync_sem, 1, device_id={axis: jnp.int32(i)})
 
   @override
   def epilogue(self, dst_ref: hijax.TransformedRef) -> None:
     # Wait for every row owned here before the output is read.
     recv = dst_ref.at[pl.ds(0, self.act_cfg.spec.row_size)]
     pltpu.make_async_copy(recv, recv, self.recv_sem).wait()
+    pl.semaphore_wait(self.sync_sem, self.cfg.spec.size_ep)
 
 
 def _get_buffered_ref(mode: config.RoutingMode) -> type[RoutingBufferedRef]:
