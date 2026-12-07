@@ -50,6 +50,7 @@ class RoutingMoe(op.Op[Any, jax.Array, None, _Config, Any]):
       ep_axis: str | None = None,
       use_sp: bool = False,
       reduce_output: bool = True,
+      ep_shard_idx: Int[Array | AbstractArray, "S"] | None = None,
       *,
       return_residuals: bool = False,
   ) -> op.BoundArguments:
@@ -62,6 +63,17 @@ class RoutingMoe(op.Op[Any, jax.Array, None, _Config, Any]):
       raise ValueError(
           f"topk_weights tokens {topk_weights.shape[0]} does not match"
           f" hidden_states tokens {hidden_states.shape[0]}."
+      )
+    if (
+        ep_shard_idx is not None
+        and ep_axis is not None
+        and mesh is not None
+        and ep_axis in mesh.shape
+        and ep_shard_idx.shape[0] != mesh.shape[ep_axis]
+    ):
+      raise ValueError(
+          f"ep_shard_idx length {ep_shard_idx.shape[0]} does not match"
+          f" mesh axis {ep_axis!r} size {mesh.shape[ep_axis]}."
       )
     return super().bind(
         hidden_states=hidden_states,
@@ -79,6 +91,7 @@ class RoutingMoe(op.Op[Any, jax.Array, None, _Config, Any]):
         ep_axis=ep_axis,
         use_sp=use_sp,
         reduce_output=reduce_output,
+        ep_shard_idx=ep_shard_idx,
         return_residuals=return_residuals,
     )
 
@@ -101,6 +114,7 @@ class RoutingMoe(op.Op[Any, jax.Array, None, _Config, Any]):
       ep_axis: str | None = None,
       use_sp: bool = False,
       reduce_output: bool = True,
+      ep_shard_idx: Int[Array, "S"] | None = None,
       *,
       return_residuals: bool = False,
       config: _Config | None = None,
@@ -123,6 +137,7 @@ class RoutingMoe(op.Op[Any, jax.Array, None, _Config, Any]):
             ep_axis=ep_axis,
             use_sp=use_sp,
             reduce_output=reduce_output,
+            ep_shard_idx=ep_shard_idx,
         ),
         None,
     )
