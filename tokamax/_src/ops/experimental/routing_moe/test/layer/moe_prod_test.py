@@ -119,17 +119,31 @@ class MoEProdTest(moe_test_base.MoETestCase):
   @parameterized.named_parameters(
       dict(
           testcase_name="_unfused",
+          # Unfused GMM requires local_intermediate_size % 256 == 0
+          # (QWEN_35_397B has intermediate_size=1024).
+          case=helper_cases.Case(
+              "qwen_35_397b_8_ep4",
+              helper_shapes.QWEN_35_397B,
+              8,
+              helper_cases.MoESharding(ep=4),
+          ),
           gmm_plan=gmm_plan_lib.RoutingGmmPlan(fuse_up_and_down=False),
       ),
       dict(
           testcase_name="_tm32_b3",
+          case=helper_cases.QWEN_38_FLASH_NEXT_8,
           gmm_plan=gmm_plan_lib.RoutingGmmPlan(tile_m=32, num_w_buffers=3),
       ),
   )
-  def test_gmm_plan(self, gmm_plan: gmm_plan_lib.RoutingGmmPlan):
+  def test_gmm_plan(
+      self,
+      *,
+      case: helper_cases.Case,
+      gmm_plan: gmm_plan_lib.RoutingGmmPlan,
+  ):
     """Runs a production case with gmm plans other than the default one."""
     self.check_case(
-        helper_cases.QWEN_38_FLASH_NEXT_8,
+        case,
         reduce_output=False,
         capture_xprof=True,
         plan=moe_plan_lib.RoutingMoEPlan(gmm_plan=gmm_plan),

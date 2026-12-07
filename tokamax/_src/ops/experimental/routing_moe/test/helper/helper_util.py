@@ -155,10 +155,22 @@ def check_gmm_supported(
 
 
 def check_moe_supported(
-    case: helper_cases.Case, *, remote_scatter: bool = False
+    case: helper_cases.Case,
+    *,
+    remote_scatter: bool = False,
+    fused_up_and_down: bool = True,
 ) -> None:
-  """Skips the test if `case` or the mesh layout is unsupported."""
-  check_gmm_supported(case)
+  """Skips the test if `case` or the mesh layout is unsupported.
+
+  Args:
+    case: The test case.
+    remote_scatter: Whether the test uses remote scatter, which is not yet
+      supported with hybrid EP+TP sharding.
+    fused_up_and_down: Whether the MoE layer runs gate/up and down fused, which
+      supports intermediate sizes that aren't a multiple of 256. Defaults to
+      True because MoE always supplies `w2` and fuses up/down by default.
+  """
+  check_gmm_supported(case, fused_up_and_down=fused_up_and_down)
   check_reference_hbm(case)
   if remote_scatter and case.sharding.ep > 1 and case.sharding.tp > 1:
     raise absltest.SkipTest(

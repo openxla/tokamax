@@ -857,7 +857,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
       out_dtype: jax.typing.DTypeLike | None,
   ):
     case = gmm_test_lib.GmmCase.make_case(
-        case_spec, quant_w1=True, quant_w2=True
+        case_spec, quant_w1=True, quant_w2=True, fused_up_and_down=True
     )
     routing = case.routing
     kwargs = dict(

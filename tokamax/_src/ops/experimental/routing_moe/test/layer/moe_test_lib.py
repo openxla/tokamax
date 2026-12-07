@@ -502,7 +502,17 @@ class MoECase:
     else:
       case = dataclasses.replace(case, sharding=layout.sharding)
     remote_scatter = plan is not None and bool(plan.remote_scatter)
-    helper_util.check_moe_supported(case, remote_scatter=remote_scatter)
+    gmm_plan = None if plan is None else plan.gmm_plan
+    fused_up_and_down = (
+        gmm_plan is None
+        or gmm_plan.fuse_up_and_down is None
+        or gmm_plan.fuse_up_and_down
+    )
+    helper_util.check_moe_supported(
+        case,
+        remote_scatter=remote_scatter,
+        fused_up_and_down=fused_up_and_down,
+    )
     aligned = dataclasses.replace(
         case.shape,
         intermediate_size=case.local_intermediate_size * layout.sharding.tp,
