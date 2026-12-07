@@ -197,7 +197,11 @@ def forward(
     )
     permutation = inverse = ordered = None
   else:
-    ids, permutation, inverse, ordered = _packing(segment_ids)
+    from tokamax._src.ops.kda.utils import canonicalize_packed_segment_ids
+    valid_ids = jnp.where((segment_ids > 0) & (segment_ids <= max_num_segments), segment_ids, 0)
+    spans, _, _ = canonicalize_packed_segment_ids(valid_ids)
+    ids, permutation, inverse, ordered = _packing(spans)
+    capacity = tokens
 
   def run(reorder):
     args = (q, k, v, g, beta.transpose(1, 2, 0))
