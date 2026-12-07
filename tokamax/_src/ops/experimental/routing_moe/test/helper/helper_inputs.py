@@ -21,6 +21,8 @@ import statistics
 from typing import Self
 
 import jax
+from jax.experimental import mesh_utils
+from jax.experimental import topologies
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src import block_scaled as block_scaled_lib
@@ -59,6 +61,88 @@ def make_mesh(
   return Mesh(
       np.array(mesh_devs).reshape(sharding),
       axis_names=helper_cases.MESH_AXES,
+  )
+
+
+def make_ep_aot_inputs(
+    *,
+    topology_name: str,
+    local_num_tokens: int,
+    hidden: int = 512,
+    w_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
+) -> tuple[
+    Mesh,
+    jax.sharding.NamedSharding,
+    jax.ShapeDtypeStruct,
+    jax.ShapeDtypeStruct,
+    jax.ShapeDtypeStruct,
+    jax.ShapeDtypeStruct,
+    jax.ShapeDtypeStruct,
+    jax.ShapeDtypeStruct,
+    jax.ShapeDtypeStruct,
+]:
+  """Returns an EP mesh over `topology_name` and quantized MoE specs for AOT.
+
+  Args:
+    topology_name: TPU topology string (e.g. `"v6e=2x2"`).
+    local_num_tokens: Tokens per EP shard.
+    hidden: Hidden dimension size.
+    w_dtype: Weight tensor dtype.
+
+  Returns:
+    Tuple `(mesh, ep_sharding, hidden_states, topk_weights, topk_indices, w1,
+    w2, w1_scale, w2_scale)`.
+  """
+  topo = topologies.get_topology_desc(topology_name, platform="tpu")
+  num_ep = len(topo.devices)
+  mesh = Mesh(
+      mesh_utils.create_device_mesh((num_ep,), topo.devices),
+      ("ep",),
+      (jax.sharding.AxisType.Auto,),
+  )
+  global_tokens = local_num_tokens * num_ep
+  num_experts, topk, inter = num_ep * 2, 2, 256
+  ep_sharding = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec("ep")
+  )
+  w_sharding = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec("ep", None, None)
+  )
+  scale_sharding = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec("ep", None, None, None)
+  )
+
+  hidden_states = jax.ShapeDtypeStruct(
+      (global_tokens, hidden), jnp.bfloat16, sharding=ep_sharding
+  )
+  topk_weights = jax.ShapeDtypeStruct(
+      (global_tokens, topk), jnp.float32, sharding=ep_sharding
+  )
+  topk_indices = jax.ShapeDtypeStruct(
+      (global_tokens, topk), jnp.int32, sharding=ep_sharding
+  )
+  w1 = jax.ShapeDtypeStruct(
+      (num_experts, hidden, inter * 2), w_dtype, sharding=w_sharding
+  )
+  w2 = jax.ShapeDtypeStruct(
+      (num_experts, inter, hidden), w_dtype, sharding=w_sharding
+  )
+  w1_scale = jax.ShapeDtypeStruct(
+      (num_experts, 1, 1, inter * 2), jnp.float32, sharding=scale_sharding
+  )
+  w2_scale = jax.ShapeDtypeStruct(
+      (num_experts, 1, 1, hidden), jnp.float32, sharding=scale_sharding
+  )
+  return (
+      mesh,
+      ep_sharding,
+      hidden_states,
+      topk_weights,
+      topk_indices,
+      w1,
+      w2,
+      w1_scale,
+      w2_scale,
   )
 
 
