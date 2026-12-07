@@ -106,7 +106,7 @@ class Config:
   """
 
   # Internal recursion guard; ordinary public calls must keep this enabled.
-  canonicalize_packed_inputs: bool = True
+  canonicalize_packed_inputs: bool = False
   chunk_size: Annotated[int, pydantic.Field(gt=0)] = 64
   mini_batch: Annotated[int, pydantic.Field(gt=0)] | None = None
   safe_gate: bool | None = None

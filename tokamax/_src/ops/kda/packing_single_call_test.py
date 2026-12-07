@@ -58,7 +58,7 @@ def test_default_convolution_parameter_vjp(holes):
   results = []
   for fn in (
       reference,
-      mosaic.PallasMosaicTpuKimiDeltaAttention(config=mosaic.Config()),
+      mosaic.PallasMosaicTpuKimiDeltaAttention(config=mosaic.Config(canonicalize_packed_inputs=True)),
   ):
     y, pb = jax.vjp(functools.partial(call, fn), *args, *weights, *biases)
     results.append((y, pb(jax.tree.map(lambda x: jnp.full_like(x, 0.1), y))))
@@ -97,7 +97,7 @@ def test_sparse_large_logical_state_capacity(state):
   results = []
   for fn in (
       functools.partial(api.kimi_delta_attention, implementation="xla"),
-      mosaic.PallasMosaicTpuKimiDeltaAttention(config=mosaic.Config()),
+      mosaic.PallasMosaicTpuKimiDeltaAttention(config=mosaic.Config(canonicalize_packed_inputs=True)),
   ):
     y, pb = jax.vjp(functools.partial(call, fn), *operands)
     results.append((y, pb(jax.tree.map(lambda x: jnp.full_like(x, 0.1), y))))
