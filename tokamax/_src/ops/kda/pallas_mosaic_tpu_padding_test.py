@@ -43,7 +43,7 @@ def test_padding_output_state_and_gradients(case, remat, conv):
     for label, width in (("q", 128), ("k", 128), ("v", 128)):
       kw["conv_weight_" + label] = jnp.full((2, 3, width), 0.1, jnp.bfloat16)
       kw["conv_bias_" + label] = jnp.full((2, width), 0.01, jnp.bfloat16)
-  config = mosaic.Config(fuse_forward=True, rematerialize_for_backward=remat)
+  config = mosaic.Config(canonicalize_packed_inputs=True, fuse_forward=True, rematerialize_for_backward=remat)
   call = functools.partial(
       shared._call, mosaic.PallasMosaicTpuKimiDeltaAttention(config=config), kw
   )
