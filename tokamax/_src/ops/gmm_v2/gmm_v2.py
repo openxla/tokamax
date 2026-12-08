@@ -403,6 +403,21 @@ class MetadataRef:
   gm_id_to_m_offset: jax.Array
 
 
+def _validate_lhs_scale_shape(lhs_scale: jax.Array, size_m: int) -> None:
+  """Validates `lhs_scale` for `(1, 1)` or per-row `size_m` shapes."""
+  valid_shapes = (
+      (1, 1),
+      (size_m,),
+      (size_m, 1),
+  )
+  if lhs_scale.shape not in valid_shapes:
+    raise ValueError(
+        "lhs_scale must have shape (1, 1), (size_m,), or (size_m, 1) with"
+        f" size_m={size_m} (which may be sublane-padded); got"
+        f" {lhs_scale.shape}."
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class TileSizes:
   """Tile sizes and VMEM pipeline buffer counts for GMM kernels.
@@ -453,6 +468,7 @@ class InputConfigs:
   has_scale: bool = False
   is_per_group_scale: bool = False
   is_transposed: bool = False
+  is_row_scale: bool = False
 
   @property
   def should_unpack(self) -> bool:
@@ -647,11 +663,18 @@ class IndexMaps:
   def lhs_scale_index_map(
       self, _: jax.Array, gm_id: jax.Array, k_id: jax.Array
   ):
+    """Returns the block index for per-row or per-tensor `lhs_scale`."""
+    del k_id
+    if self.cfgs.lhs_cfgs.is_row_scale:
+      m_start = self.metadata_ref.gm_id_to_m_offset[gm_id]
+      m_end = self.metadata_ref.gm_id_to_m_offset[gm_id + 1]
+      row_start = m_start // self.cfgs.dims.size_lhs_sublane
+      row_end = pl.cdiv(m_end, self.cfgs.dims.size_lhs_sublane)
+      row_size = row_end - row_start
+      return (pl.ds(row_start, row_size), 0, 0)
     # Per-tensor scale: a single [1, 1] value shared across every tile, so the
-    # block always reads index 0. Extension point: when the scale is per-channel
-    # or sub-channel, tile the row axis like `lhs_index_map` (using gm_id) and
-    # index the K-block axis from `k_id`.
-    del gm_id, k_id
+    # block always reads index 0.
+    del gm_id
     return (0, 0)
 
   def rhs_weight_index_map(
@@ -723,10 +746,17 @@ def generate_block_specs(
   )
   lhs_scale_spec = None
   if cfgs.lhs_cfgs.has_scale:
-    lhs_scale_spec = pl.BlockSpec(
-        (1, 1),
-        index_map.lhs_scale_index_map,
-    )
+    if cfgs.lhs_cfgs.is_row_scale:
+      num_lanes = pltpu.get_tpu_info().num_lanes
+      lhs_scale_spec = pl.BlockSpec(
+          (bounded_slice_gm, cfgs.dims.size_lhs_sublane, num_lanes),
+          index_map.lhs_scale_index_map,
+      )
+    else:
+      lhs_scale_spec = pl.BlockSpec(
+          (1, 1),
+          index_map.lhs_scale_index_map,
+      )
   lhs_block_spec = LhsRef(value=lhs_value_spec, scale=lhs_scale_spec)
 
   if cfgs.transpose_rhs:
@@ -887,7 +917,16 @@ def inner_kernel(
   def _matmul(is_first_k_step: bool, is_last_k_step: bool, bucket_m: int):
     tpu_info = pltpu.get_tpu_info()
     mxu_size = tpu_info.mxu_column_size
+    num_lanes = tpu_info.num_lanes
     pids = step.index
+
+    def _get_lhs_scale_tile(target_dtype: jax.typing.DTypeLike) -> jax.Array:
+      if not cfgs.lhs_cfgs.is_row_scale:
+        return tiled_lhs_ref.get_scale().astype(target_dtype)
+      scale_rows = tiled_lhs_ref.get_scale().reshape(-1, num_lanes)[
+          :bucket_m, :1
+      ]
+      return scale_rows.astype(target_dtype)
 
     # Step 1: Input pre-processing.
     # Unfused `lhs` is reshaped to 3D `(M // sublane, sublane, K)` outside
@@ -983,7 +1022,7 @@ def inner_kernel(
     # Step 2: Matmul.
     acc_list = []
     if not cfgs.lhs_cfgs.should_quantize:
-      # Unquantized matmul path.
+      # Unquantized (or pre-quantized 8-bit lhs) matmul path.
       is_int_dot = jnp.issubdtype(tiled_lhs.dtype, jnp.integer) and (
           jnp.issubdtype(tiled_rhs.dtype, jnp.integer)
       )
@@ -996,9 +1035,19 @@ def inner_kernel(
         for start_k in range(0, tile_k_end, rhs_qbs):  # pyrefly: ignore[bad-argument-type]
           end_k = min(cfgs.tiles.tile_k, start_k + rhs_qbs)  # pyrefly: ignore[unsupported-operation]
 
+          rhs_b = rhs_block(start_k, end_k, start_n, end_n)
+          if (
+              jax.dtypes.itemsize_bits(rhs_b.dtype)
+              < jax.dtypes.itemsize_bits(tiled_lhs.dtype)
+              and not tpu_info.is_matmul_supported(tiled_lhs.dtype, rhs_b.dtype)
+              and is_manually_cast_matmul_dtype_combo(
+                  tiled_lhs.dtype, rhs_b.dtype
+              )
+          ):
+            rhs_b = rhs_b.astype(tiled_lhs.dtype)
           block_acc = dot_rhs(
               tiled_lhs[:, start_k:end_k],
-              rhs_block(start_k, end_k, start_n, end_n),
+              rhs_b,
               pref_dtype,
           ).astype(acc_ref.dtype)
 
@@ -1028,8 +1077,8 @@ def inner_kernel(
       lhs_scale = lhs_scale_inv = None
       should_use_external_scale = cfgs.lhs_cfgs.should_use_external_scale
       if should_use_external_scale:
-        lhs_scale = tiled_lhs_ref.get_scale().astype(acc_ref.dtype)
-        lhs_scale_inv = 1.0 / lhs_scale
+        lhs_scale = _get_lhs_scale_tile(acc_ref.dtype)
+        lhs_scale_inv = jnp.where(lhs_scale == 0, 0, 1.0 / lhs_scale)
       # With a k-invariant lhs scale, sub-block results accumulate directly
       # into acc_n and the scale is applied once after the k loop.
       ext_lhs_scale_const_k = (
@@ -1135,7 +1184,7 @@ def inner_kernel(
 
     if is_last_k_step:
       if cfgs.lhs_cfgs.has_scale and not cfgs.lhs_cfgs.should_quantize:
-        acc *= tiled_lhs_ref.get_scale().astype(acc.dtype)
+        acc *= _get_lhs_scale_tile(acc.dtype)
       if cfgs.rhs_cfgs.has_bias:
         tiled_rhs_bias = tiled_rhs_ref.get_bias()
         acc += tiled_rhs_bias.astype(acc.dtype)
@@ -1584,14 +1633,22 @@ def kernel_main(
     pulled_lhs_fn = pulled_rhs_fn = pulled_out_fn = None
     out_fusion_input_specs: OutFusionInputSpecs = ()
     # Bounded slice requires second last dim to be aligned to the sublane size.
-    # rhs_ref uses static tiling thus reshape is not needed. The lhs quant scale
-    # (when present) is small and statically tiled, so it is passed through
-    # as-is.
+    # rhs_ref uses static tiling thus reshape is not needed.
     lhs_value_in = lhs_ref.value.reshape(
         -1, cfgs.dims.size_lhs_sublane, lhs_ref.value.shape[-1]
     )
     lhs_in = LhsRef(value=lhs_value_in, scale=lhs_ref.scale)
     out_in = out_ref.reshape(-1, cfgs.dims.size_lhs_sublane, out_ref.shape[-1])
+
+  if cfgs.lhs_cfgs.is_row_scale:
+    # The row scale tiles M like lhs, but is never pulled through `lhs_fn`.
+    assert lhs_in.scale is not None
+    lhs_in = dataclasses.replace(
+        lhs_in,
+        scale=lhs_in.scale.reshape(
+            -1, cfgs.dims.size_lhs_sublane, lhs_in.scale.shape[-1]
+        ),
+    )
 
   if cfgs.fuse_act is not None:
     assert isinstance(rhs_ref, WeightsRef)
@@ -1715,7 +1772,17 @@ def calculate_tiling(
     bf16_bf16_tile_m = 256 if rhs_cfgs.is_transposed else 128
   rhs_mod = min(pl.cdiv(16, rhs_bits), 2)
   tile_m = bf16_bf16_tile_m // rhs_mod
-  if lhs_cfgs.should_quantize:
+  # The 8-bit MXU path runs at 2x the bf16 rate whether lhs is quantized online
+  # or runs an 8-bit-or-less matmul directly with pre-quantized operands.
+  is_prequantized_8bit_matmul = (
+      lhs_bits <= 8
+      and rhs_bits <= 8
+      and (
+          tpu_info.is_matmul_supported(lhs_dtype, rhs_dtype)
+          or is_manually_cast_matmul_dtype_combo(lhs_dtype, rhs_dtype)
+      )
+  )
+  if lhs_cfgs.should_quantize or is_prequantized_8bit_matmul:
     tile_m *= 2
   tile_m = min(tile_m, dims.size_m)
 
@@ -1754,6 +1821,8 @@ def calculate_tiling(
     # 1. LHS tile (double- or triple-buffered HBM load)
     lhs_tile_bytes = lhs_bits // 8
     lhs_vmem = lhs_buffer_count * tm * tk * lhs_tile_bytes
+    if lhs_cfgs.has_scale and lhs_cfgs.is_row_scale:
+      lhs_vmem += 2 * tm * num_lanes * 4
     # If LHS is quantized on-the-fly, we need an extra single-buffered cast
     # buffer in VMEM.
     if lhs_cfgs.should_quantize:
@@ -1991,14 +2060,7 @@ def validate_inputs(
     assert size_k % num_quant_blocks == 0
 
   if lhs_scale is not None:
-    # Only per-tensor scales are supported for now. The current implementation
-    # generalizes to per-channel [M, 1] and
-    # sub-channel [M, num_k_blocks]; extend the validation and the block spec /
-    # index map together when adding those.
-    assert lhs_scale.shape == (1, 1), (
-        "Only per-tensor lhs_scale of shape (1, 1) is supported, got "
-        f"{lhs_scale.shape}."
-    )
+    _validate_lhs_scale_shape(lhs_scale, size_m)
 
   assert group_offset.shape == (1,)
 
@@ -2050,6 +2112,8 @@ def get_cost_estimate(cfgs: GmmConfigs):
   flops = 2 * dims.size_m * dims.size_k * dims.size_n
 
   lhs_bytes = dims.size_m * dims.size_k * jnp.dtype(lhs_dtype).itemsize
+  if cfgs.lhs_cfgs.has_scale and cfgs.lhs_cfgs.is_row_scale:
+    lhs_bytes += dims.size_m * fp32_bytes
 
   rhs_size = dims.size_group * dims.size_k * dims.size_n
   rhs_bytes = rhs_size * rhs_bits // 8
@@ -2156,10 +2220,11 @@ def make_gmm_configs(
         " integer lhs dtypes."
     )
 
+  lhs_is_8bit_or_less = jax.dtypes.itemsize_bits(lhs.dtype) <= 8
   lhs_q_dtype = None
   if maybe_quantize_lhs and rhs_cfgs.should_dequantize_after_matmul:
     if lhs_quant_dtype is not None:
-      lhs_q_dtype = lhs_quant_dtype
+      lhs_q_dtype = jnp.dtype(lhs_quant_dtype)
     else:
       # Choose lhs quantization dtype based on TPU hardware support
       # only if lhs_quant_dtype is not provided.
@@ -2178,14 +2243,26 @@ def make_gmm_configs(
       if tpu_info.int8_ops_per_second > 0:
         if not is_rhs_float:
           lhs_q_dtype = jnp.int8.dtype
+  # A <=8-bit lhs is already quantized: never requantize it, but mark it with
+  # quant_dtype == dtype (see InputConfigs.has_scale comment) whenever the
+  # 8-bit MXU path engages, so acc_dtype matches existing and online
+  # quantization (`should_quantize` stays False).
+  if lhs_is_8bit_or_less and lhs_q_dtype is not None:
+    lhs_q_dtype = jnp.dtype(lhs.dtype)
 
-  if lhs_scale is not None and maybe_quantize_lhs:
-    assert lhs_q_dtype is not None, (
-        "lhs_scale requires lhs quantization to engage, but no lhs quant "
-        "dtype was selected. Ensure rhs is quantized and the hardware supports "
-        "fp8/int8 matmul."
+  if (
+      lhs_scale is not None
+      and maybe_quantize_lhs
+      and not lhs_is_8bit_or_less
+      and lhs_q_dtype is None
+  ):
+    raise ValueError(
+        "lhs_scale with unquantized lhs requires lhs quantization to engage"
+        " (needs a post-matmul quantized rhs, i.e. rhs_scale with quant"
+        " block >= mxu_column_size, on fp8/int8-capable hardware)."
     )
   has_lhs_scale = lhs_scale is not None
+  is_row_lhs_scale = lhs_scale is not None and lhs_scale.shape != (1, 1)
 
   lhs_cfgs = InputConfigs(
       quant_dtype=lhs_q_dtype,
@@ -2196,6 +2273,7 @@ def make_gmm_configs(
       quant_block_size=512,
       dtype=lhs.dtype,
       has_scale=has_lhs_scale,
+      is_row_scale=is_row_lhs_scale,
   )
 
   if out_dtype is None:
@@ -2245,6 +2323,8 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
   ret = {}
   for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
     key = jax.tree_util.keystr(path, simple=True, separator=".")
+    if key in ("lhs_cfgs.is_row_scale", "rhs_cfgs.is_row_scale") and not val:
+      continue
     if not isinstance(val, str | int | float):
       val = str(val)
     ret[key] = val
@@ -2273,7 +2353,7 @@ def gmm_v2(
     rhs_scale: jax.Array | None = None,  # [size_group, num_blocks, 1, out_size]
     rhs_bias: jax.Array | None = None,  # [size_group, 1, out_size]
     group_offset: jax.Array | int | None = None,  # int32[1]
-    lhs_scale: jax.Array | None = None,  # [1, 1] (per-tensor)
+    lhs_scale: jax.Array | None = None,  # [1, 1] or [size_m, 1]
     partial_sum: jax.Array | None = None,  # [size_m, size_n]
     *,
     tile_info: TileSizes | TileFn = calculate_tiling_from_request,
@@ -2304,24 +2384,26 @@ def gmm_v2(
     rhs_scale: The rhs scale of shape [size_group, num_blocks, 1, out_size].
     rhs_bias: The rhs bias of shape [size_group, 1, out_size].
     group_offset: Optional. The group offset of shape [1,].
-    lhs_scale: Optional per-tensor `[1, 1]` scale. When `maybe_quantize_lhs`
-      quantizes an unquantized `lhs`, `lhs_scale` calibrates `lhs` and scales
-      the matmul output back. When `maybe_quantize_lhs=False`, `lhs_scale` is
-      applied directly to the matmul output before `rhs_bias` / `partial_sum`.
+    lhs_scale: Optional per-tensor `[1, 1]` or per-row (`[size_m]` or
+      `[size_m, 1]`) scale. When `maybe_quantize_lhs` quantizes an unquantized
+      `lhs`, `lhs_scale` calibrates `lhs` and scales the matmul output back.
+      When `lhs` is already 8-bit or `maybe_quantize_lhs=False`, `lhs_scale`
+      scales the matmul output directly before `rhs_bias` / `partial_sum`.
     partial_sum: Optional. Partial sums of shape [size_m, size_n], added to the
       matmul result inside the kernel (after rhs_bias). This avoids a separate
       HBM round-trip when a GMM is accumulated in chunks, e.g. along k. Must
       have the output dtype; the output is written in place over this buffer.
       Not supported together with fuse_act.
-    lhs_quant_dtype: Optional jnp.dtype to use for quantizing lhs
-    rhs_quant_dtype: Optional jnp.dtype to use for quantizing rhs
     tile_info: The tile sizes, or a function that takes a `TilingRequest` and
       returns them.
     vmem_limit_bytes: Optional vmem limit in bytes.
     precision: Unused. Exists for compatibility reasons.
     preferred_element_type: Optional jnp.dtype for the output matrix.
     acc_dtype: Optional jnp.dtype for the accumulator.
-    maybe_quantize_lhs: Quantize lhs if set to True and rhs is quantized.
+    maybe_quantize_lhs: Quantize lhs if set to True and rhs is quantized (unless
+      `lhs` is already 8-bit or narrower).
+    lhs_quant_dtype: Optional jnp.dtype to use for quantizing lhs.
+    rhs_quant_dtype: Optional jnp.dtype to use for quantizing rhs.
     zero_initialize: Whether to initialize unvisited output elements to zero.
     fuse_act: Activation function to fuse with GMM, None if no fusion.
     transpose_rhs: Whether to transpose rhs in-core without HBM transposition.
@@ -2338,8 +2420,17 @@ def gmm_v2(
   # The extra rows sit past every group, so they add no work, and they are
   # sliced back off the output below.
   size_m = lhs.shape[0]
+  tpu_info = pltpu.get_tpu_info()
+  num_lanes = tpu_info.num_lanes
+  is_row_lhs_scale = (
+      lhs_scale is not None
+      and lhs_scale.ndim >= 1
+      and lhs_scale.shape[0] > 0
+      and lhs_scale.shape != (1, 1)
+  )
+
   size_lhs_sublane = _get_lhs_sublane_size(lhs.dtype, size_m)
-  padded_size_m = align_to(size_m, size_lhs_sublane)
+  padded_size_m = align_to(size_m, size_lhs_sublane) if size_m > 0 else size_m
   if padded_size_m != size_m:
     if fusion_spec is not None and (
         fusion_spec.is_lhs_fused or fusion_spec.is_out_fused
@@ -2353,11 +2444,17 @@ def gmm_v2(
       partial_sum = jnp.pad(
           partial_sum, ((0, padded_size_m - size_m), (0, 0))
       )
+    if is_row_lhs_scale:
+      assert lhs_scale is not None
+      scale_pad = ((0, padded_size_m - size_m),) + ((0, 0),) * (
+          lhs_scale.ndim - 1
+      )
+      lhs_scale = jnp.pad(lhs_scale, scale_pad, constant_values=1.0)
 
   group_offset = normalize_group_offset(group_offset)
 
   if vmem_limit_bytes is None:
-    vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+    vmem_limit_bytes = int(tpu_info.vmem_capacity_bytes * 0.9)
 
   cfgs = make_gmm_configs(
       lhs,
@@ -2387,6 +2484,10 @@ def gmm_v2(
   if cfgs.lhs_cfgs.has_scale:
     assert lhs_scale is not None
     lhs_scale = lhs_scale.astype(jnp.float32)
+    if cfgs.lhs_cfgs.is_row_scale:
+      lhs_scale = jnp.broadcast_to(
+          lhs_scale.reshape(dims.size_m, -1), (dims.size_m, num_lanes)
+      )
   else:
     lhs_scale = None
 
@@ -2395,7 +2496,6 @@ def gmm_v2(
   if rhs_bias is not None:
     rhs_bias = rhs_bias.astype(jnp.float32)
 
-  num_lanes = pltpu.get_tpu_info().num_lanes
   aligned_n = align_to(cfgs.out_size_n, num_lanes)
   raw_out_type = jax.ShapeDtypeStruct((dims.size_m, aligned_n), cfgs.out_dtype)
   # `out_fusion_input_values` holds external arrays closed over by an output

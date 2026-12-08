@@ -609,6 +609,61 @@ class GmmFuserTest(parameterized.TestCase):
         tgmm_with_psum, tgmm_expected + tgmm_psum_init, atol=2e-2, rtol=2e-2
     )
 
+  @parameterized.product(
+      fuse_decorator=[fuser.fuse, op_fusion.fuse],
+  )
+  def test_fusible_row_lhs_scale(self, fuse_decorator):
+    if pltpu.get_tpu_info().generation <= 5:
+      self.skipTest("FP8 tests require TPU gen 6+.")
+    m, k, n, num_groups = 256, 256, 256, 4
+    k0, k1, k2, k3, k4 = jax.random.split(jax.random.key(9), 5)
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
+    rms_weight = jax.random.normal(k1, (1, k), jnp.bfloat16)
+    rhs_f = jax.random.uniform(k2, (num_groups, k, n), jnp.float32, -0.5, 0.5)
+    rhs_q, rhs_scale_q = util.quantize_tensor(
+        rhs_f,
+        # Intentionally pass float8 dtype to util.quantize_tensor.
+        jnp.float8_e4m3fn,  # pyrefly: ignore[bad-argument-type]
+        axis=1,
+        block_size=k,
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale_q, axis=2)
+    fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
+    row_lhs_scale = (
+        jax.random.uniform(k3, (m, 1), jnp.float32, 0.2, 1.5) / fp8_max
+    )
+    out_bias = jax.random.normal(k4, (1, n), jnp.bfloat16)
+    gs = jnp.array([19, 0, 145, 92], dtype=jnp.int32)
+
+    @jax.jit
+    @fuse_decorator
+    def fused_row_scale(x, w, rq, rs, ls, b, group_sizes):
+      out = gmm_fuser.gmm_v2_fusible(
+          _rms_norm(x, w),
+          rq,
+          group_sizes,
+          rhs_scale=rs,
+          lhs_scale=ls,
+          preferred_element_type=jnp.bfloat16,
+      )
+      return out + b
+
+    actual_rs = fused_row_scale(
+        lhs, rms_weight, rhs_q, rhs_scale, row_lhs_scale, out_bias, gs
+    )
+    expected_rs = (
+        gmm_v2.gmm_v2(
+            _rms_norm(lhs, rms_weight),
+            rhs_q,
+            gs,
+            rhs_scale=rhs_scale,
+            lhs_scale=row_lhs_scale,
+            preferred_element_type=jnp.bfloat16,
+        )
+        + out_bias
+    )
+    chex.assert_trees_all_close(actual_rs, expected_rs, atol=2e-2, rtol=2e-2)
+
 
 if __name__ == "__main__":
   absltest.main()
