@@ -47,9 +47,12 @@ def make_example(tokens, native):
       max_num_segments=2,
   )
 
+  if native:
+    from tokamax._src.ops.kda import inference
+    kwargs["segment_ids"] = inference.prepare_inference_segments(ids, 2)
+
   def run(xs):
     if native:
-      from tokamax._src.ops.kda import inference
 
       return inference.kimi_delta_attention_inference(
           *xs, **kwargs, use_qk_l2norm_in_kernel=True
