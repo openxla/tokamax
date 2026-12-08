@@ -324,13 +324,19 @@ class NativeInferenceTest(parameterized.TestCase):
                    use_gate_in_kernel=True, use_qk_l2norm_in_kernel=True)
     def call(fn, ids):
       return fn(q, q, q, q, beta, segment_ids=ids, **options)
-    err, _ = jax.jit(functools.partial(
-        call, inference.checked_kimi_delta_attention_inference))(ids)
-    self.assertIn("contiguous run", err.get())
+    checked = jax.jit(functools.partial(
+        call, inference.checked_kimi_delta_attention_inference))
+    err, _ = checked(ids)
     with self.assertRaisesRegex(Exception, "contiguous run"):
-      jax.block_until_ready(jax.jit(functools.partial(
-          call, inference.kimi_delta_attention_inference))(ids))
-      jax.effects_barrier()
+      err.throw()
+    valid_ids = ids.at[0, 1].set(0)  # [2, 0, 2] is one logical run.
+    err, (output, _) = checked(valid_ids)
+    err.throw()
+    prepared = inference.prepare_inference_segments(np.asarray(valid_ids), 2)
+    strict = jax.jit(functools.partial(call, inference.kimi_delta_attention_inference))
+    np.testing.assert_array_equal(strict(prepared)[0], output)
+    with self.assertRaisesRegex(ValueError, "dynamic segment IDs"):
+      strict(ids)
 
   def test_grouped_output_and_forward_only_dispatch(self):
     from tokamax._src.ops.kda import pallas_mosaic_tpu as mosaic

@@ -381,11 +381,6 @@ def _layout_ok(segment_ids, options):
   return _grouped_layout(segment_ids, capacity)
 
 
-def _require_grouped(valid):
-  if not bool(valid):
-    raise ValueError(_LAYOUT_ERROR)
-
-
 @functools.wraps(_inference)
 def kimi_delta_attention_inference(q, k, v, g, beta, *, segment_ids, **options):
   if isinstance(segment_ids, _PreparedSegments):
@@ -396,14 +391,13 @@ def kimi_delta_attention_inference(q, k, v, g, beta, *, segment_ids, **options):
     if capacity != segment_ids.capacity:
       raise ValueError("Prepared layout must use its validated segment capacity")
     return _compatible_inference(q, k, v, g, beta, segment_ids=segment_ids.ids, **options)
-  valid = _layout_ok(segment_ids, options)
-  if isinstance(valid, jax.core.Tracer):
-    # Keep the effect even when the caller consumes only part of the result.
-    def report(value):
-      jax.experimental.io_callback(_require_grouped, None, value)
-    jax.lax.cond(valid, lambda _: None, report, valid)
-  else:
-    _require_grouped(valid)
+  if isinstance(segment_ids, jax.core.Tracer):
+    raise ValueError(
+        "For JIT with dynamic segment IDs, use checked_kimi_delta_attention_inference "
+        "and inspect the returned error, or call prepare_inference_segments on the host."
+    )
+  if not bool(_layout_ok(segment_ids, options)):
+    raise ValueError(_LAYOUT_ERROR)
   return _compatible_inference(q, k, v, g, beta, segment_ids=segment_ids, **options)
 
 

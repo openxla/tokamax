@@ -12,14 +12,12 @@ features. Its batch-first wrapper also rejects differentiation.
 Standalone prefill accepts one run per positive label within each batch row,
 ignoring padding. Runs may be in descending label order: `[2, 2, 1, 1]`
 and `[2, 0, 2]` are supported. Both state modes reject `[2, 1, 2]` and
-`[2, 0, 1, 2]`. In eager execution invalid input raises a ValueError; under
-JIT the host callback reports the error during execution/synchronization.
+`[2, 0, 1, 2]`. Eager calls raise ValueError on invalid input.
 For serving, call `prepare_inference_segments(ids, capacity)` in the host
 packer and pass that layout to the standalone entry. Validation runs once
 per layout, outside the timed operator. IDs are dynamic device operands, so
 a compiled call can be reused with another valid batch of the same shape
-and capacity. Raw dynamic IDs incur the runtime-check cost.
-For standalone export with raw dynamic IDs, use `checked_kimi_delta_attention_inference`; its result
+and capacity. For JIT or export with raw dynamic IDs, use `checked_kimi_delta_attention_inference`; its result
 is `(err, (output, state))`. Check `err.throw()` before consuming output.
 
 The head-first configured public operator retains the XLA-compatible adapter
