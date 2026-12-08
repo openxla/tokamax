@@ -14,10 +14,11 @@
   - Supports optional remote scatter and quantized gather/scatter.
   - Supports subchannel-quantized weights and dynamic activation quantization.
   - Fuses gate/up, activation, and down projections when tiled weights fit in VMEM.
-- `combine/kernel.py`: Performs top-k reduction and layout unpacking.
-  - Supports ragged reduction and optional per-lane dequantization.
 - `pack/kernel.py`: Performs layout conversion for efficient per-row DMA.
   - Supports optional subchannel-quantization.
+- `collective/packed_gather`: When SP is enabled, performs async input collective.
+- `combine/kernel.py`: Performs top-k reduction and layout unpacking.
+  - Supports ragged reduction and optional per-lane dequantization.
 - All kernels provide heuristics to find optimal tiling configurations at compile time.
 - Exposes a Tokamax op wrapper in `adaptor/` for benchmarking, autotuning, and XLA fallback.
 
@@ -36,8 +37,13 @@ routing_moe/
 │   ├── base.py: Tokamax `RoutingMoe` op base class.
 │   ├── pallas_mosaic_tpu.py: Mosaic TPU op implementation and autotuning config.
 │   └── reference.py: Unsharded XLA reference implementation.
-├── combine/
-│   └── kernel.py: Handles top-k reduction and compact -> large relayout.
+├── collective/
+│   └── packed_gather.py: SP input activation and topk async collectives.
+├── {combine, pack}/
+│   ├── config.py: Compile-time static configuration object.
+│   ├── kernel.py: Relayout kernels (large <-> compact) and top-k reduction.
+│   ├── plan.py: Tunable execution parameters and heuristics.
+│   └── spec.py: Validated problem specification of the kernel.
 ├── common/
 │   ├── arg.py: PyTree wrappers pairing tensor data with static specs.
 │   ├── dataclass_util.py: Invariant decorators for unresolved/resolved classes.
@@ -60,11 +66,6 @@ routing_moe/
 │   ├── modular.py: Modular MoE entry point for pre-computed top-k routing.
 │   ├── monolithic.py: Monolithic MoE entry point computing routing + MoE.
 │   └── plan.py: Tunable MoE execution parameters with no impact on outputs.
-├── pack/
-│   ├── config.py: Compile-time static configuration object for input_pack.
-│   ├── kernel.py: Handles large -> compact layout transformation.
-│   ├── plan.py: Tunable input_pack execution parameters and heuristics.
-│   └── spec.py: Validated problem specification of the input_pack kernel.
 └── test/
     ├── ast/
     │   ├── ast_test_lib.py: Shared source discovery and AST helpers.
@@ -76,7 +77,7 @@ routing_moe/
     │   ├── helper_reference.py: Pure-XLA reference implementations.
     │   ├── helper_util.py: Feature-support checks and benchmarking helpers.
     │   └── *_unit_test.py: Unit tests for shared test helpers.
-    └── {adaptor, combine, common, gmm, layer, pack}/
+    └── {adaptor, collective, combine, common, gmm, layer, pack}/
         ├── *_test_lib.py: Case generation and reference validation helpers.
         ├── *_unit_test.py: Synthetic edge-case and stress tests.
         ├── *_prod_test.py: Production model shapes and benchmarks.

@@ -14,13 +14,13 @@
 # ==============================================================================
 """Modular MoE entry point accepting pre-computed top-k weights and indices."""
 
-import dataclasses
 import functools
 import math
 
 import jax
 from jax import numpy as jnp
 from jax import sharding
+from tokamax._src.ops.experimental.routing_moe.collective import packed_gather
 from tokamax._src.ops.experimental.routing_moe.combine import kernel as combine
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
@@ -67,55 +67,6 @@ def _prepare_inputs(
   return global_num_experts, group_offset, topk_indices, topk_weights
 
 
-def _all_gather_activation(
-    x_compact: arg.ActivationWrapper[jax.Array], axis_name: tuple[str, ...]
-) -> arg.ActivationWrapper[jax.Array]:
-  """Perform all-gather with zero-cost compact <-> large layout conversion."""
-  x_shape = x_compact.data.shape
-  # Because XLA all-gather only supports large layout, we need to perform
-  # reshape into large layout first. But since large layout with last dim
-  # of 128 has the same data arrangement as compact layout, the reshape is free.
-  x_large = jax.lax.all_gather(
-      x_compact.data.reshape(-1, x_shape[-1]),
-      axis_name=axis_name,
-      axis=0,
-      tiled=True,
-  )
-  x_new = x_large.reshape(-1, *x_shape[1:])
-  spec_new = dataclasses.replace(x_compact.spec, row_size=x_new.shape[0])
-  return arg.ActivationWrapper(data=x_new, scale=None, spec=spec_new)
-
-
-def _all_gather_routing_metadata(
-    topk_weights: jax.Array,
-    topk_indices: jax.Array,
-    axis_name: tuple[str, ...],
-) -> tuple[jax.Array, jax.Array]:
-  """All-gathers top-k weights and indices in a single int32 collective."""
-  weights_dtype = topk_weights.dtype
-  indices_dtype = topk_indices.dtype
-  # XLA cannot combine heterogeneous-dtype all-gathers (e.g. f32 + s32).
-  # Packing both into s32[T, 2K] eliminates one collective launch and fits
-  # inside a single 128-lane chunk whenever topk <= 64.
-  topk = topk_indices.shape[-1]
-  packed = jnp.concatenate(
-      [
-          jax.lax.bitcast_convert_type(
-              topk_weights.astype(jnp.float32), jnp.int32
-          ),
-          topk_indices.astype(jnp.int32),
-      ],
-      axis=-1,
-  )
-  gathered = jax.lax.all_gather(packed, axis_name=axis_name, axis=0, tiled=True)
-  return (
-      jax.lax.bitcast_convert_type(gathered[..., :topk], jnp.float32).astype(
-          weights_dtype
-      ),
-      gathered[..., topk:].astype(indices_dtype),
-  )
-
-
 def _routing_moe_local(
     x: jax.Array,
     topk_weights: jax.Array,
@@ -158,15 +109,18 @@ def _routing_moe_local(
 
   if cfg.use_sp:
     # Step 3: If input is not replicated (SP), perform all-gather.
-    if not cfg.plan.remote_scatter:
-      topk_weights, topk_indices = _all_gather_routing_metadata(
-          topk_weights, topk_indices, axis_name=cfg.reduction_axis
+    if cfg.plan.remote_scatter:
+      x_compact, (topk_indices,) = packed_gather.all_gather_data(
+          x_compact,
+          (topk_indices,),
+          axis_name=cfg.reduction_axis,
       )
     else:
-      topk_indices = jax.lax.all_gather(
-          topk_indices, axis_name=cfg.reduction_axis, axis=0, tiled=True
+      x_compact, (topk_indices, topk_weights) = packed_gather.all_gather_data(
+          x_compact,
+          (topk_indices, topk_weights),
+          axis_name=cfg.reduction_axis,
       )
-    x_compact = _all_gather_activation(x_compact, axis_name=cfg.reduction_axis)
 
   # Step 4: Sort indices and compute expert group sizes.
   # NOTE: Unlike topk, index sorting has to be done after all-gather to ensure
