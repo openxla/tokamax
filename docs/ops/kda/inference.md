@@ -14,7 +14,12 @@ ignoring padding. Runs may be in descending label order: `[2, 2, 1, 1]`
 and `[2, 0, 2]` are supported. Both state modes reject `[2, 1, 2]` and
 `[2, 0, 1, 2]`. In eager execution invalid input raises a ValueError; under
 JIT the host callback reports the error during execution/synchronization.
-For TPU export, use `checked_kimi_delta_attention_inference`; its result
+For serving, call `prepare_inference_segments(ids, capacity)` in the host
+packer and pass that layout to the standalone entry. Validation runs once
+per layout, outside the timed operator. IDs are dynamic device operands, so
+a compiled call can be reused with another valid batch of the same shape
+and capacity. Raw dynamic IDs incur the runtime-check cost.
+For standalone export with raw dynamic IDs, use `checked_kimi_delta_attention_inference`; its result
 is `(err, (output, state))`. Check `err.throw()` before consuming output.
 
 The head-first configured public operator retains the XLA-compatible adapter

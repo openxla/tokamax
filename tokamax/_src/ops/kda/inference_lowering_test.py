@@ -19,9 +19,21 @@ import jax.numpy as jnp
 from absl.testing import absltest, parameterized
 from unittest import mock
 from tokamax._src.ops.kda import inference
+import numpy as np
 
 
 class InferenceExportTest(parameterized.TestCase):
+
+  def test_prepared_layout_reuses_compilation(self):
+    rows = np.array([[2, 2, 1, 1], [2, 0, 2, 0]], np.int32)
+    layout = inference.prepare_inference_segments(rows, 2)
+    compiled = jax.jit(lambda x: x.ids).lower(layout).compile()
+    np.testing.assert_array_equal(compiled(layout), rows)
+    rows[0] = [1, 2, 2, 0]
+    np.testing.assert_array_equal(compiled(inference.prepare_inference_segments(rows, 2)), rows)
+    rows[1] = [2, 0, 1, 2]
+    with self.assertRaisesRegex(ValueError, "contiguous run"):
+      inference.prepare_inference_segments(rows, 2)
 
   @parameterized.named_parameters(
       ("plain", False, False, 2, 3, None),

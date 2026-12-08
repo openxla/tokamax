@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import functools
 
+import numpy as np
+
 import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float, Int
@@ -319,6 +321,44 @@ _LAYOUT_ERROR = (
 )
 
 
+@jax.tree_util.register_pytree_node_class
+class _PreparedSegments:
+  """Host-validated layout; the device array stays dynamic across batches."""
+
+  def __init__(self, ids, capacity):
+    self.ids = ids
+    self.capacity = capacity
+
+  def tree_flatten(self):
+    return (self.ids,), self.capacity
+
+  @classmethod
+  def tree_unflatten(cls, capacity, children):
+    return cls(children[0], capacity)
+
+
+def prepare_inference_segments(segment_ids, max_num_segments):
+  """Validate host int32 [B,T] or [T] labels before device transfer.
+
+  Pass the returned layout to the standalone entry with the same capacity.
+  Distinct prepared batches with the same shapes reuse a compiled executable.
+  """
+  rows = np.asarray(segment_ids)
+  if rows.ndim not in (1, 2) or rows.dtype != np.int32 or not rows.size:
+    raise ValueError("Expected nonempty int32 segment IDs with shape [B,T] or [T]")
+  if max_num_segments <= 0:
+    raise ValueError("max_num_segments must be positive")
+  # Own the array so later edits to the caller's host batch cannot invalidate it.
+  rows = rows.copy()
+  for row in np.atleast_2d(rows):
+    active = row[(row > 0) & (row <= max_num_segments)]
+    if active.size:
+      starts = active[np.r_[True, active[1:] != active[:-1]]]
+      if np.unique(starts).size != starts.size:
+        raise ValueError(_LAYOUT_ERROR)
+  return _PreparedSegments(jnp.asarray(rows), max_num_segments)
+
+
 def _grouped_layout(segment_ids, capacity):
   """Each valid label starts at most one run per row, ignoring padding."""
   rows = jnp.atleast_2d(segment_ids)
@@ -354,6 +394,14 @@ def _require_grouped(valid):
 
 @functools.wraps(_inference)
 def kimi_delta_attention_inference(q, k, v, g, beta, *, segment_ids, **options):
+  if isinstance(segment_ids, _PreparedSegments):
+    capacity = options.get("max_num_segments")
+    state = options.get("initial_state")
+    if capacity is None and state is not None:
+      capacity = state.shape[-4]
+    if capacity != segment_ids.capacity:
+      raise ValueError("Prepared layout must use its validated segment capacity")
+    return _compatible_inference(q, k, v, g, beta, segment_ids=segment_ids.ids, **options)
   valid = _layout_ok(segment_ids, options)
   if isinstance(valid, jax.core.Tracer):
     # Keep the effect even when the caller consumes only part of the result.
