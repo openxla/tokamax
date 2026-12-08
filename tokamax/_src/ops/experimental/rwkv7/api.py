@@ -27,10 +27,13 @@ from typing import Final, Literal, TypeAlias
 from jaxtyping import (  # pylint: disable=g-multiple-import,g-importing-member
     Array,
     Float,
+    Int,
 )
 from tokamax._src import jaxtyping
 from tokamax._src.ops.experimental.rwkv7 import base
+from tokamax._src.ops.experimental.rwkv7 import cp_utils
 
+ContextParallelMetadata = cp_utils.ContextParallelMetadata
 Implementation: TypeAlias = Literal["xla", "mosaic"]
 
 IMPLEMENTATIONS = {
@@ -64,6 +67,9 @@ def rwkv7_delta_rule(
     scale: float | None = None,
     initial_state: Float[Array, "B H K V"] | None = None,
     output_final_state: bool = False,
+    segment_ids: Int[Array, "B T"] | None = None,
+    residual_checkpoint_name: str | None = None,
+    context_parallel_metadata: ContextParallelMetadata | None = None,
     implementation: Implementation | Sequence[Implementation] | None = None,
 ) -> tuple[Float[Array, "B T H V"], Float[Array, "B H K V"] | None]:
   """RWKV-7 Diagonal Plus Low-Rank (DPLR) Delta Rule.
@@ -75,10 +81,16 @@ def rwkv7_delta_rule(
     alpha: Low-rank removal vector tensor with shape `[B, T, H, K]`.
     beta: Low-rank replacement vector tensor with shape `[B, T, H, K]`.
     gk: Log-space diagonal decay tensor with shape `[B, T, H, K]`.
-    chunk_size: Chunk size for chunked execution. Defaults to 64.
+    chunk_size: Chunk size for chunked execution (power of 2 up to 128 on TPU).
     scale: Query scale. Defaults to `K ** -0.5`.
     initial_state: Optional initial recurrent state, shape `[B, H, K, V]`.
     output_final_state: Whether to return the final recurrent state.
+    segment_ids: Optional packed segment IDs, shape `[B, T]`. Non-positive
+      entries are padding (freezing state and outputting zero); positive span
+      changes reset recurrent state.
+    residual_checkpoint_name: Optional `jax.ad_checkpoint.checkpoint_name` tag
+      applied to outputs and forward Pallas residuals for custom remat policies.
+    context_parallel_metadata: Optional context-parallel mesh and mode metadata.
     implementation: The implementation to use (`"xla"` or `"mosaic"`).
 
   Returns:
@@ -111,6 +123,9 @@ def rwkv7_delta_rule(
           scale=scale,
           initial_state=initial_state,
           output_final_state=output_final_state,
+          segment_ids=segment_ids,
+          residual_checkpoint_name=residual_checkpoint_name,
+          context_parallel_metadata=context_parallel_metadata,
       )
     except NotImplementedError as e:
       if len(implementations) == 1:

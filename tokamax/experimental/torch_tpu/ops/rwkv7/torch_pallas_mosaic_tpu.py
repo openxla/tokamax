@@ -28,7 +28,9 @@ from collections.abc import Sequence
 from typing import Any
 
 import jax
+import jax.numpy as jnp
 from tokamax._src.ops.experimental.rwkv7 import pallas_mosaic_tpu as jax_pallas_mosaic_tpu
+from tokamax._src.ops.experimental.rwkv7 import pallas_mosaic_tpu_kernel
 from tokamax.experimental.torch_tpu.ops.rwkv7 import torch_base
 import torch
 from typing_extensions import override
@@ -47,6 +49,12 @@ class _PallasMosaicTpuRwkv7Vjp(
     self.jax_op_name = "pallas_mosaic_tpu_rwkv7_vjp"
     self.is_vjp = True
     self.fake_impl = self._fake_impl
+
+  @override
+  def reconstruct_config(self, *config_parts: Any) -> Config:
+    config = config_parts[0]
+    assert config is not None, "Backward config not set."
+    return Config(chunk_size=int(config[0]))
 
   @override
   def __call__(
@@ -143,6 +151,35 @@ class _PallasMosaicTpuRwkv7Vjp(
         grads["gk"],
     )
 
+  @override
+  def derive_backward_shapes(
+      self, abstract_argument_dict: dict[str, Any]
+  ) -> dict[str, Any]:
+    """Derives the backward residual shapes matching `rwkv7_pallas_fwd`."""
+    if not abstract_argument_dict:
+      empty = jax.ShapeDtypeStruct(shape=(), dtype=jnp.float32)
+      return {
+          "residuals": (empty, empty, empty),
+          "out": empty,
+          "dout": empty,
+      }
+    q_meta = abstract_argument_dict["q"]
+    v_meta = abstract_argument_dict["v"]
+    tt = abstract_argument_dict.get("chunk_size", 64)
+    _, _, _, v_dim = v_meta.shape
+    out_struct = jax.ShapeDtypeStruct(shape=v_meta.shape, dtype=q_meta.dtype)
+    residuals = pallas_mosaic_tpu_kernel.residual_shapes(
+        tuple(q_meta.shape),
+        v_dim,
+        q_meta.dtype,
+        chunk_size=tt,
+    )
+    return {
+        "residuals": residuals,
+        "out": (out_struct, None),
+        "dout": (out_struct, None),
+    }
+
 
 # Singleton instance of Pallas Mosaic TPU RWKV-7 VJP.
 PallasMosaicTpuRwkv7Vjp = (  # pylint: disable=invalid-name
@@ -162,6 +199,12 @@ class _PallasMosaicTpuRwkv7(
     self.jax_op_name = "pallas_mosaic_tpu_rwkv7"
     self.is_vjp = False
     self.fake_impl = self._fake_impl
+
+  @override
+  def reconstruct_config(self, *config_parts: Any) -> Config:
+    config = config_parts[0]
+    assert config is not None, "Forward config not set."
+    return Config(chunk_size=int(config[0]))
 
   @override
   def __call__(

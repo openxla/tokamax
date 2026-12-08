@@ -724,9 +724,10 @@ SHARDS: ShardMap = {
     'experimental-rwkv7': Spec(
         paths=(
             'tokamax/_src/ops/experimental/rwkv7/base_test.py',
+            'tokamax/_src/ops/experimental/rwkv7/cp_utils_test.py',
             'tokamax/_src/ops/experimental/rwkv7/pallas_mosaic_tpu_test.py',
         ),
-        minutes=1,
+        minutes=2,
         compat_minutes=1,
     ),
     'experimental-ssd-scan': Spec(
