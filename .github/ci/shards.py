@@ -640,9 +640,10 @@ SHARDS: ShardMap = {
             'tokamax/_src/ops/sparse_mla/pallas_mosaic_tpu_kernel_test.py',
             'tokamax/_src/ops/sparse_mla/pallas_mosaic_tpu_test.py',
             'tokamax/_src/ops/sparse_mla/training_pallas_mosaic_tpu_test.py',
+            'tokamax/_src/ops/sparse_mla/training_pallas_mosaic_tpu_vjp_test.py',
             'tokamax/_src/ops/sparse_mla/training_test.py',
         ),
-        minutes=5,
+        minutes=6,
         compat_minutes=4,
     ),
     'experimental-fused-moe': Spec(

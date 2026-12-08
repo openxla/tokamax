@@ -15,7 +15,7 @@
 """Base op for unpaged differentiable training SparseMLA."""
 
 import dataclasses
-from typing import Any, ClassVar, override
+from typing import Any, ClassVar, NotRequired, TypedDict, override
 
 import jax
 import jax.numpy as jnp
@@ -138,3 +138,76 @@ class SparseMlaTraining[C](op.Op[Any, jax.Array, TrainingResiduals, C, Any]):
         sm_scale=sm_scale,
         q_chunk_size=q_chunk_size,
     )
+
+
+class SparseMlaTrainingGrads(TypedDict):
+  """Gradients returned by `SparseMlaTrainingVjp`."""
+
+  q: Float[Array, "B T H D_q"]
+  k_nope: Float[Array, "B S D_nope"]
+  topk_indices: Any
+  q_rope: NotRequired[Float[Array, "B T H D_rope"] | None]
+  k_rope: NotRequired[Float[Array, "B S D_rope"] | None]
+  attention_sinks: NotRequired[Float[Array, "H"] | None]
+
+
+@dataclasses.dataclass(frozen=True)
+class SparseMlaTrainingVjp[C](
+    op.Op[Any, SparseMlaTrainingGrads, None, C, Any]
+):
+  """Reference XLA VJP for unpaged training SparseMLA."""
+
+  supports_batched_args_capture: ClassVar[bool] = False
+
+  @override
+  @jaxtyping.jaxtyped
+  def _fwd(
+      self,
+      residuals: TrainingResiduals,
+      out: Float[Array, "B T H D_nope"],
+      dout: Float[Array, "B T H D_nope"],
+      q: Float[Array, "B T H D_q"],
+      k_nope: Float[Array, "B S D_nope"],
+      topk_indices: Int[Array, "B T K"],
+      *,
+      q_rope: Float[Array, "B T H D_rope"] | None = None,
+      k_rope: Float[Array, "B S D_rope"] | None = None,
+      attention_sinks: Float[Array, "H"] | None = None,
+      sm_scale: float = 1.0,
+      topk_is_sorted: bool = False,
+      q_chunk_size: int | None = None,
+      return_residuals: bool = False,
+      config: C,
+  ) -> tuple[SparseMlaTrainingGrads, None]:
+    del residuals, out, topk_is_sorted, config
+    if return_residuals:
+      raise NotImplementedError("`return_residuals` not supported in VJP.")
+    if k_rope is None:
+      raise NotImplementedError("k_rope=None (d_rope=0) is not yet supported.")
+
+    def _run(q_, kn_, kr_, qr_, sinks_):
+      res_out, _ = training_reference.sparse_mla_training_reference(
+          q_,
+          kn_,
+          topk_indices,
+          q_rope=qr_,
+          k_rope=kr_,
+          attention_sinks=sinks_,
+          sm_scale=sm_scale,
+          q_chunk_size=q_chunk_size,
+      )
+      return res_out
+
+    _, vjp_fn = jax.vjp(_run, q, k_nope, k_rope, q_rope, attention_sinks)
+    dq, dkn, dkr, dqr, dsinks = vjp_fn(dout)
+    grads: SparseMlaTrainingGrads = {
+        "q": dq,
+        "k_nope": dkn,
+        "k_rope": dkr,
+        "topk_indices": jnp.zeros(topk_indices.shape, jax.dtypes.float0),
+    }
+    if q_rope is not None:
+      grads["q_rope"] = dqr
+    if attention_sinks is not None:
+      grads["attention_sinks"] = dsinks
+    return grads, None

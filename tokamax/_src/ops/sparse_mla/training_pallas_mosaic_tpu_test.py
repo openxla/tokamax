@@ -938,16 +938,6 @@ class PallasMosaicTpuOpTest(parameterized.TestCase):
         kernel_lib.DEFAULT_MAX_PARTIAL_BYTES,
     )
 
-  def test_grad_raises_not_implemented_before_vjp(self):
-    op = tpu_op.PallasMosaicTpuSparseMlaTraining(bypass_device_check=True)
-    q, _, _, k_nope, k_rope, topk, _ = _make_inputs(
-        seed=605, b=1, t=8, s=64, h=8, k=16, d_nope=256, d_rope=64
-    )
-    with self.assertRaisesRegex(NotImplementedError, "backward VJP"):
-      jax.grad(lambda q_, kn_, kr_: jnp.sum(op(q_, kn_, topk, k_rope=kr_)))(
-          q, k_nope, k_rope
-      )
-
   def test_unsupported_shapes_cap_fallback_and_cross_compile(self):
     op = tpu_op.PallasMosaicTpuSparseMlaTraining()
     q, _, _, k_nope, k_rope, topk, _ = _make_inputs(

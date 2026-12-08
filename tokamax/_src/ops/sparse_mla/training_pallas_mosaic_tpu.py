@@ -15,7 +15,7 @@
 """Pallas Mosaic TPU op for unpaged training SparseMLA."""
 
 import dataclasses
-from typing import Annotated, Any, ClassVar, override
+from typing import Annotated, ClassVar, override
 
 import jax
 from jax.experimental.pallas import tpu as pltpu
@@ -28,6 +28,7 @@ from tokamax._src.ops import op
 from tokamax._src.ops.sparse_mla import training_base
 from tokamax._src.ops.sparse_mla import training_meta
 from tokamax._src.ops.sparse_mla import training_pallas_mosaic_tpu_kernel as kernel_lib
+from tokamax._src.ops.sparse_mla import training_pallas_mosaic_tpu_vjp
 
 _QB_CANDIDATES = (32, 16, 8, 4, 2, 1)
 _SEG_CANDIDATES = (512, 256, 128)
@@ -60,14 +61,6 @@ class Config:
       )
 
 
-def _not_implemented_vjp(*args: Any, **kwargs: Any) -> Any:
-  del args, kwargs
-  raise NotImplementedError(
-      "Mosaic TPU SparseMlaTraining backward VJP is not implemented yet; "
-      "use implementation='xla'."
-  )
-
-
 @dataclasses.dataclass(frozen=True)
 class PallasMosaicTpuSparseMlaTraining(
     training_base.SparseMlaTraining[Config]
@@ -89,7 +82,13 @@ class PallasMosaicTpuSparseMlaTraining(
 
   def __post_init__(self) -> None:
     if self.vjp is None:
-      object.__setattr__(self, "vjp", _not_implemented_vjp)
+      object.__setattr__(
+          self,
+          "vjp",
+          training_pallas_mosaic_tpu_vjp.PallasMosaicTpuSparseMlaTrainingVjp(
+              bypass_device_check=self.bypass_device_check
+          ),
+      )
 
   @override
   @jaxtyping.jaxtyped
@@ -268,6 +267,25 @@ class PallasMosaicTpuSparseMlaTraining(
     num_chunks = kernel_lib.min_num_chunks(
         nb, qb, k, seg, partial_row_bytes=partial_row_bytes
     )
+    if (
+        isinstance(
+            self.vjp,
+            training_pallas_mosaic_tpu_vjp.PallasMosaicTpuSparseMlaTrainingVjp,
+        )
+        and self.vjp.config is None
+        and d_nope > 0
+        and d_rope > 0
+    ):
+      bwd_row_bytes = (
+          kernel_lib.align_up(d_nope + d_rope, kernel_lib.LANES) * 4
+      )
+      if (
+          kernel_lib.min_num_chunks(
+              nb, qb, k, seg, partial_row_bytes=bwd_row_bytes
+          )
+          is None
+      ):
+        num_chunks = None
     if num_chunks is None:
       raise NotImplementedError(
           f"No valid num_chunks dividing nb={nb} fits SMEM/HBM staging budget"

@@ -131,9 +131,7 @@ def sparse_mla(
 _TRAINING_IMPLEMENTATIONS: dict[str, Callable[..., Any]] = dict(
     xla=training_base.SparseMlaTraining()
 )
-# Keep "xla" as the default until the Mosaic TPU backward VJP is attached, so
-# jax.grad(sparse_mla_training) continues to work out of the box on TPU.
-_DEFAULT_TRAINING_IMPLEMENTATIONS: tuple[str, ...] = ("xla",)
+_default_training_implementations: list[str] = ["xla"]
 
 try:
   from tokamax._src.ops.sparse_mla import training_pallas_mosaic_tpu  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-module-attribute]
@@ -141,8 +139,14 @@ try:
   _TRAINING_IMPLEMENTATIONS["mosaic_tpu"] = (
       training_pallas_mosaic_tpu.PallasMosaicTpuSparseMlaTraining()
   )
+  _default_training_implementations.insert(0, "mosaic_tpu")
 except ImportError:
   pass
+
+_DEFAULT_TRAINING_IMPLEMENTATIONS: Final[tuple[str, ...]] = tuple(
+    _default_training_implementations
+)
+del _default_training_implementations
 
 TRAINING_IMPLEMENTATIONS: Final[
     immutabledict.immutabledict[str, Callable[..., Any]]
@@ -243,7 +247,7 @@ def sparse_mla_training(
       max_logit)` float32 tensors of shape `[B, T, H]` (`jax.grad` ignores
       residual cotangents).
     implementation: Backend(s) to try (`"xla"`, `"mosaic_tpu"`). Defaults to
-      `"xla"` until the Mosaic TPU backward VJP is attached.
+      the best available backend.
 
   Returns:
     Attention output `[B, T, H, D_nope]`, or `(out, (lse, max_logit))` when
