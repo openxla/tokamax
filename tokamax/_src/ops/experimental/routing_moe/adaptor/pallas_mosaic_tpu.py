@@ -43,6 +43,7 @@ class Config:
   tile_n: pydantic.PositiveInt | None = None
   num_xo_buffers: pydantic.PositiveInt | None = None
   num_w_buffers: pydantic.PositiveInt | None = None
+  token_chunk_size: pydantic.NonNegativeInt | None = None
 
 
 def _is_fp8_weight(w: Array) -> bool:
@@ -101,6 +102,7 @@ class PallasMosaicTpuRoutingMoe(base.RoutingMoe[Config]):
     plan = moe_plan_lib.RoutingMoEPlan(
         remote_scatter=config.remote_scatter,
         gmm_plan=gmm_plan,
+        token_chunk_size=config.token_chunk_size,
     )
 
     out = modular.routing_moe(

@@ -34,6 +34,7 @@ def _make_config(
     use_sp: bool = False,
     reduce_output: bool = True,
     remote_scatter: bool = False,
+    token_chunk_size: int | None = None,
     mesh_shape: tuple[int, ...] | None = None,
     axis_names: tuple[str, ...] = ("ep", "tp"),
     num_tokens: int = 16,
@@ -75,7 +76,10 @@ def _make_config(
       reduce_output=reduce_output,
   )
   resolved = moe_plan.ResolvedMoEPlan.create(
-      moe_plan.RoutingMoEPlan(remote_scatter=remote_scatter),
+      moe_plan.RoutingMoEPlan(
+          remote_scatter=remote_scatter,
+          token_chunk_size=token_chunk_size,
+      ),
       spec=spec,
   )
   return moe_config.RoutingMoEConfig(spec=spec, plan=resolved)
@@ -181,6 +185,35 @@ class RoutingMoEConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(exc, expected_regex):
       dataclasses.replace(
           cfg, spec=dataclasses.replace(cfg.spec, **spec_updates)
+      )
+
+  def test_token_chunk_size_validation(self):
+    cfg = _make_config(use_sp=True, token_chunk_size=8)
+    self.assertEqual(cfg.plan.token_chunk_size, 8)
+    self.assertEqual(
+        _make_config(
+            use_sp=False, reduce_output=False, token_chunk_size=64
+        ).plan.token_chunk_size,
+        64,
+    )
+    with self.assertRaisesRegex(
+        ValueError, "token_chunk_size requires reduce_output=True"
+    ):
+      _make_config(use_sp=True, reduce_output=False, token_chunk_size=8)
+    with self.assertRaisesRegex(
+        ValueError, "token_chunk_size requires reduce_output=True"
+    ):
+      dataclasses.replace(
+          cfg, spec=dataclasses.replace(cfg.spec, reduce_output=False)
+      )
+    with self.assertRaisesRegex(ValueError, "must be divisible by SP shard"):
+      _make_config(use_sp=True, token_chunk_size=6)
+    with self.assertRaisesRegex(ValueError, "must be divisible by EP shard"):
+      _make_config(
+          tp_axis=None,
+          use_sp=False,
+          remote_scatter=True,
+          token_chunk_size=3,
       )
 
 

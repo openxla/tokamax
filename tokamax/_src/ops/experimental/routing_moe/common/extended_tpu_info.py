@@ -115,6 +115,43 @@ class ExtendedTpuInfo:
     """The per-core HBM capacity in bytes."""
     return self.tpu_info.hbm_capacity_bytes
 
+  def mem_bw_bytes_per_second(self) -> int:
+    """Per-core HBM bandwidth in bytes per second."""
+    return self.tpu_info.mem_bw_bytes_per_second
+
+  def mxu_ops_per_second(
+      self,
+      lhs_dtype: jax.typing.DTypeLike,
+      rhs_dtype: jax.typing.DTypeLike,
+  ) -> int:
+    """Peak per-core MXU ops/s for `lhs_dtype @ rhs_dtype` (bf16 fallback)."""
+    lhs = jnp.dtype(lhs_dtype)
+    rhs = jnp.dtype(rhs_dtype)
+    bits = max(
+        jax.dtypes.itemsize_bits(lhs),
+        jax.dtypes.itemsize_bits(rhs),
+    )
+    both_int = jnp.issubdtype(lhs, jnp.integer) and jnp.issubdtype(
+        rhs, jnp.integer
+    )
+    # TODO: Use `fp4_ops_per_second` once `pltpu.TpuInfo` exposes it;
+    # until then reuse `int4_ops_per_second` only on chips supporting FP4.
+    if (
+        bits <= 4
+        and self.tpu_info.int4_ops_per_second
+        and (both_int or self.is_dtype_supported(jnp.float4_e2m1fn))
+    ):
+      return self.tpu_info.int4_ops_per_second
+    if bits <= 8:
+      rate = (
+          self.tpu_info.int8_ops_per_second
+          if both_int
+          else self.tpu_info.fp8_ops_per_second
+      )
+      if rate:
+        return rate
+    return self.tpu_info.bf16_ops_per_second
+
   @property
   def num_vmem_banks(self) -> int:
     """The number of VMEM memory banks."""
