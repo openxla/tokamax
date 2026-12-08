@@ -359,6 +359,7 @@ SHARDS: ShardMap = {
         paths=(
             'tokamax/_src/ops/experimental/routing_moe/test/adaptor/api_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/adaptor/base_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/adaptor/pallas_mosaic_tpu_aot_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/adaptor/pallas_mosaic_tpu_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_prod_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/moe_prod_test.py',

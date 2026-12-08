@@ -249,7 +249,7 @@ def routing_moe(
     w2_scale: jax.Array | None,
     w1_bias: jax.Array | None,
     w2_bias: jax.Array | None,
-    mesh: sharding.Mesh,
+    mesh: sharding.Mesh | sharding.AbstractMesh,
     activation: str,
     tp_axis: str | None,
     ep_axis: str | None,
