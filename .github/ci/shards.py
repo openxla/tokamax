@@ -1439,7 +1439,7 @@ def _literal_spec(node: ast.expr) -> Spec:
       raise ValueError(f'not a literal shard spec: {ast.unparse(node)}')
   except TypeError as exc:
     raise ValueError(f'not a literal shard spec: {ast.unparse(node)}') from exc
-  if not isinstance(spec, dict) or 'paths' not in spec:
+  if 'paths' not in spec:
     raise ValueError(f'shard spec has no paths: {ast.unparse(node)}')
   paths = spec['paths']
   if paths is not None and not (
@@ -1564,7 +1564,7 @@ def shards_from_table_diff(
   try:
     base, *_ = resolve_shards(test_files, base_table)
     head, _, excluded, ignored = resolve_shards(test_files, head_table)
-  except (KeyError, TypeError, ValueError) as exc:
+  except ValueError as exc:
     return None, f'shards.py: could not resolve the SHARDS table ({exc})'
   if errors := check_consistency(
       head, test_files, excluded, ignored, class_reader, pyproject=None
@@ -1696,7 +1696,6 @@ def explain(
 
   edited = set(changed)
   tests_edited = {f for f in edited if deps.is_test_file(f)}
-  affected = set(affected)
   names = shards_for_tests(shards, test_files, affected) | table_names
   noun = 'a test file' if len(tests_edited) == 1 else 'test files'
   out = [f'{len(changed)} changed file(s), {len(tests_edited)} of them {noun}:']
