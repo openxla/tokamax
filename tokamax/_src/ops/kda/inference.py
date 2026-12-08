@@ -20,6 +20,7 @@ Differentiation through the inference entry raises NotImplementedError.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 
 import numpy as np
@@ -321,20 +322,13 @@ _LAYOUT_ERROR = (
 )
 
 
-@jax.tree_util.register_pytree_node_class
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
 class _PreparedSegments:
   """Host-validated layout; the device array stays dynamic across batches."""
 
-  def __init__(self, ids, capacity):
-    self.ids = ids
-    self.capacity = capacity
-
-  def tree_flatten(self):
-    return (self.ids,), self.capacity
-
-  @classmethod
-  def tree_unflatten(cls, capacity, children):
-    return cls(children[0], capacity)
+  ids: jax.Array
+  capacity: int = dataclasses.field(metadata={"static": True})
 
 
 def prepare_inference_segments(segment_ids, max_num_segments):
