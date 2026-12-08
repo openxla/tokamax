@@ -308,6 +308,45 @@ class PallasMosaicTpuSparseMlaTrainingVjp(
     )
 
   @override
+  def _get_autotuning_configs(self, ba: op.BoundArguments) -> set[Config]:
+    q = ba.arguments["q"]
+    k_nope = ba.arguments["k_nope"]
+    k_rope = ba.arguments["k_rope"]
+    if k_rope is None:
+      raise NotImplementedError("k_rope=None (d_rope=0) is not yet supported.")
+    topk_indices = ba.arguments["topk_indices"]
+    _, t, h, _ = q.shape
+    d_nope = k_nope.shape[2]
+    d_rope = k_rope.shape[2]
+    k = topk_indices.shape[2]
+    heur = self._get_heuristics_config(ba)
+    configs = {heur}
+    partial_row_bytes = vjp_kernel.dl_row_width(d_nope, d_rope) * 4
+    for qb in _QB_CANDIDATES:
+      if t % qb != 0 or (qb * h) % 8 != 0 or qb * h > _TARGET_BLOCK_ROWS:
+        continue
+      nb = t // qb
+      for seg in _SEG_CANDIDATES:
+        if seg > max(128, qb * k):
+          continue
+        num_chunks = fwd_kernel.min_num_chunks(
+            nb, qb, k, seg, partial_row_bytes=partial_row_bytes
+        )
+        if num_chunks is None:
+          continue
+        subt_choices = (1, 2) if seg >= 256 else (1,)
+        for subt_bwd in subt_choices:
+          configs.add(
+              Config(
+                  qb=qb,
+                  seg=seg,
+                  num_chunks=num_chunks,
+                  subt_bwd=subt_bwd,
+              )
+          )
+    return configs
+
+  @override
   def supported_on(self, device: jax.Device) -> bool:
     if device.platform != "tpu":
       return False

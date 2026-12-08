@@ -61,6 +61,65 @@ DEFAULT_MAX_PARTIAL_BYTES = 4 * 2**30
 # Prime stride to spread padded gather slots across distinct keys in HBM.
 _PAD_SCATTER_PRIME = 104729
 _NUM_SCALAR_PREFETCH = 2
+# Minimum scheduling cost estimate (3 ms floor) for dynamic-grid TensorCore
+# kernels so XLA's latency-hiding scheduler does not mis-order collectives or
+# SparseCore gathers around them.
+MIN_TC_COST_US = 3000.0
+DEFAULT_FWD_US_PER_SEG = 20.0
+_TPU_PEAK_FLOPS_PER_SEC = 996e12
+
+
+def estimate_tc_cost(
+    cap: int,
+    *,
+    us_per_seg: float,
+    min_us: float = MIN_TC_COST_US,
+) -> pl.CostEstimate:
+  """Returns a scheduling `CostEstimate` enforcing at least `min_us` us."""
+  _require(cap > 0, f"cap ({cap}) must be positive.")
+  _require(us_per_seg > 0.0, f"us_per_seg ({us_per_seg}) must be positive.")
+  _require(min_us > 0.0, f"min_us ({min_us}) must be positive.")
+  us = max(min_us, cap * us_per_seg)
+  return pl.CostEstimate(
+      flops=int(us * 1e-6 * _TPU_PEAK_FLOPS_PER_SEC),
+      transcendentals=0,
+      bytes_accessed=0,
+  )
+
+
+def _tie_kernel(
+    # Inputs.
+    idx_ref,  # [*] any  HBM aliased passthrough buffer
+    dep_ref,  # [1] any  HBM 1-element dependency token
+    # Outputs.
+    out_ref,  # [*] any  HBM aliased to idx_ref
+) -> None:
+  del idx_ref, dep_ref, out_ref
+
+
+def after(idx: jax.Array, dep: jax.Array) -> jax.Array:
+  """Returns `idx` unchanged with a scheduling dependency on `dep`."""
+  token = dep[(0,) * dep.ndim].reshape(1)
+
+  def _tie_tpu(i_arr: jax.Array, d_arr: jax.Array) -> jax.Array:
+    return pl.pallas_call(
+        _tie_kernel,
+        in_specs=[
+            pl.BlockSpec(memory_space=pl.ANY),
+            pl.BlockSpec(memory_space=pl.ANY),
+        ],
+        out_specs=pl.BlockSpec(memory_space=pl.ANY),
+        out_shape=jax.ShapeDtypeStruct(i_arr.shape, i_arr.dtype),
+        input_output_aliases={0: 0},
+        name="sparse_mla_after_tie",
+    )(i_arr, d_arr)
+
+  def _tie_plain(i_arr: jax.Array, d_arr: jax.Array) -> jax.Array:
+    return jax.lax.optimization_barrier((i_arr, d_arr))[0]
+
+  return jax.lax.platform_dependent(
+      idx, token, tpu=_tie_tpu, default=_tie_plain
+  )
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -697,6 +756,8 @@ def stage_latent_rows(
           f" multiple of {step_rows} ({sc.num_lanes} lanes *"
           f" {gather_streams} streams)."
       )
+  if out is not None:
+    rows_idx = after(rows_idx, out)
   return jnp.take(packed_lat, rows_idx, axis=0)
 
 
@@ -974,6 +1035,7 @@ def fwd_staged(
     stage_buffers: int = ...,
     lane_stats: bool = ...,
     vmem_limit_bytes: int | None = ...,
+    cost_estimate: pl.CostEstimate | None = ...,
     debug_checks: bool = ...,
     interpret: bool = ...,
 ) -> tuple[jax.Array, jax.Array]:
@@ -1002,6 +1064,7 @@ def fwd_staged(
     stage_buffers: int = ...,
     lane_stats: bool = ...,
     vmem_limit_bytes: int | None = ...,
+    cost_estimate: pl.CostEstimate | None = ...,
     debug_checks: bool = ...,
     interpret: bool = ...,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -1029,6 +1092,7 @@ def fwd_staged(
     stage_buffers: int = 2,
     lane_stats: bool = False,
     vmem_limit_bytes: int | None = None,
+    cost_estimate: pl.CostEstimate | None = None,
     debug_checks: bool = False,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
@@ -1059,6 +1123,7 @@ def fwd_staged(
     stage_buffers: Pipeline buffer depth for staged latent blocks (`>= 2`).
     lane_stats: Replicates running stats across 128 lanes in VMEM.
     vmem_limit_bytes: Optional VMEM limit override.
+    cost_estimate: Optional scheduling `CostEstimate` (defaults to `>= 3 ms`).
     debug_checks: Enables Mosaic bounds checks when True.
     interpret: Runs `pallas_call` in HLO interpret mode off-TPU.
 
@@ -1204,6 +1269,11 @@ def fwd_staged(
       if vmem_limit_bytes is None
       else vmem_limit_bytes
   )
+  eff_cost = (
+      estimate_tc_cost(cap, us_per_seg=DEFAULT_FWD_US_PER_SEG)
+      if cost_estimate is None
+      else cost_estimate
+  )
   outs = pl.pallas_call(
       kern,
       grid_spec=grid_spec,
@@ -1216,6 +1286,7 @@ def fwd_staged(
       interpret=interpret,
       name="sparse_mla_fwd_staged",
       input_output_aliases=aliases,
+      cost_estimate=eff_cost,
   )(
       meta.num_seg.reshape(1),
       meta.seg_group,
@@ -1252,6 +1323,8 @@ def sparse_mla_fwd_single(
     row_split: int = 2,
     gather_chunk: int = 2048,
     gather_streams: int = 4,
+    inflight: int = 2,
+    use_gather_slots: bool = False,
     use_bitonic_meta: bool = False,
     use_sparse_core: bool | None = None,
     vmem_limit_bytes: int | None = None,
@@ -1294,39 +1367,75 @@ def sparse_mla_fwd_single(
       q_rope.reshape(nb, m_rows, d_rope) if q_rope is not None else None
   )
 
+  fslots = bool(use_gather_slots and inflight > 0 and len(metas) > inflight)
+  free_stage: dict[int, jax.Array] = {}
+  lse_hist: list[jax.Array] = []
+
   o_buf: jax.Array | None = None
   lse_buf: jax.Array | None = None
   for ci, meta in enumerate(metas):
     rows_idx = staged_indices(meta, s)
+    if not fslots and inflight > 0 and ci >= inflight:
+      rows_idx = after(rows_idx, lse_hist[ci - inflight])
+    slot = (
+        free_stage.pop(ci - inflight)
+        if fslots and ci >= inflight
+        else None
+    )
     staged = stage_latent_rows(
         packed_lat,
         rows_idx,
         meta.num_seg * seg,
         gather_chunk=gather_chunk,
         gather_streams=gather_streams,
+        out=slot,
         use_sparse_core=use_sparse_core,
         debug_checks=debug_checks,
     )
     prev = None if (o_buf is None or lse_buf is None) else (o_buf, lse_buf)
-    o_buf, lse_buf = fwd_staged(
-        q_blk,
-        staged,
-        meta,
-        d_nope=d_nope,
-        d_rope=d_rope,
-        q_rope=q_rope_blk,
-        attention_sinks=attention_sinks,
-        sm_scale=sm_scale,
-        row_split=row_split,
-        with_max=True,
-        own_max=True,
-        blocked=True,
-        blk_off=ci * nb_c,
-        prev=prev,
-        vmem_limit_bytes=vmem_limit_bytes,
-        debug_checks=debug_checks,
-        interpret=interpret,
-    )
+    if fslots:
+      o_buf, lse_buf, free_stage[ci] = fwd_staged(
+          q_blk,
+          staged,
+          meta,
+          d_nope=d_nope,
+          d_rope=d_rope,
+          q_rope=q_rope_blk,
+          attention_sinks=attention_sinks,
+          sm_scale=sm_scale,
+          row_split=row_split,
+          with_max=True,
+          own_max=True,
+          blocked=True,
+          blk_off=ci * nb_c,
+          prev=prev,
+          pass_staged=True,
+          vmem_limit_bytes=vmem_limit_bytes,
+          debug_checks=debug_checks,
+          interpret=interpret,
+      )
+    else:
+      o_buf, lse_buf = fwd_staged(
+          q_blk,
+          staged,
+          meta,
+          d_nope=d_nope,
+          d_rope=d_rope,
+          q_rope=q_rope_blk,
+          attention_sinks=attention_sinks,
+          sm_scale=sm_scale,
+          row_split=row_split,
+          with_max=True,
+          own_max=True,
+          blocked=True,
+          blk_off=ci * nb_c,
+          prev=prev,
+          vmem_limit_bytes=vmem_limit_bytes,
+          debug_checks=debug_checks,
+          interpret=interpret,
+      )
+    blk0 = ci * nb_c
+    lse_hist.append(lse_buf[blk0 : blk0 + 1, :1, :1])
   assert o_buf is not None and lse_buf is not None
   out = o_buf.reshape(t, h, d_nope)
   stats = lse_buf.reshape(t, h, 3)

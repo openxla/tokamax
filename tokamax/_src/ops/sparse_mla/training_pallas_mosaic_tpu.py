@@ -52,6 +52,8 @@ class Config:
   gather_streams: Annotated[int, pydantic.Field(ge=1, le=4)] = 4
   gather_chunk: Annotated[int, pydantic.Field(gt=0, multiple_of=128)] = 2048
   cap_frac: Annotated[float, pydantic.Field(gt=0.0)] | None = None
+  inflight: Annotated[int, pydantic.Field(ge=0)] = 2
+  use_gather_slots: bool = False
   vmem_limit_bytes: Annotated[int, pydantic.Field(gt=0)] | None = None
 
   def __post_init__(self) -> None:
@@ -188,6 +190,8 @@ class PallasMosaicTpuSparseMlaTraining(
           row_split=config.row_split,
           gather_chunk=config.gather_chunk,
           gather_streams=config.gather_streams,
+          inflight=config.inflight,
+          use_gather_slots=config.use_gather_slots,
           use_bitonic_meta=topk_is_sorted and (
               interpret or pltpu.is_tpu_device()
           ),
@@ -297,6 +301,52 @@ class PallasMosaicTpuSparseMlaTraining(
         num_chunks=num_chunks,
         row_split=row_split,
     )
+
+  @override
+  def _get_autotuning_configs(self, ba: op.BoundArguments) -> set[Config]:
+    q = ba.arguments["q"]
+    k_nope = ba.arguments["k_nope"]
+    k_rope = ba.arguments["k_rope"]
+    if k_rope is None:
+      raise NotImplementedError("k_rope=None (d_rope=0) is not yet supported.")
+    topk_indices = ba.arguments["topk_indices"]
+    _, t, h, _ = q.shape
+    d_nope = k_nope.shape[2]
+    d_rope = k_rope.shape[2]
+    k = topk_indices.shape[2]
+    heur = self._get_heuristics_config(ba)
+    configs = {heur}
+    partial_row_bytes = (
+        kernel_lib.packed_row_width(d_nope, d_rope)[1] * 4
+        if d_nope > 0 and d_nope % 2 == 0 and d_rope > 0 and d_rope % 2 == 0
+        else None
+    )
+    for qb in _QB_CANDIDATES:
+      if t % qb != 0 or (qb * h) % 8 != 0 or qb * h > _TARGET_BLOCK_ROWS:
+        continue
+      nb = t // qb
+      for seg in _SEG_CANDIDATES:
+        if seg > max(128, qb * k):
+          continue
+        num_chunks = kernel_lib.min_num_chunks(
+            nb, qb, k, seg, partial_row_bytes=partial_row_bytes
+        )
+        if num_chunks is None:
+          continue
+        for row_split in (1, 2):
+          if row_split > qb or qb % row_split != 0:
+            continue
+          if (qb * h // row_split) % 8 != 0:
+            continue
+          configs.add(
+              Config(
+                  qb=qb,
+                  seg=seg,
+                  num_chunks=num_chunks,
+                  row_split=row_split,
+              )
+          )
+    return configs
 
   @override
   def supported_on(self, device: jax.Device) -> bool:

@@ -54,6 +54,8 @@ _LOG_KD_EPS = math.log(_KD_EPS)
 # Cap on exp(lse - lse_ns) for in-backward KD teacher ratio to prevent float32
 # overflow (0 * inf = NaN) when a sink dominates every selected logit by > 80.
 _MAX_KD_RATIO_LOG = 80.0
+DEFAULT_BWD_US_PER_SEG = 55.0
+DEFAULT_KD_TEACHER_US_PER_SEG = 10.0
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -99,43 +101,7 @@ def _dot_tn(a: jax.Array, b: jax.Array) -> jax.Array:
 # Dependency barrier for aliased rotating gather/scatter buffers.
 # -----------------------------------------------------------------------------
 
-
-def _tie_kernel(
-    # Inputs.
-    idx_ref,  # [*] any  HBM aliased passthrough buffer
-    dep_ref,  # [1] any  HBM 1-element dependency token
-    # Outputs.
-    out_ref,  # [*] any  HBM aliased to idx_ref
-) -> None:
-  del idx_ref, dep_ref, out_ref
-
-
-def after(idx: jax.Array, dep: jax.Array) -> jax.Array:
-  """Returns `idx` unchanged with a scheduling dependency on `dep`."""
-  # On TPU, an empty aliased Mosaic custom call taking one statically indexed
-  # element of `dep` prevents XLA from hoisting rotating gathers ahead of the
-  # preceding consumer; off-TPU, falls back to `optimization_barrier`.
-  token = dep[(0,) * dep.ndim].reshape(1)
-
-  def _tie_tpu(i_arr: jax.Array, d_arr: jax.Array) -> jax.Array:
-    return pl.pallas_call(
-        _tie_kernel,
-        in_specs=[
-            pl.BlockSpec(memory_space=pl.ANY),
-            pl.BlockSpec(memory_space=pl.ANY),
-        ],
-        out_specs=pl.BlockSpec(memory_space=pl.ANY),
-        out_shape=jax.ShapeDtypeStruct(i_arr.shape, i_arr.dtype),
-        input_output_aliases={0: 0},
-        name="sparse_mla_after_tie",
-    )(i_arr, d_arr)
-
-  def _tie_plain(i_arr: jax.Array, d_arr: jax.Array) -> jax.Array:
-    return jax.lax.optimization_barrier((i_arr, d_arr))[0]
-
-  return jax.lax.platform_dependent(
-      idx, token, tpu=_tie_tpu, default=_tie_plain
-  )
+after = fwd_kernel.after
 
 
 # -----------------------------------------------------------------------------
@@ -460,6 +426,7 @@ def bwd_staged(
     pass_staged: bool = False,
     stage_buffers: int = 2,
     vmem_limit_bytes: int | None = None,
+    cost_estimate: pl.CostEstimate | None = None,
     debug_checks: bool = False,
     interpret: bool = False,
 ) -> tuple[Any, ...]:
@@ -489,6 +456,7 @@ def bwd_staged(
     pass_staged: If True (`blocked=True`), aliases `staged` back last.
     stage_buffers: Pipeline buffer depth for staged latent blocks (`>= 2`).
     vmem_limit_bytes: Optional VMEM limit override.
+    cost_estimate: Optional scheduling `CostEstimate` (defaults to `>= 3 ms`).
     debug_checks: Enables Mosaic bounds checks when True.
     interpret: Runs `pallas_call` in HLO interpret mode off-TPU.
 
@@ -684,6 +652,11 @@ def bwd_staged(
       if vmem_limit_bytes is None
       else vmem_limit_bytes
   )
+  eff_cost = (
+      fwd_kernel.estimate_tc_cost(cap, us_per_seg=DEFAULT_BWD_US_PER_SEG)
+      if cost_estimate is None
+      else cost_estimate
+  )
   outs = pl.pallas_call(
       kern,
       grid_spec=grid_spec,
@@ -696,6 +669,7 @@ def bwd_staged(
       ),
       interpret=interpret,
       name="sparse_mla_bwd_staged",
+      cost_estimate=eff_cost,
   )(
       meta.num_seg.reshape(1),
       meta.seg_group,
@@ -801,6 +775,7 @@ def kd_teacher_staged(
     sm_scale: float = 1.0,
     blk_off: int = 0,
     vmem_limit_bytes: int | None = None,
+    cost_estimate: pl.CostEstimate | None = None,
     debug_checks: bool = False,
     interpret: bool = False,
 ) -> jax.Array:
@@ -874,6 +849,12 @@ def kd_teacher_staged(
       if vmem_limit_bytes is None
       else vmem_limit_bytes
   )
+  if cost_estimate is None:
+    eff_cost = fwd_kernel.estimate_tc_cost(
+        cap, us_per_seg=DEFAULT_KD_TEACHER_US_PER_SEG
+    )
+  else:
+    eff_cost = cost_estimate
   return pl.pallas_call(
       functools.partial(
           _kd_teacher_kernel,
@@ -893,6 +874,7 @@ def kd_teacher_staged(
       ),
       interpret=interpret,
       name="sparse_mla_kd_teacher_staged",
+      cost_estimate=eff_cost,
   )(
       meta.num_seg.reshape(1),
       meta.seg_group,
@@ -1624,8 +1606,6 @@ def sparse_mla_bwd_single(
         if stage_slots and ci >= inflight
         else None
     )
-    if slot is not None and not use_sc:
-      rows_idx = after(rows_idx, slot)
     staged = fwd_kernel.stage_latent_rows(
         packed_lat,
         rows_idx,
