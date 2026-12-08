@@ -17,9 +17,8 @@
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
-import jax.numpy as jnp
-import numpy as np
 from tokamax._src.ops.batched_rpa import pallas_mosaic_tpu as jax_pallas_mosaic_tpu
+from tokamax.experimental.torch_tpu.ops import torch_test_utils
 from tokamax.experimental.torch_tpu.ops import torch_utils
 from tokamax.experimental.torch_tpu.ops.batched_rpa import torch_base
 from tokamax.experimental.torch_tpu.ops.batched_rpa import torch_pallas_mosaic_tpu
@@ -28,6 +27,130 @@ import torch_tpu
 
 
 class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
+
+  def _make_inputs(
+      self,
+      seq_lens,
+      q_lens,
+      distribution,
+      page_size,
+      *,
+      kv_dtype=torch.bfloat16,
+      seed=0,
+  ):
+    device = "tpu"
+    torch.manual_seed(seed)
+
+    num_seqs = len(seq_lens)
+    num_q_heads = 4
+    num_kv_heads = 2
+    head_dim = 128
+    head_dim_aligned = 128
+    kv_packing = 4 // kv_dtype.itemsize
+
+    total_q_tokens = sum(q_lens)
+    cu_q_lens = torch.zeros(num_seqs + 1, dtype=torch.int32, device=device)
+    for i, ql in enumerate(q_lens):
+      cu_q_lens[i + 1] = cu_q_lens[i] + ql
+
+    pages_per_seq = max((sl + page_size - 1) // page_size for sl in seq_lens)
+    total_pages = num_seqs * pages_per_seq
+
+    page_indices = torch.arange(total_pages, dtype=torch.int32, device=device)
+    kv_lens = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    distribution_tensor = torch.tensor(
+        distribution, dtype=torch.int32, device=device
+    )
+
+    queries = torch.randn(
+        (total_q_tokens, num_q_heads, head_dim),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    keys = torch.randn(
+        (total_q_tokens, num_kv_heads, head_dim),
+        dtype=torch.bfloat16,
+        device=device,
+    ).to(kv_dtype)
+    values = torch.randn(
+        (total_q_tokens, num_kv_heads, head_dim),
+        dtype=torch.bfloat16,
+        device=device,
+    ).to(kv_dtype)
+    kv_cache = torch.randn(
+        (
+            total_pages,
+            page_size,
+            (num_kv_heads * 2) // kv_packing,
+            kv_packing,
+            head_dim_aligned,
+        ),
+        dtype=torch.bfloat16,
+        device=device,
+    ).to(kv_dtype)
+    return (
+        queries,
+        keys,
+        values,
+        kv_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution_tensor,
+    )
+
+  def _assert_pallas_matches_jax(
+      self,
+      queries,
+      keys,
+      values,
+      kv_cache,
+      kv_lens,
+      page_indices,
+      cu_q_lens,
+      distribution,
+      *,
+      quantize_p=False,
+  ):
+    device = str(queries.device)
+    op_jax_kernel = jax_pallas_mosaic_tpu.PallasTpuBatchedRpa()
+    op_pallas = torch_pallas_mosaic_tpu.PallasMosaicTpuBatchedRpa
+
+    ref_out, ref_kv = op_jax_kernel(
+        queries=torch_test_utils.torch_to_jax(queries),
+        keys=torch_test_utils.torch_to_jax(keys),
+        values=torch_test_utils.torch_to_jax(values),
+        kv_cache=torch_test_utils.torch_to_jax(kv_cache),
+        kv_lens=torch_test_utils.torch_to_jax(kv_lens),
+        page_indices=torch_test_utils.torch_to_jax(page_indices),
+        cu_q_lens=torch_test_utils.torch_to_jax(cu_q_lens),
+        distribution=torch_test_utils.torch_to_jax(distribution),
+        quantize_p=quantize_p,
+    )
+    pallas_out, pallas_kv = op_pallas(
+        queries=queries,
+        keys=keys,
+        values=values,
+        # Round-trip through CPU so the donated buffer is distinct from
+        # `kv_cache`; `clone()` aliases the underlying PJRT buffer under
+        # donation.
+        kv_cache=kv_cache.cpu().to(device),
+        kv_lens=kv_lens,
+        page_indices=page_indices,
+        cu_q_lens=cu_q_lens,
+        distribution=distribution,
+        quantize_p=quantize_p,
+    )
+
+    ref_out_as_torch = torch_test_utils.jax_to_torch(ref_out, device=device)
+    ref_kv_as_torch = torch_test_utils.jax_to_torch(ref_kv, device=device)
+    self.assertEqual(pallas_out.shape, ref_out.shape)
+    self.assertEqual(pallas_kv.shape, ref_kv.shape)
+    torch.testing.assert_close(pallas_out, ref_out_as_torch)
+    torch.testing.assert_close(
+        pallas_kv.to(torch.float32), ref_kv_as_torch.to(torch.float32)
+    )
+    return pallas_out
 
   @parameterized.named_parameters(
       dict(
@@ -55,105 +178,25 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
   def test_pallas_matches_reference(
       self, seq_lens, q_lens, distribution, page_size
   ):
-    device = "tpu"
-    torch.manual_seed(0)
+    inputs = self._make_inputs(seq_lens, q_lens, distribution, page_size)
+    self._assert_pallas_matches_jax(*inputs)
 
-    num_seqs = len(seq_lens)
-    num_q_heads = 4
-    num_kv_heads = 2
-    head_dim = 128
-    head_dim_aligned = 128
-
-    total_q_tokens = sum(q_lens)
-    cu_q_lens = torch.zeros(num_seqs + 1, dtype=torch.int32, device=device)
-    for i, ql in enumerate(q_lens):
-      cu_q_lens[i + 1] = cu_q_lens[i] + ql
-
-    pages_per_seq = max((sl + page_size - 1) // page_size for sl in seq_lens)
-    total_pages = num_seqs * pages_per_seq
-
-    page_indices = torch.arange(total_pages, dtype=torch.int32, device=device)
-    kv_lens = torch.tensor(seq_lens, dtype=torch.int32, device=device)
-    distribution = torch.tensor(distribution, dtype=torch.int32, device=device)
-
-    queries = torch.randn(
-        (total_q_tokens, num_q_heads, head_dim),
-        dtype=torch.bfloat16,
-        device=device,
+  def test_pallas_quantize_p_fp8_matches_reference(self):
+    inputs = self._make_inputs(
+        seq_lens=[128, 128],
+        q_lens=[1, 128],
+        distribution=[1, 2, 2],
+        page_size=128,
+        kv_dtype=torch.float8_e4m3fn,
+        seed=77,
     )
-    keys = torch.randn(
-        (total_q_tokens, num_kv_heads, head_dim),
-        dtype=torch.bfloat16,
-        device=device,
-    )
-    values = torch.randn(
-        (total_q_tokens, num_kv_heads, head_dim),
-        dtype=torch.bfloat16,
-        device=device,
-    )
-    kv_cache = torch.randn(
-        (total_pages, page_size, num_kv_heads, 2, head_dim_aligned),
-        dtype=torch.bfloat16,
-        device=device,
-    )
-
-    jax_queries = jnp.array(
-        queries.detach().cpu().to(torch.float32).numpy(), dtype=jnp.bfloat16
-    )
-    jax_keys = jnp.array(
-        keys.detach().cpu().to(torch.float32).numpy(), dtype=jnp.bfloat16
-    )
-    jax_values = jnp.array(
-        values.detach().cpu().to(torch.float32).numpy(), dtype=jnp.bfloat16
-    )
-    jax_kv_cache = jnp.array(
-        kv_cache.detach().cpu().to(torch.float32).numpy(), dtype=jnp.bfloat16
-    )
-    jax_kv_lens = jnp.array(kv_lens.detach().cpu().numpy(), dtype=jnp.int32)
-    jax_page_indices = jnp.array(
-        page_indices.detach().cpu().numpy(), dtype=jnp.int32
-    )
-    jax_cu_q_lens = jnp.array(cu_q_lens.detach().cpu().numpy(), dtype=jnp.int32)
-    jax_distribution = jnp.array(
-        distribution.detach().cpu().numpy(), dtype=jnp.int32
-    )
-
-    op_jax_kernel = jax_pallas_mosaic_tpu.PallasTpuBatchedRpa()
-    op_pallas = torch_pallas_mosaic_tpu.PallasMosaicTpuBatchedRpa
-
-    ref_out, ref_kv = op_jax_kernel(
-        queries=jax_queries,
-        keys=jax_keys,
-        values=jax_values,
-        kv_cache=jax_kv_cache,
-        kv_lens=jax_kv_lens,
-        page_indices=jax_page_indices,
-        cu_q_lens=jax_cu_q_lens,
-        distribution=jax_distribution,
-    )
-
-    pallas_out, pallas_kv = op_pallas(
-        queries=queries,
-        keys=keys,
-        values=values,
-        kv_cache=kv_cache,
-        kv_lens=kv_lens,
-        page_indices=page_indices,
-        cu_q_lens=cu_q_lens,
-        distribution=distribution,
-    )
-
-    ref_out_as_torch = torch.as_tensor(
-        np.asarray(ref_out, dtype=np.float32),
-        device=device,
-        dtype=torch.bfloat16,
-    )
-
-    self.assertEqual(pallas_out.shape, ref_out.shape)
-    self.assertEqual(pallas_kv.shape, ref_kv.shape)
-    torch.testing.assert_close(
-        pallas_out, ref_out_as_torch, atol=0.15, rtol=0.15
-    )
+    outputs = {
+        quantize_p: self._assert_pallas_matches_jax(
+            *inputs, quantize_p=quantize_p
+        )
+        for quantize_p in (False, True)
+    }
+    self.assertFalse(torch.equal(outputs[True], outputs[False]))
 
   def test_call_without_config_uses_heuristics_config(self):
     device = "tpu"

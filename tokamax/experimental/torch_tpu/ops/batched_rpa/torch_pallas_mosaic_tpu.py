@@ -117,6 +117,7 @@ class _PallasMosaicTpuBatchedRpa(
       cp_group_size: int | None = None,
       attention_scope: str = "full",
       return_lse: bool = False,
+      quantize_p: bool = False,
       return_residuals: bool = False,
       config: tuple[int, ...] | None = None,
   ) -> tuple[jax.Array, jax.Array]:
@@ -150,6 +151,7 @@ class _PallasMosaicTpuBatchedRpa(
         cp_rank=cp_rank,
         attention_scope=jax_types.AttentionScope(attention_scope),
         return_lse=return_lse,
+        quantize_p=quantize_p,
         decode_block_sizes=torch_base.to_block_sizes(decode_block_sizes),
         prefill_block_sizes=torch_base.to_block_sizes(prefill_block_sizes),
         return_residuals=return_residuals,
@@ -189,6 +191,7 @@ class _PallasMosaicTpuBatchedRpa(
       cp_group_size: int | None = None,
       attention_scope: str = "full",
       return_lse: bool = False,
+      quantize_p: bool = False,
       return_residuals: bool = False,
       config: tuple[int, ...] | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -198,6 +201,7 @@ class _PallasMosaicTpuBatchedRpa(
     `torch.SymInt` token count, and serving stacks compile once for a range of
     batch sizes. The output is query-shaped and the cache keeps its shape.
     """
+    del quantize_p
     if return_lse:
       raise NotImplementedError(
           "return_lse adds an output and is not supported through the torch"
@@ -242,10 +246,15 @@ class _PallasMosaicTpuBatchedRpa(
       cp_group_size: int | None = None,
       attention_scope: str = "full",
       return_lse: bool = False,
+      quantize_p: bool = False,
       return_residuals: bool = False,
       config: Config | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor]:
     """Runs the Pallas Mosaic TPU batched ragged paged attention kernel.
+
+    When `quantize_p` is True, softmax probabilities are cast down to the KV
+    cache dtype before the PV matmul (required for a native fp8 PV matmul with
+    an fp8 KV cache, at the cost of PV precision; defaults to False).
 
     Note:
       `kv_cache` (argument 3) is donated (`donate_argnums=(3,)`) and updated in
@@ -291,6 +300,7 @@ class _PallasMosaicTpuBatchedRpa(
         cp_group_size=cp_group_size,
         attention_scope=attention_scope,
         return_lse=return_lse,
+        quantize_p=quantize_p,
         return_residuals=return_residuals,
         config=self.deconstruct_config(config),
     )

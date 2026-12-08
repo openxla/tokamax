@@ -115,9 +115,16 @@ class _BatchedRpa(torch_op.TorchOp[_Config]):
       cp_group_size: int | None = None,
       attention_scope: str = "full",
       return_lse: bool = False,
+      quantize_p: bool = False,
       return_residuals: bool = False,
       config: _Config | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Runs the Batched RPA operator.
+
+    When `quantize_p` is True, softmax probabilities are cast down to the KV
+    cache dtype before the PV matmul (required for a native fp8 PV matmul with
+    an fp8 KV cache, at the cost of PV precision; defaults to False).
+    """
     del config
     assert self._torch_tokamax_op is not None, "Forward op not registered."
 
@@ -151,6 +158,7 @@ class _BatchedRpa(torch_op.TorchOp[_Config]):
         cp_group_size=cp_group_size,
         attention_scope=attention_scope,
         return_lse=return_lse,
+        quantize_p=quantize_p,
         return_residuals=return_residuals,
     )
 
@@ -187,6 +195,7 @@ class _BatchedRpa(torch_op.TorchOp[_Config]):
       cp_group_size: int | None = None,
       attention_scope: str = "full",
       return_lse: bool = False,
+      quantize_p: bool = False,
       return_residuals: bool = False,
   ) -> tuple[jax.Array, jax.Array]:
     assert self.op_impl_jax is not None, "Forward class not set."
@@ -215,6 +224,7 @@ class _BatchedRpa(torch_op.TorchOp[_Config]):
         cp_group_size=cp_group_size,
         attention_scope=jax_types.AttentionScope(attention_scope),
         return_lse=return_lse,
+        quantize_p=quantize_p,
         decode_block_sizes=to_block_sizes(decode_block_sizes),
         prefill_block_sizes=to_block_sizes(prefill_block_sizes),
         return_residuals=return_residuals,
