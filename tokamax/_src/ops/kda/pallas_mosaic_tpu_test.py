@@ -14,6 +14,7 @@
 # ==============================================================================
 """Tests for the Pallas/Mosaic TPU KDA adapter and public support checks."""
 
+import functools
 import types
 from unittest import mock
 
@@ -84,6 +85,88 @@ class PallasMosaicTpuKimiDeltaAttentionTest(parameterized.TestCase):
     )
     self.assertEqual(limits.block_align_minor, tpu_info.num_sublanes)
     self.assertEqual(limits.block_align_major, tpu_info.num_lanes)
+
+  def test_selective_checkpoint_vjp_propagates_bypass_device_check(self):
+    q = jnp.ones((1, 2, 1, 4), dtype=jnp.float32)
+    k = jnp.ones((1, 2, 1, 4), dtype=jnp.float32)
+    v = jnp.ones((1, 2, 1, 4), dtype=jnp.float32)
+    g = jnp.zeros((1, 2, 1, 4), dtype=jnp.float32)
+    beta = jnp.ones((1, 2, 1), dtype=jnp.float32)
+
+    seen_bypass = []
+
+    @functools.wraps(pallas_mosaic_tpu.PallasMosaicTpuKimiDeltaAttention._fwd)
+    def fake_fwd(
+        self_op,
+        query,
+        key,
+        value,
+        gate,
+        beta,
+        *,
+        return_residuals,
+        config,
+        **kwargs,
+    ):
+      del self_op, key, value, gate, beta, config, kwargs
+      seen_bypass.append(
+          ("fwd", pallas_mosaic_tpu.op.is_bypass_device_check_enabled())
+      )
+      out = (query, None)
+      return out, (query if return_residuals else None)
+
+    def fake_vjp(res, out, dout, *args, **kwargs):
+      del res, out, args, kwargs
+      seen_bypass.append(
+          ("bwd", pallas_mosaic_tpu.op.is_bypass_device_check_enabled())
+      )
+      return {"query": dout[0]}
+
+    base_op = pallas_mosaic_tpu.PallasMosaicTpuKimiDeltaAttention(
+        config=pallas_mosaic_tpu.Config(),
+        vjp=fake_vjp,
+    )
+    with mock.patch.object(
+        pallas_mosaic_tpu.PallasMosaicTpuKimiDeltaAttention,
+        "supported_on",
+        return_value=False,
+    ), mock.patch.object(
+        pallas_mosaic_tpu.PallasMosaicTpuKimiDeltaAttention,
+        "_fwd",
+        fake_fwd,
+    ):
+      with self.assertRaises(NotImplementedError):
+        pallas_mosaic_tpu._call_with_selective_checkpoint_vjp(
+            base_op, q, k, v, g, beta
+        )
+
+      bypass_op = base_op.replace(bypass_device_check=True)
+      dq = jax.grad(
+          lambda q_: jnp.sum(
+              pallas_mosaic_tpu._call_with_selective_checkpoint_vjp(
+                  bypass_op, q_, k, v, g, beta
+              )[0]
+          )
+      )(q)
+      self.assertTrue(jnp.array_equal(dq, jnp.ones_like(q)))
+      self.assertIn(("fwd", True), seen_bypass)
+      self.assertIn(("bwd", True), seen_bypass)
+      self.assertFalse(pallas_mosaic_tpu.op.is_bypass_device_check_enabled())
+
+      # Transitive / deferred jax.vjp via bypass_device_check_context().
+      seen_bypass.clear()
+      with pallas_mosaic_tpu.op.bypass_device_check_context():
+        out, vjp_fn = jax.vjp(
+            lambda q_: pallas_mosaic_tpu._call_with_selective_checkpoint_vjp(
+                base_op, q_, k, v, g, beta
+            )[0],
+            q,
+        )
+      self.assertFalse(pallas_mosaic_tpu.op.is_bypass_device_check_enabled())
+      (dq_def,) = vjp_fn(jnp.ones_like(out))
+      self.assertTrue(jnp.array_equal(dq_def, jnp.ones_like(q)))
+      self.assertEqual(seen_bypass, [("fwd", True), ("bwd", True)])
+      self.assertFalse(pallas_mosaic_tpu.op.is_bypass_device_check_enabled())
 
   def test_default_execution_config(self):
     attention = pallas_mosaic_tpu.PallasMosaicTpuKimiDeltaAttention()

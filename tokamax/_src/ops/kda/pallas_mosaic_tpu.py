@@ -14,6 +14,7 @@
 # ==============================================================================
 """Experimental Pallas/Mosaic TPU implementation of Kimi Delta Attention."""
 
+import contextlib
 import dataclasses
 from typing import Annotated, Any, ClassVar
 
@@ -222,7 +223,15 @@ def _call_with_selective_checkpoint_vjp(
   ):
     raise NotImplementedError("This op does not support symbolic shapes.")
   ba = op_self.bind(*args, return_residuals=False, **kwargs)
-  if not (op_self.bypass_device_check or op.config_lib.cross_compile.value):
+  propagate_bypass = (
+      op_self.bypass_device_check or op.is_bypass_device_check_enabled()
+  )
+  bypass_ctx = (
+      op.bypass_device_check_context
+      if propagate_bypass
+      else contextlib.nullcontext
+  )
+  if not (propagate_bypass or op.config_lib.cross_compile.value):
     devices = op.infer_devices(ba) or {op.backend.get_default_device()}
     for device in devices:
       if not op_self.supported_on(device):
@@ -255,13 +264,17 @@ def _call_with_selective_checkpoint_vjp(
   def f(*arrs: jax.Array) -> base.Output:
     call_args, call_kwargs = unflatten_inputs(arrs)
     call_kwargs["return_residuals"] = False
-    with op._tokamax_metadata(_metadata_json(call_args, call_kwargs)):  # pylint: disable=protected-access
+    # pylint: disable-next=protected-access
+    meta_ctx = op._tokamax_metadata(_metadata_json(call_args, call_kwargs))
+    with meta_ctx, bypass_ctx():
       return op_self._fwd(*call_args, config=config, **call_kwargs)[0]  # pylint: disable=protected-access
 
   def fwd(*arrs: jax.Array):
     call_args, call_kwargs = unflatten_inputs(arrs)
     call_kwargs["return_residuals"] = True
-    with op._tokamax_metadata(_metadata_json(call_args, call_kwargs)):  # pylint: disable=protected-access
+    # pylint: disable-next=protected-access
+    meta_ctx = op._tokamax_metadata(_metadata_json(call_args, call_kwargs))
+    with meta_ctx, bypass_ctx():
       out, res = op_self._fwd(*call_args, config=config, **call_kwargs)  # pylint: disable=protected-access
     return out, op.Residuals(call_args, call_kwargs, out, res)
 
@@ -269,9 +282,16 @@ def _call_with_selective_checkpoint_vjp(
     call_args = full_res.args
     call_kwargs = dict(full_res.kwargs)
     call_kwargs.pop("return_residuals", None)
-    grads = op_self.vjp(
-        full_res.residuals, full_res.out, dout, *call_args, **call_kwargs
-    )
+    if op_self.autotuning_cache_miss_fallback is not None:
+      fallback_ctx = op.config_lib.autotuning_cache_miss_fallback(
+          op_self.autotuning_cache_miss_fallback
+      )
+    else:
+      fallback_ctx = contextlib.nullcontext()
+    with fallback_ctx, bypass_ctx():
+      grads = op_self.vjp(
+          full_res.residuals, full_res.out, dout, *call_args, **call_kwargs
+      )
     grads_ba = ba.signature.bind_partial(**grads)
     in_args = ba.signature.bind_partial(*call_args, **call_kwargs).arguments
     for k_name, v_val in in_args.items():

@@ -16,7 +16,7 @@
 
 import abc
 import collections
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Iterator, Mapping
 import contextlib
 import contextvars
 import dataclasses
@@ -117,6 +117,36 @@ def _tokamax_metadata(json_data: str):
       yield
   finally:
     _ACTIVE_TOKAMAX_PAYLOAD.reset(reset)
+
+
+_BYPASS_DEVICE_CHECK: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_BYPASS_DEVICE_CHECK", default=False
+)
+
+
+def is_bypass_device_check_enabled() -> bool:
+  """Returns whether `bypass_device_check_context()` is active."""
+  return _BYPASS_DEVICE_CHECK.get()
+
+
+@contextlib.contextmanager
+def bypass_device_check_context() -> Iterator[None]:
+  """Propagates `bypass_device_check=True` to nested ops.
+
+  Unlike toggling `config_lib.cross_compile`, this only suppresses device
+  support checks without altering backend capability probes.
+  """
+  token = _BYPASS_DEVICE_CHECK.set(True)
+  try:
+    yield
+  finally:
+    _BYPASS_DEVICE_CHECK.reset(token)
+
+
+def _maybe_bypass_context(
+    enabled: bool,
+) -> contextlib.AbstractContextManager[None]:
+  return bypass_device_check_context() if enabled else contextlib.nullcontext()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -226,7 +256,8 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
     bind = cast(Callable[P, Any], self.bind)  # Work around pytype bug.
     ba = bind(*args, **kwargs)
 
-    bypass = self.bypass_device_check or config_lib.cross_compile.value
+    propagate_bypass = self.bypass_device_check or _BYPASS_DEVICE_CHECK.get()
+    bypass = propagate_bypass or config_lib.cross_compile.value
     if not bypass:
       for device in infer_devices(ba) or {backend.get_default_device()}:
         if not self.supported_on(device):
@@ -244,7 +275,12 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
             " (@op_fusion.fuse)."
         )
       return fuser_adapter.call_fusible_op(
-          self, ba, return_residuals=return_residuals
+          self,
+          ba,
+          return_residuals=return_residuals,
+          extra_context=(
+              bypass_device_check_context if propagate_bypass else None
+          ),
       )
 
     args_flat, args_tree = jax.tree.flatten((ba.args, ba.kwargs))
@@ -265,7 +301,10 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
       config = ba.default_config
 
       # Serialize args into the HLO to allow for, e.g., offline autotuning.
-      with ba._tokamax_metadata(config):  # pylint: disable=protected-access
+      # pylint: disable-next=protected-access
+      with ba._tokamax_metadata(config), _maybe_bypass_context(
+          propagate_bypass
+      ):
         if fwd_res and self.vjp is None and batched_args is not None:
 
           def fwd_flat(*arrays):
@@ -315,7 +354,8 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
       @self._capture_batched_args
       def bwd(f_vjp, dout, batched_args):
         del batched_args  # Unused.
-        return f_vjp(dout[0] if return_residuals else dout)
+        with _maybe_bypass_context(propagate_bypass):
+          return f_vjp(dout[0] if return_residuals else dout)
     else:
 
       def fwd_vjp(*arrays):
@@ -345,11 +385,12 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
         dout = dout[0] if return_residuals else dout
         assert self.vjp is not None
         if self.autotuning_cache_miss_fallback is not None:
-          with config_lib.autotuning_cache_miss_fallback(
+          fallback_ctx = config_lib.autotuning_cache_miss_fallback(
               self.autotuning_cache_miss_fallback
-          ):
-            grads = self.vjp(residuals, out, dout, *args, **kwargs)
+          )
         else:
+          fallback_ctx = contextlib.nullcontext()
+        with fallback_ctx, _maybe_bypass_context(propagate_bypass):
           grads = self.vjp(residuals, out, dout, *args, **kwargs)
 
         if isinstance(grads, dict):

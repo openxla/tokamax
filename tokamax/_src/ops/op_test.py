@@ -123,6 +123,20 @@ class _DeviceRestrictedOp(_FakeOp):
     return False
 
 
+class _DeviceRestrictedVjpOp(_DeviceRestrictedOp):
+
+  def _fwd(
+      self,
+      x: jax.Array,
+      y: jax.Array,
+      *,
+      return_residuals: bool,
+      config: _FakeOpConfig,
+  ) -> tuple[jax.Array, None]:
+    del return_residuals, config
+    return _DeviceRestrictedOp()(x, y), None
+
+
 class NonFusibleOp(op_lib.Op[Any, jax.Array, None, _FakeOpConfig, Any]):
   config_cls: ClassVar[type[_FakeOpConfig]] = _FakeOpConfig
 
@@ -199,6 +213,126 @@ class OpTest(parameterized.TestCase):
     y = jnp.ones((1, 2))
     out = _DeviceRestrictedOp().replace(bypass_device_check=True)(x, y)
     self.assertTrue(jnp.array_equal(out, x + y))
+
+  def test_bypass_device_check_propagates_to_nested_fwd_and_vjp(self):
+    x = jnp.zeros((1, 2))
+    y = jnp.ones((1, 2))
+    inner_vjp_op = _DeviceRestrictedOp()
+
+    def vjp(residuals, out, dout, x, y):
+      del residuals, out, x, y
+      self.assertFalse(config_lib.cross_compile.value)
+      self.assertTrue(op_lib.is_bypass_device_check_enabled())
+      g = inner_vjp_op(dout, jnp.zeros_like(dout))
+      return g, g
+
+    self.assertFalse(op_lib.is_bypass_device_check_enabled())
+    # Negative check: without bypass_device_check, differentiating fails.
+    with self.assertRaises(NotImplementedError):
+      jax.grad(
+          lambda a, b: jnp.sum(_DeviceRestrictedVjpOp(vjp=vjp)(a, b)),
+          argnums=(0, 1),
+      )(x, y)
+
+    op_custom = _DeviceRestrictedVjpOp(vjp=vjp).replace(
+        bypass_device_check=True
+    )
+    gx, gy = jax.grad(lambda a, b: jnp.sum(op_custom(a, b)), argnums=(0, 1))(
+        x, y
+    )
+    self.assertTrue(jnp.array_equal(gx, jnp.ones_like(x)))
+    self.assertTrue(jnp.array_equal(gy, jnp.ones_like(y)))
+    self.assertFalse(op_lib.is_bypass_device_check_enabled())
+
+    # Also verify automatic differentiation (vjp=None) propagates bypass to
+    # nested ops in both forward and backward.
+    op_auto = _DeviceRestrictedVjpOp().replace(bypass_device_check=True)
+    gx_auto, gy_auto = jax.grad(
+        lambda a, b: jnp.sum(op_auto(a, b)), argnums=(0, 1)
+    )(x, y)
+    self.assertTrue(jnp.array_equal(gx_auto, jnp.ones_like(x)))
+    self.assertTrue(jnp.array_equal(gy_auto, jnp.ones_like(y)))
+    self.assertFalse(config_lib.cross_compile.value)
+    self.assertFalse(op_lib.is_bypass_device_check_enabled())
+
+    # Verify context resets cleanly and does not leak to subsequent calls or
+    # across exceptions.
+    with self.assertRaises(NotImplementedError):
+      _DeviceRestrictedOp()(x, y)
+    enabled_inside = False
+    with self.assertRaises(RuntimeError):
+      with op_lib.bypass_device_check_context():
+        enabled_inside = op_lib.is_bypass_device_check_enabled()
+        raise RuntimeError("boom")
+    self.assertTrue(enabled_inside)
+    self.assertFalse(op_lib.is_bypass_device_check_enabled())
+
+  def test_bypass_device_check_transitive_nested_and_deferred_vjp(self):
+    x = jnp.zeros((1, 2))
+    y = jnp.ones((1, 2))
+    leaf_op = _DeviceRestrictedOp()
+
+    def inner_vjp(residuals, out, dout, x, y):
+      del residuals, out, x, y
+      g = leaf_op(dout, jnp.zeros_like(dout))
+      return g, g
+
+    inner_op = _DeviceRestrictedVjpOp(vjp=inner_vjp)
+
+    class _OuterNoCaptureOp(_DeviceRestrictedOp):
+      supports_batched_args_capture = False
+
+      def _fwd(
+          self,
+          x: jax.Array,
+          y: jax.Array,
+          *,
+          return_residuals: bool,
+          config: _FakeOpConfig,
+      ) -> tuple[jax.Array, None]:
+        del return_residuals, config
+        return inner_op(x, y), None
+
+    # Transitive: outer has bypass=True & no custom_vjp; inner has bypass=False
+    # & a custom vjp calling a device-restricted leaf op.
+    outer_op = _OuterNoCaptureOp().replace(bypass_device_check=True)
+    gx, gy = jax.grad(lambda a, b: jnp.sum(outer_op(a, b)), argnums=(0, 1))(
+        x, y
+    )
+    self.assertTrue(jnp.array_equal(gx, jnp.ones_like(x)))
+    self.assertTrue(jnp.array_equal(gy, jnp.ones_like(y)))
+
+    # Deferred jax.vjp: vjp_fn runs AFTER bypass_device_check_context exits.
+    with op_lib.bypass_device_check_context():
+      out, vjp_fn = jax.vjp(inner_op, x, y)
+    self.assertFalse(op_lib.is_bypass_device_check_enabled())
+    dgx, dgy = vjp_fn(jnp.ones_like(out))
+    self.assertTrue(jnp.array_equal(dgx, jnp.ones_like(x)))
+    self.assertTrue(jnp.array_equal(dgy, jnp.ones_like(y)))
+    self.assertFalse(op_lib.is_bypass_device_check_enabled())
+
+  def test_bypass_device_check_propagates_inside_op_fusion(self):
+    x = jnp.array([[1.0, 2.0]])
+    y = jnp.array([[3.0, 4.0]])
+
+    class _DeviceRestrictedFusibleOp(_DeviceRestrictedOp):
+
+      def _fusible_fwd(self, x_f, y_f, *, out_fusions=None, config):
+        del config
+        assert op_lib.is_bypass_device_check_enabled()
+        out = _DeviceRestrictedOp()(x_f(), y_f())
+        return out if out_fusions is None else out_fusions(out)
+
+    fused_op = _DeviceRestrictedFusibleOp().replace(bypass_device_check=True)
+
+    @fuser_adapter.fuse
+    def fused_fn(a, b):
+      return fused_op(a * 2.0, b) - 1.0
+
+    expected = (x * 2.0 + y) - 1.0
+    self.assertTrue(jnp.array_equal(fused_fn(x, y), expected))
+    self.assertTrue(jnp.array_equal(jax.jit(fused_fn)(x, y), expected))
+    self.assertFalse(op_lib.is_bypass_device_check_enabled())
 
   def test_cross_compile_config_bypasses_device_restriction(self):
     x = jnp.zeros((1, 2))
