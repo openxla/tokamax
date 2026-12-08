@@ -30,8 +30,8 @@ aligned token buffers and stores no Aqk/Akk/gate-prefix/hidden-state residual
 tape. Logical K/V dimensions may be padded for TPU alignment. Final states
 are optional FP32 [B,N,H,K,V]; empty slots retain h0 or zero.
 
-The port retains the BF16-only contract, T divisible by 64, positive ordered
-contiguous segment IDs with trailing zero padding, explicit max_num_segments,
+The port retains the BF16-only contract, T divisible by 64, one positive label per run
+with zero padding allowed between active tokens, explicit max_num_segments,
 safe raw gates with lower_bound in [-5,0), and in-kernel Q/K normalization.
 Beta is clipped to [0,1] and a_log capped at 80, matching the inference source.
 It does not support CP. Tuning uses Tokamax hardware limits rather than source
