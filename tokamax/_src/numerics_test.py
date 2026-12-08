@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+import math
 from unittest import mock
 
 from absl.testing import absltest
@@ -131,6 +132,186 @@ class NumericsTest(parameterized.TestCase):
     self.assertEqual(summary_diff.max_absolute_diff_values, (2.0, -2.0))
     self.assertEqual(summary_diff.max_absolute_diff, 4.0)
     self.assertEqual(summary_diff.l2_diff, 5.0)
+
+  def _assert_diff_summary_matches(
+      self,
+      actual: numerics.DiffSummary,
+      expected: numerics.DiffSummary,
+      rtol: float = 1e-14,
+  ):
+    for a, e in zip(
+        actual.max_absolute_diff_values,
+        expected.max_absolute_diff_values,
+        strict=True,
+    ):
+      if np.isnan(e):
+        self.assertTrue(np.isnan(a), f'Expected NaN, got {a}')
+      else:
+        self.assertEqual(a, e)
+    self.assertEqual(actual.percent_close, expected.percent_close)
+    self.assertEqual(actual.allclose, expected.allclose)
+    if np.isnan(expected.l2_diff):
+      self.assertTrue(
+          np.isnan(actual.l2_diff),
+          f'Expected NaN l2_diff, got {actual.l2_diff}',
+      )
+    elif np.isinf(expected.l2_diff):
+      self.assertEqual(actual.l2_diff, expected.l2_diff)
+    else:
+      self.assertAlmostEqual(
+          actual.l2_diff,
+          expected.l2_diff,
+          delta=rtol * max(1.0, expected.l2_diff),
+      )
+
+  @parameterized.product(
+      shape=((17,), (12,), (5, 3), (2, 10), (2, 3, 5)),
+      chunk_size=(4, 7),
+      exp_is_jax=(True, False),
+      act_is_jax=(True, False),
+      equal_nan=(True, False),
+  )
+  def test_array_diff_summary_chunked_parity(
+      self, shape, chunk_size, exp_is_jax, act_is_jax, equal_nan
+  ):
+    rng = np.random.default_rng(42)
+    exp_np = rng.standard_normal(shape, dtype=np.float32)
+    act_np = exp_np + rng.normal(scale=1e-4, size=shape).astype(np.float32)
+    exp = jnp.asarray(exp_np) if exp_is_jax else exp_np
+    act = jnp.asarray(act_np) if act_is_jax else act_np
+
+    expected = numerics.array_diff_summary(
+        exp, act, rtol=1e-4, atol=1e-5, equal_nan=equal_nan
+    )
+    with mock.patch.object(numerics, '_DIFF_SUMMARY_CHUNK_SIZE', chunk_size):
+      actual = numerics.array_diff_summary(
+          exp, act, rtol=1e-4, atol=1e-5, equal_nan=equal_nan
+      )
+    self._assert_diff_summary_matches(actual, expected)
+
+  def test_array_diff_summary_chunked_non_contiguous_numpy(self):
+    rng = np.random.default_rng(7)
+    exp = np.asfortranarray(rng.standard_normal((5, 4), dtype=np.float32))
+    act = rng.standard_normal((4, 5), dtype=np.float32).T
+    expected = numerics.array_diff_summary(exp, act)
+    with mock.patch.object(numerics, '_DIFF_SUMMARY_CHUNK_SIZE', 6):
+      actual = numerics.array_diff_summary(exp, act)
+    self._assert_diff_summary_matches(actual, expected)
+
+  @parameterized.parameters(
+      jnp.bfloat16,
+      jnp.float32,
+      jnp.float8_e4m3fn,
+      jnp.int4,
+      jnp.bool_,
+  )
+  def test_array_diff_summary_chunked_dtypes(self, dtype):
+    exp = numerics.random_initialize(jax.ShapeDtypeStruct((5, 4), dtype), 0)
+    act = numerics.random_initialize(jax.ShapeDtypeStruct((5, 4), dtype), 1)
+    expected = numerics.array_diff_summary(exp, act)
+    with mock.patch.object(numerics, '_DIFF_SUMMARY_CHUNK_SIZE', 6):
+      actual = numerics.array_diff_summary(exp, act)
+    self._assert_diff_summary_matches(actual, expected)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='all_equal_keeps_first',
+          exp=[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+          act=[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+          equal_nan=False,
+      ),
+      dict(
+          testcase_name='tied_finite_max_keeps_first',
+          exp=[0.0, 5.0, 0.0, 0.0, 10.0, 0.0, 20.0],
+          act=[0.0, 1.0, 0.0, 0.0, 6.0, 0.0, 16.0],
+          equal_nan=False,
+      ),
+      dict(
+          testcase_name='tied_inf_keeps_first',
+          exp=[0.0, -np.inf, 0.0, 0.0, np.inf, 0.0, 1.0],
+          act=[0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+          equal_nan=False,
+      ),
+      dict(
+          testcase_name='nan_overrides_inf_and_latches_first',
+          exp=[np.inf, 0.0, 0.0, np.nan, 0.0, 6.0, np.nan],
+          act=[0.0, 0.0, 0.0, 5.0, 0.0, np.nan, 7.0],
+          equal_nan=False,
+      ),
+      dict(
+          testcase_name='inf_minus_inf_latches_first_nan',
+          exp=[1.0, np.inf, 0.0, np.nan, 2.0],
+          act=[0.0, np.inf, 0.0, 3.0, 0.0],
+          equal_nan=False,
+      ),
+      dict(
+          testcase_name='equal_nan_skips_all_nan_chunks',
+          exp=[np.nan, np.nan, 4.0, np.nan, np.nan, 9.0, np.nan],
+          act=[np.nan, 1.0, 4.0, np.nan, np.nan, 9.0, 2.0],
+          equal_nan=True,
+      ),
+      dict(
+          testcase_name='inf_then_nan_l2_is_nan',
+          exp=[np.inf, 0.0, 0.0, np.nan, 1.0],
+          act=[0.0, 0.0, 0.0, 0.0, 1.0],
+          equal_nan=True,
+      ),
+      dict(
+          testcase_name='nan_then_inf_l2_is_nan',
+          exp=[np.nan, 0.0, 0.0, np.inf, 1.0],
+          act=[0.0, 0.0, 0.0, 0.0, 1.0],
+          equal_nan=True,
+      ),
+      dict(
+          testcase_name='isclose_asymmetry',
+          exp=[1.0, 1.0 + 2e-5, 0.0, 1e-8, 10.0],
+          act=[1.0 + 2e-5, 1.0, 1e-8, 0.0, 10.0],
+          equal_nan=False,
+      ),
+  )
+  def test_array_diff_summary_chunked_edge_cases(self, exp, act, equal_nan):
+    exp_arr = jnp.array(exp, dtype=jnp.float32)
+    act_arr = jnp.array(act, dtype=jnp.float32)
+    expected = numerics.array_diff_summary(
+        exp_arr, act_arr, equal_nan=equal_nan
+    )
+    with mock.patch.object(numerics, '_DIFF_SUMMARY_CHUNK_SIZE', 2):
+      actual = numerics.array_diff_summary(
+          exp_arr, act_arr, equal_nan=equal_nan
+      )
+    self._assert_diff_summary_matches(actual, expected)
+
+  def test_array_diff_summary_chunked_all_nan_raises(self):
+    exp = jnp.full((7,), jnp.nan, dtype=jnp.float32)
+    act = jnp.zeros((7,), dtype=jnp.float32)
+    with mock.patch.object(numerics, '_DIFF_SUMMARY_CHUNK_SIZE', 3):
+      with self.assertRaisesRegex(ValueError, 'All-NaN slice encountered'):
+        numerics.array_diff_summary(exp, act, equal_nan=True)
+
+  def test_array_diff_summary_chunked_l2_overflow_safe(self):
+    exp = np.array([1e154, 0.0, 1e154, 0.0, 1e154], dtype=np.float64)
+    act = np.zeros_like(exp)
+    with mock.patch.object(numerics, '_DIFF_SUMMARY_CHUNK_SIZE', 2):
+      actual = numerics.array_diff_summary(exp, act)
+    self.assertAlmostEqual(actual.l2_diff, math.sqrt(3.0) * 1e154, delta=1e140)
+
+  def test_slice_helpers_trace_past_int32_elements(self):
+    chunk_3d = jax.make_jaxpr(
+        numerics._slice_axis0_chunk, static_argnums=(2,)
+    )(jax.ShapeDtypeStruct((256, 7168, 2048), jnp.bfloat16), 255, 1)
+    self.assertEqual(chunk_3d.out_avals[0].shape, (1, 7168, 2048))
+
+    chunk_size = numerics._DIFF_SUMMARY_CHUNK_SIZE
+    chunk_1d = jax.make_jaxpr(
+        numerics._slice_axis0_chunk, static_argnums=(2,)
+    )(jax.ShapeDtypeStruct((3_758_096_384,), jnp.bfloat16), 223, chunk_size)
+    self.assertEqual(chunk_1d.out_avals[0].shape, (1, chunk_size))
+
+    tail_start = 223 * chunk_size
+    tail_1d = jax.make_jaxpr(
+        numerics._slice_axis0_tail, static_argnums=(1,)
+    )(jax.ShapeDtypeStruct((tail_start + 13,), jnp.bfloat16), tail_start)
+    self.assertEqual(tail_1d.out_avals[0].shape, (13,))
 
   def test_random_initialize_consistency(self):
     # To allow numerics comparisons over time, the random initializer should
