@@ -16,6 +16,7 @@
 
 import dataclasses
 import re
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -26,6 +27,7 @@ from jax.experimental import topologies
 import jax.numpy as jnp
 from tokamax._src import config as config_lib
 from tokamax._src.ops.experimental.routing_moe.adaptor import pallas_mosaic_tpu
+from tokamax._src.ops.experimental.routing_moe.collective import packed_gather
 from tokamax._src.ops.experimental.routing_moe.combine import plan as combine_plan_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
@@ -320,6 +322,159 @@ class MoEAotUnitTest(parameterized.TestCase):
     self.assertLess(shared_expert, topk_recv, msg=summary)
     self.assertLess(topk_recv, ag_done, msg=summary)
     self.assertLess(ag_done, routing_gmm, msg=summary)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="bf16_decode_remote_scatter",
+          shape=_BASIC_SHARED,
+          num_tokens=8,
+          remote_scatter=True,
+      ),
+      dict(
+          testcase_name="bf16_decode_local_scatter",
+          shape=_BASIC_SHARED,
+          num_tokens=8,
+          remote_scatter=False,
+      ),
+      dict(
+          testcase_name="qwen_35_397b_fp8_decode",
+          shape=helper_shapes.QWEN_35_397B,
+          num_tokens=8,
+          remote_scatter=True,
+      ),
+  )
+  def test_routing_moe_sp_smem_handoff_to_routing_sort_aot(
+      self,
+      *,
+      shape: helper_shapes.MoEShape,
+      num_tokens: int,
+      remote_scatter: bool,
+  ):
+    ep_sharding = helper_cases.MoESharding(ep=8)
+    case = helper_cases.Case(
+        f"{shape.name}_{num_tokens}_ep8", shape, num_tokens, ep_sharding
+    )
+    layout = moe_test_lib.WeightLayout(ep_sharding, use_sp=True)
+    entry_lines = _compile_moe_entry_lines(
+        case,
+        layout,
+        reduce_output=remote_scatter,
+        plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter),
+    )
+
+    topk_recv_idx = self._find_hlo_line(
+        entry_lines, r"%topk_all_gather_\S+_recv\b"
+    )
+    routing_sort_idx = self._find_hlo_line(
+        entry_lines, r"%routing_sort_tc_smem-"
+    )
+    summary = "\n".join(
+        f"{i}: {line[:160]}" for i, line in enumerate(entry_lines)
+    )
+    self.assertIn("S(4)", entry_lines[topk_recv_idx], msg=summary)
+    self.assertLess(topk_recv_idx, routing_sort_idx, msg=summary)
+    # The first operand of routing_sort_tc_smem must come straight from the
+    # SMEM output of topk_all_gather_recv (no HBM copy in between).
+    sort_line = entry_lines[routing_sort_idx]
+    match = re.search(r"custom-call\((%\S+?)(?:,|\))", sort_line)
+    if match is None:
+      self.fail(f"Expected custom-call operand in: {sort_line}")
+    topk_operand = match.group(1)
+    producer_lines = [
+        line
+        for line in entry_lines
+        if line.lstrip().startswith(f"{topk_operand} =")
+    ]
+    self.assertLen(producer_lines, 1, msg=summary)
+    self.assertIn("S(4)", producer_lines[0], msg=summary)
+    self.assertRegex(
+        producer_lines[0], r"topk_all_gather_\S+_recv\b", msg=summary
+    )
+
+  def test_routing_moe_sp_large_prefill_uses_hbm_all_gather_aot(self):
+    ep_sharding = helper_cases.MoESharding(ep=8)
+    case = helper_cases.Case(
+        "basic_shared_8192_ep8", _BASIC_SHARED, 8192, ep_sharding
+    )
+    layout = moe_test_lib.WeightLayout(ep_sharding, use_sp=True)
+    entry_lines = _compile_moe_entry_lines(
+        case,
+        layout,
+        reduce_output=True,
+        plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=True),
+    )
+    topk_send = self._find_hlo_line(entry_lines, r"%topk_all_gather_\S+_send\b")
+    topk_recv = self._find_hlo_line(entry_lines, r"%topk_all_gather_\S+_recv\b")
+    self.assertNotIn("S(4)", entry_lines[topk_send])
+    self.assertNotIn("S(4)", entry_lines[topk_recv])
+
+  def test_routing_moe_sp_without_smem_topk_support_uses_hbm_aot(self):
+    jax.clear_caches()
+    self.addCleanup(jax.clear_caches)
+    ep_sharding = helper_cases.MoESharding(ep=8)
+    case = helper_cases.Case(
+        "basic_shared_16_ep8", _BASIC_SHARED, 16, ep_sharding
+    )
+    layout = moe_test_lib.WeightLayout(ep_sharding, use_sp=True)
+    with mock.patch.object(
+        packed_gather, "supports_smem_topk", autospec=True, return_value=False
+    ):
+      entry_lines = _compile_moe_entry_lines(
+          case,
+          layout,
+          reduce_output=True,
+          plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=True),
+      )
+    self._find_hlo_line(entry_lines, r"%routing_sort_tc_smem-")
+    topk_recv = self._find_hlo_line(entry_lines, r"%topk_all_gather_\S+_recv\b")
+    self.assertNotIn("S(4)", entry_lines[topk_recv])
+
+  def test_routing_moe_sp_non_int32_topk_uses_hbm_aot(self):
+    (
+        mesh,
+        ep_sharding,
+        hidden_states,
+        topk_weights,
+        topk_indices,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+    ) = self._make_ep_aot_inputs(
+        topology_name="tpu7x=2x2x1",
+        local_num_tokens=1,
+        hidden=512,
+    )
+    topk_uint32 = jax.ShapeDtypeStruct(
+        topk_indices.shape, jnp.uint32, sharding=ep_sharding
+    )
+    hlo_text = (
+        modular.routing_moe.lower(
+            hidden_states,
+            topk_weights,
+            topk_uint32,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            None,
+            None,
+            mesh=mesh,
+            activation="silu",
+            tp_axis=None,
+            ep_axis="ep",
+            use_sp=True,
+            plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=True),
+        )
+        .compile()
+        .as_text()
+    )
+    if hlo_text is None:
+      self.fail("Expected compiled HLO text.")
+    entry_lines = hlo_text[hlo_text.rfind("ENTRY ") :].splitlines()
+    self._find_hlo_line(entry_lines, r"%routing_sort_tc_smem-")
+    topk_recv = self._find_hlo_line(entry_lines, r"%topk_all_gather_\S+_recv\b")
+    self.assertNotIn("S(4)", entry_lines[topk_recv])
 
   @parameterized.named_parameters(
       dict(

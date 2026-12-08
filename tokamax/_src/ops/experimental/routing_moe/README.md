@@ -66,6 +66,11 @@ routing_moe/
 │   ├── modular.py: Modular MoE entry point for pre-computed top-k routing.
 │   ├── monolithic.py: Monolithic MoE entry point computing routing + MoE.
 │   └── plan.py: Tunable MoE execution parameters with no impact on outputs.
+├── route/
+│   ├── config.py: Compile-time static configuration object.
+│   ├── kernel.py: Handles top-k index sorting and GMM tile-metadata generation.
+│   ├── plan.py: Tunable execution parameters and heuristics.
+│   └── spec.py: Validated problem specification of the routing sort subkernel.
 └── test/
     ├── ast/
     │   ├── ast_test_lib.py: Shared source discovery and AST helpers.
@@ -77,7 +82,7 @@ routing_moe/
     │   ├── helper_reference.py: Pure-XLA reference implementations.
     │   ├── helper_util.py: Feature-support checks and benchmarking helpers.
     │   └── *_unit_test.py: Unit tests for shared test helpers.
-    └── {adaptor, collective, combine, common, gmm, layer, pack}/
+    └── {adaptor, collective, combine, common, gmm, layer, pack, route}/
         ├── *_test_lib.py: Case generation and reference validation helpers.
         ├── *_unit_test.py: Synthetic edge-case and stress tests.
         ├── *_prod_test.py: Production model shapes and benchmarks.
