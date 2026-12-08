@@ -416,6 +416,97 @@ class GmmFuserTest(parameterized.TestCase):
       chex.assert_trees_all_close(actual, expected, atol=2e-2, rtol=2e-2)
 
   @parameterized.product(
+      fuse_decorator=[fuser.fuse, op_fusion.fuse],
+  )
+  def test_tgmm_v2_fusible_transpose_out(self, fuse_decorator):
+    m, k, n, num_groups = 256, 256, 256, 4
+    k0, k1, k2, k3 = jax.random.split(jax.random.key(7), 4)
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
+    rms_weight = jax.random.normal(k1, (1, k), jnp.bfloat16)
+    dout = jax.random.normal(k2, (m, n), jnp.bfloat16)
+    out_bias_t = jax.random.normal(k3, (num_groups, 1, k), jnp.bfloat16)
+    gs_tgmm = jnp.array([7, 19, 65, m - 91], dtype=jnp.int32)
+
+    @jax.jit
+    @fuse_decorator
+    def fused_tgmm_transpose_out(x, w, dy, b_t, group_sizes):
+      return (
+          gmm_fuser.tgmm_v2_fusible(
+              _rms_norm(x, w),
+              dy,
+              group_sizes,
+              num_groups,
+              preferred_element_type=jnp.bfloat16,
+              transpose_out=True,
+          )
+          + b_t
+      )
+
+    tgmm_actual = fused_tgmm_transpose_out(
+        lhs, rms_weight, dout, out_bias_t, gs_tgmm
+    )
+    tgmm_expected = (
+        tgmm_v2.tgmm_v2(
+            _rms_norm(lhs, rms_weight),
+            dout,
+            gs_tgmm,
+            num_groups,
+            preferred_element_type=jnp.bfloat16,
+            transpose_out=True,
+        )
+        + out_bias_t
+    )
+    chex.assert_trees_all_close(
+        tgmm_actual, tgmm_expected, atol=2e-2, rtol=2e-2
+    )
+
+  @parameterized.product(
+      fuse_decorator=[fuser.fuse, op_fusion.fuse],
+  )
+  def test_tgmm_v2_fusible_lhs_scale(self, fuse_decorator):
+    m, k, n, num_groups = 256, 256, 256, 4
+    k0, k1, k2, k3, k4 = jax.random.split(jax.random.key(8), 5)
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
+    rms_weight = jax.random.normal(k1, (1, k), jnp.bfloat16)
+    dout = jax.random.normal(k2, (m, n), jnp.bfloat16)
+    lhs_scale = jax.random.uniform(
+        k3, (num_groups, 1, k), jnp.float32, minval=0.5, maxval=1.5
+    )
+    rhs_scale = jax.random.uniform(
+        k4, (1, 1, n), jnp.float32, minval=0.5, maxval=1.5
+    )
+    gs_tgmm = jnp.array([7, 19, 65, m - 91], dtype=jnp.int32)
+
+    @jax.jit
+    @fuse_decorator
+    def fused_tgmm(x, w, dy, l_scale, r_scale, group_sizes):
+      return gmm_fuser.tgmm_v2_fusible(
+          _rms_norm(x, w),
+          dy,
+          group_sizes,
+          num_groups,
+          rhs_scale=r_scale,
+          lhs_scale=l_scale,
+          preferred_element_type=jnp.bfloat16,
+          transpose_out=False,
+      )
+
+    actual = fused_tgmm(
+        lhs, rms_weight, dout, lhs_scale, rhs_scale, gs_tgmm
+    )
+    expected = tgmm_v2.tgmm_v2(
+        _rms_norm(lhs, rms_weight),
+        dout,
+        gs_tgmm,
+        num_groups,
+        rhs_scale=rhs_scale,
+        lhs_scale=lhs_scale,
+        preferred_element_type=jnp.bfloat16,
+        transpose_out=False,
+    )
+    chex.assert_trees_all_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+  @parameterized.product(
       fuse_decorator=[None, fuser.fuse, op_fusion.fuse],
       disable_multi_core_mode=[False, True],
       skewed_groups=[False, True],
