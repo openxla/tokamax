@@ -16,6 +16,7 @@
 
 import collections
 from typing import Any
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -148,6 +149,86 @@ class LightningIndexerBaseTest(test_base.LightningIndexerTestBase):
         jax.lax.bitcast_convert_type(expected_bits, jnp.float32)
     )
     np.testing.assert_allclose(merged_scores, expected_scores, rtol=1e-5)
+
+  def test_api_dispatch_errors_and_fallback(self):
+    inputs = test_base.make_test_inputs([1, 2], [128, 256], seed=0)
+    expected = np.asarray(
+        api.lightning_indexer(**inputs, k=16, implementation="xla")
+    )
+
+    def _fail(**_):
+      raise NotImplementedError("nope")
+
+    np.testing.assert_array_equal(
+        np.asarray(
+            api.lightning_indexer(**inputs, k=16, implementation=(_fail, "xla"))
+        ),
+        expected,
+    )
+    unsupported = mock.Mock(
+        side_effect=NotImplementedError("unsupported device")
+    )
+    with (
+        mock.patch.object(
+            api,
+            "IMPLEMENTATIONS",
+            immutabledict.immutabledict(
+                mosaic=unsupported,
+                xla=api.IMPLEMENTATIONS["xla"],
+            ),
+        ),
+        mock.patch.object(api, "_DEFAULT_IMPLEMENTATION", ("mosaic", "xla")),
+    ):
+      np.testing.assert_array_equal(
+          np.asarray(
+              api.lightning_indexer(**inputs, k=16, implementation=None)
+          ),
+          expected,
+      )
+    unsupported.assert_called_once()
+    np.testing.assert_array_equal(
+        np.sort(
+            np.asarray(
+                api.lightning_indexer(**inputs, k=16, implementation=None)
+            ),
+            axis=-1,
+        ),
+        np.sort(expected, axis=-1),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(
+            api.lightning_indexer(
+                **inputs, k=16, implementation=base.LightningIndexer()
+            )
+        ),
+        expected,
+    )
+
+    with self.assertRaisesRegex(ValueError, "Unknown implementation: unknown"):
+      api.lightning_indexer(
+          **inputs,
+          k=16,
+          # pyrefly: ignore[bad-argument-type] - intentionally invalid name.
+          implementation="unknown",
+      )
+    with self.assertRaisesRegex(ValueError, "Unknown implementation: unknown"):
+      api.lightning_indexer(
+          **inputs,
+          k=16,
+          # pyrefly: ignore[bad-argument-type] - intentionally invalid name.
+          implementation=("unknown", "xla"),
+      )
+    with self.assertRaisesRegex(ValueError, "must not be an empty sequence"):
+      api.lightning_indexer(**inputs, k=16, implementation=())
+    with self.assertRaisesRegex(NotImplementedError, "nope"):
+      api.lightning_indexer(**inputs, k=16, implementation=_fail)
+    with self.assertRaisesRegex(NotImplementedError, "nope"):
+      api.lightning_indexer(**inputs, k=16, implementation=(_fail,))
+    with self.assertRaisesRegex(
+        ExceptionGroup, "All implementations failed"
+    ) as cm:
+      api.lightning_indexer(**inputs, k=16, implementation=(_fail, _fail))
+    self.assertLen(cm.exception.exceptions, 2)
 
 
 class LightningIndexerArgSpecsTest(parameterized.TestCase):

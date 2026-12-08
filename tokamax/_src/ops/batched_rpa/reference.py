@@ -161,6 +161,7 @@ def _compute_single_token(
     soft_cap: float | None,
     use_causal_mask: bool,
     sliding_window: int | None,
+    mask_value: float,
     attention_sink: jax.Array | None,
     quantize_p: bool,
     kv_cache_dtype: Any,
@@ -187,10 +188,10 @@ def _compute_single_token(
   mask = k_positions < kv_lens[sequence_index]
   if use_causal_mask:
     mask = mask & (k_positions <= token_pos)
-  if sliding_window is not None:
-    mask = mask & (k_positions > token_pos - sliding_window)
+    if sliding_window is not None:
+      mask = mask & (k_positions > token_pos - sliding_window)
 
-  scores = jnp.where(mask[None, :], scores, -1e30)
+  scores = jnp.where(mask[None, :], scores, mask_value)
   if attention_sink is not None:
     sink = attention_sink.astype(scores.dtype)[:, None]
     scores_with_sink = jnp.concatenate([sink, scores], axis=-1)
@@ -215,6 +216,80 @@ def _compute_single_token(
       / sum_probs
   ).astype(out_dtype)
   return token_out, lse
+
+
+def _is_full_attention_scope(attention_scope: Any) -> bool:
+  """Returns whether `attention_scope` selects FULL (the default)."""
+  if attention_scope is None:
+    return True
+  if isinstance(attention_scope, str):
+    return attention_scope.lower() == "full"
+  return False
+
+
+def _scale_queries(
+    queries: jax.Array, q_scale: float | None, kv_cache_dtype: Any
+) -> jax.Array:
+  """Applies static query quantization and dequantization."""
+  if q_scale is None:
+    return queries
+  scaled = queries / q_scale
+  if jnp.issubdtype(kv_cache_dtype, jnp.floating):
+    dtype_info = jnp.finfo(kv_cache_dtype)
+    scaled = jnp.clip(
+        scaled, min=float(dtype_info.min), max=float(dtype_info.max)
+    )
+  return scaled.astype(kv_cache_dtype).astype(jnp.float32) * q_scale
+
+
+def _validate_unsupported_options(
+    *,
+    use_causal_mask: bool,
+    sliding_window: int | None,
+    use_per_token_scale: bool,
+    dynamic_k_scale: jax.Array | None,
+    dynamic_v_scale: jax.Array | None,
+    cp_group_size: int | None,
+    cp_rank: jax.Array | None,
+    attention_scope: Any,
+    kv_layout: Any,
+    keys_dtype: Any,
+    values_dtype: Any,
+    kv_cache_dtype: Any,
+) -> None:
+  """Raises NotImplementedError for unsupported options."""
+  if not use_causal_mask and sliding_window is not None:
+    raise NotImplementedError(
+        "Non-causal attention does not support sliding window."
+    )
+  if (
+      use_per_token_scale
+      or dynamic_k_scale is not None
+      or dynamic_v_scale is not None
+  ):
+    raise NotImplementedError(
+        "Per-token scale is not supported in"
+        " batched_ragged_paged_attention_reference."
+    )
+  if (
+      cp_group_size is not None
+      or cp_rank is not None
+      or not _is_full_attention_scope(attention_scope)
+  ):
+    raise NotImplementedError(
+        "Context Parallel is not supported in"
+        " batched_ragged_paged_attention_reference."
+    )
+  if not _is_head_along_sublane(kv_layout):
+    raise NotImplementedError(
+        f"kv_layout={kv_layout!r} is not supported in"
+        " batched_ragged_paged_attention_reference."
+    )
+  if jnp.uint8 in (keys_dtype, values_dtype, kv_cache_dtype):
+    raise NotImplementedError(
+        "Packed uint8 KV is not supported in"
+        " batched_ragged_paged_attention_reference."
+    )
 
 
 @functools.partial(
@@ -300,15 +375,20 @@ def batched_ragged_paged_attention_reference(
     updated_kv_cache: Updated KV cache buffer.
   """
   del per_token_scale_dtype
-  if (
-      use_per_token_scale
-      or dynamic_k_scale is not None
-      or dynamic_v_scale is not None
-  ):
-    raise NotImplementedError(
-        "Per-token scale is not supported in"
-        " batched_ragged_paged_attention_reference."
-    )
+  _validate_unsupported_options(
+      use_causal_mask=use_causal_mask,
+      sliding_window=sliding_window,
+      use_per_token_scale=use_per_token_scale,
+      dynamic_k_scale=dynamic_k_scale,
+      dynamic_v_scale=dynamic_v_scale,
+      cp_group_size=cp_group_size,
+      cp_rank=cp_rank,
+      attention_scope=attention_scope,
+      kv_layout=kv_layout,
+      keys_dtype=keys.dtype,
+      values_dtype=values.dtype,
+      kv_cache_dtype=kv_cache.dtype,
+  )
   if out_dtype is None:
     out_dtype = queries.dtype
 
@@ -411,11 +491,11 @@ def batched_ragged_paged_attention_reference(
   all_k = jnp.repeat(all_k, actual_num_q_heads_per_kv_head, axis=2)
   all_v = jnp.repeat(all_v, actual_num_q_heads_per_kv_head, axis=2)
 
-  scaled_queries = queries / q_scale if q_scale is not None else queries
+  scaled_queries = _scale_queries(queries, q_scale, kv_cache.dtype)
   if k_scale is not None:
-    all_k = all_k / k_scale
+    all_k = all_k * k_scale
   if v_scale is not None:
-    all_v = all_v / v_scale
+    all_v = all_v * v_scale
 
   # Step 3: Compute attention per query token.
   token_fn = functools.partial(
@@ -427,6 +507,7 @@ def batched_ragged_paged_attention_reference(
       soft_cap=soft_cap,
       use_causal_mask=use_causal_mask,
       sliding_window=sliding_window,
+      mask_value=-1e30 if mask_value is None else mask_value,
       attention_sink=attention_sink,
       quantize_p=quantize_p,
       kv_cache_dtype=kv_cache.dtype,
