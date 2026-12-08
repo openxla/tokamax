@@ -9,9 +9,20 @@ use their existing training VJP. For head-first inputs use
 The forward-only configuration rejects training residuals and unsupported
 features. Its batch-first wrapper also rejects differentiation.
 
-Segment semantics follow the XLA reference: without user state, A/B/A
-starts three spans; with explicit state slots, the last A resumes slot A.
-For example, public labels [2, 1, 2] become logical spans [1, 2, 3] in rolling mode. In slot mode the adapter groups tokens in stable slot order, passes logical IDs [1, 2, 2] to the same kernel, and restores public token order. Zero padding freezes the active state.
+Standalone prefill accepts one run per positive label within each batch row,
+ignoring padding. Runs may be in descending label order: `[2, 2, 1, 1]`
+and `[2, 0, 2]` are supported. Both state modes reject `[2, 1, 2]` and
+`[2, 0, 1, 2]`. In eager execution invalid input raises a ValueError; under
+JIT the host callback reports the error during execution/synchronization.
+For TPU export, use `checked_kimi_delta_attention_inference`; its result
+is `(err, (output, state))`. Check `err.throw()` before consuming output.
+
+The head-first configured public operator retains the XLA-compatible adapter
+for arbitrary public IDs. For `[2, 1, 2]`, it supplies three logical spans
+in rolling mode, or stably groups tokens by state slot and restores public
+order in slot mode. In both cases the kernel sees grouped logical sequences.
+Reusing a state slot across separate decode calls is independent of this
+within-row constraint.
 
 This is one native segment-ID Pallas call, with in-kernel Q/K normalization,
 safe gate activation, intra-chunk solve, recurrence and output. It creates no

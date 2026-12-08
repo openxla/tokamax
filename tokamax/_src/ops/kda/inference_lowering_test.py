@@ -40,7 +40,7 @@ class InferenceExportTest(parameterized.TestCase):
     h0 = jax.ShapeDtypeStruct((1, capacity, heads, 128, 128), jnp.float32) if initial else None
 
     def forward(q, beta, ids, h0):
-        return inference.kimi_delta_attention_inference(
+        return inference.checked_kimi_delta_attention_inference(
             q,
             q,
             q,

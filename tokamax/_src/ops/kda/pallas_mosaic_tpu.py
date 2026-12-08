@@ -977,7 +977,7 @@ class PallasMosaicTpuKimiDeltaAttention(base.KimiDeltaAttention[Config, Any]):
         raise NotImplementedError("Native KDA inference requires local, forward-only packed MHA")
       from tokamax._src.ops.kda import inference
       try:
-        output, state = inference.kimi_delta_attention_inference(
+        output, state = inference._compatible_inference(
             *(x.transpose(1, 2, 0, 3) for x in (query, key, value, gate)),
             beta.transpose(1, 2, 0), segment_ids=segment_ids,
             initial_state=initial_state, output_final_state=output_final_state,

@@ -14,6 +14,8 @@
 # ==============================================================================
 """Native inference equivalence without a training residual tape."""
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -243,7 +245,12 @@ class NativeInferenceTest(parameterized.TestCase):
         lower_bound=-5.0,
         max_num_segments=n,
     )
-    actual = inference.kimi_delta_attention_inference(
+    if pattern == "holes":
+      with self.assertRaisesRegex(ValueError, "contiguous run"):
+        inference.kimi_delta_attention_inference(
+            q, k, v, g, beta, use_qk_l2norm_in_kernel=True, **options
+        )
+    actual = inference._compatible_inference(
         q, k, v, g, beta, use_qk_l2norm_in_kernel=True, **options
     )
     jax.block_until_ready(actual)
@@ -300,6 +307,30 @@ class NativeInferenceTest(parameterized.TestCase):
     for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
       a, e = np.asarray(a, np.float32), np.asarray(e, np.float32)
       self.assertLessEqual(np.linalg.norm(a - e), 0.02 * np.linalg.norm(e) + 1e-6)
+
+  def test_grouped_layout_is_per_row_and_ignores_padding(self):
+    valid = jnp.array([[2, 2, 1, 1], [2, 0, 2, 0]], jnp.int32)
+    check = jax.jit(lambda ids: inference._grouped_layout(ids, 2))
+    self.assertTrue(bool(check(valid)))
+    for row in ([2, 1, 2, 0], [2, 0, 1, 2]):
+      self.assertFalse(bool(check(valid.at[1].set(jnp.array(row)))))
+
+  def test_compiled_standalone_rejects_interleaving(self):
+    q = jnp.ones((1, 64, 2, 128), jnp.bfloat16)
+    beta = jnp.ones(q.shape[:-1], q.dtype)
+    ids = jnp.array([[2, 1, 2] + [0] * 61], jnp.int32)
+    options = dict(max_num_segments=2, lower_bound=-5.0,
+                   a_log=jnp.zeros(2), delta_time_bias=jnp.zeros(256),
+                   use_gate_in_kernel=True, use_qk_l2norm_in_kernel=True)
+    def call(fn, ids):
+      return fn(q, q, q, q, beta, segment_ids=ids, **options)
+    err, _ = jax.jit(functools.partial(
+        call, inference.checked_kimi_delta_attention_inference))(ids)
+    self.assertIn("contiguous run", err.get())
+    with self.assertRaisesRegex(Exception, "contiguous run"):
+      jax.block_until_ready(jax.jit(functools.partial(
+          call, inference.kimi_delta_attention_inference))(ids))
+      jax.effects_barrier()
 
   def test_grouped_output_and_forward_only_dispatch(self):
     from tokamax._src.ops.kda import pallas_mosaic_tpu as mosaic

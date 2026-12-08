@@ -64,7 +64,8 @@ def _inference(
       ``use_gate_in_kernel=True``; otherwise an activated log-space gate.
     beta: Update coefficient ``[B, T, H]``.
     segment_ids: One-indexed packed-sequence IDs ``[B, T]`` or ``[T]``;
-      zero denotes padding.
+      zero denotes padding. In the standalone entry each positive label must
+      occupy one contiguous run per batch row after ignoring padding.
     a_log: Per-head log decay ``[H]``. Required for fused gate activation.
     delta_time_bias: Flattened gate bias ``[H*K]``. Required for fused gate activation.
     scale: Attention scale. Defaults to ``K**-0.5``.
@@ -303,7 +304,7 @@ _forward_only.defvjp(_reject_vjp, _reject_vjp)
 
 
 @functools.wraps(_inference)
-def kimi_delta_attention_inference(q, k, v, g, beta, *, segment_ids, a_log=None,
+def _compatible_inference(q, k, v, g, beta, *, segment_ids, a_log=None,
                                   delta_time_bias=None, initial_state=None, scale=None,
                                   output_final_state=False, use_qk_l2norm_in_kernel=False,
                                   use_gate_in_kernel=False, safe_gate=True, lower_bound=None,
@@ -311,3 +312,68 @@ def kimi_delta_attention_inference(q, k, v, g, beta, *, segment_ids, a_log=None,
   return _forward_only(q, k, v, g, beta, segment_ids, a_log, delta_time_bias,
                        initial_state, scale, output_final_state, use_qk_l2norm_in_kernel,
                        use_gate_in_kernel, safe_gate, lower_bound, max_num_segments, mini_batch)
+
+_LAYOUT_ERROR = (
+    "Native KDA prefill requires each positive segment ID to occur in one "
+    "contiguous run per batch row after ignoring padding."
+)
+
+
+def _grouped_layout(segment_ids, capacity):
+  """Each valid label starts at most one run per row, ignoring padding."""
+  rows = jnp.atleast_2d(segment_ids)
+  ids = jnp.where((rows > 0) & (rows <= capacity), rows, 0)
+  previous_max = jax.lax.associative_scan(jnp.maximum, ids, axis=1)
+
+  def check_runs(ids):
+    _, _, starts = canonicalize_packed_segment_ids(ids)
+    labels = jnp.sort(jnp.where(starts, ids, 0), axis=1)
+    return ~jnp.any((labels[:, 1:] > 0) & (labels[:, 1:] == labels[:, :-1]))
+
+  return jax.lax.cond(
+      jnp.any((ids > 0) & (ids < previous_max)), check_runs,
+      lambda _: jnp.bool_(True), ids,
+  )
+
+
+def _layout_ok(segment_ids, options):
+  state = options.get("initial_state")
+  capacity = options.get("max_num_segments")
+  if capacity is None and state is not None:
+    capacity = state.shape[-4]
+  # The operator reports missing capacity and invalid shapes separately.
+  if capacity is None or segment_ids.ndim not in (1, 2) or not segment_ids.size:
+    return jnp.bool_(True)
+  return _grouped_layout(segment_ids, capacity)
+
+
+def _require_grouped(valid):
+  if not bool(valid):
+    raise ValueError(_LAYOUT_ERROR)
+
+
+@functools.wraps(_inference)
+def kimi_delta_attention_inference(q, k, v, g, beta, *, segment_ids, **options):
+  valid = _layout_ok(segment_ids, options)
+  if isinstance(valid, jax.core.Tracer):
+    # Keep the effect even when the caller consumes only part of the result.
+    def report(value):
+      jax.experimental.io_callback(_require_grouped, None, value)
+    jax.lax.cond(valid, lambda _: None, report, valid)
+  else:
+    _require_grouped(valid)
+  return _compatible_inference(q, k, v, g, beta, segment_ids=segment_ids, **options)
+
+
+def checked_kimi_delta_attention_inference(q, k, v, g, beta, *, segment_ids, **options):
+  """Exportable standalone ABI returning (checkify.Error, (output, state)).
+
+  Call err.throw() on the host before consuming the returned tensors.
+  """
+  from jax.experimental import checkify
+
+  def checked(ids):
+    checkify.check(_layout_ok(ids, options), _LAYOUT_ERROR)
+    return _compatible_inference(q, k, v, g, beta, segment_ids=ids, **options)
+
+  return checkify.checkify(checked)(segment_ids)
