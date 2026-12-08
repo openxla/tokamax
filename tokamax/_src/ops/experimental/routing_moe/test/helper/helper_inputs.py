@@ -25,6 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 from tokamax._src import block_scaled as block_scaled_lib
 from tokamax._src.ops.experimental.routing_moe.common import arg
+from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
 
@@ -158,6 +159,43 @@ def top_k(
   if renormalize:
     weights = weights / weights.sum(axis=-1, keepdims=True)
   return weights, indices.astype(jnp.int32)
+
+
+def active_token_mask(
+    num_tokens: int, padded_ratio: float, *, prefix: bool = False
+) -> jax.Array:
+  """Returns a `bool[num_tokens]` mask of active (non-padded) tokens.
+
+  Args:
+    num_tokens: Total number of tokens.
+    padded_ratio: Fraction of tokens to mark inactive in `[0, 1]`.
+    prefix: If True, mark the leading tokens active so trailing EP shards
+      receive zero rows; otherwise spread active tokens evenly.
+  """
+  num_active = int(round(num_tokens * (1.0 - padded_ratio)))
+  idx = jnp.arange(num_tokens, dtype=jnp.int32)
+  if prefix:
+    return idx < num_active
+  return ((idx + 1) * num_active // num_tokens) > (
+      idx * num_active // num_tokens
+  )
+
+
+def poison_inactive_rows(x: jax.Array, active: jax.Array) -> jax.Array:
+  """Fills inactive rows of `x` (where `active` is False) with all-1s (NaN)."""
+  dtype = x.dtype
+  if not jnp.issubdtype(dtype, jnp.floating):
+    raise ValueError(f"NaN poisoning requires floating dtype, got {dtype}.")
+  if active.ndim != 1 or active.shape[0] != x.shape[0]:
+    raise ValueError(
+        f"active must have shape ({x.shape[0]},), got {active.shape}."
+    )
+  uint_dtype = layout_util.get_uint_dtype(dtype.itemsize)
+  raw = jax.lax.bitcast_convert_type(x, uint_dtype)
+  nan_bits = jnp.asarray(jnp.iinfo(uint_dtype).max, dtype=uint_dtype)
+  mask = active.reshape((x.shape[0],) + (1,) * (x.ndim - 1))
+  poisoned = jnp.where(mask, raw, nan_bits)
+  return jax.lax.bitcast_convert_type(poisoned, dtype)
 
 
 def balanced_topk_indices(

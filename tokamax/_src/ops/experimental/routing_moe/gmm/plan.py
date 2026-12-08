@@ -209,6 +209,7 @@ def _resolve_smem_indices(
       live_group_walk=live_group_walk,
       tile_m=min_tile_m,
       smem_indices=True,
+      num_sent_slots=4,
   )
   return sum(allocs.values()) <= tpu_info.smem_budget_bytes
 
@@ -332,6 +333,19 @@ class ResolvedGmmPlan:
     # It is because "2" works correctly for determining a slot index even when
     # a dividend is underflowed uint.
     return 2
+
+  @property
+  def num_sent_slots(self) -> int:
+    """Number of SMEM histogram slots to keep track of sent rows."""
+    # Each per-row remote DMA updates a [size_ep] SMEM histogram via:
+    # 1. dynamically indexed load (indexed by destination device),
+    # 2. increment by 1 (0 if the DMA is a no-op),
+    # 3. dynamically indexed store.
+    # Because the index is dynamic, the compiler cannot prove consecutive rows
+    # target different devices and serializes them due to a potential RAW
+    # hazard. Splitting into 4 separate allocations lets each read-modify-write
+    # latency of the instructions to overlap with work on the other slots.
+    return 4
 
   @classmethod
   def create(
@@ -1213,10 +1227,13 @@ def _estimate_smem_allocations(
     live_group_walk: bool,
     tile_m: int,
     smem_indices: bool,
+    num_sent_slots: int,
     num_idx_buffers: int = 0,
     idx_buffer_size: int = 0,
 ) -> dict[str, int]:
   """Estimates SMEM allocation sizes in bytes for routing GMM."""
+
+  # NOTE: This is EXTREMELY hacky and needs to be refactored.
   allocs = {}
   allocs["group_sizes"] = 4 * spec.num_global_groups
   allocs["group_offset"] = 4
@@ -1239,6 +1256,9 @@ def _estimate_smem_allocations(
         allocs[name] = 4 * routing.num_indices
       else:
         allocs[f"{name}_buffers"] = 4 * num_idx_buffers * idx_buffer_size
+
+  if spec.scatter is not None and spec.scatter.remote_axis is not None:
+    allocs["sent_counts"] = 4 * num_sent_slots * spec.size_ep
 
   return allocs
 
@@ -1269,6 +1289,7 @@ def smem_estimate(
       smem_indices=smem_indices,
       num_idx_buffers=plan.num_idx_buffers,
       idx_buffer_size=plan.idx_buffer_size,
+      num_sent_slots=plan.num_sent_slots,
   )
 
 
@@ -1712,12 +1733,13 @@ def _grow_num_xo_buffers(
     )
     if vmem > vmem_limit_bytes:
       return False
-    # Matches `ResolvedGmmPlan.{num_idx_buffers,idx_buffer_size}`.
+    # Mirrors `ResolvedGmmPlan.{num_idx_buffers,idx_buffer_size,num_sent_slots}`
     smem_allocs = _estimate_smem_allocations(
         spec,
         live_group_walk=live_group_walk,
         tile_m=tiling.tile_m,
         smem_indices=smem_indices,
+        num_sent_slots=4,
         num_idx_buffers=2,
         idx_buffer_size=tile_m_idx * (max(num_xo_buffers, 3) + 1),
     )

@@ -620,11 +620,18 @@ def compute_topk(
     shape: helper_shapes.MoEShape,
     *,
     fold_shared_expert: bool = False,
+    padded_ratio: float = 0.0,
+    padded_prefix: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
   """Computes top-k weights and indices, appending a shared expert if folded."""
   weights, indices = helper_inputs.top_k(
       moe.gating_output, shape.top_k, renormalize=shape.renormalize
   )
+  if padded_ratio > 0.0:
+    active = helper_inputs.active_token_mask(
+        weights.shape[0], padded_ratio, prefix=padded_prefix
+    )
+    weights = jnp.where(active[:, None], weights, 0)
   if not fold_shared_expert:
     return weights, indices
 
@@ -674,16 +681,29 @@ def shared_expert(
   return down * jax.nn.sigmoid(gate_logits).astype(x.dtype)
 
 
-@jax.jit(static_argnames=("shape", "fold_shared_expert"))
+@jax.jit(
+    static_argnames=(
+        "shape",
+        "fold_shared_expert",
+        "padded_ratio",
+        "padded_prefix",
+    )
+)
 def reference_moe(
     moe: helper_inputs.MoEInputs,
     shape: helper_shapes.MoEShape,
     *,
     fold_shared_expert: bool = False,
+    padded_ratio: float = 0.0,
+    padded_prefix: bool = False,
 ) -> jax.Array:
   """Computes the full MoE layer output in pure XLA."""
   topk_weights, topk_indices = compute_topk(
-      moe, shape, fold_shared_expert=fold_shared_expert
+      moe,
+      shape,
+      fold_shared_expert=fold_shared_expert,
+      padded_ratio=padded_ratio,
+      padded_prefix=padded_prefix,
   )
   num_experts = moe.w1.shape[0]
   topk = topk_weights.shape[-1]

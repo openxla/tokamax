@@ -851,10 +851,14 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
   Attributes:
     recv_sem: DMA semaphore counting the rows this device receives from all
       devices.
+    sent_counts: Tuple of per-destination SMEM histograms of size `[size_ep]`
+      that tracks number of rows sent to each peer device.
+    remote_sem: Semaphore for receiving bitpacked counts from each peer device.
   """
 
   recv_sem: hijax.TransformedRef
-  sync_sem: hijax.TransformedRef
+  sent_counts: tuple[hijax.TransformedRef, ...]
+  remote_sem: hijax.TransformedRef
 
   @classmethod
   @override
@@ -863,11 +867,18 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
 
   @classmethod
   @override
-  def output(cls, *args: Any, **kwargs: Any) -> Self:
+  def output(
+      cls, *args: Any, cfg: config.RoutingGmmConfig, **kwargs: Any
+  ) -> Self:
     return super().output(
         *args,
+        cfg=cfg,
         recv_sem=pltpu.SemaphoreType.DMA(()),
-        sync_sem=pltpu.SemaphoreType.REGULAR,
+        sent_counts=tuple(
+            pltpu.SMEM((cfg.spec.size_ep,), jnp.int32)
+            for _ in range(cfg.plan.num_sent_slots)
+        ),
+        remote_sem=pltpu.SemaphoreType.REGULAR(()),
         **kwargs,
     )
 
@@ -894,13 +905,17 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
     row = lax.rem(uidx, rows_per_dev).astype(jnp.int32)
     # Remote DMAs must use priority 0. A dead row may read a stale index, so
     # its empty DMA is aimed at a real device.
+    safe_dev = jnp.where(live, dev, 0)
     pltpu.make_async_remote_copy(
         src_ref=src_ref.at[pl.ds(src_row, size), pl.ds(0, cols_ds.size)],
         dst_ref=dst_ref.at[pl.ds(row, size), cols_ds],
         send_sem=self.sem_sends.at[slot],
         recv_sem=self.recv_sem,
-        device_id={axis: jnp.where(live, dev, 0)},
+        device_id={axis: safe_dev},
     ).start()
+    # Accumulation slot is selected statically to avoid RAW hazard latency.
+    count_ref = self.sent_counts[src_row % self.cfg.plan.num_sent_slots]
+    count_ref[safe_dev] += size
 
   @override
   def prologue(self) -> None:
@@ -912,19 +927,94 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
     barrier_sem = pltpu.get_barrier_semaphore()
     for i in range(ep):
       pl.semaphore_signal(barrier_sem, 1, device_id={axis: jnp.int32(i)})
+
+    @pl.loop(0, ep)
+    @jax.named_scope("init_count_ref")
+    def init_count_ref(i: jax.Array) -> None:
+      for count_ref in self.sent_counts:
+        count_ref[i] = jnp.int32(0)
+
     # TODO: Perform wait just before first copy out and
     # allow the wait to be overlapped with compute.
     pl.semaphore_wait(barrier_sem, ep)
 
-    for i in range(ep):
-      pl.semaphore_signal(self.sync_sem, 1, device_id={axis: jnp.int32(i)})
-
   @override
   def epilogue(self, dst_ref: hijax.TransformedRef) -> None:
+    assert self.cfg.spec.scatter is not None
+    axis, ep = self.cfg.spec.scatter.remote_axis, self.cfg.spec.size_ep
+    assert axis is not None
+
+    # Following algorithm signals remote devices with the number of rows it
+    # has sent using a single semaphore without needing a separate data buffer
+    # sized [num_devices] - which typically requires padding due DMA granularity
+    # alignment - and also a separate reduce sum operation after DMA wait.
+
+    # For simplicity, assume we have 8-bits semaphore (thus 7-bits for
+    # positive integers) on a system with 4 devices.
+    # Out of 7-bits, upper 3-bits (4 requires 3-bits to represent) are
+    # used for "device bits" while lower 4-bits are used for "num rows bits".
+
+    # bit 7: sign bits
+    # bits 6-4: device bits
+    # bits 0-3: num rows bits
+
+    # Step 1 - Signal: Each devices send signal to increment the destination
+    # semaphore by a following amount - which encodes the number of sent rows:
+    # bits: | 7 | 6 5 4 | 3 2 1 0 |
+    # data: | 0 | 0 0 1 | <rows>  |
+
+    # Step 2 - Wait: Each devices first wait until semaphore value has reached
+    # at least (num_devices << 4) - which is represented as below.
+    # bits: | 7 | 6 5 4 | 3 2 1 0 |
+    # data: | 0 | 1 0 0 | 0 0 0 0 |
+
+    # Because each devices MUST send data with value "0 0 1" for bits 6-4,
+    # those bits can only reach "1 0 0" iff all devices has sent a data.
+
+    # Step 3 - Read: After step 2, bit 6 of semaphore has been substracted and
+    # we are left with the following semaphore. Because it is guaranteed that
+    # all devices has written to this semaphore, we can safely read from this
+    # to get the total number of received rows.
+    # bits: | 7 | 6 5 4 | 3 2 1 0 |
+    # data: | 0 | 0 0 0 | <total> |
+
+    # NOTE: This means number of devices and number of maximum received rows
+    # are coupled. However, 31-bits give us plenty of room to work with. For
+    # instance, 2048 devices translate to 12-bits and thus leave us with
+    # 19-bits for row bits - which translates to 512k rows. And this can be
+    # optimized even further by excluding the signal to itself and only
+    # require 2047 - which translates to having 1024k rows available.
+
+    remote_shift = self.cfg.remote_sem_shift
+    @pl.loop(0, ep)
+    @jax.named_scope("send_remote_signal")
+    def send_remote_signal(i: jax.Array) -> None:
+      num_sent = sum(
+          (count_ref[i] for count_ref in self.sent_counts), jnp.int32(0)
+      )
+
+      # Remove redundant counting when N-tiling is applied.
+      if self.cfg.num_n > 1:
+        num_sent = lax.div(
+            num_sent.astype(jnp.uint32), jnp.uint32(self.cfg.num_n)
+        ).astype(jnp.int32)
+
+      # Step 1: pack the data and signal them.
+      packed = jnp.bitwise_or(jnp.int32(1 << remote_shift), num_sent)
+      pl.semaphore_signal(
+          self.remote_sem, packed, device_id={axis: jnp.int32(i)}
+      )
+
+    # Step 2: Wait until all devices has written to semaphore.
+    pl.semaphore_wait(self.remote_sem, jnp.int32(ep << remote_shift))
+    # Step 3: Read the data to get number of rows in the semaphore.
+    num_recv_rows = pl.semaphore_read(self.remote_sem)
+    # (Almost) No-op. Simply drain the semaphore.
+    pl.semaphore_wait(self.remote_sem, num_recv_rows)
+
     # Wait for every row owned here before the output is read.
-    recv = dst_ref.at[pl.ds(0, self.act_cfg.spec.row_size)]
+    recv = dst_ref.at[pl.ds(0, num_recv_rows)]
     pltpu.make_async_copy(recv, recv, self.recv_sem).wait()
-    pl.semaphore_wait(self.sync_sem, self.cfg.spec.size_ep)
 
 
 def _get_buffered_ref(mode: config.RoutingMode) -> type[RoutingBufferedRef]:

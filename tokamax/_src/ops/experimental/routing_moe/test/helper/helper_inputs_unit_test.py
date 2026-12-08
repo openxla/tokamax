@@ -598,12 +598,8 @@ class ReferenceOutputReduceUnpackTest(parameterized.TestCase):
           weights, indices, group_offset, num_local
       )
       valid = w_local.reshape(-1) != 0
-      uint_dtype = layout_util.get_uint_dtype(clean.data.dtype.itemsize)
-      raw_u = jax.lax.bitcast_convert_type(clean.data, uint_dtype)
-      nan_bits = jnp.asarray(jnp.iinfo(uint_dtype).max, dtype=uint_dtype)
-      poisoned = jnp.where(valid[:, None, None, None], raw_u, nan_bits)
       rows_in = arg.ActivationWrapper(
-          data=jax.lax.bitcast_convert_type(poisoned, clean.data.dtype),
+          data=helper_inputs.poison_inactive_rows(clean.data, valid),
           scale=None,
           spec=clean.spec,
       )

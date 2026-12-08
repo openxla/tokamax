@@ -35,6 +35,7 @@ from tokamax._src.ops.experimental.routing_moe.common import out_format as out_f
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config as gmm_config
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
+from tokamax._src.ops.experimental.routing_moe.gmm import memory_ref
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
 
@@ -924,15 +925,28 @@ def _traced_smem_allocations(
       assert key not in allocs
       allocs[key] = _shape_bytes(ref.shape, ref.dtype)
   if inputs is not None:
-    for field, idx in (
-        ("gather_idx", inputs.gather_idx),
-        ("scatter_idx", inputs.scatter_idx),
-    ):
-      if idx is not None and jax.typeof(idx).memory_space != pltpu.SMEM:
-        shape = (cfg.plan.num_idx_buffers, cfg.plan.idx_buffer_size)
-        key = f"{field}_buffers"
-        assert key not in allocs
-        allocs[key] = _shape_bytes(shape, idx.dtype)
+    pipeline_smem_keys = {
+        (
+            jax.tree_util.GetAttrKey("inputs"),
+            jax.tree_util.GetAttrKey("gather_idx"),
+        ): "gather_idx_buffers",
+        (
+            jax.tree_util.GetAttrKey("inputs"),
+            jax.tree_util.GetAttrKey("scatter_idx"),
+        ): "scatter_idx_buffers",
+        (
+            jax.tree_util.GetAttrKey("out"),
+            jax.tree_util.GetAttrKey("sent_counts"),
+        ): "sent_counts",
+    }
+    pipeline_allocs = memory_ref.PipelineAllocs.create(
+        inputs, metadata_scratch, cfg
+    )
+    for path, ref in jax.tree_util.tree_leaves_with_path(pipeline_allocs):
+      if getattr(ref, "memory_space", None) != pltpu.SMEM:
+        continue
+      key = pipeline_smem_keys.get(path[:2], _leaf_name(path))
+      allocs[key] = allocs.get(key, 0) + _shape_bytes(ref.shape, ref.dtype)
   return allocs
 
 
@@ -1180,6 +1194,26 @@ class SmemEstimateMatchesKernelTest(parameterized.TestCase):
           row_group=False,
           live_group_walk=False,
       ),
+      dict(
+          testcase_name="decode_16_fused_remote_walk",
+          num_tokens=16,
+          with_down=True,
+          with_scatter=True,
+          row_group=True,
+          live_group_walk=True,
+          remote_scatter=True,
+          ep_size=8,
+      ),
+      dict(
+          testcase_name="prefill_4096_fused_remote_sorted",
+          num_tokens=4096,
+          with_down=True,
+          with_scatter=True,
+          row_group=True,
+          live_group_walk=False,
+          remote_scatter=True,
+          ep_size=64,
+      ),
   )
   def test_estimate_matches_traced_allocations(
       self,
@@ -1188,6 +1222,8 @@ class SmemEstimateMatchesKernelTest(parameterized.TestCase):
       with_scatter: bool,
       row_group: bool,
       live_group_walk: bool,
+      remote_scatter: bool = False,
+      ep_size: int = 4,
   ):
     custom_plan = gmm_plan.RoutingGmmPlan(live_group_walk=live_group_walk)
     cfg = _make_config(
@@ -1197,11 +1233,19 @@ class SmemEstimateMatchesKernelTest(parameterized.TestCase):
         row_group=row_group,
         with_down=with_down,
         with_scatter=with_scatter,
+        remote_scatter=remote_scatter,
+        ep_size=ep_size,
     )
     traced = _kernel_smem(cfg)
     estimated = gmm_plan.smem_estimate(cfg.spec, cfg.plan)
     self.assertEqual(sum(estimated.values()), sum(traced.values()))
     self.assertEqual(estimated, traced)
+    if remote_scatter:
+      self.assertEqual(
+          estimated["sent_counts"], 4 * cfg.plan.num_sent_slots * ep_size
+      )
+    else:
+      self.assertNotIn("sent_counts", estimated)
 
   def test_smem_indices_estimate(self):
     cfg = _make_config(16, quantized=True)

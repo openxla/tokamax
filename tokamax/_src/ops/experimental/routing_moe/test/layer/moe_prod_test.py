@@ -14,6 +14,7 @@
 # ==============================================================================
 """Production-shape numerics and XProf traces for the MoE layer."""
 
+from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -23,6 +24,7 @@ from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 from tokamax._src.ops.experimental.routing_moe.test.layer import moe_test_base
 from tokamax._src.ops.experimental.routing_moe.test.layer import moe_test_lib
 
@@ -147,6 +149,37 @@ class MoEProdTest(moe_test_base.MoETestCase):
         reduce_output=False,
         capture_xprof=True,
         plan=moe_plan_lib.RoutingMoEPlan(gmm_plan=gmm_plan),
+    )
+
+  @parameterized.product(
+      num_tokens=(8, 8192),
+      padded_ratio=(0.25, 0.5, 0.75),
+  )
+  def test_padded_qwen35_ep8(self, num_tokens: int, padded_ratio: float):
+    """Checks padded single-layer Qwen3.5 397B EP=8 numerics and latency."""
+    case = helper_cases.Case(
+        f"qwen_35_397b_{num_tokens}_ep8",
+        helper_shapes.QWEN_35_397B,
+        num_tokens,
+        helper_cases.MoESharding(ep=8),
+    )
+    helper_util.skip_unless_supported(self, min_devices=case.sharding.num_cores)
+    layout = moe_test_lib.WeightLayout(case.sharding, use_sp=True)
+    plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=True)
+    moe_case = moe_test_lib.MoECase.make_case(case, layout, plan=plan)
+    actual, latency_us = moe_case.profile(
+        self.mode,
+        reduce_output=True,
+        plan=plan,
+        padded_ratio=padded_ratio,
+        trace=True,
+    )
+    moe_case.assert_close(actual, plan=plan, padded_ratio=padded_ratio)
+    logging.info(
+        "PADDED_MOE %s (pad=%.0f%%): %.1f us",
+        case.name,
+        padded_ratio * 100.0,
+        latency_us,
     )
 
 

@@ -536,8 +536,25 @@ class RoutingGmmConfig:
     out_spec = self.out.spec
     if out_spec.quant is None:
       self._validate_unquantized_out(out_spec)
-      return
+    else:
+      self._validate_quantized_out(out_spec)
 
+    if self.out.mode == RoutingMode.REMOTE:
+      # Ensure a single positive integer (31-bits) can house both
+      # 1. number of devices.
+      # 2. number of maximum possible received rows.
+      if self.remote_sem_shift <= 0 or out_spec.row_size >= (
+          1 << self.remote_sem_shift
+      ):
+        raise ValueError(
+            "Remote scatter semaphore (31 bits) cannot pack"
+            f" size_ep={self.spec.size_ep} and row_size={out_spec.row_size}."
+        )
+
+  def _validate_quantized_out(
+      self, out_spec: tensor_spec.ActivationSpec
+  ) -> None:
+    """Validates quantized output dtype and stash overrides."""
     if self.spec.scatter is None:
       raise NotImplementedError("Quantized output needs a scatter.")
     if not isinstance(out_spec.quant, tensor_spec.LaneStridedQuantSpec):
@@ -754,6 +771,15 @@ class RoutingGmmConfig:
       name += f"-tk2{self.plan.tile_k2}"
     name += f"-tn{self.plan.tile_n}"
     return name
+
+  @property
+  def remote_sem_shift(self) -> int:
+    """Bit shift separating peer arrival count and received row count."""
+    # Following upper bits are used to keep track of number of devices that has
+    # sent semaphore to the current device.
+    # TODO: Optimize further so that only (size_ep - 1).bit_length()
+    # number of bits are needed.
+    return 31 - self.spec.size_ep.bit_length()
 
   @property
   def kernel_metadata(self) -> dict[str, str]:

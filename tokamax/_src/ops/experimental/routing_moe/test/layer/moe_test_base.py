@@ -61,13 +61,21 @@ class MoETestCase(parameterized.TestCase):
       reduce_output: bool = True,
       capture_xprof: bool = False,
       plan: moe_plan_lib.RoutingMoEPlan | None = None,
+      padded_ratio: float = 0.0,
+      padded_prefix: bool = False,
+      poison_padded: bool = False,
   ) -> None:
     """Checks that the execution mode matches numerics on `case`."""
     sharding = case.sharding if layout is None else layout.sharding
     helper_util.skip_unless_supported(self, min_devices=sharding.num_cores)
     moe_case = moe_test_lib.MoECase.make_case(case, layout, plan=plan)
     if capture_xprof:
-      _, topk_indices = helper_reference.compute_topk(moe_case.raw, case.shape)
+      _, topk_indices = helper_reference.compute_topk(
+          moe_case.raw,
+          case.shape,
+          padded_ratio=padded_ratio,
+          padded_prefix=padded_prefix,
+      )
       routing = helper_inputs.Routing.make_routing(
           topk_indices, case.shape.num_experts
       )
@@ -83,8 +91,16 @@ class MoETestCase(parameterized.TestCase):
           self.mode,
           reduce_output=reduce_output,
           plan=plan,
+          padded_ratio=padded_ratio,
+          padded_prefix=padded_prefix,
+          poison_padded=poison_padded,
       )
-    moe_case.assert_close(actual, plan=plan)
+    moe_case.assert_close(
+        actual,
+        plan=plan,
+        padded_ratio=padded_ratio,
+        padded_prefix=padded_prefix,
+    )
 
   def check_matches_reference(
       self,
@@ -94,6 +110,9 @@ class MoETestCase(parameterized.TestCase):
       num_tokens: int = 256,
       reduce_output: bool = True,
       plan: moe_plan_lib.RoutingMoEPlan | None = None,
+      padded_ratio: float = 0.0,
+      padded_prefix: bool = False,
+      poison_padded: bool = False,
   ) -> None:
     """Checks that the execution mode matches numerics on `shape`."""
     self.check_case(
@@ -101,6 +120,9 @@ class MoETestCase(parameterized.TestCase):
         layout,
         reduce_output=reduce_output,
         plan=plan,
+        padded_ratio=padded_ratio,
+        padded_prefix=padded_prefix,
+        poison_padded=poison_padded,
     )
 
 

@@ -21,7 +21,6 @@ import jax
 import jax.numpy as jnp
 from tokamax._src import test_utils
 from tokamax._src.ops.experimental.routing_moe.common import arg
-from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
@@ -33,19 +32,8 @@ def poison_invalid_rows(
     packed: arg.ActivationWrapper[jax.Array], valid: jax.Array
 ) -> arg.ActivationWrapper[jax.Array]:
   """Fills rows where `valid` is False with all-1s (NaN) bit patterns."""
-  dtype = packed.data.dtype
-  if not jnp.issubdtype(dtype, jnp.floating):
-    raise ValueError(f"NaN poisoning requires floating dtype, got {dtype}.")
-  if valid.ndim != 1 or valid.shape[0] != packed.data.shape[0]:
-    raise ValueError(
-        f"valid must have shape ({packed.data.shape[0]},), got {valid.shape}."
-    )
-  uint_dtype = layout_util.get_uint_dtype(dtype.itemsize)
-  raw = jax.lax.bitcast_convert_type(packed.data, uint_dtype)
-  nan_bits = jnp.asarray(jnp.iinfo(uint_dtype).max, dtype=uint_dtype)
-  poisoned = jnp.where(valid[:, None, None, None], raw, nan_bits)
   return dataclasses.replace(
-      packed, data=jax.lax.bitcast_convert_type(poisoned, dtype)
+      packed, data=helper_inputs.poison_inactive_rows(packed.data, valid)
   )
 
 

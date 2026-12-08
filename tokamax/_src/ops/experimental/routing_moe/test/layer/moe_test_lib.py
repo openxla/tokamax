@@ -341,27 +341,20 @@ def _reduce(out: jax.Array, *, mesh: Mesh, layout: WeightLayout) -> jax.Array:
   )(out)
 
 
-@jax.jit(
-    static_argnames=(
-        "mode",
-        "shape",
-        "layout",
-        "mesh",
-        "reduce_output",
-        "plan",
-    )
-)
-def _run_moe(
+def _run_routed_moe(
     moe: helper_inputs.MoEInputs,
     *,
     mode: Mode,
     shape: helper_shapes.MoEShape,
     layout: WeightLayout,
     mesh: Mesh,
-    reduce_output: bool = True,
-    plan: moe_plan_lib.RoutingMoEPlan | None = None,
+    reduce_output: bool,
+    plan: moe_plan_lib.RoutingMoEPlan | None,
+    padded_ratio: float,
+    padded_prefix: bool,
+    poison_padded: bool,
 ) -> jax.Array:
-  """Runs execution mode on routed and optional shared experts, then reduces."""
+  """Dispatches the routed MoE kernel for `mode`."""
   routed_kwargs = dict(
       w1=moe.w1,
       w2=moe.w2,
@@ -377,11 +370,11 @@ def _run_moe(
       reduce_output=reduce_output,
       plan=plan,
   )
-
   match mode:
     case "monolithic":
       assert not layout.fold_shared_expert
-      out = monolithic.gated_routing_moe(
+      assert padded_ratio == 0.0
+      return monolithic.gated_routing_moe(
           moe.hidden_states,
           moe.gating_output,
           topk=shape.top_k,
@@ -391,14 +384,69 @@ def _run_moe(
       )
     case "modular":
       topk_weights, topk_indices = helper_reference.compute_topk(
-          moe, shape, fold_shared_expert=layout.fold_shared_expert
+          moe,
+          shape,
+          fold_shared_expert=layout.fold_shared_expert,
+          padded_ratio=padded_ratio,
+          padded_prefix=padded_prefix,
       )
-      out = modular.routing_moe(
-          moe.hidden_states,
+      hidden_states = moe.hidden_states
+      if poison_padded and padded_ratio > 0.0:
+        active = helper_inputs.active_token_mask(
+            hidden_states.shape[0], padded_ratio, prefix=padded_prefix
+        )
+        hidden_states = helper_inputs.poison_inactive_rows(
+            hidden_states, active
+        )
+      return modular.routing_moe(
+          hidden_states,
           topk_weights,
           topk_indices,
           **routed_kwargs,
       )
+
+
+@jax.jit(
+    static_argnames=(
+        "mode",
+        "shape",
+        "layout",
+        "mesh",
+        "reduce_output",
+        "plan",
+        "padded_ratio",
+        "padded_prefix",
+        "poison_padded",
+    )
+)
+def _run_moe(
+    moe: helper_inputs.MoEInputs,
+    *,
+    mode: Mode,
+    shape: helper_shapes.MoEShape,
+    layout: WeightLayout,
+    mesh: Mesh,
+    reduce_output: bool = True,
+    plan: moe_plan_lib.RoutingMoEPlan | None = None,
+    padded_ratio: float = 0.0,
+    padded_prefix: bool = False,
+    poison_padded: bool = False,
+) -> jax.Array:
+  """Runs execution mode on routed and optional shared experts, then reduces."""
+  if poison_padded and moe.w1_shared is not None:
+    raise ValueError("poison_padded is only valid without a shared expert.")
+  out = _run_routed_moe(
+      moe,
+      mode=mode,
+      shape=shape,
+      layout=layout,
+      mesh=mesh,
+      reduce_output=reduce_output,
+      plan=plan,
+      padded_ratio=padded_ratio,
+      padded_prefix=padded_prefix,
+      poison_padded=poison_padded,
+  )
 
   shared_out = None
   if moe.w1_shared is not None:
@@ -445,6 +493,9 @@ class MoECase:
       *,
       reduce_output: bool = True,
       plan: moe_plan_lib.RoutingMoEPlan | None = None,
+      padded_ratio: float = 0.0,
+      padded_prefix: bool = False,
+      poison_padded: bool = False,
   ) -> jax.Array:
     """Runs `mode` on `sharded` and blocks until the output is ready."""
     out = _run_moe(
@@ -455,18 +506,58 @@ class MoECase:
         mesh=self.mesh,
         reduce_output=reduce_output,
         plan=plan,
+        padded_ratio=padded_ratio,
+        padded_prefix=padded_prefix,
+        poison_padded=poison_padded,
     )
     return jax.block_until_ready(out)
+
+  def profile(
+      self,
+      mode: Mode,
+      *,
+      reduce_output: bool = True,
+      plan: moe_plan_lib.RoutingMoEPlan | None = None,
+      padded_ratio: float = 0.0,
+      padded_prefix: bool = False,
+      trace: bool = True,
+  ) -> tuple[jax.Array, float]:
+    """Profiles `mode` under XProf and returns `(output, latency_us)`."""
+    timed = helper_util.Timed.create(
+        _run_moe,
+        self.sharded,
+        mode=mode,
+        shape=self.shape,
+        layout=self.layout,
+        mesh=self.mesh,
+        reduce_output=reduce_output,
+        plan=plan,
+        padded_ratio=padded_ratio,
+        padded_prefix=padded_prefix,
+    )
+    return timed.profile(trace=trace)
 
   def assert_close(
       self,
       actual: jax.Array,
       *,
       plan: moe_plan_lib.RoutingMoEPlan | None = None,
+      padded_ratio: float = 0.0,
+      padded_prefix: bool = False,
   ) -> None:
     """Asserts that `actual` matches `reference_moe` on `raw`."""
+    assert not bool(jnp.isnan(actual).any())
+    if padded_ratio > 0.0 and self.raw.w1_shared is None:
+      active = helper_inputs.active_token_mask(
+          actual.shape[0], padded_ratio, prefix=padded_prefix
+      )
+      assert bool(jnp.all(actual[~active] == 0))
     expected = helper_reference.reference_moe(
-        self.raw, self.shape, fold_shared_expert=self.layout.fold_shared_expert
+        self.raw,
+        self.shape,
+        fold_shared_expert=self.layout.fold_shared_expert,
+        padded_ratio=padded_ratio,
+        padded_prefix=padded_prefix,
     )
     is_scatter_quant = (
         plan is not None

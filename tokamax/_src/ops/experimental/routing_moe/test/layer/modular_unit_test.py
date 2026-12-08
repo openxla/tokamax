@@ -19,6 +19,9 @@ import dataclasses
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.common import out_format
+from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
 from tokamax._src.ops.experimental.routing_moe.test.layer import moe_test_base
@@ -26,9 +29,49 @@ from tokamax._src.ops.experimental.routing_moe.test.layer import moe_test_lib
 
 jax.config.parse_flags_with_absl()
 
+_FP8_FORMAT = out_format.ActivationFormat(
+    dtype=jnp.float8_e4m3fn,
+    quant=out_format.auto_quant,
+)
+
 
 class ModularMoEUnitTest(moe_test_base.MoEUnitTest):
   mode = "modular"
+
+  @parameterized.product(
+      use_sp=[True, False],
+      remote_scatter=[True, False],
+      padding=[(0.5, True), (0.5, False), (1.0, True)],
+      fp8=[False, True],
+  )
+  def test_padded_nan_poisoned(
+      self,
+      use_sp: bool,
+      remote_scatter: bool,
+      padding: tuple[float, bool],
+      fp8: bool,
+  ):
+    """NaN-poisoned padded tokens yield zeros and never corrupt active ones."""
+    padded_ratio, padded_prefix = padding
+    shape = helper_shapes.BASIC
+    if fp8:
+      shape = dataclasses.replace(shape, w_dtype=jnp.dtype(jnp.float8_e4m3fn))
+    layout = moe_test_lib.WeightLayout(
+        helper_cases.MoESharding(ep=2), use_sp=use_sp
+    )
+    plan = moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=remote_scatter,
+        gather_format=_FP8_FORMAT if fp8 else None,
+        scatter_format=_FP8_FORMAT if fp8 else None,
+    )
+    self.check_matches_reference(
+        shape,
+        layout,
+        plan=plan,
+        padded_ratio=padded_ratio,
+        padded_prefix=padded_prefix,
+        poison_padded=True,
+    )
 
   @parameterized.product(use_sp=[True, False])
   def test_folded_shared_expert(self, use_sp: bool):

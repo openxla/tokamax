@@ -1728,7 +1728,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
 class RemoteRoutingGmmUnitTest(parameterized.TestCase):
 
   def setUp(self):
-    helper_util.skip_unless_supported(self, min_devices=4)
+    helper_util.skip_unless_supported(self, min_devices=2)
     super().setUp()
 
   @parameterized.product(
@@ -1747,6 +1747,7 @@ class RemoteRoutingGmmUnitTest(parameterized.TestCase):
       skip_last_shard: bool,
       out_dtype: jnp.dtype | None,
   ):
+    helper_util.skip_unless_supported(self, min_devices=sharding.num_cores)
     num_tokens, topk = num_tokens_topk
     shape = helper_shapes.MoEShape("remote", 16, topk, 1024, 256)
     mesh = helper_inputs.make_mesh(sharding)
@@ -1779,6 +1780,7 @@ class RemoteRoutingGmmUnitTest(parameterized.TestCase):
     )
 
   def test_remote_scatter_smem_vs_buffered_indices(self):
+    helper_util.skip_unless_supported(self, min_devices=4)
     shape = helper_shapes.MoEShape("remote_smem", 16, 2, 1024, 256)
     mesh = helper_inputs.make_mesh(helper_cases.MoESharding(ep=4))
     case = gmm_test_lib.GmmCase.make_case(
@@ -1804,6 +1806,138 @@ class RemoteRoutingGmmUnitTest(parameterized.TestCase):
         custom_plan=gmm_plan.RoutingGmmPlan(smem_indices=True),
     )
     np.testing.assert_array_equal(np.asarray(smem), np.asarray(buffered))
+
+  def _pack_padded_inputs(
+      self,
+      x: jax.Array,
+      active_tokens: jax.Array,
+      routing: helper_inputs.Routing,
+      *,
+      with_gather: bool,
+  ) -> tuple[
+      arg.ActivationWrapper[jax.Array],
+      arg.ActivationWrapper[jax.Array],
+      arg.RoutingWrapper[jax.Array] | None,
+      jax.Array | None,
+  ]:
+    x_poisoned = helper_inputs.poison_inactive_rows(x, active_tokens)
+    if with_gather:
+      return (
+          helper_reference.reference_input_pack(x),
+          helper_reference.reference_input_pack(x_poisoned),
+          routing.gather,
+          routing.gather_indices,
+      )
+    return (
+        helper_reference.reference_input_pack(x[routing.gather_indices]),
+        helper_reference.reference_input_pack(
+            x_poisoned[routing.gather_indices]
+        ),
+        None,
+        None,
+    )
+
+  def _assert_active_rows_match(
+      self,
+      candidate: jax.Array,
+      expected: jax.Array,
+      active_slots: np.ndarray,
+      *,
+      out_dtype: jnp.dtype | None,
+      num_blocks: int,
+  ) -> None:
+    values = (
+        gmm_test_lib.dequantize_rows(candidate, num_blocks=num_blocks)
+        if out_dtype is not None
+        else candidate
+    )
+    self.assertFalse(bool(jnp.isnan(values[active_slots]).any()))
+    np.testing.assert_array_equal(
+        np.asarray(candidate)[active_slots].view(np.uint8),
+        np.asarray(expected)[active_slots].view(np.uint8),
+    )
+
+  @parameterized.product(
+      padded_ratio=[0.5, 1.0],
+      out_dtype=[None, jnp.float8_e4m3fn],
+      tile_n=[None, 512],
+      with_gather=[False, True],
+  )
+  def test_remote_scatter_padded_rows(
+      self,
+      padded_ratio: float,
+      out_dtype: jnp.dtype | None,
+      tile_n: int | None,
+      with_gather: bool,
+  ):
+    num_tokens, topk = 256, 4
+    ep = 2
+    shape = helper_shapes.MoEShape("remote_padded", 16, topk, 1024, 512)
+    mesh = helper_inputs.make_mesh(helper_cases.MoESharding(ep=ep))
+    case = gmm_test_lib.GmmCase.make_case(
+        helper_cases.Case("remote_padded", shape, num_tokens),
+        num_skipped=shape.num_experts // ep,
+    )
+    # Contiguous active prefix leaves trailing EP shards receiving zero rows,
+    # while padded_ratio=1.0 leaves every shard sending and receiving zero rows.
+    active_tokens = helper_inputs.active_token_mask(
+        num_tokens, padded_ratio, prefix=True
+    )
+    topk_indices = jnp.where(
+        active_tokens[:, None], case.routing.topk_indices, shape.num_experts
+    )
+    routing = helper_inputs.Routing.make_routing(
+        topk_indices, shape.num_experts
+    )
+    x_clean_in, x_poisoned_in, gather_arg, gather_indices = (
+        self._pack_padded_inputs(
+            case.x, active_tokens, routing, with_gather=with_gather
+        )
+    )
+    w = case.w1.weight
+    custom_plan = (
+        None if tile_n is None else gmm_plan.RoutingGmmPlan(tile_n=tile_n)
+    )
+    out_format_arg = None if out_dtype is None else _FP8_OUT_FORMAT
+    local_kwargs = dict(
+        group_sizes=routing.group_sizes,
+        row_group=routing.row_group,
+        gather=gather_arg,
+        scatter=routing.scatter,
+        out_format=out_format_arg,
+        custom_plan=custom_plan,
+    )
+    expected = kernel.routing_gmm(
+        x_clean_in, arg.SingleWeightWrapper.create(w), **local_kwargs
+    ).data
+    local_poisoned = kernel.routing_gmm(
+        x_poisoned_in, arg.SingleWeightWrapper.create(w), **local_kwargs
+    ).data
+    actual = gmm_test_lib.sharded_gmm_unpermute(
+        x_poisoned_in,
+        w,
+        routing.group_sizes,
+        routing.sorted_to_flat,
+        gather_indices=gather_indices,
+        row_group=routing.row_group,
+        mesh=mesh,
+        remote_scatter=True,
+        out_dtype=out_dtype,
+        custom_plan=custom_plan,
+    )
+    self.assertEqual(actual.dtype, expected.dtype)
+    active_slots = np.asarray(routing.scattered_rows)
+    if active_slots.size == 0:
+      return
+    num_blocks = 1 if tile_n is None else w.shape[-1] // tile_n
+    for candidate in (local_poisoned, actual):
+      self._assert_active_rows_match(
+          candidate,
+          expected,
+          active_slots,
+          out_dtype=out_dtype,
+          num_blocks=num_blocks,
+      )
 
 
 if __name__ == "__main__":

@@ -30,28 +30,32 @@ from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
 
 
-def _prepare_ep_inputs(
+def _prepare_inputs(
+    topk_indices: jax.Array,
     topk_weights: jax.Array,
     ep_shard_idx: jax.Array | None,
     *,
     local_num_experts: int,
     cfg: config.RoutingMoEConfig,
-) -> tuple[int, jax.Array, jax.Array]:
+) -> tuple[int, jax.Array, jax.Array, jax.Array]:
   """Derives global expert count, shard group offset, and EP-local inputs."""
   if cfg.ep_axis is None:
-    return (
-        local_num_experts,
-        jnp.array([0], dtype=jnp.int32),
-        topk_weights,
-    )
-
-  num_ep_shards = jax.lax.axis_size(cfg.ep_axis)
+    num_ep_shards = 1
+    ep_shard_idx = jnp.int32(0)
+  else:
+    num_ep_shards = jax.lax.axis_size(cfg.ep_axis)
+    if ep_shard_idx is None:
+      ep_shard_idx = jax.lax.axis_index(cfg.ep_axis)
+    elif not jnp.isscalar(ep_shard_idx):
+      ep_shard_idx = ep_shard_idx[0]
   global_num_experts = local_num_experts * num_ep_shards
-  if ep_shard_idx is None:
-    ep_shard_idx = jax.lax.axis_index(cfg.ep_axis)
-  elif not jnp.isscalar(ep_shard_idx):
-    ep_shard_idx = ep_shard_idx[0]
+
+  # Calculate starting expert group offset of the current shard.
   group_offset = jnp.array([ep_shard_idx * local_num_experts], dtype=jnp.int32)
+  # No computation is needed when topk_weights = 0. Setting that value to
+  # global_num_experts cleanly allows GMM to skip the compute.
+  topk_indices = jnp.where(topk_weights == 0, global_num_experts, topk_indices)
+
   if cfg.plan.remote_scatter and not cfg.use_sp:
     num_local_tokens = topk_weights.shape[0] // num_ep_shards
     topk_weights = jax.lax.dynamic_slice_in_dim(
@@ -60,7 +64,7 @@ def _prepare_ep_inputs(
         num_local_tokens,
         axis=0,
     )
-  return global_num_experts, group_offset, topk_weights
+  return global_num_experts, group_offset, topk_indices, topk_weights
 
 
 def _all_gather_activation(
@@ -132,11 +136,14 @@ def _routing_moe_local(
   topk = topk_indices.shape[-1]
 
   # Step 1: Bookkeep sharding related logistics.
-  global_num_experts, group_offset, topk_weights = _prepare_ep_inputs(
-      topk_weights,
-      ep_shard_idx,
-      local_num_experts=local_num_experts,
-      cfg=cfg,
+  global_num_experts, group_offset, topk_indices, topk_weights = (
+      _prepare_inputs(
+          topk_indices,
+          topk_weights,
+          ep_shard_idx,
+          local_num_experts=local_num_experts,
+          cfg=cfg,
+      )
   )
 
   # TP shards each produce a partial w2 output that is summed, so each adds an

@@ -1273,6 +1273,15 @@ class PrequantizedXConfigTest(parameterized.TestCase):
           int8_cfg.compute.matmul_mode, gmm_config.MatmulMode.QUANTIZED
       )
 
+  def test_remote_scatter_sem_shift(self):
+    remote_cfg = _make_config(16, size_ep=8)
+    self.assertEqual(remote_cfg.remote_sem_shift, 31 - (8).bit_length())
+
+  def test_remote_scatter_sem_overflow_raises(self):
+    # size_ep=4 leaves 28 bits for received rows; row_size = 1 << 28 overflows.
+    with self.assertRaisesRegex(ValueError, "Remote scatter semaphore"):
+      _make_config(num_tokens=1 << 27, top_k=8, size_ep=4)
+
 
 if __name__ == "__main__":
   absltest.main()

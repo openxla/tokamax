@@ -240,6 +240,8 @@ def sharded_gmm_unpermute(
     scatter_indices: jax.Array,
     *,
     mesh: sharding.Mesh,
+    gather_indices: jax.Array | None = None,
+    row_group: jax.Array | None = None,
     topk: int | None = None,
     remote_scatter: bool = True,
     all_to_all: bool = False,
@@ -258,7 +260,9 @@ def sharded_gmm_unpermute(
       w: jax.Array,
       group_sizes: jax.Array,
       offset: jax.Array,
+      gather_indices: jax.Array | None,
       scatter_indices: jax.Array,
+      row_group: jax.Array | None,
   ) -> jax.Array:
     out_format = None
     if out_dtype is not None:
@@ -268,11 +272,18 @@ def sharded_gmm_unpermute(
           else None
       )
       out_format = out_format_lib.ActivationFormat(dtype=out_dtype, quant=quant)
+    gather = (
+        None
+        if gather_indices is None
+        else arg.RoutingWrapper.create(gather_indices)
+    )
     out = kernel.routing_gmm(
         x,
         arg.SingleWeightWrapper.create(w),
         group_sizes,
+        row_group=row_group,
         group_offset=offset,
+        gather=gather,
         scatter=arg.RoutingWrapper.create(
             scatter_indices, remote_axis=remote_axis
         ),
@@ -292,7 +303,15 @@ def sharded_gmm_unpermute(
   return jax.shard_map(
       unpermute,
       mesh=mesh,
-      in_specs=(P(), P(axis), P(), P(axis), P()),
+      in_specs=(
+          P(),
+          P(axis),
+          P(),
+          P(axis),
+          None if gather_indices is None else P(),
+          P(),
+          None if row_group is None else P(),
+      ),
       out_specs=P(axis),
       check_vma=False,
-  )(x, w, group_sizes, group_offset, scatter_indices)
+  )(x, w, group_sizes, group_offset, gather_indices, scatter_indices, row_group)
