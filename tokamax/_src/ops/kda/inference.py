@@ -205,6 +205,11 @@ def _dispatch_logical_sequences(run, operands, segment_ids, state,
   """Translate public labels to ordered logical sequences at the API boundary."""
   valid = (segment_ids > 0) & (segment_ids <= max_num_segments)
   ids = jnp.where(valid, segment_ids, 0)
+  keys = jnp.where(
+      valid,
+      ids.astype(jnp.uint32),
+      jnp.asarray(jnp.iinfo(jnp.uint32).max, jnp.uint32),
+  )
   previous = jax.lax.associative_scan(jnp.maximum, ids, axis=1)
   needs = jnp.any(valid & (ids < previous)) | jnp.any(ids != segment_ids)
 
@@ -220,11 +225,6 @@ def _dispatch_logical_sequences(run, operands, segment_ids, state,
 
   def group_state_slots(xs):
     batch, tokens = ids.shape
-    keys = jnp.where(
-        valid,
-        ids.astype(jnp.uint32),
-        jnp.asarray(jnp.iinfo(jnp.uint32).max, jnp.uint32),
-    )
     order = jnp.argsort(keys, axis=1, stable=True).astype(jnp.int32)
     inverse = (
         jnp.zeros_like(order)
