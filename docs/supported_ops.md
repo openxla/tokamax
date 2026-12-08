@@ -113,7 +113,7 @@ table.ops-table code {
       <td>TPU</td>
       <td align="center" style="text-align: center;">✅</td>
       <td align="center" style="text-align: center;">✅</td>
-      <td>Computes Sparse Multi-Head Latent Attention (SparseMLA) over selected top-k compressed KV entries (invoking <code>csa_gather</code> first to gather them) for DeepSeek-V4 inference. For training, <code>sparse_mla_training</code> provides differentiable unpaged SparseMLA (XLA) supporting unified or split latent/RoPE queries and optional attention sinks.</td>
+      <td>Computes Sparse Multi-Head Latent Attention (SparseMLA) over selected top-k compressed KV entries (invoking <code>csa_gather</code> first to gather them) for DeepSeek-V4 inference. For training, <code>sparse_mla_training</code> provides unpaged SparseMLA (Mosaic TPU forward + XLA reference/backward) supporting unified or split latent/RoPE queries and optional attention sinks.</td>
     </tr>
     <tr>
       <td><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/masked_dense_mla"><code>masked_dense_mla</code></a></td>
