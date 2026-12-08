@@ -14,20 +14,22 @@
 # ==============================================================================
 """Modular MoE entry point accepting pre-computed top-k weights and indices."""
 
-import dataclasses
 import functools
 import math
 
 import jax
 from jax import numpy as jnp
 from jax import sharding
+from tokamax._src.ops.experimental.routing_moe.collective import packed_gather
 from tokamax._src.ops.experimental.routing_moe.combine import kernel as combine
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
+from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel as gmm
 from tokamax._src.ops.experimental.routing_moe.layer import config
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
+from tokamax._src.ops.experimental.routing_moe.route import kernel as route
 
 
 def _prepare_ep_inputs(
@@ -63,53 +65,53 @@ def _prepare_ep_inputs(
   return global_num_experts, group_offset, topk_weights
 
 
-def _all_gather_activation(
-    x_compact: arg.ActivationWrapper[jax.Array], axis_name: tuple[str, ...]
-) -> arg.ActivationWrapper[jax.Array]:
-  """Perform all-gather with zero-cost compact <-> large layout conversion."""
-  x_shape = x_compact.data.shape
-  # Because XLA all-gather only supports large layout, we need to perform
-  # reshape into large layout first. But since large layout with last dim
-  # of 128 has the same data arrangement as compact layout, the reshape is free.
-  x_large = jax.lax.all_gather(
-      x_compact.data.reshape(-1, x_shape[-1]),
-      axis_name=axis_name,
-      axis=0,
-      tiled=True,
-  )
-  x_new = x_large.reshape(-1, *x_shape[1:])
-  spec_new = dataclasses.replace(x_compact.spec, row_size=x_new.shape[0])
-  return arg.ActivationWrapper(data=x_new, scale=None, spec=spec_new)
+def _resolve_route_params(
+    *,
+    x_spec: spec_lib.ActivationSpec,
+    w1_spec: spec_lib.WeightSpec,
+    w2_spec: spec_lib.WeightSpec,
+    num_rows: int,
+    global_num_experts: int,
+    remote_axis: str | None,
+    cfg: config.RoutingMoEConfig,
+) -> tuple[int, route.RoutePlan]:
+  """Resolves `tile_m` and effective `RoutePlan` for `routing_sort`."""
+  route_plan = cfg.plan.route_plan
+  gmm_plan = cfg.plan.gmm_plan
+  xla_plan = route.RoutePlan(method=route.RouteMethod.XLA)
+  if (
+      route.ResolvedRoutePlan.create(route_plan, num_rows=num_rows).method
+      == route.RouteMethod.XLA
+  ):
+    return 1, xla_plan
+  if (
+      route_plan.method is None
+      and gmm_plan is not None
+      and gmm_plan.live_group_walk
+  ):
+    return 1, xla_plan
 
-
-def _all_gather_routing_metadata(
-    topk_weights: jax.Array,
-    topk_indices: jax.Array,
-    axis_name: tuple[str, ...],
-) -> tuple[jax.Array, jax.Array]:
-  """All-gathers top-k weights and indices in a single int32 collective."""
-  weights_dtype = topk_weights.dtype
-  indices_dtype = topk_indices.dtype
-  # XLA cannot combine heterogeneous-dtype all-gathers (e.g. f32 + s32).
-  # Packing both into s32[T, 2K] eliminates one collective launch and fits
-  # inside a single 128-lane chunk whenever topk <= 64.
-  topk = topk_indices.shape[-1]
-  packed = jnp.concatenate(
-      [
-          jax.lax.bitcast_convert_type(
-              topk_weights.astype(jnp.float32), jnp.int32
-          ),
-          topk_indices.astype(jnp.int32),
-      ],
-      axis=-1,
+  gather_spec = spec_lib.RoutingSpec(num_indices=num_rows, remote_axis=None)
+  scatter_spec = spec_lib.RoutingSpec(
+      num_indices=num_rows, remote_axis=remote_axis
   )
-  gathered = jax.lax.all_gather(packed, axis_name=axis_name, axis=0, tiled=True)
-  return (
-      jax.lax.bitcast_convert_type(gathered[..., :topk], jnp.float32).astype(
-          weights_dtype
-      ),
-      gathered[..., topk:].astype(indices_dtype),
+  resolved_gmm_plan = gmm.resolve_plan(
+      x_spec=x_spec,
+      w_spec=w1_spec,
+      w2_spec=w2_spec,
+      gather_spec=gather_spec,
+      scatter_spec=scatter_spec,
+      num_global_groups=global_num_experts,
+      fuse_act=cfg.activation,
+      out_format=cfg.gmm_out_format,
+      custom_plan=gmm_plan,
+      precomputed_metadata=True,
   )
+  if not resolved_gmm_plan.smem_indices:
+    if route_plan.method is None:
+      return 1, xla_plan
+    raise ValueError("TC_SMEM routing requires smem_indices=True.")
+  return resolved_gmm_plan.tile_m, route_plan
 
 
 def _routing_moe_local(
@@ -129,7 +131,6 @@ def _routing_moe_local(
   """MPMD MoE function that invokes io kernels and routing gmm."""
 
   local_num_experts = w1.shape[0]
-  topk = topk_indices.shape[-1]
 
   # Step 1: Bookkeep sharding related logistics.
   global_num_experts, group_offset, topk_weights = _prepare_ep_inputs(
@@ -151,48 +152,59 @@ def _routing_moe_local(
 
   if cfg.use_sp:
     # Step 3: If input is not replicated (SP), perform all-gather.
-    if not cfg.plan.remote_scatter:
-      topk_weights, topk_indices = _all_gather_routing_metadata(
-          topk_weights, topk_indices, axis_name=cfg.reduction_axis
+    if cfg.plan.remote_scatter:
+      x_compact, (topk_indices,) = packed_gather.all_gather_data(
+          x_compact,
+          (topk_indices,),
+          axis_name=cfg.reduction_axis,
       )
     else:
-      topk_indices = jax.lax.all_gather(
-          topk_indices, axis_name=cfg.reduction_axis, axis=0, tiled=True
+      x_compact, (topk_indices, topk_weights) = packed_gather.all_gather_data(
+          x_compact,
+          (topk_indices, topk_weights),
+          axis_name=cfg.reduction_axis,
       )
-    x_compact = _all_gather_activation(x_compact, axis_name=cfg.reduction_axis)
 
-  # Step 4: Sort indices and compute expert group sizes.
+  # Step 4: Sort indices and build routing / tile metadata.
   # NOTE: Unlike topk, index sorting has to be done after all-gather to ensure
   # all shards have the same information.
-  topk_indices_flat = topk_indices.flatten()
-  # One stable sort gives both the order of the routed rows and, as its sorted
-  # keys, the group of each sorted row (`row_group`), so the latter is free.
-  row_group, topk_argsort_indices = jax.lax.sort_key_val(
-      topk_indices_flat,
-      jnp.arange(topk_indices_flat.size, dtype=jnp.int32),
-      is_stable=True,
+  w1_wrapper = arg.SingleWeightWrapper.create(
+      w1, w1_scale, w1_bias, fused_gate_up=True
   )
-  group_sizes = jax.nn.one_hot(
-      topk_indices_flat, global_num_experts, dtype=jnp.int32
-  ).sum(axis=0)
+  w2_wrapper = arg.SingleWeightWrapper.create(w2, w2_scale, w2_bias)
+  remote_axis = cfg.ep_axis if cfg.plan.remote_scatter else None
+  tile_m, route_plan = _resolve_route_params(
+      x_spec=x_compact.spec,
+      w1_spec=w1_wrapper.spec,
+      w2_spec=w2_wrapper.spec,
+      num_rows=topk_indices.size,
+      global_num_experts=global_num_experts,
+      remote_axis=remote_axis,
+      cfg=cfg,
+  )
+  routing = route.routing_sort(
+      topk_indices,
+      num_global_groups=global_num_experts,
+      size_local_groups=local_num_experts,
+      tile_m=tile_m,
+      group_offset=group_offset,
+      remote_axis=remote_axis,
+      plan=route_plan,
+  )
 
   # Step 5: Invoke GMM Gate and Up.
   gmm_res = gmm.routing_gmm(
       x=x_compact,
-      w=arg.SingleWeightWrapper.create(
-          w1, w1_scale, w1_bias, fused_gate_up=True
-      ),
-      w2=arg.SingleWeightWrapper.create(w2, w2_scale, w2_bias),
-      group_sizes=group_sizes,
-      gather=arg.RoutingWrapper.create(topk_argsort_indices // topk),
-      scatter=arg.RoutingWrapper.create(
-          topk_argsort_indices,
-          remote_axis=cfg.ep_axis if cfg.plan.remote_scatter else None,
-      ),
+      w=w1_wrapper,
+      w2=w2_wrapper,
+      group_sizes=routing.group_sizes,
+      gather=routing.gather,
+      scatter=routing.scatter,
       fuse_act=cfg.activation,
       out_format=cfg.gmm_out_format,
-      group_offset=group_offset,
-      row_group=row_group,
+      group_offset=None if routing.tile_metadata is not None else group_offset,
+      row_group=routing.row_group,
+      precomputed_metadata=routing.tile_metadata,
       custom_plan=cfg.plan.gmm_plan,
   )
 

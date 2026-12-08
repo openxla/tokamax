@@ -14,10 +14,11 @@
 # ==============================================================================
 """Layouts, input sharding, and runner for the MoE layer tests."""
 
+from collections.abc import Callable, Sequence
 import dataclasses
 import functools
 import math
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 import jax
 from jax import sharding
@@ -115,10 +116,10 @@ def _split_scale_blocks(
   return jnp.repeat(scale, new_num_blocks // num_blocks, axis=1)
 
 
-def _shard_inputs(
-    moe_in: helper_inputs.MoEInputs, mesh: Mesh, layout: WeightLayout
+def _prepare_for_shard(
+    moe_in: helper_inputs.MoEInputs, layout: WeightLayout
 ) -> helper_inputs.MoEInputs:
-  """Places `moe_in` on `mesh` as the layer expects for `layout`."""
+  """Interleaves gate/up columns and splits scale blocks to match `layout`."""
   sharding_spec = layout.sharding
   if sharding_spec.tp > 1:
     moe_in = dataclasses.replace(
@@ -146,11 +147,20 @@ def _shard_inputs(
             sharding_spec.ep * sharding_spec.tp,
         ),
     )
+  return moe_in
 
-  def _maybe_put[T](x: T, pspec: sharding.PartitionSpec) -> T:
-    return jax.tree.map(
-        lambda v: jax.device_put(v, NamedSharding(mesh, pspec)), x
-    )
+
+def _place_inputs(
+    moe_in: helper_inputs.MoEInputs,
+    mesh: Mesh,
+    layout: WeightLayout,
+    place: Callable[[Any, NamedSharding], Any],
+) -> helper_inputs.MoEInputs:
+  """Applies `place(leaf, NamedSharding(mesh, pspec))` to each input field."""
+
+  def _maybe_place[T](x: T, pspec: sharding.PartitionSpec) -> T:
+    named = NamedSharding(mesh, pspec)
+    return jax.tree.map(lambda v: place(v, named), x)
 
   ep = layout.sharding.ep_axis
   tp = layout.sharding.tp_axis
@@ -159,39 +169,63 @@ def _shard_inputs(
   act = P(red, None) if layout.use_sp else P(None, None)
 
   return helper_inputs.MoEInputs(
-      hidden_states=_maybe_put(moe_in.hidden_states, act),
-      gating_output=_maybe_put(moe_in.gating_output, act),
-      w1=_maybe_put(moe_in.w1, P(ep, None, tp)),
-      w2=_maybe_put(moe_in.w2, P(ep, tp, None)),
-      w1_scale=_maybe_put(
+      hidden_states=_maybe_place(moe_in.hidden_states, act),
+      gating_output=_maybe_place(moe_in.gating_output, act),
+      w1=_maybe_place(moe_in.w1, P(ep, None, tp)),
+      w2=_maybe_place(moe_in.w2, P(ep, tp, None)),
+      w1_scale=_maybe_place(
           moe_in.w1_scale,
           layer_config.w1_scale_pspec(
               _scale_shape(moe_in.w1_scale), ep_axis=ep, tp_axis=tp
           ),
       ),
-      w2_scale=_maybe_put(
+      w2_scale=_maybe_place(
           moe_in.w2_scale,
           layer_config.w2_scale_pspec(
               _scale_shape(moe_in.w2_scale), ep_axis=ep, tp_axis=tp
           ),
       ),
-      w1_bias=_maybe_put(moe_in.w1_bias, P(ep, None, tp)),
-      w2_bias=_maybe_put(moe_in.w2_bias, P(ep, None, None)),
-      w1_shared=_maybe_put(moe_in.w1_shared, P(None, None, shared)),
-      w2_shared=_maybe_put(moe_in.w2_shared, P(None, shared, None)),
-      w1_shared_scale=_maybe_put(
+      w1_bias=_maybe_place(moe_in.w1_bias, P(ep, None, tp)),
+      w2_bias=_maybe_place(moe_in.w2_bias, P(ep, None, None)),
+      w1_shared=_maybe_place(moe_in.w1_shared, P(None, None, shared)),
+      w2_shared=_maybe_place(moe_in.w2_shared, P(None, shared, None)),
+      w1_shared_scale=_maybe_place(
           moe_in.w1_shared_scale,
           layer_config.w1_scale_pspec(
               _scale_shape(moe_in.w1_shared_scale), ep_axis=None, tp_axis=shared
           ),
       ),
-      w2_shared_scale=_maybe_put(
+      w2_shared_scale=_maybe_place(
           moe_in.w2_shared_scale,
           layer_config.w2_scale_pspec(
               _scale_shape(moe_in.w2_shared_scale), ep_axis=None, tp_axis=shared
           ),
       ),
-      w_shared_gate=_maybe_put(moe_in.w_shared_gate, P(None, None)),
+      w_shared_gate=_maybe_place(moe_in.w_shared_gate, P(None, None)),
+  )
+
+
+def _shard_inputs(
+    moe_in: helper_inputs.MoEInputs, mesh: Mesh, layout: WeightLayout
+) -> helper_inputs.MoEInputs:
+  """Places `moe_in` on `mesh` as the layer expects for `layout`."""
+  return _place_inputs(
+      _prepare_for_shard(moe_in, layout), mesh, layout, jax.device_put
+  )
+
+
+def _shard_abstract_inputs(
+    moe_in: helper_inputs.MoEInputs, mesh: Mesh, layout: WeightLayout
+) -> helper_inputs.MoEInputs:
+  """Attaches `mesh` shardings to abstract `moe_in` for AOT compilation."""
+  prepared = jax.eval_shape(
+      functools.partial(_prepare_for_shard, layout=layout), moe_in
+  )
+  return _place_inputs(
+      prepared,
+      mesh,
+      layout,
+      lambda v, s: jax.ShapeDtypeStruct(v.shape, v.dtype, sharding=s),
   )
 
 
@@ -240,6 +274,7 @@ def _make_case_inputs(
   return raw, for_shard
 
 
+@jax.named_scope("shared_expert")
 def _shared_expert_local(
     x: jax.Array,
     w1: jax.Array,
@@ -439,6 +474,24 @@ class MoECase:
   layout: WeightLayout
   mesh: Mesh
 
+  def lower(
+      self,
+      mode: Mode,
+      *,
+      reduce_output: bool = True,
+      plan: moe_plan_lib.RoutingMoEPlan | None = None,
+  ) -> jax.stages.Lowered:
+    """Lowers `mode` on `sharded` for AOT compilation."""
+    return _run_moe.lower(
+        self.sharded,
+        mode=mode,
+        shape=self.shape,
+        layout=self.layout,
+        mesh=self.mesh,
+        reduce_output=reduce_output,
+        plan=plan,
+    )
+
   def run(
       self,
       mode: Mode,
@@ -526,6 +579,60 @@ class MoECase:
         max_to_mean_load=case.max_to_mean_load,
     )
     sharded = jax.block_until_ready(_shard_inputs(for_shard, mesh, layout))
+    return cls(
+        raw=raw, sharded=sharded, shape=aligned, layout=layout, mesh=mesh
+    )
+
+  @classmethod
+  def make_abstract(
+      cls,
+      case: helper_cases.Case,
+      layout: WeightLayout | None = None,
+      *,
+      devices: Sequence[jax.Device] | None = None,
+  ) -> Self:
+    """Builds abstract sharded inputs of `case` for AOT compilation."""
+    if layout is None:
+      layout = WeightLayout(case.sharding)
+    else:
+      case = dataclasses.replace(case, sharding=layout.sharding)
+    if layout.fold_shared_expert and (
+        not case.shape.has_shared_expert or layout.sharding.ep > 1
+    ):
+      raise ValueError(
+          "fold_shared_expert requires has_shared_expert and sharding.ep == 1."
+      )
+    aligned = dataclasses.replace(
+        case.shape,
+        intermediate_size=case.local_intermediate_size * layout.sharding.tp,
+    )
+    mesh = helper_inputs.make_mesh(layout.sharding, devices=devices)
+    if (
+        aligned.has_shared_expert
+        and not layout.fold_shared_expert
+        and not layout.use_sp
+    ):
+      shared_shards = layout.sharding.num_cores
+    else:
+      shared_shards = 1
+    raw = helper_inputs.MoEInputs.generate_abstract(
+        aligned,
+        case.num_tokens,
+        quantize=True,
+        fold_shared=layout.fold_shared_expert,
+    )
+    if aligned.w_block_scaled and (layout.sharding.tp > 1 or shared_shards > 1):
+      for_shard = helper_inputs.MoEInputs.generate_abstract(
+          aligned,
+          case.num_tokens,
+          quantize=True,
+          fold_shared=layout.fold_shared_expert,
+          w2_k_shards=layout.sharding.tp,
+          shared_w2_k_shards=shared_shards,
+      )
+    else:
+      for_shard = raw
+    sharded = _shard_abstract_inputs(for_shard, mesh, layout)
     return cls(
         raw=raw, sharded=sharded, shape=aligned, layout=layout, mesh=mesh
     )

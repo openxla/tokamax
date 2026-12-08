@@ -10,14 +10,15 @@
 
 ## Features
 
+- `pack/kernel.py`: Performs layout conversion for efficient per-row DMA.
+  - Supports optional subchannel-quantization.
+- `collective/packed_gather`: When SP is enabled, performs async input collective.
 - `gmm/kernel.py`: Overlaps gather/scatter DMA descriptor compute with matmul.
   - Supports optional remote scatter and quantized gather/scatter.
   - Supports subchannel-quantized weights and dynamic activation quantization.
   - Fuses gate/up, activation, and down projections when tiled weights fit in VMEM.
 - `combine/kernel.py`: Performs top-k reduction and layout unpacking.
   - Supports ragged reduction and optional per-lane dequantization.
-- `pack/kernel.py`: Performs layout conversion for efficient per-row DMA.
-  - Supports optional subchannel-quantization.
 - All kernels provide heuristics to find optimal tiling configurations at compile time.
 - Exposes a Tokamax op wrapper in `adaptor/` for benchmarking, autotuning, and XLA fallback.
 
@@ -36,6 +37,8 @@ routing_moe/
 │   ├── base.py: Tokamax `RoutingMoe` op base class.
 │   ├── pallas_mosaic_tpu.py: Mosaic TPU op implementation and autotuning config.
 │   └── reference.py: Unsharded XLA reference implementation.
+├── collective/
+│   └── packed_gather.py: SP input activation and topk async collectives.
 ├── combine/
 │   └── kernel.py: Handles top-k reduction and compact -> large relayout.
 ├── common/
@@ -65,6 +68,8 @@ routing_moe/
 │   ├── kernel.py: Handles large -> compact layout transformation.
 │   ├── plan.py: Tunable input_pack execution parameters and heuristics.
 │   └── spec.py: Validated problem specification of the input_pack kernel.
+├── route/
+│   └── kernel.py: Handles top-k index sorting and GMM tile-metadata generation.
 └── test/
     ├── ast/
     │   ├── ast_test_lib.py: Shared source discovery and AST helpers.
@@ -76,7 +81,7 @@ routing_moe/
     │   ├── helper_reference.py: Pure-XLA reference implementations.
     │   ├── helper_util.py: Feature-support checks and benchmarking helpers.
     │   └── *_unit_test.py: Unit tests for shared test helpers.
-    └── {adaptor, combine, common, gmm, layer, pack}/
+    └── {adaptor, collective, combine, common, gmm, layer, pack, route}/
         ├── *_test_lib.py: Case generation and reference validation helpers.
         ├── *_unit_test.py: Synthetic edge-case and stress tests.
         ├── *_prod_test.py: Production model shapes and benchmarks.
