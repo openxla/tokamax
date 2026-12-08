@@ -548,12 +548,60 @@ def _route_outputs(
       raise NotImplementedError(f"Unsupported output routing mode: {out_mode}.")
 
 
+def _local_groups_from_metadata(
+    precomputed_metadata: arg.TileMetadataWrapper[jax.Array],
+    num_local_groups: int,
+) -> tuple[jax.Array, jax.Array]:
+  """Recovers local group sizes and starting sorted row from tile metadata."""
+  max_num_gm = precomputed_metadata.spec.max_num_gm
+  num_gm = precomputed_metadata.num_gm[0]
+  valid = jnp.arange(max_num_gm, dtype=jnp.int32) < num_gm
+  group_ids = jnp.where(
+      valid, precomputed_metadata.gm_id_to_group_id, num_local_groups
+  )
+  rows = jnp.where(valid, precomputed_metadata.gm_id_to_num_rows, 0)
+  local_group_sizes = (
+      jnp.zeros((num_local_groups,), dtype=jnp.int32)
+      .at[group_ids]
+      .add(rows, mode="drop")
+  )
+  row_start = jnp.where(
+      num_gm > 0, precomputed_metadata.gm_id_to_m_offset[0], jnp.int32(0)
+  )
+  return local_group_sizes, row_start
+
+
+def _validate_reference_metadata_source(
+    group_sizes: jax.Array | None,
+    row_group: jax.Array | None,
+    group_offset: jax.Array | None,
+    precomputed_metadata: arg.TileMetadataWrapper[jax.Array] | None,
+) -> int:
+  """Validates metadata arguments and returns `num_global_groups`."""
+  if precomputed_metadata is not None:
+    if (
+        group_sizes is not None
+        or row_group is not None
+        or group_offset is not None
+    ):
+      raise ValueError(
+          "group_sizes, row_group, and group_offset must be None when"
+          " precomputed_metadata is provided."
+      )
+    return precomputed_metadata.spec.num_global_groups
+  if group_sizes is None:
+    raise ValueError(
+        "Either group_sizes or precomputed_metadata must be provided."
+    )
+  return group_sizes.size
+
+
 @reference_of(gmm_kernel.routing_gmm)
 @jax.jit(static_argnames=("fuse_act", "out_format", "custom_plan"))
 def reference_routing_gmm(
     x: arg.ActivationWrapper[jax.Array],
     w: arg.SingleWeightWrapper[jax.Array],
-    group_sizes: jax.Array,
+    group_sizes: jax.Array | None = None,
     *,
     w2: arg.SingleWeightWrapper[jax.Array] | None = None,
     row_group: jax.Array | None = None,
@@ -563,9 +611,13 @@ def reference_routing_gmm(
     fuse_act: str | None = None,
     out_format: out_format_lib.ActivationFormatLike | None = None,
     custom_plan: gmm_plan.RoutingGmmPlan | None = None,
+    precomputed_metadata: arg.TileMetadataWrapper[jax.Array] | None = None,
 ) -> arg.ActivationWrapper[jax.Array]:
   """Computes routed grouped matmul in pure XLA across routing modes."""
   del custom_plan
+  num_global_groups = _validate_reference_metadata_source(
+      group_sizes, row_group, group_offset, precomputed_metadata
+  )
   gather_spec = None if gather is None else gather.spec
   scatter_spec = None if scatter is None else scatter.spec
   w2_spec = None if w2 is None else w2.spec
@@ -578,15 +630,22 @@ def reference_routing_gmm(
       w2=w2_spec,
       gather=gather_spec,
       scatter=scatter_spec,
-      num_global_groups=group_sizes.size,
+      num_global_groups=num_global_groups,
       fuse_act=fuse_act,
       size_ep=size_ep,
       size_row_group=0 if row_group is None else row_group.size,
+      precomputed_metadata=precomputed_metadata is not None,
   )
 
-  local_group_sizes, row_start = _slice_local_groups(
-      group_sizes, gmm_spec.size_local_groups, group_offset
-  )
+  if precomputed_metadata is not None:
+    local_group_sizes, row_start = _local_groups_from_metadata(
+        precomputed_metadata, gmm_spec.size_local_groups
+    )
+  else:
+    assert group_sizes is not None
+    local_group_sizes, row_start = _slice_local_groups(
+        group_sizes, gmm_spec.size_local_groups, group_offset
+    )
   x_in = _route_inputs(
       _unpack_activation(x),
       gather,

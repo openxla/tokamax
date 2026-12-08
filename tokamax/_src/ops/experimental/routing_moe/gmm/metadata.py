@@ -59,6 +59,17 @@ class MetadataInputs[T]:
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
+class PrecomputedMetadataInputs[T]:
+  """Pre-computed tile schedule tables passed directly as SMEM kernel inputs."""
+
+  gm_id_to_group_id: T
+  gm_id_to_m_offset: T
+  gm_id_to_num_rows: T
+  num_gm: T
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
 class AbstractMetadataRef(abc.ABC):
   """Stores scalar data used for routing and pipeline scheduling."""
 
@@ -293,6 +304,28 @@ class LiveGroupMetadataRef(SortedMetadataRef):
         cond_fn, body_fn, (row, group_at(row), jnp.int32(0))
     )
     return num_gm
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class PrecomputedMetadataRef(AbstractMetadataRef):
+  """Tile metadata pre-computed outside the kernel and passed in SMEM."""
+
+  @classmethod
+  def from_inputs(
+      cls,
+      inputs: PrecomputedMetadataInputs[hijax.TransformedRef],
+      *,
+      cfg: config.RoutingGmmConfig,
+  ) -> Self:
+    """Wraps pre-computed SMEM metadata inputs with the kernel config."""
+    return cls(
+        gm_id_to_group_id=inputs.gm_id_to_group_id,
+        gm_id_to_m_offset=inputs.gm_id_to_m_offset,
+        gm_id_to_num_rows=inputs.gm_id_to_num_rows,
+        num_gm=inputs.num_gm,
+        cfg=cfg,
+    )
 
 
 # Not a fan of return type Any but despite metadataref being flattened using
