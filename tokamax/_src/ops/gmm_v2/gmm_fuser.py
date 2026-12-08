@@ -631,6 +631,9 @@ def _run_gmm_v2_fusible(
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     transpose_rhs: bool = False,
+    lhs_quant_block_size: int | None = None,
+    lhs_f32_scale: bool = False,
+    lhs_hoist_quant: bool = False,
     out_fusions: fuser_adapter.OutputFusion | None = None,
 ) -> jax.Array:
   """Runs unwrapped `gmm_v2` with an optional `GmmFusionSpec`."""
@@ -667,6 +670,9 @@ def _run_gmm_v2_fusible(
       zero_initialize=zero_initialize,
       fuse_act=fuse_act,
       transpose_rhs=transpose_rhs,
+      lhs_quant_block_size=lhs_quant_block_size,
+      lhs_f32_scale=lhs_f32_scale,
+      lhs_hoist_quant=lhs_hoist_quant,
       fusion_spec=fusion_spec,
   )
 
@@ -694,6 +700,9 @@ def gmm_v2_fusible(
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     transpose_rhs: bool = False,
+    lhs_quant_block_size: int | None = None,
+    lhs_f32_scale: bool = False,
+    lhs_hoist_quant: bool = False,
     out_fusions: fuser_adapter.OutputFusion | None = None,
 ) -> jax.Array:
   """Fusible GMM v2 entrypoint for `@fuser.fuse` / `@op_fusion.fuse` callers.
@@ -723,6 +732,10 @@ def gmm_v2_fusible(
     zero_initialize: Whether to zero-initialize unvisited output rows.
     fuse_act: Optional activation name fused with gate/up projection.
     transpose_rhs: Whether `rhs` is transposed in-core.
+    lhs_quant_block_size: Optional K block size for dynamic `lhs` quantization;
+      if `None`, uses the kernel default (`512`).
+    lhs_f32_scale: Whether to compute dynamic `lhs` block scales in `float32`.
+    lhs_hoist_quant: Whether to hoist dynamic `lhs` quantization outside N loop.
     out_fusions: Optional output epilogue fusion from `pallas.fuser`, or None.
 
   Returns:
@@ -753,6 +766,9 @@ def gmm_v2_fusible(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         transpose_rhs=transpose_rhs,
+        lhs_quant_block_size=lhs_quant_block_size,
+        lhs_f32_scale=lhs_f32_scale,
+        lhs_hoist_quant=lhs_hoist_quant,
         out_fusions=out_fusions,
     )
 
@@ -787,6 +803,9 @@ def gmm_v2_fusible(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         transpose_rhs=transpose_rhs,
+        lhs_quant_block_size=lhs_quant_block_size,
+        lhs_f32_scale=lhs_f32_scale,
+        lhs_hoist_quant=lhs_hoist_quant,
         out_fusions=out_fusions_f,
     )
 

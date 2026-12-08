@@ -5593,6 +5593,182 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
     self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
     chex.assert_trees_all_close(actual, expected, atol=3e-1, rtol=3e-1)
 
+  @parameterized.product(
+      lhs_quant_block_size=[0, 256],
+      lhs_f32_scale=[False, True],
+  )
+  def test_dynamic_lhs_quant_options(self, lhs_quant_block_size, lhs_f32_scale):
+    m_rows, in_size, out_size, num_groups = 128, 1024, 512, 4
+    gs = get_group_sizes(m_rows, num_groups)
+    k0, k1 = jax.random.split(jax.random.key(803), 2)
+    lhs = jax.random.uniform(k0, (m_rows, in_size), jnp.bfloat16, -1.0, 1.0)
+    lhs = lhs.at[3].set(0)
+    rhs_f = jax.random.uniform(
+        k1, (num_groups, in_size, out_size), jnp.bfloat16, -0.25, 0.25
+    )
+    rhs_q, rhs_scale_q = quantize_tensor(
+        rhs_f, jnp.dtype(jnp.float8_e4m3fn), axis=1, block_size=512
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale_q, axis=2)
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=in_size, tile_n=256, bucket_base=128
+    )
+
+    unhoisted = gmm_v2.gmm_v2(
+        lhs,
+        rhs_q,
+        gs,
+        rhs_scale=rhs_scale,
+        tile_info=tiles,
+        acc_dtype=jnp.float32,
+        maybe_quantize_lhs=True,
+        lhs_quant_block_size=lhs_quant_block_size,
+        lhs_f32_scale=lhs_f32_scale,
+        lhs_hoist_quant=False,
+        preferred_element_type=jnp.bfloat16,
+    )
+    hoisted = gmm_v2.gmm_v2(
+        lhs,
+        rhs_q,
+        gs,
+        rhs_scale=rhs_scale,
+        tile_info=tiles,
+        acc_dtype=jnp.float32,
+        maybe_quantize_lhs=True,
+        lhs_quant_block_size=lhs_quant_block_size,
+        lhs_f32_scale=lhs_f32_scale,
+        lhs_hoist_quant=True,
+        preferred_element_type=jnp.bfloat16,
+    )
+    self.assertFalse(bool(jnp.any(jnp.isnan(unhoisted))))
+    chex.assert_trees_all_equal(hoisted, unhoisted)
+    chex.assert_trees_all_equal(unhoisted[3], jnp.zeros_like(unhoisted[3]))
+
+    # Simulate exact blockwise dynamic LHS quantization (`q_block_size` and
+    # `lhs_f32_scale` vs `bf16` reciprocal) to verify block-size & scale math.
+    qbs = in_size if lhs_quant_block_size == 0 else lhs_quant_block_size
+    fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
+    lhs_blocks = lhs.reshape(m_rows, in_size // qbs, qbs)
+    if lhs_f32_scale:
+      x_f32 = lhs_blocks.astype(jnp.float32)
+      b_amax = jnp.max(jnp.abs(x_f32), axis=2, keepdims=True)
+      b_scale = jnp.maximum(b_amax, 1e-12) / fp8_max
+      lhs_q_sim = (x_f32 / b_scale).astype(jnp.float8_e4m3fn)
+      lhs_sim = (lhs_q_sim.astype(jnp.float32) * b_scale).reshape(lhs.shape)
+    else:
+      b_scale = jnp.max(jnp.abs(lhs_blocks), axis=2, keepdims=True) / fp8_max
+      b_inv = jnp.where(b_scale == 0, 0, 1 / b_scale)
+      lhs_q_sim = (lhs_blocks * b_inv).astype(jnp.float8_e4m3fn)
+      lhs_sim = (
+          lhs_q_sim.astype(jnp.float32) * b_scale.astype(jnp.float32)
+      ).reshape(lhs.shape)
+    if lhs_quant_block_size == 0:
+      prequant_tpu = gmm_v2.gmm_v2(
+          lhs_q_sim.reshape(lhs.shape),
+          rhs_q,
+          gs,
+          rhs_scale=rhs_scale,
+          lhs_scale=b_scale.reshape(m_rows, 1),
+          tile_info=tiles,
+          acc_dtype=jnp.float32,
+          maybe_quantize_lhs=False,
+          preferred_element_type=jnp.bfloat16,
+      )
+      chex.assert_trees_all_close(
+          unhoisted, prequant_tpu, rtol=1.5e-2, atol=2e-2
+      )
+    expected = reference_gmm(lhs_sim, rhs_q, gs, rhs_scale=rhs_scale).astype(
+        jnp.bfloat16
+    )
+    assert_arrays_all_close(unhoisted, expected)
+
+  def test_dynamic_lhs_quant_validation_and_metadata(self):
+    lhs = jnp.zeros((100, 512), dtype=jnp.bfloat16)
+    rhs_bf16 = jnp.zeros((4, 512, 256), dtype=jnp.bfloat16)
+    rhs_fp8 = jnp.zeros((4, 512, 256), dtype=jnp.float8_e4m3fn)
+    rhs_scale = jnp.ones((4, 1, 1, 256), dtype=jnp.float32)
+    gs = jnp.array([25, 25, 25, 25], dtype=jnp.int32)
+    off = jnp.array([0], dtype=jnp.int32)
+
+    with self.assertRaisesRegex(ValueError, "lhs_quant_block_size"):
+      gmm_v2.gmm_v2(lhs, rhs_bf16, gs, lhs_quant_block_size=-1)
+    with self.assertRaisesRegex(ValueError, "lhs_quant_block_size"):
+      gmm_v2.gmm_v2(lhs, rhs_bf16, gs, lhs_quant_block_size=False)
+    with self.assertRaisesRegex(ValueError, "lhs_quant_block_size"):
+      gmm_v2.gmm_v2(lhs, rhs_bf16, gs, lhs_quant_block_size=True)
+    with self.assertRaisesRegex(ValueError, "multiple of"):
+      gmm_v2.gmm_v2(lhs, rhs_bf16, gs, lhs_quant_block_size=192)
+    with self.assertRaisesRegex(NotImplementedError, "single K tile"):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8,
+          gs,
+          rhs_scale=rhs_scale,
+          lhs_quant_block_size=0,
+          tile_info=gmm_v2.TileSizes(128, 256, 256, 128),
+      )
+    with self.assertRaisesRegex(NotImplementedError, "exceeds tile_k"):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8,
+          gs,
+          rhs_scale=rhs_scale,
+          lhs_quant_block_size=512,
+          tile_info=gmm_v2.TileSizes(128, 256, 256, 128),
+      )
+
+    lhs_aligned = jnp.zeros((128, 512), dtype=jnp.bfloat16)
+    gs_aligned = jnp.array([32, 32, 32, 32], dtype=jnp.int32)
+    default_cfgs = gmm_v2.make_gmm_configs(
+        lhs_aligned,
+        rhs_fp8,
+        rhs_scale,
+        None,
+        None,
+        gs_aligned,
+        off,
+        tile_info=gmm_v2.calculate_tiling_from_request,
+        vmem_limit_bytes=32 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+    )
+    default_scope = gmm_v2.get_scope_name(default_cfgs)
+    self.assertNotIn("-lqbs_", default_scope)
+    self.assertNotIn("-lf32s", default_scope)
+    self.assertNotIn("-lhoist", default_scope)
+    default_meta = gmm_v2.get_metadata(default_cfgs)
+    self.assertNotIn("lhs_f32_scale", default_meta)
+    self.assertNotIn("lhs_hoist_quant", default_meta)
+
+    active_cfgs = gmm_v2.make_gmm_configs(
+        lhs_aligned,
+        rhs_fp8,
+        rhs_scale,
+        None,
+        None,
+        gs_aligned,
+        off,
+        tile_info=gmm_v2.calculate_tiling_from_request,
+        vmem_limit_bytes=32 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+        lhs_quant_block_size=256,
+        lhs_f32_scale=True,
+        lhs_hoist_quant=True,
+    )
+    active_scope = gmm_v2.get_scope_name(active_cfgs)
+    self.assertIn("-lqbs_256", active_scope)
+    self.assertIn("-lf32s", active_scope)
+    self.assertIn("-lhoist", active_scope)
+    active_meta = gmm_v2.get_metadata(active_cfgs)
+    self.assertTrue(active_meta["lhs_f32_scale"])
+    self.assertTrue(active_meta["lhs_hoist_quant"])
+    self.assertEqual(active_meta["lhs_cfgs.quant_block_size"], 256)
+
 
 if __name__ == "__main__":
   absltest.main()

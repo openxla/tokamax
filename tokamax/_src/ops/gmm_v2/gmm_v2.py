@@ -29,6 +29,11 @@ from tokamax._src import config
 # TODO: Remove once minimum JAX >= 0.12.1.
 HAS_PAD_REF: bool = hasattr(pl, "pad_ref")
 
+# Default K block size for in-kernel dynamic lhs quantization.
+_DEFAULT_LHS_QUANT_BLOCK_SIZE = 512
+# Floor for row-block absmax under `lhs_f32_scale` so zero rows stay finite.
+_LHS_F32_SCALE_EPS = 1e-12
+
 # Util.
 
 
@@ -403,6 +408,28 @@ class MetadataRef:
   gm_id_to_m_offset: jax.Array
 
 
+def _validate_lhs_quant_block_size(
+    lhs_quant_block_size: int | None, num_lanes: int
+) -> None:
+  """Validates `lhs_quant_block_size` is `None`, `0`, or a `num_lanes` multiple."""
+  if lhs_quant_block_size is None:
+    return
+  if (
+      isinstance(lhs_quant_block_size, bool)
+      or not isinstance(lhs_quant_block_size, int)
+      or lhs_quant_block_size < 0
+  ):
+    raise ValueError(
+        "lhs_quant_block_size must be None or an int >= 0; got"
+        f" {lhs_quant_block_size!r}."
+    )
+  if lhs_quant_block_size > 0 and lhs_quant_block_size % num_lanes != 0:
+    raise ValueError(
+        "Positive lhs_quant_block_size must be a multiple of"
+        f" {num_lanes}; got {lhs_quant_block_size}."
+    )
+
+
 def _validate_lhs_scale_shape(lhs_scale: jax.Array, size_m: int) -> None:
   """Validates `lhs_scale` for `(1, 1)` or per-row `size_m` shapes."""
   valid_shapes = (
@@ -523,6 +550,8 @@ class GmmConfigs:
   fuse_act: str | None
   transpose_rhs: bool = False
   has_partial_sum: bool = False
+  lhs_f32_scale: bool = False
+  lhs_hoist_quant: bool = False
 
   @property
   def num_quant_blocks_per_tile_k(self) -> int:
@@ -1087,6 +1116,43 @@ def inner_kernel(
           and lhs_scale.shape[-1] == 1
       )
 
+      def _quantize_lhs_block(
+          block_lhs: jax.Array,
+      ) -> tuple[jax.Array, jax.Array]:
+        if should_use_external_scale:
+          assert lhs_scale is not None
+          assert lhs_scale_inv is not None
+          block_lhs_q = jnp.clip(
+              block_lhs * lhs_scale_inv, -dtype_max, dtype_max
+          ).astype(lhs_q_dtype)
+          return block_lhs_q, lhs_scale
+        if cfgs.lhs_f32_scale:
+          x_f32 = block_lhs.astype(jnp.float32)
+          block_abs_max = jnp.max(jnp.abs(x_f32), axis=1, keepdims=True)
+          block_scale = (
+              jnp.maximum(block_abs_max, _LHS_F32_SCALE_EPS) / dtype_max
+          )
+          return (x_f32 / block_scale).astype(lhs_q_dtype), block_scale
+        block_abs_max = jnp.max(jnp.abs(block_lhs), axis=1, keepdims=True)
+        block_scale = block_abs_max / dtype_max
+        # If block_scale=0, it will cause division by zero and return either
+        # NaN or Inf. Since this can cause numeric issue when downcasting to
+        # quantized value, we convert them into 0.
+        block_scale_inv = jnp.where(block_scale == 0, 0, 1 / block_scale)
+        return (block_lhs * block_scale_inv).astype(lhs_q_dtype), block_scale
+
+      assert q_block_size is not None
+      k_ranges = [
+          (start_k, min(cfgs.tiles.tile_k, start_k + q_block_size))
+          for start_k in range(0, tile_k_end, q_block_size)
+      ]
+      hoisted_lhs_blocks = None
+      if cfgs.lhs_hoist_quant:
+        hoisted_lhs_blocks = [
+            _quantize_lhs_block(tiled_lhs[:, start_k:end_k])
+            for start_k, end_k in k_ranges
+        ]
+
       # Without n outer loop, result of quantized matmul becomes available only
       # at the last iteration of the loop. This means [tile_m, tile_n] value
       # needs to be stored until the last iteration. By adding n outer loop,
@@ -1103,32 +1169,17 @@ def inner_kernel(
         col_size = end_n - start_n
 
         acc_n = jnp.zeros((bucket_m, col_size), dtype=acc_ref.dtype)
-        for start_k in range(0, tile_k_end, q_block_size):  # pyrefly: ignore[bad-argument-type]
-          end_k = min(cfgs.tiles.tile_k, start_k + q_block_size)  # pyrefly: ignore[unsupported-operation]
-
-          block_lhs = tiled_lhs[:, start_k:end_k]
+        for k_index, (start_k, end_k) in enumerate(k_ranges):
           block_rhs = rhs_block(start_k, end_k, start_n, end_n)
-
-          # Perform lhs quantization. Note that for every block_lhs,
-          # same computation will be performed tiles_n//mxu_size times.
-          # But we can let compiler perform CSE and avoid recomputation.
-          if should_use_external_scale:
-            assert lhs_scale is not None
-            assert lhs_scale_inv is not None
-            block_lhs_q = jnp.clip(
-                block_lhs * lhs_scale_inv, -dtype_max, dtype_max
-            ).astype(lhs_q_dtype)
-            block_scale = lhs_scale  # [1, 1]
+          if hoisted_lhs_blocks is not None:
+            block_lhs_q, block_scale = hoisted_lhs_blocks[k_index]
           else:
-            block_abs_max = jnp.max(jnp.abs(block_lhs), axis=1, keepdims=True)
-            block_scale = block_abs_max / dtype_max
-
-            # If block_scale=0, it will cause division by zero and return either
-            # NaN or Inf. Since this can cause numeric issue when downcasting to
-            # quantized value, we convert them into 0.
-            block_scale_inv = jnp.where(block_scale == 0, 0, 1 / block_scale)
-            # Convert lhs into quantized dtype.
-            block_lhs_q = (block_lhs * block_scale_inv).astype(lhs_q_dtype)
+            # Perform lhs quantization. Note that for every block_lhs,
+            # same computation will be performed tiles_n//mxu_size times.
+            # But we can let compiler perform CSE and avoid recomputation.
+            block_lhs_q, block_scale = _quantize_lhs_block(
+                tiled_lhs[:, start_k:end_k]
+            )
 
           # Unlike unquantized path, compiler may not perform implicit type
           # conversion due to numeric concerns. As this can cause unsupported
@@ -2146,6 +2197,15 @@ def get_scope_name(cfgs: GmmConfigs) -> str:
   if cfgs.transpose_rhs:
     scope_name += "-transpose_rhs"
   scope_name += f"-rhsbuf_{cfgs.tiles.rhs_buffer_count}"
+  if (
+      cfgs.lhs_cfgs.should_quantize
+      and cfgs.lhs_cfgs.quant_block_size != _DEFAULT_LHS_QUANT_BLOCK_SIZE
+  ):
+    scope_name += f"-lqbs_{cfgs.lhs_cfgs.quant_block_size}"
+  if cfgs.lhs_f32_scale:
+    scope_name += "-lf32s"
+  if cfgs.lhs_hoist_quant:
+    scope_name += "-lhoist"
   return scope_name
 
 
@@ -2170,8 +2230,14 @@ def make_gmm_configs(
     lhs_quant_dtype: jnp.dtype | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     is_out_fused: bool = False,
+    lhs_quant_block_size: int | None = None,
+    lhs_f32_scale: bool = False,
+    lhs_hoist_quant: bool = False,
 ):
   """Fills the GMM config for the GMM kernel."""
+  _validate_lhs_quant_block_size(
+      lhs_quant_block_size, pltpu.get_tpu_info().num_lanes
+  )
   packing_factor = get_packing_factor(rhs.dtype, rhs_quant_dtype)
 
   dims = validate_inputs(
@@ -2263,6 +2329,12 @@ def make_gmm_configs(
     )
   has_lhs_scale = lhs_scale is not None
   is_row_lhs_scale = lhs_scale is not None and lhs_scale.shape != (1, 1)
+  if lhs_quant_block_size is None:
+    resolved_lhs_qbs = _DEFAULT_LHS_QUANT_BLOCK_SIZE
+  elif lhs_quant_block_size == 0:
+    resolved_lhs_qbs = dims.size_k
+  else:
+    resolved_lhs_qbs = lhs_quant_block_size
 
   lhs_cfgs = InputConfigs(
       quant_dtype=lhs_q_dtype,
@@ -2270,7 +2342,7 @@ def make_gmm_configs(
       # scale value. Since this operation is very memory intensive, we use a
       # block size that is small enough to minimize memory overhead but large
       # enough to minimize compute overhead of quantization.
-      quant_block_size=512,
+      quant_block_size=resolved_lhs_qbs,
       dtype=lhs.dtype,
       has_scale=has_lhs_scale,
       is_row_scale=is_row_lhs_scale,
@@ -2304,6 +2376,22 @@ def make_gmm_configs(
         )
     )
 
+  if not has_lhs_scale and lhs_cfgs.should_quantize:
+    if lhs_quant_block_size == 0 and tiles.tile_k != dims.size_k:
+      raise NotImplementedError(
+          "lhs_quant_block_size=0 (full-K dynamic lhs quantization) requires a"
+          f" single K tile (tile_k == size_k); got {tiles=}, {dims=}."
+      )
+    if (
+        lhs_quant_block_size is not None
+        and lhs_quant_block_size > 0
+        and tiles.tile_k < min(dims.size_k, lhs_quant_block_size)
+    ):
+      raise NotImplementedError(
+          f"lhs_quant_block_size={lhs_quant_block_size} exceeds tile_k="
+          f"{tiles.tile_k} with size_k={dims.size_k}; got {tiles=}, {dims=}."
+      )
+
   return GmmConfigs(
       dims=dims,
       tiles=tiles,
@@ -2315,14 +2403,21 @@ def make_gmm_configs(
       fuse_act=fuse_act,
       transpose_rhs=transpose_rhs,
       has_partial_sum=partial_sum is not None,
+      lhs_f32_scale=bool(lhs_f32_scale),
+      lhs_hoist_quant=bool(lhs_hoist_quant),
   )
 
 
 def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
+  """Returns flattened Pallas metadata for `cfgs`, omitting unset flags."""
   cfgs_dict = dataclasses.asdict(cfgs)
   ret = {}
   for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
     key = jax.tree_util.keystr(path, simple=True, separator=".")
+    if key == "lhs_f32_scale" and not cfgs.lhs_f32_scale:
+      continue
+    if key == "lhs_hoist_quant" and not cfgs.lhs_hoist_quant:
+      continue
     if key in ("lhs_cfgs.is_row_scale", "rhs_cfgs.is_row_scale") and not val:
       continue
     if not isinstance(val, str | int | float):
@@ -2344,6 +2439,9 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "zero_initialize",
         "fuse_act",
         "transpose_rhs",
+        "lhs_quant_block_size",
+        "lhs_f32_scale",
+        "lhs_hoist_quant",
     ]
 )
 def gmm_v2(
@@ -2367,6 +2465,9 @@ def gmm_v2(
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     transpose_rhs: bool = False,
+    lhs_quant_block_size: int | None = None,
+    lhs_f32_scale: bool = False,
+    lhs_hoist_quant: bool = False,
     fusion_spec: GmmFusionSpecProtocol | None = None,
 ) -> jax.Array:
   """GMM kernel implemented with emit_pipeline.
@@ -2407,6 +2508,13 @@ def gmm_v2(
     zero_initialize: Whether to initialize unvisited output elements to zero.
     fuse_act: Activation function to fuse with GMM, None if no fusion.
     transpose_rhs: Whether to transpose rhs in-core without HBM transposition.
+    lhs_quant_block_size: Optional K block size for in-kernel dynamic lhs
+      quantization (`None` for default `512`, `0` for full-K `size_k` on a
+      single K tile, or a positive multiple of `num_lanes`).
+    lhs_f32_scale: If True, compute dynamic lhs quantization block scales in
+      `float32` (`max(absmax, 1e-12) / dtype_max`) instead of `bfloat16`.
+    lhs_hoist_quant: If True, quantize each lhs K block once per tile outside
+      the N strip loop.
     fusion_spec: Optional `GmmFusionSpec` describing fused prologue/epilogue
       functions when invoked via `@op.fuse`.
 
@@ -2476,6 +2584,9 @@ def gmm_v2(
       lhs_quant_dtype=lhs_quant_dtype,
       rhs_quant_dtype=rhs_quant_dtype,
       is_out_fused=fusion_spec is not None and fusion_spec.is_out_fused,
+      lhs_quant_block_size=lhs_quant_block_size,
+      lhs_f32_scale=lhs_f32_scale,
+      lhs_hoist_quant=lhs_hoist_quant,
   )
   dims = cfgs.dims
   tiles = cfgs.tiles

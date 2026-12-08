@@ -664,6 +664,67 @@ class GmmFuserTest(parameterized.TestCase):
     )
     chex.assert_trees_all_close(actual_rs, expected_rs, atol=2e-2, rtol=2e-2)
 
+  @parameterized.product(
+      fuse_decorator=[fuser.fuse, op_fusion.fuse],
+      disable_multi_core_mode=[False, True],
+  )
+  def test_fusible_dynamic_lhs_quant_options(
+      self, fuse_decorator, disable_multi_core_mode
+  ):
+    if pltpu.get_tpu_info().generation <= 5:
+      self.skipTest("FP8 tests require TPU gen 6+.")
+    m, k, n, num_groups = 256, 512, 256, 4
+    k0, k1, k2, k3 = jax.random.split(jax.random.key(10), 4)
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
+    rms_weight = jax.random.normal(k1, (1, k), jnp.bfloat16)
+    rhs_f = jax.random.uniform(k2, (num_groups, k, n), jnp.float32, -0.5, 0.5)
+    rhs_q, rhs_scale_q = util.quantize_tensor(
+        rhs_f,
+        # Intentionally pass float8 dtype to util.quantize_tensor.
+        jnp.float8_e4m3fn,  # pyrefly: ignore[bad-argument-type]
+        axis=1,
+        block_size=k,
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale_q, axis=2)
+    out_bias = jax.random.normal(k3, (1, n), jnp.bfloat16)
+    gs = jnp.array([19, 0, 145, 92], dtype=jnp.int32)
+
+    @jax.jit
+    @fuse_decorator
+    def fused_quant_opts(x, w, rq, rs, b, group_sizes):
+      out = gmm_fuser.gmm_v2_fusible(
+          _rms_norm(x, w),
+          rq,
+          group_sizes,
+          rhs_scale=rs,
+          lhs_quant_block_size=256,
+          lhs_f32_scale=True,
+          lhs_hoist_quant=True,
+          preferred_element_type=jnp.bfloat16,
+      )
+      return out + b
+
+    with config.disable_multi_core_mode(disable_multi_core_mode):
+      lowered_text = fused_quant_opts.lower(
+          lhs, rms_weight, rhs_q, rhs_scale, out_bias, gs
+      ).as_text()
+      self.assertIn("-lqbs_256-lf32s-lhoist", lowered_text)
+      actual = fused_quant_opts(lhs, rms_weight, rhs_q, rhs_scale, out_bias, gs)
+      expected = (
+          gmm_v2.gmm_v2(
+              _rms_norm(lhs, rms_weight),
+              rhs_q,
+              gs,
+              rhs_scale=rhs_scale,
+              lhs_quant_block_size=256,
+              lhs_f32_scale=True,
+              lhs_hoist_quant=True,
+              preferred_element_type=jnp.bfloat16,
+          )
+          + out_bias
+      )
+      chex.assert_trees_all_close(actual, expected, atol=2e-2, rtol=2e-2)
+
 
 if __name__ == "__main__":
   absltest.main()
