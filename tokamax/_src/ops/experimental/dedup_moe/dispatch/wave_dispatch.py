@@ -36,6 +36,7 @@ Every buffer is sized for the worst case (all tokens on one shard), so no
 routing drops a token.
 """
 
+import os
 from typing import NamedTuple
 
 import jax
@@ -54,6 +55,61 @@ align_up = fused_host.align_up
 # Rows in the first copy of each destination's share of a wave; the rest of
 # the share follows in one copy (tc_sender._start_waves_kernel).
 CHUNK_ROWS = 8
+# Direct dispatch sends each row from the token rows to its receive row,
+# without the pack into the send buffer (tc_sender row_send). Opt-in until
+# measured: DEDUP_MOE_ROW_SEND=1, or row_send=True on `start`.
+_ROW_SEND = os.environ.get("DEDUP_MOE_ROW_SEND", "0") == "1"
+# Row send only up to this many tokens per shard, the packed path above it
+# (DEDUP_MOE_ROW_SEND_MAX_T, or row_send_max_t on `start`); unset: every t.
+_ROW_SEND_MAX_T = os.environ.get("DEDUP_MOE_ROW_SEND_MAX_T", "")
+# EXPERIMENTAL scheduling knobs, all off by default; the `start` kwargs of the
+# same names override them.
+#   DEDUP_MOE_PACK_PARITY=2: overlap each pack with the previous send
+#     (tc_sender pack_parity).
+#   DEDUP_MOE_DIRECT_ORDER: tc_sender.DIRECT_ORDERS (packed and row-send
+#     paths); board-major orders use
+#     DEDUP_MOE_DIRECT_BOARD_SIZE (0: the De-Dup topology's, else
+#     min(MAX_BOARD_SIZE, ep)).
+#   DEDUP_MOE_WAVE_ORDER: "rows" or "xboard" (wave_plan hist_remote).
+#   DEDUP_MOE_RAMP_RATIO: wave_plan ramp_ratio (<= 0: [1, 2, 2, 3] shares).
+#   DEDUP_MOE_STAGE_HOIST: tc_sender.STAGE_HOISTS (De-Dup).
+#   DEDUP_MOE_COMPACT_PLAN=1: dedup_plan's single-sort stage order, packed
+#     forward-run sort and compact sender perm, and source_plan fw_only.
+#   DEDUP_MOE_MIN_FANOUT: overrides min_fanout in `start`,
+#     `materialize_smem_ops` and `forward_runs_needed`; 0 selects
+#     dedup_plan's board-gathered stage order.
+_PACK_PARITY = int(os.environ.get("DEDUP_MOE_PACK_PARITY", "1"))
+_DIRECT_ORDER = os.environ.get("DEDUP_MOE_DIRECT_ORDER", "ring")
+_DIRECT_BOARD_SIZE = int(os.environ.get("DEDUP_MOE_DIRECT_BOARD_SIZE", "0"))
+_WAVE_ORDER = os.environ.get("DEDUP_MOE_WAVE_ORDER", "rows")
+_RAMP_RATIO_ENV = os.environ.get("DEDUP_MOE_RAMP_RATIO", "")
+_STAGE_HOIST = os.environ.get("DEDUP_MOE_STAGE_HOIST", "none")
+COMPACT_PLAN = os.environ.get("DEDUP_MOE_COMPACT_PLAN", "0") == "1"
+_MIN_FANOUT_ENV = os.environ.get("DEDUP_MOE_MIN_FANOUT", "")
+# Early dispatch (direct, W=1 only): plan and issue the exchange from this
+# shard's own top-k, before the routing all-gather, which then overlaps the
+# dispatch DMAs in flight (start_early / finish_early). Opt-in:
+# DEDUP_MOE_EARLY_DISPATCH=1.
+_EARLY_DISPATCH = os.environ.get("DEDUP_MOE_EARLY_DISPATCH", "0") == "1"
+_ASYNC_ROUTING_AG = os.environ.get("DEDUP_MOE_ASYNC_ROUTING_AG", "0") == "1"
+_ASYNC_ROUTING_AG_MAX_T = int(
+    os.environ.get("DEDUP_MOE_ASYNC_ROUTING_AG_MAX_T", "96")
+)
+
+
+def early_dispatch_enabled(*, waves, dedup):
+  """Whether the layer issues the exchange before the routing all-gather."""
+  return _EARLY_DISPATCH and waves == 1 and not dedup
+
+
+def async_routing_ag_enabled(*, waves, dedup, t_local):
+  """Whether the layer overlaps split-phase routing AG with W=1 local prep."""
+  return (
+      _ASYNC_ROUTING_AG
+      and waves == 1
+      and not dedup
+      and (_ASYNC_ROUTING_AG_MAX_T <= 0 or t_local <= _ASYNC_ROUTING_AG_MAX_T)
+  )
 
 
 class WaveDispatch(NamedTuple):
@@ -88,6 +144,7 @@ class WaveDispatch(NamedTuple):
   dplan: dedup_plan_mod.SourcePlan | None = None
   fwd_schedule: dedup_plan_mod.FwdSchedule | None = None
   wave_of: jax.Array | None = None
+  rows_keep: jax.Array | None = None
 
   @property
   def send_buf(self):
@@ -148,6 +205,34 @@ def ascending_expert_order(hist, *, ep, g_local):
 # computed.
 RAMP_RATIO = 2
 EXPERT_COST_ROWS = 129  # round(tau / c) of the fitted cost model.
+# Fixed per-expert cost of the [1, 2, 2, 3] schedule (ramp_ratio <= 0).
+ECR_EXPERT_COST_ROWS = 227
+
+
+def _resolve_ramp_ratio(ramp_ratio):
+  """`ramp_ratio`, or DEDUP_MOE_RAMP_RATIO / RAMP_RATIO when None."""
+  if ramp_ratio is not None:
+    return ramp_ratio
+  return float(_RAMP_RATIO_ENV) if _RAMP_RATIO_ENV else RAMP_RATIO
+
+
+def _resolve_min_fanout(min_fanout):
+  """DEDUP_MOE_MIN_FANOUT when set, else `min_fanout`."""
+  return int(_MIN_FANOUT_ENV) if _MIN_FANOUT_ENV else min_fanout
+
+
+def _resolve_compact_plan(compact_plan):
+  return COMPACT_PLAN if compact_plan is None else bool(compact_plan)
+
+
+def _wave_shares(ramp_ratio, waves):
+  """Integer modeled-compute shares of the waves (wave_plan)."""
+  if float(ramp_ratio) <= 0.0:
+    share = [1] + [2] * max(waves - 2, 0) + ([3] if waves >= 2 else [])
+    return share[:waves]
+  if float(ramp_ratio) == int(ramp_ratio):
+    return [int(ramp_ratio) ** w for w in range(waves)]
+  return [round(float(ramp_ratio) ** w * 1024) for w in range(waves)]
 
 
 def wave_bounds_row(ep):
@@ -203,6 +288,7 @@ def wave_plan(
     waves,
     ramp_ratio=RAMP_RATIO,
     expert_cost_rows=EXPERT_COST_ROWS,
+    hist_remote=None,
 ):
   """Computes every shard's visit order, expert waves and wave bounds (ramp waves).
 
@@ -211,8 +297,16 @@ def wave_plan(
     ep: Expert-parallel width.
     g_local: Experts per shard.
     waves: W.
-    ramp_ratio: Growth of each wave's modeled compute.
-    expert_cost_rows: Fixed per-expert cost, in rows.
+    ramp_ratio: Growth of each wave's modeled compute (0.0 for ECR comm+compute
+      weighted [1, 2, 2, 3] schedule, -1.0 for pure ECR compute [1, 2, 2, 3]).
+    expert_cost_rows: Fixed per-expert cost, in rows. A non-integer ramp_ratio
+      uses integer shares round(ramp_ratio**w * 1024).
+    hist_remote: EXPERIMENTAL. Optional [ep * g_local] i32 rows per global
+      expert that come from another board. When given (and W > 1), the experts
+      are ordered by hist_remote / (expert_cost_rows + rows) ascending (the
+      fewest cross-board rows per unit of modeled compute first) instead of by
+      rows, so the early waves compute on intra-board rows while the
+      cross-board rows are in flight.
 
   Returns:
     (visit, wave_of, bounds): visit [ep, g_local] i32 local expert at each visit
@@ -224,14 +318,43 @@ def wave_plan(
   h = hist.reshape(ep, g_local).astype(jnp.int32)
   nonempty = h > 0
   m = jnp.sum(nonempty.astype(jnp.int32), axis=1)  # [ep]
-  pos, asc = ascending_expert_order(hist, ep=ep, g_local=g_local)
+  eff_cost_rows = (
+      ECR_EXPERT_COST_ROWS if float(ramp_ratio) <= 0.0 else expert_cost_rows
+  )
+  rkey = None
+  hr_i32 = None
+  if waves == 1 or hist_remote is None:
+    pos, asc = ascending_expert_order(hist, ep=ep, g_local=g_local)
+  else:
+    hr_i32 = hist_remote.reshape(ep, g_local).astype(jnp.int32)
+    ratio = hr_i32.astype(jnp.float32) / (eff_cost_rows + h).astype(
+        jnp.float32
+    )
+    rkey = jnp.minimum((ratio * 2**20).astype(jnp.int32), 2**20)
+    pos, asc = _rank_by(
+        [jnp.where(nonempty, 0, 1).astype(jnp.int32), rkey, h],
+        g_local=g_local,
+    )
+  if waves == 1:
+    wave_of = jnp.zeros((ep, g_local), jnp.int32)
+    return asc, wave_of, m[:, None].astype(jnp.int32)
   w_iota = jnp.arange(waves, dtype=jnp.int32)
   g_iota = jnp.arange(g_local, dtype=jnp.int32)
-  cost = jnp.where(nonempty, expert_cost_rows + h, 0)  # [ep, g] i32
-  cost_asc = jnp.take_along_axis(cost, asc, axis=1)
+  use_pos_mask = jax.default_backend() == "tpu"
+  pos_mask = (
+      pos[:, None, :] == g_iota[None, :, None] if use_pos_mask else None
+  )
+  if float(ramp_ratio) == 0.0 and hr_i32 is not None:
+    cost = jnp.where(nonempty, eff_cost_rows + h + (hr_i32 >> 1), 0)
+  else:
+    cost = jnp.where(nonempty, eff_cost_rows + h, 0)  # [ep, g] i32
+  if pos_mask is not None:
+    cost_asc = jnp.sum(jnp.where(pos_mask, cost[:, None, :], 0), axis=2)
+  else:
+    cost_asc = jnp.take_along_axis(cost, asc, axis=1)
   cs = jnp.cumsum(cost_asc, axis=1)  # cs[:, c - 1]: the first c experts
   total = cs[:, -1]
-  share = [ramp_ratio**w for w in range(waves)]
+  share = _wave_shares(ramp_ratio, waves)
   share_sum = sum(share)
   cum_share = [sum(share[: w + 1]) for w in range(waves)]
   big = jnp.int32(2**30)
@@ -255,11 +378,20 @@ def wave_plan(
     )
   else:
     wave_asc = jnp.zeros((ep, g_local), jnp.int32)
-  wave_of = jnp.take_along_axis(wave_asc, pos, axis=1)
+  if pos_mask is not None:
+    wave_of = jnp.sum(jnp.where(pos_mask, wave_asc[:, :, None], 0), axis=1)
+  else:
+    wave_of = jnp.take_along_axis(wave_asc, pos, axis=1)
   few = (m <= waves)[:, None]
   wave_of = jnp.where(few, jnp.minimum(pos, waves - 1), wave_of)
   wave_of = jnp.where(nonempty, wave_of, waves - 1).astype(jnp.int32)
-  _, visit = _rank_by([jnp.where(nonempty, wave_of, waves), h], g_local=g_local)
+  if use_pos_mask:
+    visit = asc
+  else:
+    in_wave = [h] if rkey is None else [rkey, h]
+    _, visit = _rank_by(
+        [jnp.where(nonempty, wave_of, waves), *in_wave], g_local=g_local
+    )
   cnt = jnp.sum(
       (
           (wave_of[:, :, None] == w_iota[None, None, :]) & nonempty[:, :, None]
@@ -424,7 +556,10 @@ def _uninit_hbm(shape, dtype):
   The XLA buffer is also pinned to HBM (the out_specs memory space only
   types the kernel's ref). Unpinned, memory-space assignment may place the
   buffer in VMEM and then copy its undefined contents to HBM for the start
-  kernel.
+  kernel. `DATAFLOW_SIDE_EFFECTING` blocks XLA CSE from deduplicating buffers
+  across layers (which would otherwise pin them across the whole model and
+  insert HBM-to-HBM copies before `input_output_aliases`) while still allowing
+  DCE and unconstrained scheduling.
 
   Args:
     shape: Buffer shape.
@@ -433,10 +568,17 @@ def _uninit_hbm(shape, dtype):
   Returns:
     The uninitialized HBM buffer.
   """
+  side_effect_type = getattr(pltpu, "SideEffectType", None)
+  has_side_effects = (
+      side_effect_type.DATAFLOW_SIDE_EFFECTING
+      if side_effect_type is not None
+      else True
+  )
   return pl.pallas_call(
       lambda o_ref: None,
       out_shape=pltpu.HBM(shape, dtype),
       out_specs=pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+      compiler_params=pltpu.CompilerParams(has_side_effects=has_side_effects),
       name="uninit_recv",
   )()
 
@@ -444,6 +586,20 @@ def _uninit_hbm(shape, dtype):
 def _fwd_schedule(fwd_max_runs):
   """The De-Dup forward schedule: per target wave, lookahead 0."""
   return dedup_plan_mod.FwdSchedule(per_target_wave=True, max_runs=fwd_max_runs)
+
+
+WAVE_ORDERS = ("rows", "xboard")
+
+
+def _sched_board_size(board_size, dedup_tables, ep):
+  """Board size of the board-aware scheduling options (`start`)."""
+  if dedup_tables is not None:
+    return dedup_tables.board_size
+  if not board_size:
+    board_size = _DIRECT_BOARD_SIZE
+  if not board_size:
+    board_size = min(dedup_plan_mod.MAX_BOARD_SIZE, ep)
+  return int(board_size)
 
 
 def start(
@@ -459,6 +615,20 @@ def start(
     dedup_tables=None,
     min_fanout=2,
     fwd_max_runs=dedup_plan_mod.MAX_FWD_RUNS,
+    rank_method="matmul",
+    list_pack_mode=None,
+    row_send=None,
+    direct_order=None,
+    wave_order=None,
+    ramp_ratio=None,
+    board_size=None,
+    stage_hoist=None,
+    pack_parity=None,
+    compact_plan=None,
+    row_send_max_t=None,
+    pairs_me=None,
+    hist_me=None,
+    recv_cnt_override=None,
 ):
   """Plan shard `me`'s exchange and issue it; returns a WaveDispatch.
 
@@ -496,51 +666,175 @@ def start(
     min_fanout: Devices of a remote board that must need a token for it to be
       staged.
     fwd_max_runs: Gateway forward runs per (served source, wave).
+    rank_method: `matmul` or `cumsum` (source_plan.exclusive_ranks).
+    list_pack_mode: source_plan.build_send_lists `send_list_gather`, or None.
+    row_send: Send rows straight from `rows` (direct dispatch only); None
+      reads DEDUP_MOE_ROW_SEND.
+    direct_order: EXPERIMENTAL direct-send destination order
+      (tc_sender.DIRECT_ORDERS); None reads DEDUP_MOE_DIRECT_ORDER.
+    wave_order: EXPERIMENTAL. "rows" (fewest rows first) or "xboard" (fewest
+      cross-board rows per unit of modeled compute first); None reads
+      DEDUP_MOE_WAVE_ORDER.
+    ramp_ratio: Growth of each wave's modeled compute (wave_plan); None reads
+      DEDUP_MOE_RAMP_RATIO, else RAMP_RATIO.
+    board_size: Devices per board for the board-aware options; the De-Dup
+      tables' board size when dedup_tables is given. None or 0 reads
+      DEDUP_MOE_DIRECT_BOARD_SIZE, and 0 there means min(MAX_BOARD_SIZE, ep).
+    stage_hoist: EXPERIMENTAL De-Dup stage-send placement
+      (tc_sender.STAGE_HOISTS); None reads DEDUP_MOE_STAGE_HOIST.
+    pack_parity: Pack semaphores of the packed start kernel
+      (tc_sender.PACK_PARITIES); None reads DEDUP_MOE_PACK_PARITY.
+    compact_plan: De-Dup plan variant (dedup_plan `compact_plan`) and
+      source_plan `fw_only`; None reads DEDUP_MOE_COMPACT_PLAN.
+    row_send_max_t: Row send only when t_local <= this (the packed path
+      above it); None reads DEDUP_MOE_ROW_SEND_MAX_T, and unset there means
+      every t.
+    pairs_me: Optional [t_local, topk] i32 this shard's own expert ids, used to
+      plan from local routing (`pairs` is then not read for this shard).
+    hist_me: Optional [ep * g_local] i32 this shard's per-expert pair counts.
+    recv_cnt_override: Optional precomputed receive counts used instead of the
+      planned ones.
 
   Returns:
     A WaveDispatch.
 
   Raises:
-    ValueError: If ep < 3.
+    ValueError: If ep < 3 or the scheduling options are inconsistent.
   """
   if ep < 3:
     raise ValueError(f"wave dispatch needs ep >= 3; got ep={ep}")
   t_local = rows.shape[0]
-  n_tokens, topk = pairs.shape
-  hist = rows_by_dest.sum(axis=0)
-  order, wave_of, wave_bounds = wave_plan(
-      hist, ep=ep, g_local=g_local, waves=waves
+  if pairs_me is not None:
+    n_tokens, topk = ep * t_local, pairs_me.shape[1]
+  elif pairs is not None:
+    if pairs.shape[0] == ep and t_local > 1:
+      n_tokens, topk = ep * t_local, pairs.shape[1] // t_local
+      pairs_me = lax.dynamic_index_in_dim(
+          pairs.astype(jnp.int32),
+          jnp.asarray(me, jnp.int32),
+          axis=0,
+          keepdims=False,
+      ).reshape(t_local, topk)
+    else:
+      n_tokens, topk = pairs.shape
+  else:
+    raise ValueError("Either pairs or pairs_me must be provided.")
+  send_alloc = align_up(t_local * min(topk, ep), ROWBLK)
+  min_fanout = _resolve_min_fanout(min_fanout)
+  compact_plan = _resolve_compact_plan(compact_plan)
+  ramp_ratio = _resolve_ramp_ratio(ramp_ratio)
+  direct_order = _DIRECT_ORDER if direct_order is None else direct_order
+  wave_order = _WAVE_ORDER if wave_order is None else wave_order
+  stage_hoist = _STAGE_HOIST if stage_hoist is None else stage_hoist
+  pack_parity = _PACK_PARITY if pack_parity is None else int(pack_parity)
+  sched_bs = _sched_board_size(board_size, dedup_tables, ep)
+  board_aware = direct_order != "ring" or wave_order != "rows"
+  if board_aware and (ep % sched_bs or ep // sched_bs < 2):
+    raise ValueError(
+        f"direct_order={direct_order!r} / wave_order={wave_order!r} need >= 2"
+        f" boards of board_size devices; got ep={ep}, board_size={sched_bs}"
+    )
+  if wave_order not in WAVE_ORDERS:
+    raise ValueError(
+        f"wave_order must be one of {WAVE_ORDERS}; got {wave_order!r}"
+    )
+  # A De-Dup caller sizing its forward tables with forward_runs_needed must
+  # pass it the same wave_order / ramp_ratio (it re-derives the waves).
+  hist_remote = None
+  if wave_order == "xboard":
+    src_board = jnp.arange(ep, dtype=jnp.int32) // sched_bs
+    exp_board = jnp.arange(ep * g_local, dtype=jnp.int32) // g_local // sched_bs
+    hist_remote = jnp.sum(
+        jnp.where(src_board[:, None] != exp_board[None, :], rows_by_dest, 0),
+        axis=0,
+    )
+  sched_kw = {}
+  if ramp_ratio != RAMP_RATIO:
+    sched_kw["ramp_ratio"] = ramp_ratio
+  if hist_remote is not None:
+    sched_kw["hist_remote"] = hist_remote
+  send_kw = {}
+  if direct_order != "ring":
+    send_kw.update(
+        direct_order=direct_order,
+        stripe_boards=ep // sched_bs,
+        stripe_board_size=sched_bs,
+    )
+  # The row-send start kernels take the destination order only.
+  row_kw = dict(send_kw)
+  if stage_hoist != "none" and dedup_tables is not None:
+    send_kw["stage_hoist"] = stage_hoist
+  if pack_parity != 1:
+    send_kw["pack_parity"] = pack_parity
+  start_waves = dispatch_kernels.ragged_a2a_start_waves
+  if row_send is None:
+    row_send = _ROW_SEND
+  if row_send_max_t is None and _ROW_SEND_MAX_T:
+    row_send_max_t = int(_ROW_SEND_MAX_T)
+  row_send = (
+      bool(row_send)
+      and dedup_tables is None
+      and (row_send_max_t is None or t_local <= row_send_max_t)
   )
+  nw = 1 if scale_bits is None else 2
+  if waves == 1 and dedup_tables is None:
+    me_i32 = jnp.asarray(me, jnp.int32)
+    h_me = lax.dynamic_slice(
+        rows_by_dest.astype(jnp.int32), (0, me_i32 * g_local), (ep, g_local)
+    ).sum(axis=0)
+    _, order_me = ascending_expert_order(h_me, ep=1, g_local=g_local)
+    order = jnp.broadcast_to(order_me, (ep, g_local))
+    wave_of = None
+    wave_bounds_me = jnp.sum((h_me > 0).astype(jnp.int32), keepdims=True)
+  else:
+    hist = rows_by_dest.sum(axis=0)
+    order, wave_of, wave_bounds = wave_plan(
+        hist, ep=ep, g_local=g_local, waves=waves, **sched_kw
+    )
+    wave_bounds_me = lax.dynamic_index_in_dim(
+        wave_bounds, me, axis=0, keepdims=False
+    )
   plan_p1 = source_plan.source_plan(
-      pairs,
+      pairs if pairs_me is None else pairs_me,
       me,
       ep=ep,
       t_local=t_local,
       g_local=g_local,
       waves=waves,
       wave_of=wave_of,
+      rank_method=rank_method,
+      local=pairs_me is not None,
+      **(
+          {"fw_only": True}
+          if compact_plan and dedup_tables is not None
+          else {}
+      ),
   )
   # Receiver per-wave counts on `me`. Under De-Dup's per-target-wave
   # forwarding every row `me` needs (direct or gateway-forwarded) counts in
   # `me`'s own first-hit wave, so the counts are the direct send's.
-  recv_cnt = source_plan.receiver_counts(
-      pairs,
-      me,
-      ep=ep,
-      t_local=t_local,
-      g_local=g_local,
-      waves=waves,
-      wave_of=wave_of,
-  )
-  # A token is sent to at most min(topk, ep) shards (and under De-Dup a
-  # staged remote board replaces >= min_fanout direct rows with 1 stage row,
-  # so total direct + stage rows is still <= t_local * min(topk, ep)).
-  send_alloc = align_up(t_local * min(topk, ep), ROWBLK)
+  if recv_cnt_override is not None:
+    recv_cnt = recv_cnt_override
+  else:
+    recv_cnt = source_plan.receiver_counts(
+        pairs,
+        me,
+        ep=ep,
+        t_local=t_local,
+        g_local=g_local,
+        waves=waves,
+        wave_of=wave_of,
+    )
   if dedup_tables is None:
     fwd_schedule = None
     plan = plan_p1
-    disp_tab = source_plan.dispatch_table(plan, me, recv_cnt, t_local=t_local)
-    perm = source_plan.send_perm(plan, send_alloc=send_alloc)
+    disp_tab = source_plan.dispatch_table(
+        plan, me, recv_cnt, t_local=t_local, wave_bounds_me=wave_bounds_me
+    )
+    if row_send and t_local <= source_plan._SORT_FREE_MAX_T:  # pylint: disable=protected-access
+      perm = source_plan.send_perm_by_dest(plan)
+    else:
+      perm = source_plan.send_perm(plan, send_alloc=send_alloc)
     stage_send_tab = None
     dplan = None
     stage_buf = None
@@ -561,8 +855,10 @@ def start(
         need=plan_p1.need,
         schedule=fwd_schedule,
         compute_fwd_runs=False,
+        **({"compact_plan": True} if compact_plan else {}),
     )
     disp_tab = dedup_plan_mod.dedup_disp_tab(dplan, recv_cnt)
+    disp_tab = disp_tab.at[wave_bounds_row(ep)].set(wave_bounds_me)
     perm = dplan.perm[:send_alloc]
     stage_send_tab = jnp.concatenate(
         [
@@ -584,15 +880,10 @@ def start(
         send_off=dplan.send_off,
         send_cnt=dplan.cnt_dir,
     )
-  # The rows from wave_bounds_row(ep) on are zero padding; the fused
-  # kernel reads its wave cuts here.
-  disp_tab = disp_tab.at[wave_bounds_row(ep)].set(
-      lax.dynamic_index_in_dim(wave_bounds, me, axis=0, keepdims=False)
-  )
-  hist_me = lax.dynamic_index_in_dim(rows_by_dest, me, axis=0, keepdims=False)
-  nw = 1 if scale_bits is None else 2
+  if hist_me is None:
+    hist_me = lax.dynamic_index_in_dim(rows_by_dest, me, axis=0, keepdims=False)
   tg_lists = source_plan.build_send_lists(
-      pairs,
+      pairs if pairs_me is None else pairs_me,
       plan,
       me,
       hist_me,
@@ -600,6 +891,9 @@ def start(
       t_local=t_local,
       g_local=g_local,
       scale_bits=scale_bits,
+      pack_mode=list_pack_mode,
+      local=pairs_me is not None,
+      include_headers=not source_plan._FAST_GLUE,  # pylint: disable=protected-access
   )
   n_per_dest = source_plan.list_lengths(hist_me, ep=ep, g_local=g_local)
   dma_rows = source_plan.list_dma_rows(n_per_dest, nw)
@@ -613,25 +907,46 @@ def start(
   # A shard receives each token at most once (in fixed per-source slots).
   recv = _uninit_hbm((align_up(n_tokens, ROWBLK), *rows.shape[1:]), rows.dtype)
   tg_land = _uninit_hbm(tg_lists.shape, tg_lists.dtype)
-  fut = dispatch_kernels.ragged_a2a_start_waves(
-      send,
-      recv,
-      disp_tab,
-      me,
-      ep=ep,
-      waves=waves,
-      chunk_rows=CHUNK_ROWS,
-      rows=rows,
-      perm=perm,
-      list_tab=list_tab,
-      tg_lists=tg_lists,
-      tg_land=tg_land,
-      stage_send_tab=stage_send_tab,
-      stage=stage_buf,
-      num_boards=num_boards,
-      num_slots=num_slots,
-      board_size=board_size,
-  )
+  if row_send:
+    fut = dispatch_kernels.ragged_a2a_start_waves_row_send(
+        send,
+        recv,
+        disp_tab,
+        me,
+        ep=ep,
+        waves=waves,
+        chunk_rows=CHUNK_ROWS,
+        rows=rows,
+        perm=perm,
+        list_tab=list_tab,
+        tg_lists=tg_lists,
+        tg_land=tg_land,
+        **row_kw,
+    )
+  else:
+    fut = start_waves(
+        send,
+        recv,
+        disp_tab,
+        me,
+        ep=ep,
+        waves=waves,
+        chunk_rows=CHUNK_ROWS,
+        rows=rows,
+        perm=perm,
+        list_tab=list_tab,
+        tg_lists=tg_lists,
+        tg_land=tg_land,
+        stage_send_tab=stage_send_tab,
+        stage=stage_buf,
+        num_boards=num_boards,
+        num_slots=num_slots,
+        board_size=board_size,
+        **send_kw,
+    )
+  rows_keep = None
+  if row_send:
+    fut, rows_keep = tuple(fut[:-1]), fut[-1]
   return WaveDispatch(
       fut,
       disp_tab,
@@ -642,6 +957,435 @@ def start(
       dplan,
       fwd_schedule,
       wave_of,
+      rows_keep,
+  )
+
+
+def start_early(
+    rows,
+    pairs_me,
+    hist_me,
+    me,
+    *,
+    ep,
+    g_local,
+    n_tokens,
+    scale_bits=None,
+    rank_method="matmul",
+    list_pack_mode=None,
+    row_send=None,
+):
+  """Issues shard `me`'s direct W=1 exchange from its own routing alone.
+
+  With one wave and fixed per-source slots, every send row, receive row and
+  token-gather list depends only on this shard's [t_local, K] selection and
+  its per-expert counts. Two disp_tab entries need the exchanged routing:
+  the rows `me` receives (row 3 * ep) and its nonempty-expert count (row
+  wave_bounds_row(ep)). The start kernel reads neither, so they are left 0
+  here and `finish_early` fills them in after the routing all-gather.
+
+  Args:
+    rows: [t_local, lane blocks, 128] this shard's token rows on the wire.
+    pairs_me: [t_local, topk] i32 this shard's selected expert ids, in mesh
+      order (the rows it contributes to the routing all-gather).
+    hist_me: [ep * g_local] i32 this shard's per-expert pair counts.
+    me: This shard's index.
+    ep: Expert-parallel width (>= 3).
+    g_local: Experts per shard.
+    n_tokens: Tokens across all shards (receive buffer height).
+    scale_bits: Optional [t_local] i32 activation-scale bits (fp8 rows).
+    rank_method: `matmul` or `cumsum`.
+    list_pack_mode: source_plan.build_send_lists `send_list_gather`, or None.
+    row_send: Send rows straight from `rows`; None reads DEDUP_MOE_ROW_SEND.
+
+  Returns:
+    A WaveDispatch whose disp_tab rows 3 * ep and wave_bounds_row(ep) and
+    visit_order are placeholders until `finish_early`.
+
+  Raises:
+    ValueError: If ep < 3.
+  """
+  if ep < 3:
+    raise ValueError(f"wave dispatch needs ep >= 3; got ep={ep}")
+  t_local, topk = pairs_me.shape
+  waves = 1
+  plan = source_plan.source_plan(
+      pairs_me,
+      me,
+      ep=ep,
+      t_local=t_local,
+      g_local=g_local,
+      waves=waves,
+      wave_of=None,
+      rank_method=rank_method,
+      local=True,
+  )
+  zero_w = jnp.zeros((waves,), jnp.int32)
+  disp_tab = source_plan.dispatch_table(
+      plan, me, zero_w, t_local=t_local, wave_bounds_me=zero_w
+  )
+  send_alloc = align_up(t_local * min(topk, ep), ROWBLK)
+  if row_send is None:
+    row_send = _ROW_SEND
+  row_send = bool(row_send)
+  if row_send and t_local <= source_plan._SORT_FREE_MAX_T:  # pylint: disable=protected-access
+    perm = source_plan.send_perm_by_dest(plan)
+  else:
+    perm = source_plan.send_perm(plan, send_alloc=send_alloc)
+  nw = 1 if scale_bits is None else 2
+  tg_lists = source_plan.build_send_lists(
+      pairs_me,
+      plan,
+      me,
+      hist_me,
+      ep=ep,
+      t_local=t_local,
+      g_local=g_local,
+      scale_bits=scale_bits,
+      pack_mode=list_pack_mode,
+      local=True,
+      include_headers=not source_plan._FAST_GLUE,  # pylint: disable=protected-access
+  )
+  n_per_dest = source_plan.list_lengths(hist_me, ep=ep, g_local=g_local)
+  dma_rows = source_plan.list_dma_rows(n_per_dest, nw)
+  remote_list_rows = dma_rows.sum() - lax.dynamic_index_in_dim(
+      dma_rows, me, axis=0, keepdims=False
+  )
+  list_tab = jnp.concatenate([dma_rows, remote_list_rows[None]]).astype(
+      jnp.int32
+  )
+  send = _uninit_hbm((send_alloc, *rows.shape[1:]), rows.dtype)
+  recv = _uninit_hbm((align_up(n_tokens, ROWBLK), *rows.shape[1:]), rows.dtype)
+  tg_land = _uninit_hbm(tg_lists.shape, tg_lists.dtype)
+  if row_send:
+    fut = dispatch_kernels.ragged_a2a_start_waves_row_send(
+        send,
+        recv,
+        disp_tab,
+        me,
+        ep=ep,
+        waves=waves,
+        chunk_rows=CHUNK_ROWS,
+        rows=rows,
+        perm=perm,
+        list_tab=list_tab,
+        tg_lists=tg_lists,
+        tg_land=tg_land,
+    )
+    fut, rows_keep = tuple(fut[:-1]), fut[-1]
+  else:
+    fut = dispatch_kernels.ragged_a2a_start_waves(
+        send,
+        recv,
+        disp_tab,
+        me,
+        ep=ep,
+        waves=waves,
+        chunk_rows=CHUNK_ROWS,
+        rows=rows,
+        perm=perm,
+        list_tab=list_tab,
+        tg_lists=tg_lists,
+        tg_land=tg_land,
+    )
+    rows_keep = None
+  order = jnp.zeros((ep, g_local), jnp.int32)
+  return WaveDispatch(
+      fut, disp_tab, order, list_tab, None, None, None, None, None, rows_keep
+  )
+
+
+def finish_early(wd, pairs, rows_by_dest, me, *, ep, g_local, t_local=None):
+  """Fills in the routing-dependent parts of a `start_early` dispatch.
+
+  Args:
+    wd: The WaveDispatch from `start_early`.
+    pairs: [T, topk] or compact [ep, t_local * topk] i32 exchanged expert ids,
+      in mesh order.
+    rows_by_dest: [ep, ep * g_local] i32 exchanged per-expert pair counts.
+    me: This shard's index.
+    ep: Expert-parallel width.
+    g_local: Experts per shard.
+    t_local: Optional tokens per shard (required when `pairs` is compact).
+
+  Returns:
+    `wd` with the received-row count and wave bound in disp_tab and the
+    visit order filled in: the same values `start` builds at W=1.
+  """
+  if t_local is None:
+    t_local = pairs.shape[0] // ep
+  me_i32 = jnp.asarray(me, jnp.int32)
+  h_me = lax.dynamic_slice(
+      rows_by_dest.astype(jnp.int32), (0, me_i32 * g_local), (ep, g_local)
+  ).sum(axis=0)
+  _, order_me = ascending_expert_order(h_me, ep=1, g_local=g_local)
+  order = jnp.broadcast_to(order_me, (ep, g_local))
+  wave_bounds_me = jnp.sum((h_me > 0).astype(jnp.int32), keepdims=True)
+  recv_cnt = source_plan.receiver_counts(
+      pairs,
+      me,
+      ep=ep,
+      t_local=t_local,
+      g_local=g_local,
+      waves=1,
+      wave_of=None,
+  )
+  tab = wd.disp_tab
+  wb = wave_bounds_row(ep)
+  disp_tab = jnp.concatenate(
+      [
+          tab[: 3 * ep],
+          recv_cnt.astype(jnp.int32)[None, :],
+          tab[3 * ep + 1 : wb],
+          wave_bounds_me.astype(jnp.int32)[None, :],
+          tab[wb + 1 :],
+      ],
+      axis=0,
+  )
+  return wd._replace(disp_tab=disp_tab, visit_order=order)
+
+
+def w1_dest_counts(pairs_me, *, ep, g_local):
+  """Returns `[ep]` i32 counts of local tokens targeting each destination."""
+  pk = pairs_me.astype(jnp.int32).T
+  dest = pk // g_local
+  d_iota = jnp.arange(ep, dtype=jnp.int32)
+  return jnp.sum(
+      jnp.any(dest[:, None, :] == d_iota[None, :, None], axis=0).astype(
+          jnp.int32
+      ),
+      axis=1,
+  )
+
+
+def routing_ag_start(packed, me, *, ep, direct_order=None, board_size=None):
+  """Starts split-phase Pallas routing all-gather of 1D `packed` i32."""
+  direct_order = _DIRECT_ORDER if direct_order is None else direct_order
+  sched_bs = _sched_board_size(board_size, None, ep)
+  ag_kw = {}
+  if direct_order != "ring":
+    ag_kw.update(
+        direct_order=direct_order,
+        stripe_boards=ep // sched_bs,
+        stripe_board_size=sched_bs,
+    )
+  width = packed.shape[0]
+  tile_words = ROWBLK * source_plan.LANES
+  n_sub = max(ROWBLK, -(-width // tile_words) * ROWBLK)
+  pad_w = n_sub * source_plan.LANES - width
+  packed_padded = jnp.pad(packed, (0, pad_w)) if pad_w else packed
+  packed_tile = packed_padded.reshape(
+      1, n_sub, source_plan.LANES
+  ).astype(jnp.int32)
+  out_tile = _uninit_hbm((ep, n_sub, source_plan.LANES), jnp.int32)
+  return dispatch_kernels.routing_ag_start(
+      packed_tile, out_tile, me, ep=ep, **ag_kw
+  )
+
+
+def routing_ag_done(ag_fut, *, ep, width):
+  """Completes `routing_ag_start` and returns `[ep, width]` i32."""
+  out_tile = dispatch_kernels.routing_ag_done(ag_fut, ep=ep)
+  out_2d = out_tile.reshape(ep, -1)
+  return out_2d[:, :width] if out_2d.shape[1] != width else out_2d
+
+
+class PreparedLocalW1(NamedTuple):
+  """Local W=1 dispatch arrays built while routing all-gather is in flight."""
+
+  disp_tab_base: jax.Array
+  perm: jax.Array
+  tg_lists: jax.Array
+  list_tab: jax.Array
+
+
+def prepare_local_w1(
+    pairs_me,
+    hist_me,
+    me,
+    *,
+    ep,
+    g_local,
+    scale_bits=None,
+    rank_method="matmul",
+    list_pack_mode=None,
+    row_send=None,
+    row_send_max_t=None,
+) -> PreparedLocalW1:
+  """Builds local W=1 dispatch plan and send lists without exchanged routing."""
+  if ep < 3:
+    raise ValueError(f"wave dispatch needs ep >= 3; got ep={ep}")
+  t_local, topk = pairs_me.shape
+  plan = source_plan.source_plan(
+      pairs_me,
+      me,
+      ep=ep,
+      t_local=t_local,
+      g_local=g_local,
+      waves=1,
+      wave_of=None,
+      rank_method=rank_method,
+      local=True,
+  )
+  zero_w = jnp.zeros((1,), jnp.int32)
+  disp_tab_base = source_plan.dispatch_table(
+      plan, me, zero_w, t_local=t_local, wave_bounds_me=zero_w
+  )
+  send_alloc = align_up(t_local * min(topk, ep), ROWBLK)
+  if row_send is None:
+    row_send = _ROW_SEND
+  if row_send_max_t is None and _ROW_SEND_MAX_T:
+    row_send_max_t = int(_ROW_SEND_MAX_T)
+  row_send = bool(row_send) and (
+      row_send_max_t is None or t_local <= row_send_max_t
+  )
+  if row_send and t_local <= source_plan._SORT_FREE_MAX_T:  # pylint: disable=protected-access
+    perm = source_plan.send_perm_by_dest(plan)
+  else:
+    perm = source_plan.send_perm(plan, send_alloc=send_alloc)
+  nw = 1 if scale_bits is None else 2
+  tg_lists = source_plan.build_send_lists(
+      pairs_me,
+      plan,
+      me,
+      hist_me,
+      ep=ep,
+      t_local=t_local,
+      g_local=g_local,
+      scale_bits=scale_bits,
+      pack_mode=list_pack_mode,
+      local=True,
+      include_headers=not source_plan._FAST_GLUE,  # pylint: disable=protected-access
+  )
+  n_per_dest = source_plan.list_lengths(hist_me, ep=ep, g_local=g_local)
+  dma_rows = source_plan.list_dma_rows(n_per_dest, nw).astype(jnp.int32)
+  d_iota = jnp.arange(ep, dtype=jnp.int32)
+  remote_list_rows = jnp.sum(jnp.where(d_iota != me, dma_rows, 0))
+  list_tab = jnp.where(
+      jnp.arange(ep + 1, dtype=jnp.int32) < ep,
+      jnp.pad(dma_rows, (0, 1)),
+      remote_list_rows,
+  )
+  return PreparedLocalW1(disp_tab_base, perm, tg_lists, list_tab)
+
+
+def launch_prepared_w1(
+    prepared: PreparedLocalW1,
+    rows,
+    rows_by_dest,
+    me,
+    *,
+    ep,
+    g_local,
+    n_tokens,
+    topk,
+    recv_cnt=None,
+    pairs=None,
+    row_send=None,
+    row_send_max_t=None,
+    direct_order=None,
+    board_size=None,
+    pack_parity=None,
+    **unused_kw,
+) -> WaveDispatch:
+  """Completes `disp_tab` and launches W=1 wave dispatch from `prepared`."""
+  del unused_kw
+  t_local = rows.shape[0]
+  send_alloc = align_up(t_local * min(topk, ep), ROWBLK)
+  direct_order = _DIRECT_ORDER if direct_order is None else direct_order
+  pack_parity = _PACK_PARITY if pack_parity is None else int(pack_parity)
+  sched_bs = _sched_board_size(board_size, None, ep)
+  send_kw = {}
+  if direct_order != "ring":
+    send_kw.update(
+        direct_order=direct_order,
+        stripe_boards=ep // sched_bs,
+        stripe_board_size=sched_bs,
+    )
+  row_kw = dict(send_kw)
+  if pack_parity != 1:
+    send_kw["pack_parity"] = pack_parity
+  if row_send is None:
+    row_send = _ROW_SEND
+  if row_send_max_t is None and _ROW_SEND_MAX_T:
+    row_send_max_t = int(_ROW_SEND_MAX_T)
+  row_send = bool(row_send) and (
+      row_send_max_t is None or t_local <= row_send_max_t
+  )
+  me_i32 = jnp.asarray(me, jnp.int32)
+  h_me = lax.dynamic_slice(
+      rows_by_dest.astype(jnp.int32), (0, me_i32 * g_local), (ep, g_local)
+  ).sum(axis=0)
+  _, order_me = ascending_expert_order(h_me, ep=1, g_local=g_local)
+  order = jnp.broadcast_to(order_me, (ep, g_local))
+  wave_bounds_me = jnp.sum((h_me > 0).astype(jnp.int32), keepdims=True)
+  if recv_cnt is None:
+    assert pairs is not None
+    recv_cnt = source_plan.receiver_counts(
+        pairs,
+        me,
+        ep=ep,
+        t_local=t_local,
+        g_local=g_local,
+        waves=1,
+        wave_of=None,
+    )
+  tab = prepared.disp_tab_base
+  wb = wave_bounds_row(ep)
+  row = lax.broadcasted_iota(jnp.int32, tab.shape, 0)
+  disp_tab = jnp.where(
+      row == 3 * ep,
+      recv_cnt.astype(jnp.int32)[None, :],
+      jnp.where(row == wb, wave_bounds_me.astype(jnp.int32)[None, :], tab),
+  )
+  send = _uninit_hbm((send_alloc, *rows.shape[1:]), rows.dtype)
+  recv = _uninit_hbm((align_up(n_tokens, ROWBLK), *rows.shape[1:]), rows.dtype)
+  tg_land = _uninit_hbm(prepared.tg_lists.shape, prepared.tg_lists.dtype)
+  if row_send:
+    fut = dispatch_kernels.ragged_a2a_start_waves_row_send(
+        send,
+        recv,
+        disp_tab,
+        me,
+        ep=ep,
+        waves=1,
+        chunk_rows=CHUNK_ROWS,
+        rows=rows,
+        perm=prepared.perm,
+        list_tab=prepared.list_tab,
+        tg_lists=prepared.tg_lists,
+        tg_land=tg_land,
+        **row_kw,
+    )
+    fut, rows_keep = tuple(fut[:-1]), fut[-1]
+  else:
+    fut = dispatch_kernels.ragged_a2a_start_waves(
+        send,
+        recv,
+        disp_tab,
+        me,
+        ep=ep,
+        waves=1,
+        chunk_rows=CHUNK_ROWS,
+        rows=rows,
+        perm=prepared.perm,
+        list_tab=prepared.list_tab,
+        tg_lists=prepared.tg_lists,
+        tg_land=tg_land,
+        **send_kw,
+    )
+    rows_keep = None
+  return WaveDispatch(
+      fut,
+      disp_tab,
+      order,
+      prepared.list_tab,
+      None,
+      None,
+      None,
+      None,
+      None,
+      rows_keep,
   )
 
 
@@ -654,6 +1398,7 @@ def materialize_smem_ops(
     waves: int,
     dedup_tables,
     min_fanout: int = 2,
+    compact_plan: bool | None = None,
 ) -> WaveDispatch:
   """Builds the gateway SMEM operands (`stage_tab`, `fwd_tab`, `fwd_cnt`).
 
@@ -665,6 +1410,7 @@ def materialize_smem_ops(
     waves: W.
     dedup_tables: TopologyTables, or None without De-Dup.
     min_fanout: As in `start`.
+    compact_plan: As in `start`.
 
   Returns:
     `wd` with `smem_ops` filled in, or `wd` unchanged without De-Dup or when
@@ -688,8 +1434,9 @@ def materialize_smem_ops(
       me,
       tables=dedup_tables,
       num_waves=waves,
-      min_fanout=min_fanout,
+      min_fanout=_resolve_min_fanout(min_fanout),
       schedule=wd.fwd_schedule,
+      **({"compact_plan": True} if _resolve_compact_plan(compact_plan) else {}),
   )
   smem_ops = dedup_plan_mod.pack_smem_operands(wd.dplan, gplan)
   return wd._replace(smem_ops=smem_ops)
@@ -704,6 +1451,8 @@ def forward_runs_needed(
     t_local,
     dedup_tables,
     min_fanout=2,
+    wave_order=None,
+    ramp_ratio=None,
 ):
   """The most forward runs any (gateway, served source, wave) needs.
 
@@ -721,13 +1470,31 @@ def forward_runs_needed(
     t_local: Tokens per shard.
     dedup_tables: The De-Dup topology tables.
     min_fanout: As `start`.
+    wave_order: As `start`.
+    ramp_ratio: As `start`.
 
   Returns:
     i32 scalar.
   """
+  min_fanout = _resolve_min_fanout(min_fanout)
+  ramp_ratio = _resolve_ramp_ratio(ramp_ratio)
+  wave_order = _WAVE_ORDER if wave_order is None else wave_order
   pairs = jnp.asarray(pairs, jnp.int32)
   hist = jnp.bincount(pairs.reshape(-1), length=ep * g_local)
-  _, wave_of, _ = wave_plan(hist, ep=ep, g_local=g_local, waves=waves)
+  sched_kw = {}
+  if ramp_ratio != RAMP_RATIO:
+    sched_kw["ramp_ratio"] = ramp_ratio
+  if wave_order == "xboard":
+    bs = dedup_tables.board_size
+    src_board = (jnp.arange(pairs.shape[0], dtype=jnp.int32) // t_local) // bs
+    exp_board = pairs // g_local // bs
+    remote = (exp_board != src_board[:, None]).reshape(-1)
+    sched_kw["hist_remote"] = jnp.bincount(
+        pairs.reshape(-1), weights=remote.astype(jnp.int32), length=ep * g_local
+    ).astype(jnp.int32)
+  _, wave_of, _ = wave_plan(
+      hist, ep=ep, g_local=g_local, waves=waves, **sched_kw
+  )
   schedule = _fwd_schedule(dedup_plan_mod.MAX_FWD_RUNS)
 
   def one(gw):
@@ -764,6 +1531,18 @@ def finish(wd, arrivals, *, ep):
     `arrivals`, aliased.
   """
   send_sem, _, send, _, list_send_sem, _, tg_lists, *_ = wd.fut
+  if wd.rows_keep is not None:
+    return dispatch_kernels.ragged_a2a_send_done_row_send(
+        send_sem,
+        send,
+        wd.disp_tab,
+        arrivals,
+        ep=ep,
+        list_tab=wd.list_tab,
+        tg_lists=tg_lists,
+        list_send_sem=list_send_sem,
+        rows_keep=wd.rows_keep,
+    )
   return dispatch_kernels.ragged_a2a_send_done(
       send_sem,
       send,

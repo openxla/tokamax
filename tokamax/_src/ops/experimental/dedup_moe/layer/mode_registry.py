@@ -37,8 +37,13 @@ from tokamax._src.ops.experimental.dedup_moe.dedup_plan import topology as topol
 DIRECT = "direct"
 DEDUP = "dedup"
 SUPPORTED_WAVES = (1, 2, 4, 8)
+DIRECT_W1 = "direct_w1"
+DIRECT_W2 = "direct_w2"
+DIRECT_W4 = "direct_w4"
+DIRECT_W8 = "direct_w8"
+DECODE_MODES = (DIRECT_W1, DIRECT_W2)
 # The mode every configuration supports (no topology needed).
-FALLBACK_MODE = "direct_w4"
+FALLBACK_MODE = DIRECT_W4
 
 # SMEM a per-target-wave forward table may take: the fused kernel's whole
 # XLA callee share is fused_kernel.config.SMEM_CALLEE_BUDGET_BYTES, and its
@@ -79,6 +84,12 @@ class ModeSpec:
 def mode_name(*, dedup: bool, waves: int) -> str:
   """Returns the name of the mode with these settings."""
   return f"{DEDUP if dedup else DIRECT}_w{waves}"
+
+
+def is_decode_mode(name: str) -> bool:
+  """Returns whether `name` is a low-wave direct decode mode."""
+  spec = parse_mode(name)
+  return not spec.dedup and spec.waves <= 2
 
 
 def parse_mode(name: str) -> ModeSpec:

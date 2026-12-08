@@ -31,6 +31,8 @@ AXIS = kernel_config.AXIS
 
 # Decode-friendly t_local buckets: one compile per bucket a model hits.
 DEFAULT_T_BUCKETS = (8, 16, 32, 64, 128, 256, 512, 1024)
+# Finer decode buckets adding 48 and 96 to avoid padding t_local=48..93 by 25%+.
+DECODE_T_BUCKETS = (8, 16, 32, 48, 64, 96, 128, 256, 512, 1024)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,6 +69,14 @@ class UnifiedRules:
     fwd_runs_factor: Static forward-table depth / t_local
       (plan.static_fwd_max_runs). An overflowing forward table demotes the
       excess staged tokens to direct sends (same bits, less savings).
+    decode_max_t: Maximum t_local treated as decode (0 disables the decode
+      override). At t_local <= decode_max_t, De-Dup is disabled and the wave
+      count is chosen from `waves_decode_small` / `waves_decode`.
+    decode_small_max_t: Maximum t_local that uses `waves_decode_small`.
+    waves_decode_small: Direct waves for t_local <= decode_small_max_t when
+      decode_max_t > 0.
+    waves_decode: Direct waves for decode_small_max_t < t_local <= decode_max_t
+      when decode_max_t > 0.
   """
 
   dedup_min_board_fanout: float = 2.0
@@ -82,6 +92,20 @@ class UnifiedRules:
   waves_g_cut: int = 16
   static_stage_max_mib: float = 64.0
   fwd_runs_factor: float = 2.0
+  decode_max_t: int = 0
+  decode_small_max_t: int = 32
+  waves_decode_small: int = 1
+  waves_decode: int = 2
+
+
+# Decode-aware rules preset: W=1 up to t_local=32, W=2 up to t_local=96, zero
+# De-Dup plan ops at decode.
+DECODE_RULES = UnifiedRules(
+    decode_max_t=96,
+    decode_small_max_t=32,
+    waves_decode_small=1,
+    waves_decode=2,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -112,6 +136,19 @@ class DedupMoeConfig:
       then the layer's elementwise sigmoid on the matching logits), so an expert
       placement is invisible bit for bit. None: on exactly when the prepared
       weights carry a placement.
+    direct_order: EXPERIMENTAL direct-send destination order.
+    wave_order: EXPERIMENTAL wave order ("rows" or "xboard").
+    ramp_ratio: Growth of each wave's modeled compute.
+    direct_board_size: Board size for scheduling knobs without a topology.
+    stage_hoist: EXPERIMENTAL De-Dup stage-send placement.
+    fwd_lookahead: EXPERIMENTAL gateway forwarding lookahead in waves.
+    trace_scopes: EXPERIMENTAL device trace regions inside the fused kernel.
+    return_order: EXPERIMENTAL return push order.
+    combine_dtype: Optional return-wire and combine dtype override ("fp8" or
+      "bf16"; None uses the weight format's default wire dtype).
+    push_from_vmem: Optional override for direct VMEM-to-remote return push.
+    tuned_auto: Whether the `auto` policy applies the tuned De-Dup schedule
+      (see the field comment).
   """
 
   ep: int
@@ -128,6 +165,37 @@ class DedupMoeConfig:
   t_buckets: tuple[int, ...] = DEFAULT_T_BUCKETS
   rules: UnifiedRules = UnifiedRules()
   canonical_routing: bool | None = None
+  # EXPERIMENTAL BoardFly scheduling knobs (wave_dispatch.start): the
+  # direct-send destination order, the wave order, the wave ramp ratio, and
+  # the board size they use without a topology (0: topology.board_size).
+  direct_order: str = "ring"
+  wave_order: str = "rows"
+  ramp_ratio: float = 2.0
+  direct_board_size: int = 0
+  # EXPERIMENTAL De-Dup gateway knobs: stage-send placement
+  # (tc_sender.STAGE_HOISTS) and gateway forwarding lookahead (waves).
+  stage_hoist: str = "none"
+  fwd_lookahead: int = 0
+  # EXPERIMENTAL: device trace regions inside the fused kernel (profiling).
+  trace_scopes: bool = False
+  # EXPERIMENTAL: return push order (fused_kernel.config.RETURN_ORDERS).
+  return_order: str = "ring"
+  # Return-wire / combine dtype override ("fp8" or "bf16"; None uses the
+  # weight format's default wire_dtype).
+  combine_dtype: str | None = None
+  # Optional override for direct VMEM-to-remote return push.
+  push_from_vmem: bool | None = None
+  # Tuned auto-policy De-Dup schedule (ramp [1,2,2,3], stage_hoist w01,
+  # lookahead 1, min_fanout 0). Off keeps
+  # the auto plan's program unchanged.
+  tuned_auto: bool = False
+
+  @property
+  def scheduling_board_size(self) -> int:
+    """Board size for the board-aware scheduling knobs (0: none)."""
+    if self.direct_board_size:
+      return self.direct_board_size
+    return self.topology.board_size if self.topology is not None else 0
 
   def __post_init__(self):
     if self.topology is not None and self.topology.num_devices != self.ep:
