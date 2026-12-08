@@ -26,6 +26,7 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float, Int
 from tokamax._src import jaxtyping
+from tokamax._src.ops.kda.utils import canonicalize_packed_segment_ids
 
 from tokamax._src.ops.kda.pallas_mosaic_tpu_inference_kernel import _chunk_kda_fwd_native_segids
 
@@ -190,27 +191,40 @@ def _inference(
     )
     return output, final_state
 
-  valid = (segment_ids > 0) & (segment_ids <= max_num_segments)
-  ids = jnp.where(valid, segment_ids, 0)
-  keys = jnp.where(
-      valid,
-      ids.astype(jnp.uint32),
-      jnp.asarray(jnp.iinfo(jnp.uint32).max, jnp.uint32),
-  )
-  previous = jax.lax.associative_scan(jnp.maximum, ids, axis=1)
-  needs = jnp.any(valid & (ids < previous)) | jnp.any(ids != segment_ids)
+  operands = (q, k, v, g, beta)
   state = initial_state
   if state is not None and state.ndim == 4:
     state = jnp.broadcast_to(state[None], (q.shape[0],) + state.shape)
+  return _dispatch_logical_sequences(
+      run, operands, segment_ids, state, output_final_state, max_num_segments
+  )
 
-  def corrected(xs):
-    batch, tokens = ids.shape
-    if state is None and not output_final_state:
-      # Upstream stateless recurrence starts a new span when a label is
-      # reused after another active label. Padding preserves the active span.
-      from tokamax._src.ops.kda.utils import canonicalize_packed_segment_ids
+
+def _dispatch_logical_sequences(run, operands, segment_ids, state,
+                                output_final_state, max_num_segments):
+  """Translate public labels to ordered logical sequences at the API boundary."""
+  valid = (segment_ids > 0) & (segment_ids <= max_num_segments)
+  ids = jnp.where(valid, segment_ids, 0)
+  previous = jax.lax.associative_scan(jnp.maximum, ids, axis=1)
+  needs = jnp.any(valid & (ids < previous)) | jnp.any(ids != segment_ids)
+
+  def direct(xs):
+    return run(xs, segment_ids, state, max_num_segments)
+
+  if state is None and not output_final_state:
+    def rolling_spans(xs):
       spans, _, _ = canonicalize_packed_segment_ids(ids)
-      return run(xs, spans, None, tokens)
+      return run(xs, spans, None, ids.shape[1])
+
+    return jax.lax.cond(needs, rolling_spans, direct, operands)
+
+  def group_state_slots(xs):
+    batch, tokens = ids.shape
+    keys = jnp.where(
+        valid,
+        ids.astype(jnp.uint32),
+        jnp.asarray(jnp.iinfo(jnp.uint32).max, jnp.uint32),
+    )
     order = jnp.argsort(keys, axis=1, stable=True).astype(jnp.int32)
     inverse = (
         jnp.zeros_like(order)
@@ -262,9 +276,9 @@ def _inference(
 
   return jax.lax.cond(
       needs,
-      corrected,
-      lambda xs: run(xs, segment_ids, state, max_num_segments),
-      (q, k, v, g, beta),
+      group_state_slots,
+      direct,
+      operands,
   )
 
 

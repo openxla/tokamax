@@ -263,6 +263,44 @@ class NativeInferenceTest(parameterized.TestCase):
       assert np.linalg.norm(a - e) <= 0.02 * np.linalg.norm(e) + 1e-6
 
 
+  @parameterized.named_parameters(
+      ("rolling", False, False),
+      ("return_slots", False, True),
+      ("initial_slots", True, False),
+      ("initial_and_final_slots", True, True),
+  )
+  def test_reused_label_configured_op_matches_xla(self, initial, final):
+    from tokamax._src.ops.kda import pallas_mosaic_tpu as mosaic
+
+    rng = np.random.default_rng(31)
+    shape = (2, 1, 64, 128)
+    q, k, v, g = [
+        jnp.asarray(rng.normal(size=shape) * 0.1, jnp.bfloat16)
+        for _ in range(4)
+    ]
+    beta = jnp.full(shape[:-1], 0.5, jnp.bfloat16)
+    h0 = (
+        jnp.asarray(rng.normal(size=(1, 2, 2, 128, 128)) * 0.01, jnp.float32)
+        if initial else None
+    )
+    options = dict(
+        segment_ids=jnp.array([[2, 1, 2] + [0] * 61], jnp.int32),
+        initial_state=h0, output_final_state=final, max_num_segments=2,
+        a_log=jnp.zeros(2), delta_time_bias=jnp.full((256,), -2.0),
+        use_gate_in_kernel=True, use_qk_l2norm=True, lower_bound=-5.0,
+    )
+    op = mosaic.PallasMosaicTpuKimiDeltaAttention(
+        config=mosaic.Config(native_inference=True), bypass_device_check=True
+    )
+    actual = jax.block_until_ready(op(q, k, v, g, beta, **options))
+    expected = api.kimi_delta_attention(
+        q, k, v, g, beta, implementation="xla", **options
+    )
+    f._assert_close(actual, expected, tolerance=0.05)
+    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+      a, e = np.asarray(a, np.float32), np.asarray(e, np.float32)
+      self.assertLessEqual(np.linalg.norm(a - e), 0.02 * np.linalg.norm(e) + 1e-6)
+
   def test_grouped_output_and_forward_only_dispatch(self):
     from tokamax._src.ops.kda import pallas_mosaic_tpu as mosaic
     op = mosaic.PallasMosaicTpuKimiDeltaAttention(

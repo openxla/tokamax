@@ -11,7 +11,7 @@ features. Its batch-first wrapper also rejects differentiation.
 
 Segment semantics follow the XLA reference: without user state, A/B/A
 starts three spans; with explicit state slots, the last A resumes slot A.
-Zero padding freezes the active state.
+For example, public labels [2, 1, 2] become logical spans [1, 2, 3] in rolling mode. In slot mode the adapter groups tokens in stable slot order, passes logical IDs [1, 2, 2] to the same kernel, and restores public token order. Zero padding freezes the active state.
 
 This is one native segment-ID Pallas call, with in-kernel Q/K normalization,
 safe gate activation, intra-chunk solve, recurrence and output. It creates no
