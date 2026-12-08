@@ -252,7 +252,10 @@ OPS: tuple[Op, ...] = (
     ),
     Op(
         name="sparse_mla",
-        apis=("tokamax.ops.sparse_mla",),
+        apis=(
+            "tokamax.ops.sparse_mla",
+            "tokamax.ops.sparse_mla_training",
+        ),
         impls=(
             Impl(
                 name="xla",
