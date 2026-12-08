@@ -469,9 +469,14 @@ OPS: tuple[Op, ...] = (
                 module="_src/ops/experimental/rwkv7/base.py",
             ),
             Impl(
-                name="mosaic",
+                name="mosaic_tpu",
                 backend=MOSAIC_TPU,
                 module="_src/ops/experimental/rwkv7/pallas_mosaic_tpu.py",
+            ),
+            Impl(
+                name="mosaic_gpu",
+                backend=MOSAIC_GPU,
+                module="_src/ops/experimental/rwkv7/pallas_mosaic_gpu.py",
             ),
         ),
     ),

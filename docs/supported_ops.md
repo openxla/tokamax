@@ -187,7 +187,7 @@ table.ops-table code {
     </tr>
     <tr>
       <td colspan="2"><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/rwkv7"><code>rwkv7</code></a> (experimental)</td>
-      <td>TPU</td>
+      <td>GPU, TPU</td>
       <td align="center" style="text-align: center;">✅</td>
       <td align="center" style="text-align: center;">✅</td>
       <td>Diagonal-plus-low-rank (DPLR) state-transition linear attention with vector log-decay and in-context learning rate, implementing <a href="https://arxiv.org/abs/2503.14456">RWKV-7 "Goose" with Expressive Dynamic State Evolution</a>.</td>

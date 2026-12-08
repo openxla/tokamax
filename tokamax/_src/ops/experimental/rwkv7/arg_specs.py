@@ -82,6 +82,15 @@ ARG_SPECS: Final[tuple[arg_spec.ArgSpec, ...]] = (
         seq_len=8192,
     ),
     _rwkv7_workload_spec(
+        name="training_b4_t4096_h32_k64_v64_c64_bf16",
+        batch_size=4,
+        seq_len=4096,
+        num_heads=32,
+        key_dim=64,
+        val_dim=64,
+        chunk_size=64,
+    ),
+    _rwkv7_workload_spec(
         name="training_b4_t4096_h32_k64_v64_c128_bf16",
         batch_size=4,
         seq_len=4096,

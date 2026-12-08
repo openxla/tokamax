@@ -725,6 +725,7 @@ SHARDS: ShardMap = {
         paths=(
             'tokamax/_src/ops/experimental/rwkv7/base_test.py',
             'tokamax/_src/ops/experimental/rwkv7/cp_utils_test.py',
+            'tokamax/_src/ops/experimental/rwkv7/pallas_mosaic_gpu_test.py',
             'tokamax/_src/ops/experimental/rwkv7/pallas_mosaic_tpu_test.py',
         ),
         minutes=2,
