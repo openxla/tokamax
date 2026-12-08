@@ -93,6 +93,86 @@ class ModularMoEUnitTest(moe_test_base.MoEUnitTest):
     ):
       self.check_matches_reference(shape, layout, reduce_output=False)
 
+  @parameterized.product(
+      use_sp=[True, False],
+      remote_scatter=[True, False],
+      token_chunk_size=[64, 96],
+  )
+  def test_token_chunking(
+      self,
+      use_sp: bool,
+      remote_scatter: bool,
+      token_chunk_size: int,
+  ):
+    """Chunked execution matches reference for both even and tail chunks."""
+    layout = moe_test_lib.WeightLayout(
+        helper_cases.MoESharding(ep=2), use_sp=use_sp
+    )
+    plan = moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=remote_scatter,
+        token_chunk_size=token_chunk_size,
+    )
+    self.check_matches_reference(
+        helper_shapes.BASIC,
+        layout,
+        num_tokens=256,
+        plan=plan,
+    )
+
+  def test_token_chunking_edge_cases(self):
+    """Covers hybrid EP+TP bias, non-SP unreduced, oversized chunk, and pad."""
+    shape_with_bias = dataclasses.replace(helper_shapes.BASIC, has_bias=True)
+    hybrid_layout = moe_test_lib.WeightLayout(
+        helper_cases.MoESharding(ep=2, tp=2), use_sp=True
+    )
+    self.check_matches_reference(
+        shape_with_bias,
+        hybrid_layout,
+        num_tokens=256,
+        plan=moe_plan_lib.RoutingMoEPlan(token_chunk_size=64),
+        padded_ratio=0.5,
+    )
+    ep_layout = moe_test_lib.WeightLayout(
+        helper_cases.MoESharding(ep=2), use_sp=False
+    )
+    self.check_matches_reference(
+        helper_shapes.BASIC,
+        ep_layout,
+        num_tokens=256,
+        reduce_output=False,
+        plan=moe_plan_lib.RoutingMoEPlan(token_chunk_size=96),
+    )
+    self.check_matches_reference(
+        helper_shapes.BASIC,
+        ep_layout,
+        num_tokens=256,
+        plan=moe_plan_lib.RoutingMoEPlan(token_chunk_size=512),
+    )
+
+  @parameterized.parameters(False, True)
+  def test_token_chunking_fp8(self, remote_scatter: bool):
+    """Chunked SP execution matches reference with subchannel FP8 weights."""
+    shape = dataclasses.replace(
+        helper_shapes.BASIC,
+        w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        w_quant_block_size=512,
+    )
+    layout = moe_test_lib.WeightLayout(
+        helper_cases.MoESharding(ep=2), use_sp=True
+    )
+    plan = moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=remote_scatter,
+        gather_format=_FP8_FORMAT,
+        scatter_format=_FP8_FORMAT if remote_scatter else None,
+        token_chunk_size=64,
+    )
+    self.check_matches_reference(
+        shape,
+        layout,
+        num_tokens=256,
+        plan=plan,
+    )
+
 
 if __name__ == "__main__":
   absltest.main()
