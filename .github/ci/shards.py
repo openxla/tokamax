@@ -193,6 +193,7 @@ SHARDS: ShardMap = {
         paths=(
             'tokamax/_src/ops/attention/api_sharding_test.py',
             'tokamax/_src/ops/attention/pallas_mosaic_gpu_test.py',
+            'tokamax/_src/ops/attention/pallas_mosaic_gpu_vjp_kernel_sm100_test.py',
             'tokamax/_src/ops/attention/pallas_mosaic_tpu_test.py',
         ),
         minutes=1,

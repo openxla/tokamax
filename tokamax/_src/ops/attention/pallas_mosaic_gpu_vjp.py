@@ -35,7 +35,6 @@ from tokamax._src.ops.attention import pallas_mosaic_gpu_vjp_kernel_sm100 as sm1
 from tokamax._src.ops.attention import pallas_mosaic_gpu_vjp_kernel_sm80 as sm80
 from tokamax._src.ops.attention import pallas_mosaic_gpu_vjp_kernel_sm90 as sm90
 
-
 CanonicalPrecision = base.CanonicalPrecision
 Config = vjp_common.Config
 Mask = base.Mask
@@ -51,11 +50,31 @@ def _broadcast_to_rank(x, rank):
 class PallasMosaicGpuFlashAttentionVjp(
     base.DotProductAttentionVjp[Config, None]
 ):
-  """Pallas-Mosaic-GPU FlashAttention VJP implementation."""
+  """Pallas-Mosaic-GPU FlashAttention VJP implementation.
+
+  Attributes:
+    dbias_intermediate_dtype: Optional dtype for intermediate `dS` when
+      accumulating `dbias`.
+    max_workspace_bytes: Maximum HBM bytes allowed for the SM100 `cached_ds` dS
+      buffer across explicit leading batch dims of a single call (an outer
+      `jax.vmap` replicates the workspace per mapped element).
+  """
 
   config_cls: ClassVar[Any] = Config | sm100.Config
   supports_symbolic_shapes: ClassVar[bool] = False
   dbias_intermediate_dtype: jax.typing.DTypeLike | None = None
+  max_workspace_bytes: int = sm100.DEFAULT_MAX_WORKSPACE_BYTES
+
+  def __post_init__(self):
+    if (
+        isinstance(self.max_workspace_bytes, bool)
+        or not isinstance(self.max_workspace_bytes, int)
+        or self.max_workspace_bytes <= 0
+    ):
+      raise ValueError(
+          "`max_workspace_bytes` must be a positive int, got"
+          f" {self.max_workspace_bytes!r}."
+      )
 
   @jaxtyping.jaxtyped
   @override
@@ -88,9 +107,7 @@ class PallasMosaicGpuFlashAttentionVjp(
     if not gpu_utils.has_mosaic_gpu_support():
       raise NotImplementedError("Mosaic GPU not supported on this platform.")
 
-    if not (
-        gpu_utils.is_sm80() or gpu_utils.is_sm90() or gpu_utils.is_sm100()
-    ):
+    if not (gpu_utils.is_sm80() or gpu_utils.is_sm90() or gpu_utils.is_sm100()):
       raise NotImplementedError(
           "Mosaic GPU backend only supported for sm80, sm90 and sm100 GPUs."
       )
@@ -125,6 +142,7 @@ class PallasMosaicGpuFlashAttentionVjp(
       mask, q_start, q_end = common.extract_q_range(
           mask, q.ndim, q_indices, k_indices
       )
+    max_kv_window = sm100.static_kv_window(mask, q_indices, k_indices)
     mask, is_causal, k_start, k_end = common.decompose_mask(
         mask, q, k, q_indices, k_indices
     )
@@ -184,6 +202,9 @@ class PallasMosaicGpuFlashAttentionVjp(
 
     if isinstance(config, sm100.Config):
       kernel_fn = sm100.flash_attention_vjp_kernel
+      kwargs["batch_size"] = max(math.prod(q.shape[:-3]), 1)
+      kwargs["max_workspace_bytes"] = self.max_workspace_bytes
+      kwargs["max_kv_window"] = max_kv_window
     elif gpu_utils.is_sm80():
       kernel_fn = sm80.flash_attention_vjp_kernel
     else:
@@ -211,12 +232,19 @@ class PallasMosaicGpuFlashAttentionVjp(
     dv = dv.astype(orig_v_dtype)
     return base.DotProductAttentionGrads(q=dq, k=dk, v=dv, bias=dbias), None
 
+  @property
+  @override
+  def _use_on_disk_autotuning_cache(self) -> bool:
+    return self.max_workspace_bytes == sm100.DEFAULT_MAX_WORKSPACE_BYTES
+
   @override
   def _get_heuristics_config(
       self, ba: op.BoundArguments
   ) -> Config | sm100.Config:
     if gpu_utils.is_sm100():
-      return sm100.get_heuristics_config(ba)
+      return sm100.get_heuristics_config(
+          ba, max_workspace_bytes=self.max_workspace_bytes
+      )
     if gpu_utils.is_sm80():
       return sm80.get_heuristics_config(ba)
     return sm90.get_heuristics_config(ba)
@@ -226,7 +254,9 @@ class PallasMosaicGpuFlashAttentionVjp(
       self, ba: op.BoundArguments
   ) -> set[Config | sm100.Config]:
     if gpu_utils.is_sm100():
-      return sm100.get_autotuning_configs(ba)  # pyrefly: ignore[bad-return]
+      return sm100.get_autotuning_configs(  # pyrefly: ignore[bad-return]
+          ba, max_workspace_bytes=self.max_workspace_bytes
+      )
     if gpu_utils.is_sm80():
       return sm80.get_autotuning_configs(ba)
     return sm90.get_autotuning_configs(ba)

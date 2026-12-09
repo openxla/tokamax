@@ -215,7 +215,13 @@ class PallasMosaicGpuFlashAttentionTest(test_base.AttentionTestBase):
     configs = vjp_fn._get_autotuning_configs(vjp_ba)
     self.assertNotEmpty(configs)
     if gpu_utils.is_sm100():
-      for cfg in configs:
+      split_configs = [
+          c
+          for c in configs
+          if isinstance(c, fa_vjp.sm100.Config) and c.schedule == "split_dq_dkv"
+      ]
+      self.assertNotEmpty(split_configs)
+      for cfg in split_configs:
         self.assertEqual(cfg.num_stages, 1)
     else:
       for cfg in configs:
@@ -754,7 +760,10 @@ class PallasMosaicGpuFlashAttentionTest(test_base.AttentionTestBase):
     # 4. `fold_q_sequence_heads=True` forward + VJP.
     fold_impl = fa.PallasMosaicGpuFlashAttention(
         config=fa.ConfigSM80(
-            block_q=64, block_kv=64, num_stages=2, num_wgs=1,
+            block_q=64,
+            block_kv=64,
+            num_stages=2,
+            num_wgs=1,
             fold_q_sequence_heads=True,
         ),
         vjp=vjp_fn,
@@ -846,6 +855,7 @@ class PallasMosaicGpuFlashAttentionTest(test_base.AttentionTestBase):
         atol=0.02,
         test_vjp=False,
     )
+
 
 # TODO: Add manual partitioning test.
 
