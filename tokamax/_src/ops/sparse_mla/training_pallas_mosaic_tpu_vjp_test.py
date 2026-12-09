@@ -15,14 +15,18 @@
 """Tests for Pallas Mosaic TPU training SparseMLA backward VJP & SC scatter."""
 
 import dataclasses
+import types
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax import export
 from jax.experimental import checkify
 from jax.extend import backend
 import jax.numpy as jnp
 import numpy as np
+from tokamax._src.ops import op as op_lib
 from tokamax._src.ops.sparse_mla import api
 from tokamax._src.ops.sparse_mla import training_base
 from tokamax._src.ops.sparse_mla import training_pallas_mosaic_tpu as tpu_op
@@ -75,12 +79,19 @@ def _make_inputs(
   q_nope = jnp.asarray(
       rng.standard_normal((b, t, h, d_nope)) * 0.25, dtype=dtype
   )
-  q_rope = jnp.asarray(
-      rng.standard_normal((b, t, h, d_rope)) * 0.25, dtype=dtype
-  )
-  q = jnp.concatenate([q_nope, q_rope], axis=-1)
   k_nope = jnp.asarray(rng.standard_normal((b, s, d_nope)) * 0.25, dtype=dtype)
-  k_rope = jnp.asarray(rng.standard_normal((b, s, d_rope)) * 0.25, dtype=dtype)
+  if d_rope > 0:
+    q_rope = jnp.asarray(
+        rng.standard_normal((b, t, h, d_rope)) * 0.25, dtype=dtype
+    )
+    k_rope = jnp.asarray(
+        rng.standard_normal((b, s, d_rope)) * 0.25, dtype=dtype
+    )
+    q = jnp.concatenate([q_nope, q_rope], axis=-1)
+  else:
+    q_rope = None
+    k_rope = None
+    q = q_nope
   do = jnp.asarray(rng.standard_normal((b, t, h, d_nope)) * 0.25, dtype=dtype)
   topk = jnp.stack(
       [
@@ -107,7 +118,7 @@ def _make_inputs(
 def _ref_grads(
     q: jax.Array,
     k_nope: jax.Array,
-    k_rope: jax.Array,
+    k_rope: jax.Array | None,
     topk: jax.Array,
     do: jax.Array,
     *,
@@ -148,8 +159,12 @@ class ScatterMetadataAndAfterTest(absltest.TestCase):
   def test_dl_row_width_safe_lse_and_sink_grad(self):
     self.assertEqual(vjp_kernel.dl_row_width(256, 64), 384)
     self.assertEqual(vjp_kernel.dl_row_width(512, 64), 640)
+    self.assertEqual(vjp_kernel.dl_row_width(256, 0), 256)
+    self.assertEqual(vjp_kernel.dl_row_width(512), 512)
     with self.assertRaises(ValueError):
       vjp_kernel.dl_row_width(0, 64)
+    with self.assertRaises(ValueError):
+      vjp_kernel.dl_row_width(256, -64)
 
     lse = jnp.array([1.5, float("-inf"), float("nan")], dtype=jnp.float32)
     safe = vjp_kernel.safe_lse(lse)
@@ -268,7 +283,6 @@ class ScatterMetadataAndAfterTest(absltest.TestCase):
         seg=128,
         num_chunks=2,
         cap=2,
-        keep_every_block=True,
         use_bitonic=False,
         interpret=_interpret(),
     )
@@ -289,12 +303,14 @@ class BwdStagedAndKdTeacherTest(parameterized.TestCase):
       ("d256_r64_sinks", 256, 64, True),
       ("d512_r64_no_sinks", 512, 64, False),
       ("d512_r64_sinks", 512, 64, True),
+      ("d256_r0_no_sinks", 256, 0, False),
+      ("d512_r0_sinks", 512, 0, True),
   )
   def test_bwd_matches_xla_grad_dims_and_sinks(
       self, d_nope: int, d_rope: int, with_sinks: bool
   ):
     q, _, _, k_nope, k_rope, topk, sinks, do = _make_inputs(
-        seed=110 + d_nope + int(with_sinks),
+        seed=110 + d_nope + d_rope + int(with_sinks),
         b=1,
         t=8,
         s=64,
@@ -310,7 +326,7 @@ class BwdStagedAndKdTeacherTest(parameterized.TestCase):
     dq, dqr, dkn, dkr, ds = vjp_kernel.sparse_mla_bwd_single(
         q[0],
         k_nope[0],
-        k_rope[0],
+        None if k_rope is None else k_rope[0],
         topk[0],
         out_ref[0],
         lse_ref[0],
@@ -326,7 +342,6 @@ class BwdStagedAndKdTeacherTest(parameterized.TestCase):
     self.assertIsNone(dqr)
     self.assertEqual(dq.dtype, q.dtype)
     self.assertEqual(dkn.dtype, k_nope.dtype)
-    self.assertEqual(dkr.dtype, k_rope.dtype)
     np.testing.assert_allclose(
         np.asarray(dq.astype(jnp.float32)),
         np.asarray(dq_ref[0].astype(jnp.float32)),
@@ -339,13 +354,20 @@ class BwdStagedAndKdTeacherTest(parameterized.TestCase):
         rtol=5e-2,
         atol=5e-2,
     )
-    np.testing.assert_allclose(
-        np.asarray(dkr.astype(jnp.float32)),
-        np.asarray(dkr_ref[0].astype(jnp.float32)),
-        rtol=5e-2,
-        atol=5e-2,
-    )
+    if k_rope is not None:
+      self.assertIsNotNone(dkr)
+      assert dkr is not None and dkr_ref is not None
+      self.assertEqual(dkr.dtype, k_rope.dtype)
+      np.testing.assert_allclose(
+          np.asarray(dkr.astype(jnp.float32)),
+          np.asarray(dkr_ref[0].astype(jnp.float32)),
+          rtol=5e-2,
+          atol=5e-2,
+      )
+    else:
+      self.assertIsNone(dkr)
     if with_sinks:
+      self.assertIsNotNone(ds)
       assert ds is not None and ds_ref is not None
       np.testing.assert_allclose(
           np.asarray(ds), np.asarray(ds_ref), rtol=2e-2, atol=2e-2
@@ -388,7 +410,7 @@ class BwdStagedAndKdTeacherTest(parameterized.TestCase):
         subt_bwd=2,
         interpret=_interpret(),
     )
-    assert ds_def is not None and ds_ref is not None
+    assert ds_def is not None and ds_ref is not None and dkr_def is not None
     np.testing.assert_allclose(
         np.asarray(dq_def.astype(jnp.float32)),
         np.asarray(dq_ref[0].astype(jnp.float32)),
@@ -433,7 +455,7 @@ class BwdStagedAndKdTeacherTest(parameterized.TestCase):
         use_bitonic_meta=True,
         interpret=_interpret(),
     )
-    assert ds_bt is not None
+    assert ds_bt is not None and dkr_bt is not None
     np.testing.assert_array_equal(
         np.asarray(dq_bt.astype(jnp.float32)),
         np.asarray(dq_def.astype(jnp.float32)),
@@ -490,7 +512,13 @@ class BwdStagedAndKdTeacherTest(parameterized.TestCase):
         use_bitonic_meta=False,
         interpret=_interpret(),
     )
-    assert dq_r is not None and ds_u is not None and ds_s is not None
+    assert (
+        dq_r is not None
+        and ds_u is not None
+        and ds_s is not None
+        and dkr_u is not None
+        and dkr_s is not None
+    )
     dq_joined = jnp.concatenate([dq_n, dq_r], axis=-1)
     np.testing.assert_array_equal(
         np.asarray(dq_u.astype(jnp.float32)),
@@ -580,6 +608,7 @@ class BwdStagedAndKdTeacherTest(parameterized.TestCase):
         use_bitonic_meta=False,
         interpret=_interpret(),
     )
+    assert dkr is not None
     self.assertFalse(bool(jnp.any(jnp.isnan(dq))))
     self.assertFalse(bool(jnp.any(jnp.isnan(dkn))))
     self.assertFalse(bool(jnp.any(jnp.isnan(dkr))))
@@ -648,6 +677,7 @@ class BwdStagedAndKdTeacherTest(parameterized.TestCase):
           scatter_mode="invalid",  # type: ignore[arg-type]
           interpret=_interpret(),
       )
+    assert dkr_gate is not None and dkr_slot is not None
     np.testing.assert_array_equal(
         np.asarray(dq_gate.astype(jnp.float32)),
         np.asarray(dq_slot.astype(jnp.float32)),
@@ -691,7 +721,7 @@ class BwdStagedAndKdTeacherTest(parameterized.TestCase):
     meta = metas[0]
     packed = fwd_kernel.pack_latent_padded(k_nope[0], k_rope[0])
     staged = fwd_kernel.stage_latent_rows(
-        packed, fwd_kernel.staged_indices(meta, 64), meta.num_seg * seg
+        packed, meta.x_rows, meta.num_seg * seg
     )
     q_blk = q[0].reshape(2, qb * h, 320)
     out_blk, stats_blk = fwd_kernel.fwd_staged(
@@ -701,8 +731,7 @@ class BwdStagedAndKdTeacherTest(parameterized.TestCase):
         d_nope=256,
         d_rope=64,
         attention_sinks=sinks,
-        with_max=True,
-        own_max=True,
+        with_lse_ns=True,
         blocked=True,
         interpret=_interpret(),
     )
@@ -754,7 +783,7 @@ class BwdStagedAndKdTeacherTest(parameterized.TestCase):
 
     # Fused in-bwd KL loss & d/dlogq vs exact JAX autodiff (including logq = 0
     # balanced-tie point on a selected slot).
-    mem = fwd_kernel.segment_mem(meta)[:n_seg]
+    mem = meta.x_mem[:n_seg]
     r_idx = jnp.arange(qb, dtype=jnp.int32)[None, :, None]
     sel = (jnp.bitwise_and(jnp.right_shift(mem, r_idx), 1) == 1)
     sel_coords = np.argwhere(np.asarray(sel))
@@ -829,18 +858,13 @@ class BwdStagedAndKdTeacherTest(parameterized.TestCase):
     meta = metas[0]
     packed = fwd_kernel.pack_latent_padded(k_nope[0], k_rope[0])
     staged = fwd_kernel.stage_latent_rows(
-        packed, fwd_kernel.staged_indices(meta, 64), meta.num_seg * seg
+        packed, meta.x_rows, meta.num_seg * seg
     )
     q_blk = q[0].reshape(2, qb * h, 320)
     qn_blk = q_nope[0].reshape(2, qb * h, 256)
     qr_blk = q_rope[0].reshape(2, qb * h, 64)
     lns_blk = jnp.zeros((2, qb * h, 1), dtype=jnp.float32)
 
-    meta_2p = dataclasses.replace(meta, num_parts=2)
-    with self.assertRaisesRegex(ValueError, "num_parts == 1"):
-      vjp_kernel.kd_teacher_staged(
-          q_blk, staged, lns_blk, meta_2p, heads=h, d_nope=256, d_rope=64
-      )
     with self.assertRaisesRegex(ValueError, "staged shape"):
       vjp_kernel.kd_teacher_staged(
           q_blk, staged[:seg], lns_blk, meta, heads=h, d_nope=256, d_rope=64
@@ -927,14 +951,274 @@ class BwdStagedAndKdTeacherTest(parameterized.TestCase):
     err_ok, _ = jax.jit(checkify.checkify(lambda: _run_bwd_capped(8)))()
     err_ok.throw()
 
+    # Reuse TrainingMeta across forward and backward (bitwise identical) and
+    # verify non-checkify overflow inspection with check_overflow=False.
+    meta_shared = fwd_kernel.build_training_meta(
+        topk[0], 64, qb=qb, seg=seg, num_chunks=1, interpret=_interpret()
+    )
+    out_m, (lse_m, _) = fwd_kernel.sparse_mla_fwd_single(
+        q[0],
+        k_nope[0],
+        k_rope[0],
+        topk[0],
+        qb=qb,
+        seg=seg,
+        meta=meta_shared,
+        interpret=_interpret(),
+    )
+    grads_reuse = vjp_kernel.sparse_mla_bwd_single(
+        q[0],
+        k_nope[0],
+        k_rope[0],
+        topk[0],
+        out_m,
+        lse_m,
+        do[0],
+        qb=qb,
+        seg=seg,
+        subt_bwd=1,
+        meta=meta_shared,
+        interpret=_interpret(),
+    )
+    grads_fresh = vjp_kernel.sparse_mla_bwd_single(
+        q[0],
+        k_nope[0],
+        k_rope[0],
+        topk[0],
+        out_m,
+        lse_m,
+        do[0],
+        qb=qb,
+        seg=seg,
+        subt_bwd=1,
+        interpret=_interpret(),
+    )
+    for gr, gf in zip(grads_reuse, grads_fresh, strict=True):
+      if gf is None:
+        self.assertIsNone(gr)
+      else:
+        assert gr is not None
+        np.testing.assert_array_equal(
+            np.asarray(gr.astype(jnp.float32)),
+            np.asarray(gf.astype(jnp.float32)),
+        )
+
+    meta_ovf = fwd_kernel.build_training_meta(
+        topk_ovf,
+        1024,
+        qb=4,
+        seg=128,
+        num_chunks=2,
+        cap=2,
+        interpret=_interpret(),
+    )
+    self.assertTrue(bool(jnp.all(meta_ovf.overflow)))
+    err_no_chk, (dq_ovf, _, dkn_ovf, dkr_ovf, _) = jax.jit(
+        checkify.checkify(
+            lambda: vjp_kernel.sparse_mla_bwd_single(
+                q_ovf[0],
+                kn_ovf[0],
+                kr_ovf[0],
+                topk_ovf,
+                out_ovf,
+                lse_ovf,
+                do_ovf[0],
+                qb=4,
+                seg=128,
+                num_chunks=2,
+                subt_bwd=1,
+                meta=meta_ovf,
+                check_overflow=False,
+                interpret=_interpret(),
+            )
+        )
+    )()
+    err_no_chk.throw()
+    self.assertEqual(dq_ovf.shape, q_ovf[0].shape)
+    assert dkr_ovf is not None
+    for arr in (dq_ovf, dkn_ovf, dkr_ovf):
+      self.assertTrue(bool(jnp.all(jnp.isfinite(arr))))
+    err_meta_chk, _ = jax.jit(
+        checkify.checkify(
+            lambda: vjp_kernel.sparse_mla_bwd_single(
+                q_ovf[0],
+                kn_ovf[0],
+                kr_ovf[0],
+                topk_ovf,
+                out_ovf,
+                lse_ovf,
+                do_ovf[0],
+                qb=4,
+                seg=128,
+                num_chunks=2,
+                subt_bwd=1,
+                meta=meta_ovf,
+                check_overflow=True,
+                interpret=_interpret(),
+            )
+        )
+    )()
+    with self.assertRaisesRegex(
+        checkify.JaxRuntimeError, "segment capacity overflow"
+    ):
+      err_meta_chk.throw()
+
+  @parameterized.named_parameters(
+      ("b2_with_rope_sinks", 2, 64, True),
+      ("b1_nope_only", 1, 0, True),
+      ("b1_no_sinks", 1, 64, False),
+  )
+  def test_dlse_swa_merge_mosaic_tpu_matches_xla(
+      self, batch_size: int, d_rope: int, with_sinks: bool
+  ):
+    q, _, _, k_nope, k_rope, topk, sinks, do = _make_inputs(
+        seed=560 + batch_size + d_rope + int(with_sinks),
+        b=batch_size,
+        t=8,
+        s=64,
+        h=8,
+        k=16,
+        d_nope=256,
+        d_rope=d_rope,
+        with_sinks=with_sinks,
+        num_masked_rows=1,
+    )
+    rng = np.random.default_rng(561 + d_rope + int(with_sinks))
+    s_swa = 8
+    swa_kn = jnp.asarray(
+        rng.standard_normal((batch_size, s_swa, 256)) * 0.25,
+        dtype=jnp.bfloat16,
+    )
+    if d_rope > 0:
+      swa_kr = jnp.asarray(
+          rng.standard_normal((batch_size, s_swa, d_rope)) * 0.25,
+          dtype=jnp.bfloat16,
+      )
+    else:
+      swa_kr = None
+    swa_idx = jnp.broadcast_to(
+        jnp.arange(s_swa, dtype=jnp.int32), (batch_size, 8, s_swa)
+    )
+    sm_scale = 0.25
+    lse_weights = jnp.asarray(
+        rng.uniform(-8.0, 8.0, size=(batch_size, 8, 8)), dtype=jnp.float32
+    )
+    # Keep nonzero weight on masked empty row 0 to verify NaN-free zero grad.
+    lse_weights = lse_weights.at[:, 0, :].set(3.0)
+    mosaic_op = tpu_op.PallasMosaicTpuSparseMlaTraining(
+        config=tpu_op.Config(qb=4, seg=128, row_split=2),
+        vjp=vjp_op.PallasMosaicTpuSparseMlaTrainingVjp(
+            config=vjp_op.Config(
+                qb=4, seg=128, subt_bwd=1, scatter_key_tile=256
+            ),
+            bypass_device_check=True,
+        ),
+        bypass_device_check=True,
+    )
+
+    def _swa_merge_loss(impl, q_, kn_, kr_, sk_, stop_lse: bool = False):
+      o_sp, (lse_sp, _) = api.sparse_mla_training(
+          q_,
+          kn_,
+          topk,
+          k_rope=kr_,
+          attention_sinks=sk_,
+          sm_scale=sm_scale,
+          return_residuals=True,
+          implementation=impl,
+      )
+      if stop_lse:
+        lse_sp = jax.lax.stop_gradient(lse_sp)
+      o_swa, (lse_swa, _) = training_reference.sparse_mla_training_reference(
+          q_, swa_kn, swa_idx, k_rope=swa_kr, sm_scale=sm_scale
+      )
+      lse_tot = jnp.logaddexp(lse_swa, lse_sp)
+      w_swa = jnp.exp(lse_swa - lse_tot)[..., None]
+      w_sp = jnp.exp(lse_sp - lse_tot)[..., None]
+      out = w_swa * o_swa.astype(jnp.float32) + w_sp * o_sp.astype(jnp.float32)
+      return jnp.sum(out * do.astype(jnp.float32)) + jnp.sum(
+          lse_sp * lse_weights
+      )
+
+    argnums = tuple(
+        i
+        for i, v in enumerate((None, q, k_nope, k_rope, sinks))
+        if v is not None
+    )
+    val_tpu, grads_tpu = jax.value_and_grad(_swa_merge_loss, argnums=argnums)(
+        mosaic_op, q, k_nope, k_rope, sinks
+    )
+    val_xla, grads_xla = jax.value_and_grad(_swa_merge_loss, argnums=argnums)(
+        "xla", q, k_nope, k_rope, sinks
+    )
+    _, grads_no_lse = jax.value_and_grad(
+        lambda *a: _swa_merge_loss(*a, stop_lse=True), argnums=argnums
+    )("xla", q, k_nope, k_rope, sinks)
+    np.testing.assert_allclose(
+        np.asarray(val_tpu), np.asarray(val_xla), rtol=4e-2, atol=4e-2
+    )
+    for gt, gx, g_no in zip(grads_tpu, grads_xla, grads_no_lse, strict=True):
+      self.assertTrue(bool(jnp.all(jnp.isfinite(gt))))
+      self.assertGreater(
+          float(
+              jnp.max(
+                  jnp.abs(gx.astype(jnp.float32) - g_no.astype(jnp.float32))
+              )
+          ),
+          0.2,
+      )
+      np.testing.assert_allclose(
+          np.asarray(gt.astype(jnp.float32)),
+          np.asarray(gx.astype(jnp.float32)),
+          rtol=5e-2,
+          atol=5e-2,
+      )
+
+    # Pure-lse gradient (dout=0) via direct op(...) call matches XLA.
+    def _pure_lse_loss(fn, q_, kn_, kr_, sk_):
+      _, (lse_sp, _) = fn(
+          q_,
+          kn_,
+          topk,
+          k_rope=kr_,
+          attention_sinks=sk_,
+          sm_scale=sm_scale,
+          return_residuals=True,
+      )
+      return jnp.sum(lse_sp * lse_weights)
+
+    pure_tpu = jax.grad(_pure_lse_loss, argnums=argnums)(
+        mosaic_op, q, k_nope, k_rope, sinks
+    )
+    pure_xla = jax.grad(_pure_lse_loss, argnums=argnums)(
+        training_base.SparseMlaTraining(), q, k_nope, k_rope, sinks
+    )
+    for gt, gx in zip(pure_tpu, pure_xla, strict=True):
+      self.assertTrue(bool(jnp.all(jnp.isfinite(gt))))
+      self.assertGreater(float(jnp.max(jnp.abs(gx.astype(jnp.float32)))), 0.2)
+      np.testing.assert_allclose(
+          np.asarray(gt.astype(jnp.float32)),
+          np.asarray(gx.astype(jnp.float32)),
+          rtol=5e-2,
+          atol=5e-2,
+      )
+    # Empty row 0 with nonzero dlse has zero q gradient even without sinks.
+    np.testing.assert_array_equal(
+        np.asarray(pure_tpu[0][:, 0].astype(jnp.float32)), 0.0
+    )
+
 
 class PallasMosaicTpuVjpOpTest(parameterized.TestCase):
 
   def test_vjp_config_heuristics_and_base_vjp(self):
     op = vjp_op.PallasMosaicTpuSparseMlaTrainingVjp()
     self.assertFalse(op.supports_symbolic_shapes)
+    self.assertTrue(vjp_op.Config().use_gather_slots)
+    self.assertEqual(vjp_op.Config().scatter_load_slots, 4)
     with self.assertRaises(ValueError):
       vjp_op.Config(scatter_mode="invalid")  # type: ignore[arg-type]
+    with self.assertRaises(ValueError):
+      vjp_op.Config(scatter_load_slots=1)
     ba = op.bind(
         (
             jax.ShapeDtypeStruct((1, 16, 8), jnp.float32),
@@ -950,8 +1234,74 @@ class PallasMosaicTpuVjpOpTest(parameterized.TestCase):
     cfg = op._get_heuristics_config(ba)
     self.assertEqual(cfg.qb, 16)
     self.assertEqual(cfg.scatter_mode, "fence")
+    self.assertEqual(
+        cfg.scatter_load_slots, vjp_kernel.default_scatter_load_slots(384)
+    )
     self.assertGreaterEqual(cfg.subt_bwd, 1)
     self.assertIsNone(cfg.vmem_limit_bytes)
+
+    # Verify SPMEM-aware slot selection for both 4 MiB (v6e) and 8 MiB (7x).
+    tpu6e = types.SimpleNamespace(
+        num_sublanes=8,
+        sparse_core=types.SimpleNamespace(
+            num_subcores=16, num_lanes=8, vmem_capacity_bytes=256 * 1024
+        ),
+    )
+    tpu7x = types.SimpleNamespace(
+        num_sublanes=8,
+        sparse_core=types.SimpleNamespace(
+            num_subcores=16, num_lanes=16, vmem_capacity_bytes=512 * 1024
+        ),
+    )
+    with mock.patch.object(
+        vjp_kernel.pltpu, "is_tpu_device", return_value=True
+    ):
+      with mock.patch.object(
+          vjp_kernel.pltpu, "get_tpu_info", return_value=tpu6e
+      ):
+        self.assertEqual(vjp_kernel.default_scatter_load_slots(256), 4)
+        self.assertEqual(vjp_kernel.default_scatter_load_slots(384), 2)
+        self.assertEqual(
+            vjp_kernel.default_scatter_load_slots(384, key_tile=256), 4
+        )
+      with mock.patch.object(
+          vjp_kernel.pltpu, "get_tpu_info", return_value=tpu7x
+      ):
+        self.assertEqual(vjp_kernel.default_scatter_load_slots(384), 4)
+        self.assertEqual(vjp_kernel.default_scatter_load_slots(640), 4)
+        self.assertEqual(vjp_kernel.default_scatter_load_slots(768), 2)
+
+    # Wide dlw > 640 drops scatter_load_slots to 2 for SparseCore tile memory.
+    ba_wide = op.bind(
+        (
+            jax.ShapeDtypeStruct((1, 16, 8), jnp.float32),
+            jax.ShapeDtypeStruct((1, 16, 8), jnp.float32),
+        ),
+        jax.ShapeDtypeStruct((1, 16, 8, 768), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 16, 8, 768), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 16, 8, 832), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 64, 768), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 16, 16), jnp.int32),
+        k_rope=jax.ShapeDtypeStruct((1, 64, 64), jnp.bfloat16),
+    )
+    self.assertEqual(op._get_heuristics_config(ba_wide).scatter_load_slots, 2)
+
+    # k_rope=None (d_rope=0) is supported in heuristics and autotuning.
+    ba_nope = op.bind(
+        (
+            jax.ShapeDtypeStruct((1, 16, 8), jnp.float32),
+            jax.ShapeDtypeStruct((1, 16, 8), jnp.float32),
+        ),
+        jax.ShapeDtypeStruct((1, 16, 8, 256), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 16, 8, 256), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 16, 8, 256), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 64, 256), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 16, 16), jnp.int32),
+        k_rope=None,
+    )
+    cfg_nope = op._get_heuristics_config(ba_nope)
+    self.assertEqual(cfg_nope.scatter_load_slots, 4)
+    self.assertIn(cfg_nope, op._get_autotuning_configs(ba_nope))
 
     # Large shape (T=8192, H=128, K=2048, d_nope=512, d_rope=64) must chunk
     # enough to keep float32 partial dL within the HBM budget.
@@ -1110,6 +1460,105 @@ class PallasMosaicTpuVjpOpTest(parameterized.TestCase):
         atol=3e-2,
     )
 
+    # Op.replace(bypass_device_check=True), bypass_device_check_context
+    # (including deferred jax.vjp outside the context), residual checkpoint
+    # names, and autotuning_cache_miss_fallback work with return_residuals=True.
+    replaced_op = tpu_op.PallasMosaicTpuSparseMlaTraining().replace(
+        bypass_device_check=True,
+        residual_checkpoint_name="mla_res",
+    )
+    self.assertFalse(
+        isinstance(
+            replaced_op.vjp, vjp_op.PallasMosaicTpuSparseMlaTrainingVjp
+        )
+        and replaced_op.vjp.bypass_device_check
+    )
+    dq_rep = jax.grad(
+        lambda q_: jnp.sum(
+            replaced_op(
+                q_,
+                k_nope,
+                topk,
+                k_rope=k_rope,
+                return_residuals=True,
+            )[1][0]
+        )
+    )(q)
+    self.assertEqual(dq_rep.shape, q.shape)
+
+    default_op = tpu_op.PallasMosaicTpuSparseMlaTraining()
+    with op_lib.bypass_device_check_context():
+      _, vjp_fn = jax.vjp(
+          lambda q_: default_op(
+              q_,
+              k_nope,
+              topk,
+              k_rope=k_rope,
+              return_residuals=True,
+          ),
+          q,
+      )
+    (dq_ctx,) = vjp_fn((
+        jnp.zeros_like(out_ref),
+        (jnp.ones_like(lse_ref), jnp.zeros_like(lse_ref)),
+    ))
+    np.testing.assert_array_equal(
+        np.asarray(dq_ctx.astype(jnp.float32)),
+        np.asarray(dq_rep.astype(jnp.float32)),
+    )
+
+    # autotuning_cache_miss_fallback propagates to VJP on return_residuals=True.
+    err_op = tpu_op.PallasMosaicTpuSparseMlaTraining(
+        config=tpu_op.Config(qb=4, seg=128, row_split=2),
+        bypass_device_check=True,
+        autotuning_cache_miss_fallback="error",
+    )
+    with self.assertRaisesRegex(ValueError, "No config found"):
+      jax.grad(
+          lambda q_: jnp.sum(
+              err_op(
+                  q_, k_nope, topk, k_rope=k_rope, return_residuals=True
+              )[1][0]
+          )
+      )(q)
+
+    with self.assertRaisesRegex(ValueError, "q_rope requires k_rope"):
+      base_vjp.bind(
+          (lse_ref[:1], lse_ref[:1]),
+          out_ref[:1],
+          do[:1],
+          q[:1, :, :, :256],
+          k_nope[:1],
+          topk[:1],
+          q_rope=jnp.zeros((1, 8, 8, 64), dtype=jnp.bfloat16),
+          k_rope=None,
+      )
+    with self.assertRaisesRegex(ValueError, "dlse shape"):
+      op.replace(bypass_device_check=True).run_with_dlse(
+          lse_ref[:1],
+          out_ref[:1],
+          do[:1],
+          jnp.zeros((2, 8, 8), dtype=jnp.float32),
+          q[:1],
+          k_nope[:1],
+          topk[:1],
+          k_rope=k_rope[:1],
+      )
+    (sym_t,) = export.symbolic_shape("t")
+    with self.assertRaisesRegex(NotImplementedError, "symbolic shapes"):
+      jax.eval_shape(
+          lambda l_, o_, do_, q_, kn_, idx_, kr_: op.replace(
+              bypass_device_check=True
+          ).run_with_dlse(l_, o_, do_, None, q_, kn_, idx_, k_rope=kr_),
+          jax.ShapeDtypeStruct((1, sym_t, 8), jnp.float32),
+          jax.ShapeDtypeStruct((1, sym_t, 8, 256), jnp.bfloat16),
+          jax.ShapeDtypeStruct((1, sym_t, 8, 256), jnp.bfloat16),
+          jax.ShapeDtypeStruct((1, sym_t, 8, 320), jnp.bfloat16),
+          jax.ShapeDtypeStruct((1, 64, 256), jnp.bfloat16),
+          jax.ShapeDtypeStruct((1, sym_t, 16), jnp.int32),
+          jax.ShapeDtypeStruct((1, 64, 64), jnp.bfloat16),
+      )
+
   @parameterized.parameters(False, True)
   def test_packed_multi_doc_straddling_and_tail_padding_grad(
       self, with_sinks: bool
@@ -1141,7 +1590,14 @@ class PallasMosaicTpuVjpOpTest(parameterized.TestCase):
     mosaic_op = tpu_op.PallasMosaicTpuSparseMlaTraining(
         config=tpu_op.Config(qb=4, seg=128, row_split=2),
         vjp=vjp_op.PallasMosaicTpuSparseMlaTrainingVjp(
-            config=vjp_op.Config(qb=4, seg=128, subt_bwd=1),
+            config=vjp_op.Config(
+                qb=4,
+                seg=128,
+                subt_bwd=1,
+                scatter_load_slots=vjp_kernel.default_scatter_load_slots(
+                    vjp_kernel.dl_row_width(d_nope, d_rope)
+                ),
+            ),
             bypass_device_check=True,
         ),
         bypass_device_check=True,
@@ -1341,33 +1797,203 @@ class PallasMosaicTpuVjpOpTest(parameterized.TestCase):
       vjp_kernel.sc_scatter_add_det_inplace(
           dls, keyss, rngs[:1], acc0, key_tile=256
       )
-    with self.assertRaisesRegex(ValueError, "nbuf"):
-      vjp_kernel.sc_scatter_add_det_inplace(
-          dls, keyss, rngs, acc0, key_tile=256, nbuf=0, prefetch=False
-      )
     with self.assertRaisesRegex(ValueError, "num_sc_cores"):
       vjp_kernel.sc_scatter_add_det_vec(
           dls, keyss, rngs, acc0, key_tile=256, num_sc_cores=0
       )
-    out_fence_1 = vjp_kernel.sc_scatter_add_det_inplace(
-        dls, keyss, rngs, acc0, key_tile=256, fence=True, debug_checks=True
+    with self.assertRaisesRegex(ValueError, "load_slots"):
+      vjp_kernel.sc_scatter_add_det_inplace(
+          dls, keyss, rngs, acc0, key_tile=256, load_slots=1
+      )
+    with self.assertRaisesRegex(ValueError, "2D rngs"):
+      vjp_kernel.sc_scatter_add_det_inplace(
+          dls,
+          keyss,
+          [jnp.zeros((rngs[0].shape[0], 0), jnp.int32)] * len(dls),
+          acc0,
+          key_tile=256,
+      )
+    with self.assertRaisesRegex(ValueError, "2D rngs"):
+      vjp_kernel.sc_scatter_add_det_inplace(
+          dls,
+          keyss,
+          [jnp.zeros((rngs[0].shape[0],), jnp.int32)] * len(dls),
+          acc0,
+          key_tile=256,
+      )
+    out_fence_2slot = vjp_kernel.sc_scatter_add_det_inplace(
+        dls,
+        keyss,
+        rngs,
+        acc0,
+        key_tile=256,
+        load_slots=2,
+        fence=True,
+        debug_checks=True,
     )
-    out_fence_2 = vjp_kernel.sc_scatter_add_det_inplace(
-        dls, keyss, rngs, acc0, key_tile=256, fence=True, debug_checks=True
+    out_fence_4slot_1 = vjp_kernel.sc_scatter_add_det_inplace(
+        dls,
+        keyss,
+        rngs,
+        acc0,
+        key_tile=256,
+        load_slots=4,
+        fence=True,
+        debug_checks=True,
+    )
+    out_fence_4slot_2 = vjp_kernel.sc_scatter_add_det_inplace(
+        dls,
+        keyss,
+        rngs,
+        acc0,
+        key_tile=256,
+        load_slots=4,
+        fence=True,
+        debug_checks=True,
     )
     out_vec = vjp_kernel.sc_scatter_add_det_vec(
         dls, keyss, rngs, acc0, key_tile=256, debug_checks=True
     )
-    # Cross-run bitwise determinism for fenced scatter-add and exact match vs
-    # vec and XLA reference.
+    # Cross-run bitwise determinism for 4-slot deep scatter and exact bitwise
+    # match across 2-slot, 4-slot, and vec scatter schedules.
     np.testing.assert_array_equal(
-        np.asarray(out_fence_1), np.asarray(out_fence_2)
+        np.asarray(out_fence_4slot_1), np.asarray(out_fence_4slot_2)
     )
     np.testing.assert_array_equal(
-        np.asarray(out_fence_1[:s]), np.asarray(out_vec[:s])
+        np.asarray(out_fence_4slot_1[:s]), np.asarray(out_fence_2slot[:s])
+    )
+    np.testing.assert_array_equal(
+        np.asarray(out_fence_4slot_1[:s]), np.asarray(out_vec[:s])
     )
     np.testing.assert_allclose(
-        np.asarray(out_fence_1[:s]), np.asarray(ref), rtol=1e-4, atol=1e-4
+        np.asarray(out_fence_4slot_1[:s]),
+        np.asarray(ref),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+    s_prod = 2048 * ncores
+    if vjp_kernel.default_scatter_load_slots(640, key_tile=2048) == 4:
+      # Verify production SparseCore tile memory width (dlw=640, key_tile=2048)
+      # fits 4 slots and matches 2 slots bitwise.
+      topk_prod = _make_distinct_topk(rng, 16, s_prod, 32, invalid_frac=0.1)
+      metas_prod, _, _ = fwd_kernel.build_chunk_metas_fwd(
+          topk_prod, s_prod, qb=4, seg=128, num_chunks=1, use_bitonic=False
+      )
+      metas_prod = vjp_kernel.attach_bwd_meta(
+          metas_prod, s_prod, key_tile=2048
+      )
+      m0 = metas_prod[0]
+      assert m0.x_keys is not None and m0.x_ranges_fine is not None
+      dl_prod = jnp.asarray(
+          rng.standard_normal((m0.num_seg_cap * 128, 640)) * 0.25,
+          dtype=jnp.float32,
+      )
+      acc_prod = jnp.zeros((s_prod, 640), dtype=jnp.float32)
+      out_p4 = vjp_kernel.sc_scatter_add_det_inplace(
+          [dl_prod],
+          [m0.x_keys],
+          [m0.x_ranges_fine],
+          acc_prod,
+          key_tile=2048,
+          load_slots=4,
+          fence=True,
+          debug_checks=True,
+      )
+      out_p2 = vjp_kernel.sc_scatter_add_det_inplace(
+          [dl_prod],
+          [m0.x_keys],
+          [m0.x_ranges_fine],
+          acc_prod,
+          key_tile=2048,
+          load_slots=2,
+          fence=True,
+          debug_checks=True,
+      )
+      np.testing.assert_array_equal(np.asarray(out_p4), np.asarray(out_p2))
+
+    # Concentrated-key stress test with key_tile=2048, nb_c=24, leading and
+    # interleaved empty blocks, nch >= 5 per active block (forcing slot
+    # wraparound and backpressure drain), plus an all-empty second input.
+    dlw_dense = (
+        384
+        if vjp_kernel.default_scatter_load_slots(384, key_tile=2048) == 4
+        else 256
+    )
+    _, _, nsub = vjp_kernel._sc_geometry()
+    sub_keys = 2048 // nsub
+    nb_c_dense = 24
+    t_dense = nb_c_dense * 4
+    topk_dense = np.full((t_dense, 32), -1, dtype=np.int32)
+    for blk in range(nb_c_dense):
+      if blk in (0, 2, 5, 11, 23):
+        continue
+      for r in range(4):
+        qi = blk * 4 + r
+        topk_dense[qi] = (
+            np.arange(32, dtype=np.int32) + r * 24
+        ) % sub_keys
+    topk_empty = np.full((t_dense, 32), -1, dtype=np.int32)
+    m_dense_list, _, _ = fwd_kernel.build_chunk_metas_fwd(
+        jnp.asarray(topk_dense), s_prod, qb=4, seg=128, num_chunks=1
+    )
+    m_empty_list, _, _ = fwd_kernel.build_chunk_metas_fwd(
+        jnp.asarray(topk_empty), s_prod, qb=4, seg=128, num_chunks=1
+    )
+    m_pair = vjp_kernel.attach_bwd_meta(
+        (m_dense_list[0], m_empty_list[0]), s_prod, key_tile=2048
+    )
+    dls_pair = [
+        jnp.asarray(
+            rng.standard_normal((m.num_seg_cap * 128, dlw_dense)) * 0.25,
+            dtype=jnp.float32,
+        )
+        for m in m_pair
+    ]
+    keyss_pair = [m.x_keys for m in m_pair if m.x_keys is not None]
+    rngs_pair = [
+        m.x_ranges_fine for m in m_pair if m.x_ranges_fine is not None
+    ]
+    # Verify active blocks hit >= 5 descriptors (nl > load_slots=4).
+    span0 = np.asarray(rngs_pair[0][1] - rngs_pair[0][0])
+    self.assertGreaterEqual(int(np.max(span0)), 5 * 16)
+    acc_dense = jnp.zeros((s_prod, dlw_dense), dtype=jnp.float32)
+    out_d4 = vjp_kernel.sc_scatter_add_det_inplace(
+        dls_pair,
+        keyss_pair,
+        rngs_pair,
+        acc_dense,
+        key_tile=2048,
+        load_slots=4,
+        fence=True,
+        debug_checks=True,
+    )
+    out_d2 = vjp_kernel.sc_scatter_add_det_inplace(
+        dls_pair,
+        keyss_pair,
+        rngs_pair,
+        acc_dense,
+        key_tile=2048,
+        load_slots=2,
+        fence=True,
+        debug_checks=True,
+    )
+    out_dv = vjp_kernel.sc_scatter_add_det_vec(
+        dls_pair,
+        keyss_pair,
+        rngs_pair,
+        acc_dense,
+        key_tile=2048,
+        debug_checks=True,
+    )
+    ref_dense = sum(
+        vjp_kernel.reduce_dl_xla(dl, keys, m, s_prod, dlw_dense)
+        for dl, keys, m in zip(dls_pair, keyss_pair, m_pair, strict=True)
+    )
+    np.testing.assert_array_equal(np.asarray(out_d4), np.asarray(out_d2))
+    np.testing.assert_array_equal(np.asarray(out_d4), np.asarray(out_dv))
+    np.testing.assert_allclose(
+        np.asarray(out_d4), np.asarray(ref_dense), rtol=1e-4, atol=1e-4
     )
 
   def test_sc_scatter_add_guards_out_of_tile_and_unsorted_topk(self):
@@ -1394,22 +2020,35 @@ class PallasMosaicTpuVjpOpTest(parameterized.TestCase):
     dl_expected = dl.at[:3].set(0.0)
     acc0 = jnp.zeros((s_pad, dlw), dtype=jnp.float32)
 
-    out_fence_bad = vjp_kernel.sc_scatter_add_det_inplace(
-        [dl], [keys_bad], [rngs], acc0, key_tile=256, fence=True,
-        debug_checks=True,
-    )
-    out_fence_exp = vjp_kernel.sc_scatter_add_det_inplace(
-        [dl_expected], [keys], [rngs], acc0, key_tile=256, fence=True,
-        debug_checks=True,
-    )
+    for load_slots in (2, 4):
+      out_fence_bad = vjp_kernel.sc_scatter_add_det_inplace(
+          [dl],
+          [keys_bad],
+          [rngs],
+          acc0,
+          key_tile=256,
+          load_slots=load_slots,
+          fence=True,
+          debug_checks=True,
+      )
+      out_fence_exp = vjp_kernel.sc_scatter_add_det_inplace(
+          [dl_expected],
+          [keys],
+          [rngs],
+          acc0,
+          key_tile=256,
+          load_slots=load_slots,
+          fence=True,
+          debug_checks=True,
+      )
+      np.testing.assert_array_equal(
+          np.asarray(out_fence_bad), np.asarray(out_fence_exp)
+      )
     out_vec_bad = vjp_kernel.sc_scatter_add_det_vec(
         [dl], [keys_bad], [rngs], acc0, key_tile=256, debug_checks=True
     )
     out_vec_exp = vjp_kernel.sc_scatter_add_det_vec(
         [dl_expected], [keys], [rngs], acc0, key_tile=256, debug_checks=True
-    )
-    np.testing.assert_array_equal(
-        np.asarray(out_fence_bad), np.asarray(out_fence_exp)
     )
     np.testing.assert_array_equal(
         np.asarray(out_vec_bad), np.asarray(out_vec_exp)
@@ -1441,8 +2080,53 @@ class PallasMosaicTpuVjpOpTest(parameterized.TestCase):
           use_bitonic_meta=True,
           debug_checks=True,
       )
+      assert dkr is not None
       for arr in (dq, dkn, dkr):
         self.assertTrue(bool(jnp.all(jnp.isfinite(arr))))
+
+    # Reusing a TrainingMeta pre-attached with scatter_key_tile=256 when calling
+    # sparse_mla_bwd_single(..., scatter_key_tile=2048) on small s=256 (where
+    # expected_edges is identical = ncores * nsub + 1) must recompute ranges.
+    q_s, _, _, kn_s, kr_s, topk_s, _, do_s = _make_inputs(
+        seed=813, b=1, t=8, s=256, h=8, k=16, d_nope=256, d_rope=64
+    )
+    out_s, lse_s, dq_s_ref, _, dkn_s_ref, dkr_s_ref, _ = _ref_grads(
+        q_s, kn_s, kr_s, topk_s, do_s
+    )
+    meta_s = fwd_kernel.build_training_meta(
+        topk_s[0], 256, qb=4, seg=128, num_chunks=1
+    )
+    meta_s_256 = dataclasses.replace(
+        meta_s,
+        metas=vjp_kernel.attach_bwd_meta(meta_s.metas, 256, key_tile=256),
+    )
+    self.assertEqual(meta_s_256.metas[0].x_key_tile, 256)
+    dq_s, _, dkn_s, dkr_s, _ = vjp_kernel.sparse_mla_bwd_single(
+        q_s[0],
+        kn_s[0],
+        kr_s[0],
+        topk_s[0],
+        out_s[0],
+        lse_s[0],
+        do_s[0],
+        qb=4,
+        seg=128,
+        scatter_key_tile=2048,
+        meta=meta_s_256,
+        debug_checks=True,
+    )
+    assert dkr_s is not None and dkr_s_ref is not None
+    for got, ref in (
+        (dq_s, dq_s_ref[0]),
+        (dkn_s, dkn_s_ref[0]),
+        (dkr_s, dkr_s_ref[0]),
+    ):
+      np.testing.assert_allclose(
+          np.asarray(got.astype(jnp.float32)),
+          np.asarray(ref.astype(jnp.float32)),
+          rtol=5e-2,
+          atol=5e-2,
+      )
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@
 #   S       keys per sequence
 #   H       attention heads
 #   D_nope  latent KV / value head dimension (multiple of 256 on TPU)
-#   D_rope  RoPE key head dimension (multiple of 64 on TPU)
+#   D_rope  RoPE key head dimension (0 or multiple of 64 on TPU)
 #   D_tot   D_nope + D_rope
 #   W       (D_nope + D_rope) // 2 packed u32 words per latent row
 #   W_pad   W rounded up to a 128-lane multiple for indirect SC gathers
@@ -28,10 +28,10 @@
 #   M       rows per query block: QB * H
 #   SEG     union slots per segment (multiple of 128)
 #   cap     static segment capacity per query chunk
-#   NL      output stats lanes (1: [lse], or 3: [lse, max_logit, lse_ns])
-#   SL      running-stat lane width (1 or 128)
+#   NL      output stats lanes (2: [lse, max_logit], or 3 with lse_ns)
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+import contextlib
 import dataclasses
 import functools
 import math
@@ -41,6 +41,7 @@ import jax
 from jax.experimental import checkify
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from jax.experimental.pallas import tpu_sc as plsc
 import jax.numpy as jnp
 from tokamax._src.ops.sparse_mla import training_meta
 from tokamax._src.ops.sparse_mla import training_reference
@@ -48,16 +49,21 @@ from tokamax._src.ops.sparse_mla import training_reference
 NEG_INF = float("-inf")
 M_FLOOR = training_reference.M_FLOOR
 LANES = 128
+QB_CANDIDATES = (32, 16, 8, 4, 2, 1)
+SEG_CANDIDATES = (512, 256, 128)
+TARGET_BLOCK_ROWS = 1024
 # Largest (running max with sink) - (max logit without sink) for which lse_ns
 # rescales from the sink-inclusive softmax sum before recomputing directly.
 _OWN_MAX_GAP = 40.0
 # Default TPU VMEM cap (63 MiB) when querying hardware info is unavailable.
 _FALLBACK_VMEM_LIMIT_BYTES = 63 * 2**20
-# Max SMEM bytes for the 4 scalar-prefetched int32 segment tables (4 * cap * 4),
-# matching Splash Attention's ~0.6 MiB budget out of 1 MiB TPU SMEM.
+# SMEM scalar-prefetch capacity budget (matching Splash Attention's ~0.6 MiB).
 MAX_SCALAR_PREFETCH_BYTES = 576 * 1024
 # Default per-chunk HBM cap (4 GiB) when sizing partial dL buffers.
 DEFAULT_MAX_PARTIAL_BYTES = 4 * 2**30
+# Target VMEM ceiling for the single-pass Pallas latent packer tile.
+_PACK_TILE_MAX_BYTES = 4 * 2**20
+_PACK_BLOCK_ROWS = (512, 256, 128, 64, 32, 16, 8)
 # Prime stride to spread padded gather slots across distinct keys in HBM.
 _PAD_SCATTER_PRIME = 104729
 _NUM_SCALAR_PREFETCH = 2
@@ -97,26 +103,28 @@ def _tie_kernel(
   del idx_ref, dep_ref, out_ref
 
 
+def _tie_tpu(i_arr: jax.Array, d_arr: jax.Array) -> jax.Array:
+  # Empty aliased custom call orders TPU HBM phases without copying `i_arr`.
+  return pl.pallas_call(
+      _tie_kernel,
+      in_specs=[
+          pl.BlockSpec(memory_space=pl.ANY),
+          pl.BlockSpec(memory_space=pl.ANY),
+      ],
+      out_specs=pl.BlockSpec(memory_space=pl.ANY),
+      out_shape=jax.ShapeDtypeStruct(i_arr.shape, i_arr.dtype),
+      input_output_aliases={0: 0},
+      name="sparse_mla_after_tie",
+  )(i_arr, d_arr)
+
+
+def _tie_plain(i_arr: jax.Array, d_arr: jax.Array) -> jax.Array:
+  return jax.lax.optimization_barrier((i_arr, d_arr))[0]
+
+
 def after(idx: jax.Array, dep: jax.Array) -> jax.Array:
   """Returns `idx` unchanged with a scheduling dependency on `dep`."""
   token = dep[(0,) * dep.ndim].reshape(1)
-
-  def _tie_tpu(i_arr: jax.Array, d_arr: jax.Array) -> jax.Array:
-    return pl.pallas_call(
-        _tie_kernel,
-        in_specs=[
-            pl.BlockSpec(memory_space=pl.ANY),
-            pl.BlockSpec(memory_space=pl.ANY),
-        ],
-        out_specs=pl.BlockSpec(memory_space=pl.ANY),
-        out_shape=jax.ShapeDtypeStruct(i_arr.shape, i_arr.dtype),
-        input_output_aliases={0: 0},
-        name="sparse_mla_after_tie",
-    )(i_arr, d_arr)
-
-  def _tie_plain(i_arr: jax.Array, d_arr: jax.Array) -> jax.Array:
-    return jax.lax.optimization_barrier((i_arr, d_arr))[0]
-
   return jax.lax.platform_dependent(
       idx, token, tpu=_tie_tpu, default=_tie_plain
   )
@@ -141,7 +149,22 @@ def min_num_chunks(
     partial_row_bytes: int | None = None,
     max_partial_bytes: int = DEFAULT_MAX_PARTIAL_BYTES,
 ) -> int | None:
-  """Returns the smallest divisor of `nb` fitting SMEM and optional HBM caps."""
+  """Returns the smallest divisor of `nb` fitting SMEM and optional HBM caps.
+
+  Args:
+    nb: Total number of query blocks (`T // qb`).
+    qb: Queries per block (`<= 32`).
+    k: Selected top-k keys per query.
+    seg: Union slots per segment.
+    partial_row_bytes: Optional per-row staged/partial buffer size in bytes;
+      when provided, enforces `cap * seg * partial_row_bytes <=
+      max_partial_bytes`.
+    max_partial_bytes: Per-chunk HBM staging budget in bytes.
+
+  Returns:
+    The smallest divisor of `nb` satisfying both SMEM and HBM caps, or `None`
+    if no divisor fits.
+  """
   worst_per_block = align_up(qb * k, seg) // seg
   max_cap = MAX_SCALAR_PREFETCH_BYTES // 16
   if partial_row_bytes is not None:
@@ -164,11 +187,101 @@ def min_num_chunks(
   )
 
 
-def packed_row_width(d_nope: int, d_rope: int) -> tuple[int, int]:
+def select_heuristic_qb_seg(t: int, h: int, k: int) -> tuple[int, int]:
+  """Selects heuristic `(qb, seg)` for query length `t`, heads `h`, and `k`."""
+  qb = next(
+      (
+          c
+          for c in QB_CANDIDATES
+          if t % c == 0 and (c * h) % 8 == 0 and c * h <= TARGET_BLOCK_ROWS
+      ),
+      None,
+  )
+  if qb is None:
+    qb = next(
+        (c for c in QB_CANDIDATES if t % c == 0 and (c * h) % 8 == 0),
+        None,
+    )
+  if qb is None:
+    raise NotImplementedError(
+        f"No valid query block size qb <= 32 divides T={t} with (qb * H) % 8"
+        f" == 0 for H={h}."
+    )
+  seg = next((c for c in SEG_CANDIDATES if c <= max(128, qb * k)), 128)
+  return qb, seg
+
+
+def iter_autotuning_candidates(
+    t: int,
+    h: int,
+    k: int,
+    *,
+    partial_row_bytes: int | None,
+) -> Iterator[tuple[int, int, int, bool]]:
+  """Yields `(qb, seg, num_chunks, use_gather_slots)` autotuning tuples."""
+  valid_qbs = (
+      qb
+      for qb in QB_CANDIDATES
+      if t % qb == 0 and (qb * h) % 8 == 0 and qb * h <= TARGET_BLOCK_ROWS
+  )
+  for qb in valid_qbs:
+    nb = t // qb
+    for seg in SEG_CANDIDATES:
+      if seg > max(128, qb * k):
+        continue
+      num_chunks = min_num_chunks(
+          nb, qb, k, seg, partial_row_bytes=partial_row_bytes
+      )
+      if num_chunks is None:
+        continue
+      slot_choices = (True, False) if num_chunks > 2 else (True,)
+      for use_gather_slots in slot_choices:
+        yield qb, seg, num_chunks, use_gather_slots
+
+
+def resolve_segment_capacity(
+    t: int,
+    *,
+    qb: int,
+    seg: int,
+    topk: int,
+    num_chunks: int,
+    cap_frac: float | None,
+    partial_row_bytes: int,
+) -> int | None:
+  """Validates and returns static segment capacity (`None` for worst-case)."""
+  nb_c = (t // qb) // num_chunks
+  if cap_frac is not None:
+    cap = training_meta.segment_capacity(
+        t,
+        qb=qb,
+        seg=seg,
+        topk=topk,
+        num_chunks=num_chunks,
+        cap_frac=cap_frac,
+        partial_row_bytes=partial_row_bytes,
+    )
+    effective_cap = cap
+  else:
+    cap = None
+    worst_cap = nb_c * align_up(qb * topk, seg) // seg
+    effective_cap = max(8, align_up(worst_cap, 8))
+  max_cap = MAX_SCALAR_PREFETCH_BYTES // 16
+  if effective_cap < nb_c or effective_cap > max_cap:
+    raise NotImplementedError(
+        f"Segment capacity {effective_cap} out of supported range"
+        f" [{nb_c}, {max_cap}] for T={t}, qb={qb}, seg={seg},"
+        f" num_chunks={num_chunks}."
+    )
+  return cap
+
+
+def packed_row_width(d_nope: int, d_rope: int = 0) -> tuple[int, int]:
   """Returns `(w_used, w_pad)` uint32 word widths for `(d_nope, d_rope)`."""
   _require(
-      d_nope > 0 and d_nope % 2 == 0 and d_rope > 0 and d_rope % 2 == 0,
-      f"Expected positive even (d_nope, d_rope), got {(d_nope, d_rope)}.",
+      d_nope > 0 and d_nope % 2 == 0 and d_rope >= 0 and d_rope % 2 == 0,
+      f"Expected positive even d_nope and non-negative even d_rope, got"
+      f" {(d_nope, d_rope)}.",
   )
   w_used = (d_nope + d_rope) // 2
   w_pad = align_up(w_used, LANES)
@@ -180,7 +293,7 @@ def default_vmem_limit_bytes() -> int:
   try:
     vmem_cap = int(pltpu.get_tpu_info().vmem_capacity_bytes)
     if vmem_cap > 2**20:
-      return min(_FALLBACK_VMEM_LIMIT_BYTES, vmem_cap - 2**20)
+      return vmem_cap - 2**20
   except (ValueError, AttributeError):
     pass
   return _FALLBACK_VMEM_LIMIT_BYTES
@@ -241,10 +354,12 @@ def require_scatter_rows(
     )
 
 
-def pack_latent_padded(k_nope: jax.Array, k_rope: jax.Array) -> jax.Array:
-  """Packs `[S, D_nope]` + `[S, D_rope]` bf16 into `[S, W_pad]` uint32."""
+def _pack_latent_padded_xla(
+    k_nope: jax.Array, k_rope: jax.Array | None = None
+) -> jax.Array:
+  """XLA elementwise fallback for `pack_latent_padded`."""
   d_nope = k_nope.shape[-1]
-  d_rope = k_rope.shape[-1]
+  d_rope = 0 if k_rope is None else k_rope.shape[-1]
   w_used, w_pad = packed_row_width(d_nope, d_rope)
   packed = training_meta.pack_latent(k_nope, k_rope)
   if w_pad == w_used:
@@ -252,49 +367,243 @@ def pack_latent_padded(k_nope: jax.Array, k_rope: jax.Array) -> jax.Array:
   return jnp.pad(packed, ((0, 0), (0, w_pad - w_used)))
 
 
-def staged_indices(meta: training_meta.UnionMeta, num_keys: int) -> jax.Array:
-  """Returns `[cap * SEG]` int32 latent row indices in segment order."""
+@contextlib.contextmanager
+def _tpu_pack_context():
+  """Provides a TPU7x abstract mesh when tracing the TPU branch off-TPU."""
+  if not pltpu.is_tpu_device():
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (),
+        (),
+        abstract_device=jax.sharding.AbstractDevice("TPU7x", 1, "tpu"),
+    )
+    with jax.sharding.use_abstract_mesh(abstract_mesh):
+      yield
+  else:
+    yield
+
+
+def _launch_pack_kernel(
+    body: Any,
+    inputs: Sequence[jax.Array],
+    in_specs: Sequence[pl.BlockSpec],
+    out_spec: pl.BlockSpec,
+    out_type: jax.ShapeDtypeStruct,
+    n_steps: int,
+) -> jax.Array:
+  """Launches a parallel TensorCore pipeline for latent row packing."""
+  with _tpu_pack_context():
+    mesh = pltpu.TensorCoreMesh(axis_name="core")
+    if mesh.num_cores > 1 and n_steps < mesh.num_cores:
+      mesh = pltpu.TensorCoreMesh(axis_name="core", num_cores=1)
+    core_axis_name = "core" if mesh.num_cores > 1 else None
+
+    def _kernel(*hbm_refs) -> None:
+      pltpu.emit_pipeline(
+          body,
+          grid=(n_steps,),
+          in_specs=in_specs,
+          out_specs=out_spec,
+          core_axis_name=core_axis_name,
+          dimension_semantics=(pltpu.PARALLEL,),
+          _explicit_indices=True,
+      )(*hbm_refs)
+
+    return pl.kernel(
+        _kernel,
+        out_type=out_type,
+        mesh=mesh,
+        name="sparse_mla_pack_latent_u32",
+    )(*inputs)
+
+
+def pack_latent_padded(
+    k_nope: jax.Array, k_rope: jax.Array | None = None
+) -> jax.Array:
+  """Packs `[S, D_nope]` + optional `[S, D_rope]` bf16 into `[S, W_pad]` u32.
+
+  Uses a single-pass Pallas VMEM kernel on TPU for aligned shapes (`D_nope %
+  256 == 0`, `D_rope % 64 == 0`, and `S` divisible by 8) to avoid multi-pass
+  XLA u16/u32 fusion copies, with a bitwise-identical XLA fallback off-TPU or
+  on unaligned shapes.
+
+  Args:
+    k_nope: `[S, D_nope]` latent KV array.
+    k_rope: Optional `[S, D_rope]` RoPE key array (`None` sets `D_rope = 0`).
+
+  Returns:
+    `[S, W_pad]` uint32 packed latent rows zero-padded to a 128-lane width.
+  """
   _require(
-      meta.num_parts == 1,
-      f"staged_indices requires meta.num_parts == 1, got {meta.num_parts}.",
+      k_nope.ndim == 2,
+      f"pack_latent_padded: expected 2D k_nope [S, D_nope], got"
+      f" {k_nope.shape}.",
   )
-  if meta.x_rows is not None:
-    return meta.x_rows
-  seg, nb = meta.seg, meta.nb
-  nc = meta.ukey.shape[1]
-  chunks = meta.ukey.reshape(nb * nc, seg)
-  rows = jnp.take(chunks, meta.seg_group * nc + meta.seg_start // seg, axis=0)
-  scatter = (
-      jnp.arange(rows.size, dtype=jnp.int32).reshape(rows.shape)
-      * _PAD_SCATTER_PRIME
-  ) % num_keys
-  return jnp.where((rows >= 0) & (rows < num_keys), rows, scatter).reshape(-1)
+  s, d_nope = k_nope.shape
+  if k_rope is None:
+    d_rope = 0
+  else:
+    _require(
+        k_rope.ndim == 2 and k_rope.shape[0] == s and k_rope.shape[1] > 0,
+        f"pack_latent_padded: expected k_rope shape ({s}, D_rope > 0), got"
+        f" {k_rope.shape}.",
+    )
+    d_rope = k_rope.shape[1]
+  w_used, w_pad = packed_row_width(d_nope, d_rope)
+  row_bytes = (d_nope + d_rope) * 2 + w_pad * 4
+  br = next(
+      (
+          b
+          for b in _PACK_BLOCK_ROWS
+          if s % b == 0 and b * row_bytes <= _PACK_TILE_MAX_BYTES
+      ),
+      0,
+  )
+  if s == 0 or br == 0 or d_nope % 256 != 0 or d_rope % 64 != 0:
+    return _pack_latent_padded_xla(k_nope, k_rope)
+
+  half_nope = d_nope // 2
+  out_type = jax.ShapeDtypeStruct((s, w_pad), jnp.uint32)
+  out_spec = pl.BlockSpec((br, w_pad), lambda i: (i, 0))
+  n_steps = s // br
+  if k_rope is None:
+
+    def _pallas_nope(cn_: jax.Array) -> jax.Array:
+      def _kern(step, c_ref, out_ref) -> None:
+        del step
+        cu = jax.lax.bitcast_convert_type(c_ref[...], jnp.uint16).astype(
+            jnp.uint32
+        )
+        out_ref[...] = cu[:, :half_nope] | (cu[:, half_nope:] << 16)
+
+      return _launch_pack_kernel(
+          _kern,
+          (cn_.astype(jnp.bfloat16),),
+          [pl.BlockSpec((br, d_nope), lambda i: (i, 0))],
+          out_spec,
+          out_type,
+          n_steps,
+      )
+
+    return jax.lax.platform_dependent(
+        k_nope,
+        tpu=_pallas_nope,
+        default=lambda cn_: _pack_latent_padded_xla(cn_, None),
+    )
+
+  half_rope = d_rope // 2
+
+  def _pallas_both(cn_: jax.Array, kr_: jax.Array) -> jax.Array:
+    def _kern(step, c_ref, kpe_ref, out_ref) -> None:
+      del step
+      cu = jax.lax.bitcast_convert_type(c_ref[...], jnp.uint16).astype(
+          jnp.uint32
+      )
+      ku = jax.lax.bitcast_convert_type(kpe_ref[...], jnp.uint16).astype(
+          jnp.uint32
+      )
+      lo = jnp.concatenate([cu[:, :half_nope], ku[:, :half_rope]], axis=1)
+      hi = jnp.concatenate([cu[:, half_nope:], ku[:, half_rope:]], axis=1)
+      packed = lo | (hi << 16)
+      if w_pad > w_used:
+        out_ref[...] = jnp.concatenate(
+            [packed, jnp.zeros((br, w_pad - w_used), jnp.uint32)], axis=1
+        )
+      else:
+        out_ref[...] = packed
+
+    return _launch_pack_kernel(
+        _kern,
+        (cn_.astype(jnp.bfloat16), kr_.astype(jnp.bfloat16)),
+        [
+            pl.BlockSpec((br, d_nope), lambda i: (i, 0)),
+            pl.BlockSpec((br, d_rope), lambda i: (i, 0)),
+        ],
+        out_spec,
+        out_type,
+        n_steps,
+    )
+
+  return jax.lax.platform_dependent(
+      k_nope, k_rope, tpu=_pallas_both, default=_pack_latent_padded_xla
+  )
 
 
-def segment_mem(meta: training_meta.UnionMeta) -> jax.Array:
-  """Returns `[cap, 1, SEG]` int32 query membership bitmasks per segment."""
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class TrainingMeta:
+  """Precomputed chunked metadata and overflow status for one sequence.
+
+  Attributes:
+    metas: Per-chunk `UnionMeta` tables (length `num_chunks`).
+    overflow: `[num_chunks]` bool array marking chunks exceeding `cap`.
+    max_needed: Scalar int32 maximum segment count needed across chunks.
+    cap: Explicit static capacity passed to `build_training_meta`, or `None`
+      when exact worst-case capacity was sized automatically.
+  """
+
+  metas: tuple[training_meta.UnionMeta, ...]
+  overflow: jax.Array
+  max_needed: jax.Array
+  cap: int | None = dataclasses.field(default=None, metadata={"static": True})
+
+
+def build_training_meta(
+    topk_indices: jax.Array,
+    num_keys: int,
+    *,
+    qb: int,
+    seg: int,
+    num_chunks: int = 1,
+    cap: int | None = None,
+    use_bitonic: bool = False,
+    interpret: bool = False,
+) -> TrainingMeta:
+  """Builds reusable `TrainingMeta` with explicit non-`checkify` overflow info."""
+  metas, overflow, max_needed = build_chunk_metas_fwd(
+      topk_indices,
+      num_keys,
+      qb=qb,
+      seg=seg,
+      num_chunks=num_chunks,
+      cap=cap,
+      use_bitonic=use_bitonic,
+      interpret=interpret,
+  )
+  return TrainingMeta(
+      metas=metas, overflow=overflow, max_needed=max_needed, cap=cap
+  )
+
+
+def validate_training_meta(
+    meta: TrainingMeta,
+    *,
+    t: int,
+    num_keys: int,
+    qb: int,
+    seg: int,
+    num_chunks: int,
+    cap: int | None,
+) -> None:
+  """Validates a precomputed `TrainingMeta` against caller dimensions."""
   _require(
-      meta.num_parts == 1,
-      f"segment_mem requires meta.num_parts == 1, got {meta.num_parts}.",
+      qb > 0 and num_chunks >= 1 and t % (qb * num_chunks) == 0,
+      f"T ({t}) must be divisible by qb * num_chunks ({qb * num_chunks}).",
   )
-  if meta.x_mem is not None:
-    return meta.x_mem
-  nc = meta.ukey.shape[1]
-  return jnp.take(
-      meta.umem.reshape(meta.nb * nc, 1, meta.seg),
-      meta.seg_group * nc + meta.seg_start // meta.seg,
-      axis=0,
-  )
-
-
-def precompute_fwd_meta(
-    meta: training_meta.UnionMeta, num_keys: int
-) -> training_meta.UnionMeta:
-  """Populates forward per-segment `x_rows` and `x_mem` caches on `meta`."""
-  return dataclasses.replace(
-      meta,
-      x_rows=staged_indices(meta, num_keys),
-      x_mem=segment_mem(meta),
+  nb_c = (t // qb) // num_chunks
+  cap0 = meta.metas[0].num_seg_cap if meta.metas else 0
+  _require(
+      len(meta.metas) == num_chunks
+      and (cap is None or meta.cap == cap)
+      and all(
+          m.nb == nb_c
+          and m.qb == qb
+          and m.seg == seg
+          and m.num_keys == num_keys
+          and m.num_seg_cap == cap0
+          and m.num_seg_cap >= nb_c
+          for m in meta.metas
+      ),
+      "Precomputed meta must match (T, num_chunks, qb, seg, num_keys, cap).",
   )
 
 
@@ -306,7 +615,6 @@ def build_chunk_metas_fwd(
     seg: int,
     num_chunks: int = 1,
     cap: int | None = None,
-    keep_every_block: bool = True,
     use_bitonic: bool = False,
     interpret: bool = False,
 ) -> tuple[tuple[training_meta.UnionMeta, ...], jax.Array, jax.Array]:
@@ -320,9 +628,8 @@ def build_chunk_metas_fwd(
     seg: Union slots per segment (multiple of 128).
     num_chunks: Number of query chunks dividing `T // qb`.
     cap: Optional static segment capacity per chunk. Defaults to worst-case
-      capacity so no segment is ever dropped.
-    keep_every_block: When capacity overflows, guarantees every block keeps its
-      first segment so every output block is written.
+      capacity so no segment is ever dropped; when set, must be `>= (T // qb) //
+      num_chunks` so every block keeps at least its first segment on overflow.
     use_bitonic: Whether to use the Pallas bitonic merge kernel when eligible
       (`qb * K >= 1024`, `qb` and `K` powers of 2). Requires each query's
       `topk_indices` row to be pre-sorted ascending with invalid entries at the
@@ -360,7 +667,10 @@ def build_chunk_metas_fwd(
   worst_cap = nb_c * align_up(qb * k, seg) // seg
   if cap is None:
     cap = max(8, align_up(worst_cap, 8))
-  _require(cap > 0, f"cap ({cap}) must be positive.")
+  _require(
+      cap >= nb_c,
+      f"cap ({cap}) must be >= blocks per chunk ({nb_c}).",
+  )
   _require(
       4 * cap * 4 <= MAX_SCALAR_PREFETCH_BYTES,
       f"cap ({cap}) exceeds SMEM scalar prefetch budget; use more chunks.",
@@ -370,21 +680,9 @@ def build_chunk_metas_fwd(
   overflow = need_per_chunk > cap
   max_needed = jnp.max(need_per_chunk).astype(jnp.int32)
 
-  if keep_every_block:
-    _require(
-        cap >= nb_c,
-        f"cap ({cap}) must be >= blocks per chunk ({nb_c}) when"
-        " keep_every_block=True.",
-    )
-    ext = (nseg_full - 1).reshape(num_chunks, nb_c)
-    kept = jnp.clip((cap - nb_c) - (jnp.cumsum(ext, axis=1) - ext), 0, ext)
-    nseg_b = (1 + kept).reshape(-1).astype(jnp.int32)
-  else:
-    nseg_2d = nseg_full.reshape(num_chunks, nb_c)
-    kept = jnp.clip(
-        cap - (jnp.cumsum(nseg_2d, axis=1) - nseg_2d), 0, nseg_2d
-    )
-    nseg_b = kept.reshape(-1).astype(jnp.int32)
+  ext = (nseg_full - 1).reshape(num_chunks, nb_c)
+  kept = jnp.clip((cap - nb_c) - (jnp.cumsum(ext, axis=1) - ext), 0, ext)
+  nseg_b = (1 + kept).reshape(-1).astype(jnp.int32)
 
   cum = jnp.cumsum(nseg_b)
   first_b = (cum - nseg_b).astype(jnp.int32)
@@ -397,9 +695,6 @@ def build_chunk_metas_fwd(
   real = s_ids < cum[-1]
   j = jnp.where(real, j, 0)
   start = (j * seg).astype(jnp.int32)
-  count = jnp.where(real, jnp.clip(usize[grp] - j * seg, 0, seg), 0).astype(
-      jnp.int32
-  )
   chunk_idx = grp * nc + j
   rows = jnp.take(ukey.reshape(nb * nc, seg), chunk_idx, axis=0)
   mem = jnp.take(umem.reshape(nb * nc, 1, seg), chunk_idx, axis=0)
@@ -425,9 +720,6 @@ def build_chunk_metas_fwd(
     c_start = jnp.where(
         c_real, jax.lax.dynamic_slice(start, (s0,), (cap,)), 0
     ).astype(jnp.int32)
-    c_count = jnp.where(
-        c_real, jax.lax.dynamic_slice(count, (s0,), (cap,)), 0
-    ).astype(jnp.int32)
     c_rows = jax.lax.dynamic_slice(rows, (s0, 0), (cap, seg))
     c_live = jax.lax.dynamic_slice(live_slot, (s0, 0), (cap, seg))
     c_x_rows = jnp.where(c_live & c_real[:, None], c_rows, scatter).reshape(-1)
@@ -439,21 +731,15 @@ def build_chunk_metas_fwd(
     metas.append(
         training_meta.UnionMeta(
             ukey=ukey[b0 : b0 + nb_c],
-            umem=umem[b0 : b0 + nb_c],
-            usize=usize[b0 : b0 + nb_c],
             seg_group=c_grp,
-            seg_part=jnp.zeros((cap,), jnp.int32),
             seg_start=c_start,
-            seg_count=c_count,
             num_seg=ns,
+            x_rows=c_x_rows,
+            x_mem=c_x_mem,
             qb=qb,
             seg=seg,
             num_seg_cap=cap,
-            num_parts=1,
-            part_size=align_up(num_keys, 8),
             num_keys=num_keys,
-            x_rows=c_x_rows,
-            x_mem=c_x_mem,
         )
     )
   return tuple(metas), overflow, max_needed
@@ -568,8 +854,6 @@ def sc_gather(
       f"sc_gather: {n_rows} rows must be divisible by chunk ({chunk}), which"
       f" must be divisible by {lanes} lanes * {streams} streams.",
   )
-  from jax.experimental.pallas import tpu_sc as plsc  # pylint: disable=g-import-not-at-top
-
   mesh = plsc.VectorSubcoreMesh(
       num_cores=cores,
       num_subcores=sc.num_subcores,
@@ -720,7 +1004,23 @@ def stage_latent_rows(
     use_sparse_core: bool | None = None,
     debug_checks: bool = False,
 ) -> jax.Array:
-  """Stages packed latent rows via SparseCore when available, else XLA take."""
+  """Stages packed latent rows via SparseCore when available, else XLA take.
+
+  Args:
+    packed_lat: `[S, W_pad]` uint32 packed latent table.
+    rows_idx: `[cap_rows]` int32 row indices in segment order.
+    n_valid: Scalar int32 count of active rows to gather.
+    gather_chunk: Rows gathered per SparseCore subcore chunk.
+    gather_streams: Number of concurrent indirect gather streams (`1..4`).
+    num_sc_cores: Optional cap on SparseCores used (`None` uses all cores).
+    out: Optional `[cap_rows, W_pad]` rotating slot buffer aliased in place.
+    use_sparse_core: Optional override forcing SparseCore (`True`) or XLA
+      (`False`); `None` auto-detects SparseCore availability.
+    debug_checks: Enables Mosaic bounds checks when True.
+
+  Returns:
+    `[cap_rows, W_pad]` uint32 staged rows.
+  """
   explicit_sc = bool(use_sparse_core)
   use_sc = has_sparse_core() if use_sparse_core is None else use_sparse_core
   if use_sc:
@@ -776,19 +1076,13 @@ def _init_ml(sink: jax.Array) -> tuple[jax.Array, jax.Array]:
   return m0, l0
 
 
-def _lanes(x: jax.Array, n: int) -> jax.Array:
-  """Broadcasts `(M, 1)` or tiles `(M, 128)` row statistics to `(M, n)`."""
-  return x if x.shape[1] == 1 else jnp.tile(x, (1, n // x.shape[1]))
-
-
 def _finish(
     acc: jax.Array, l: jax.Array, m: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
   """Normalizes `(acc, l, m)` -> `(out_f32, lse_f32)`; `l == 0` -> `(0, m)`."""
   pos = l > 0.0
   l_safe = jnp.where(pos, l, 1.0)
-  w = acc.shape[1]
-  out = jnp.where(_lanes(pos, w), acc / _lanes(l_safe, w), 0.0)
+  out = jnp.where(pos, acc / l_safe, 0.0)
   lse = jnp.where(pos, m + jnp.log(l_safe), m)
   return out, lse
 
@@ -809,7 +1103,7 @@ def add_bias(z: jax.Array, bias: jax.Array, heads: int) -> jax.Array:
 
 
 def unpack_latent_tile(
-    rows_vmem: jax.Array, d_nope: int, d_rope: int
+    rows_vmem: jax.Array, d_nope: int, d_rope: int = 0
 ) -> jax.Array:
   """Unpacks `(SEG, W_pad)` uint32 rows into `(SEG, D_nope + D_rope)` bf16."""
   half_nope = d_nope // 2
@@ -822,13 +1116,15 @@ def unpack_latent_tile(
   hi = jax.lax.bitcast_convert_type(
       jnp.bitwise_and(w, jnp.uint32(0xFFFF0000)), jnp.float32
   ).astype(jnp.bfloat16)
+  if d_rope == 0:
+    return jnp.concatenate([lo, hi], axis=1)
   c_lo = lo[:, :half_nope]
   c_hi = hi[:, :half_nope]
   k_pe = jnp.concatenate([lo[:, half_nope:], hi[:, half_nope:]], axis=1)
   return jnp.concatenate([c_lo, c_hi, k_pe], axis=1)
 
 
-def q_tile(qc_ref, qpe_ref, qsplit: bool) -> jax.Array:
+def q_tile(qc_ref: Any, qpe_ref: Any, qsplit: bool) -> jax.Array:
   """Returns `(M, D_tot)` bf16 query tile, joining split q in VMEM."""
   if qsplit:
     return jnp.concatenate([qc_ref[0], qpe_ref[0]], axis=1).astype(jnp.bfloat16)
@@ -836,12 +1132,14 @@ def q_tile(qc_ref, qpe_ref, qsplit: bool) -> jax.Array:
 
 
 def dot_nt(a: jax.Array, b: jax.Array) -> jax.Array:
+  """Computes `a @ b.T` accumulating in float32."""
   return jax.lax.dot_general(
       a, b, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
   )
 
 
 def dot_nn(a: jax.Array, b: jax.Array) -> jax.Array:
+  """Computes `a @ b` accumulating in float32."""
   return jax.lax.dot_general(
       a, b, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
   )
@@ -854,7 +1152,6 @@ def _l2_own_max(
     m_new: jax.Array,
     psum: jax.Array,
     z: jax.Array,
-    seg: int,
 ) -> None:
   """Updates sink-free softmax sum `l2 = sum exp(z - mx)` without underflow."""
   fin = mx_new > NEG_INF
@@ -867,7 +1164,7 @@ def _l2_own_max(
 
   @pl.when(jnp.any(big))
   def _():
-    exact = jnp.sum(jnp.exp(z - _lanes(mx_safe, seg)), axis=1, keepdims=True)
+    exact = jnp.sum(jnp.exp(z - mx_safe), axis=1, keepdims=True)
     l2_ref[...] += jnp.where(big, exact, 0.0)
 
 
@@ -883,12 +1180,13 @@ def _fwd_staged_kernel(
     sink_vmem_ref,  # [M, 1] f32           VMEM per-row sink logits
     # VMEM outputs.
     o_vmem_ref,     # [1, M, D_nope] out   VMEM output block
-    lse_vmem_ref,   # [1, M, NL] f32       VMEM [lse] or [lse, max, lse_ns]
+    lse_vmem_ref,   # [1, M, NL] f32       VMEM [lse, max] or [lse, max, lse_ns]
     # Scratch.
-    m_scratch,      # [M, SL] f32          VMEM running max (with sink)
-    l_scratch,      # [M, SL] f32          VMEM running denominator
+    m_scratch,      # [M, 1] f32           VMEM running max (with sink)
+    l_scratch,      # [M, 1] f32           VMEM running denominator
     acc_scratch,    # [M, D_nope] f32      VMEM running numerator
-    *rest,          # Optional (mx, l2) [M, SL] f32 scratch when with_max
+    mx_scratch,     # [M, 1] f32           VMEM running max (sink-free)
+    *rest,          # Optional (l2,) [M, 1] f32 scratch when with_lse_ns
     seg: int,
     heads: int,
     d_nope: int,
@@ -896,8 +1194,7 @@ def _fwd_staged_kernel(
     cap: int,
     sm_scale: float,
     row_split: int,
-    with_max: bool,
-    own_max: bool,
+    with_lse_ns: bool,
     qsplit: bool,
 ) -> None:
   """Streams staged union segments through TensorCore online softmax."""
@@ -911,33 +1208,17 @@ def _fwd_staged_kernel(
       s_i == ns - 1, grp_smem_ref[jnp.minimum(s_i + 1, cap - 1)] != block_id
   )
   m_rows = qc_vmem_ref.shape[1]
-  mx_scratch = rest[0] if with_max else None
-  l2_scratch = rest[1] if with_max else None
-
-  def write_lse(lse: jax.Array) -> None:
-    lse_col = lse[:, :1]
-    if with_max:
-      assert mx_scratch is not None and l2_scratch is not None
-      l2 = l2_scratch[:, :1]
-      base = mx_scratch[:, :1] if own_max else m_scratch[:, :1]
-      lse_ns = jnp.where(
-          l2 > 0.0, base + jnp.log(jnp.where(l2 > 0.0, l2, 1.0)), NEG_INF
-      )
-      lse_vmem_ref[0] = jnp.concatenate(
-          [lse_col, mx_scratch[:, :1], lse_ns], axis=1
-      )
-    else:
-      lse_vmem_ref[0] = lse_col
+  l2_scratch = rest[0] if with_lse_ns else None
 
   @pl.when(first)
   def _():
     m0, l0 = _init_ml(sink_vmem_ref[...])
-    m_scratch[...] = jnp.broadcast_to(m0, m_scratch.shape)
-    l_scratch[...] = jnp.broadcast_to(l0, l_scratch.shape)
+    m_scratch[...] = m0
+    l_scratch[...] = l0
     acc_scratch[...] = jnp.zeros_like(acc_scratch)
-    if with_max:
-      assert mx_scratch is not None and l2_scratch is not None
-      mx_scratch[...] = jnp.full(mx_scratch.shape, NEG_INF, jnp.float32)
+    mx_scratch[...] = jnp.full(mx_scratch.shape, NEG_INF, jnp.float32)
+    if with_lse_ns:
+      assert l2_scratch is not None
       l2_scratch[...] = jnp.zeros_like(l2_scratch)
 
   lat = unpack_latent_tile(rows_vmem_ref[...], d_nope, d_rope)
@@ -951,31 +1232,20 @@ def _fwd_staged_kernel(
     z = add_bias(z, bias, heads)
     m_prev = m_scratch[sl]
     zmax = jnp.max(z, axis=1, keepdims=True)
-    mx_prev = mx_scratch[sl] if mx_scratch is not None else None
-    if with_max:
-      assert mx_scratch is not None and mx_prev is not None
-      mx_new = jnp.maximum(mx_prev, zmax)
-      mx_scratch[sl] = mx_new
-    else:
-      mx_new = None
+    mx_prev = mx_scratch[sl]
+    mx_new = jnp.maximum(mx_prev, zmax)
+    mx_scratch[sl] = mx_new
     m_new = jnp.maximum(m_prev, zmax)
     alpha = jnp.exp(m_prev - m_new)
-    p = jnp.exp(z - _lanes(m_new, seg))
+    p = jnp.exp(z - m_new)
     psum = jnp.sum(p, axis=1, keepdims=True)
     l_scratch[sl] = alpha * l_scratch[sl] + psum
-    if with_max and own_max:
-      assert (
-          l2_scratch is not None
-          and mx_prev is not None
-          and mx_new is not None
-      )
-      l2_ref = l2_scratch if sl is ... else l2_scratch.at[sl]
-      _l2_own_max(l2_ref, mx_prev, mx_new, m_new, psum, z, seg)
-    elif with_max:
+    if with_lse_ns:
       assert l2_scratch is not None
-      l2_scratch[sl] = alpha * l2_scratch[sl] + psum
+      l2_ref = l2_scratch if sl is ... else l2_scratch.at[sl]
+      _l2_own_max(l2_ref, mx_prev, mx_new, m_new, psum, z)
     pv = dot_nn(p.astype(jnp.bfloat16), lat[:, :d_nope])
-    acc_scratch[sl] = _lanes(alpha, d_nope) * acc_scratch[sl] + pv
+    acc_scratch[sl] = alpha * acc_scratch[sl] + pv
     m_scratch[sl] = m_new
 
   if row_split > 1:
@@ -995,7 +1265,16 @@ def _fwd_staged_kernel(
   def _():
     out_f32, lse = _finish(acc_scratch[...], l_scratch[...], m_scratch[...])
     o_vmem_ref[0] = out_f32.astype(o_vmem_ref.dtype)
-    write_lse(lse)
+    mx = mx_scratch[...]
+    if with_lse_ns:
+      assert l2_scratch is not None
+      l2 = l2_scratch[...]
+      lse_ns = jnp.where(
+          l2 > 0.0, mx + jnp.log(jnp.where(l2 > 0.0, l2, 1.0)), NEG_INF
+      )
+      lse_vmem_ref[0] = jnp.concatenate([lse, mx, lse_ns], axis=1)
+    else:
+      lse_vmem_ref[0] = jnp.concatenate([lse, mx], axis=1)
 
 
 def _with_extra_inputs(
@@ -1020,20 +1299,16 @@ def fwd_staged(
     meta: training_meta.UnionMeta,
     *,
     d_nope: int,
-    d_rope: int,
+    d_rope: int = ...,
     q_rope: jax.Array | None = ...,
     attention_sinks: jax.Array | None = ...,
     sm_scale: float = ...,
     row_split: int = ...,
-    with_max: bool = ...,
-    own_max: bool = ...,
-    out_f32: bool = ...,
+    with_lse_ns: bool = ...,
     blocked: bool = ...,
     blk_off: int = ...,
     prev: tuple[jax.Array, jax.Array] | None = ...,
     pass_staged: Literal[False] = ...,
-    stage_buffers: int = ...,
-    lane_stats: bool = ...,
     vmem_limit_bytes: int | None = ...,
     cost_estimate: pl.CostEstimate | None = ...,
     debug_checks: bool = ...,
@@ -1049,20 +1324,16 @@ def fwd_staged(
     meta: training_meta.UnionMeta,
     *,
     d_nope: int,
-    d_rope: int,
+    d_rope: int = ...,
     q_rope: jax.Array | None = ...,
     attention_sinks: jax.Array | None = ...,
     sm_scale: float = ...,
     row_split: int = ...,
-    with_max: bool = ...,
-    own_max: bool = ...,
-    out_f32: bool = ...,
+    with_lse_ns: bool = ...,
     blocked: bool = ...,
     blk_off: int = ...,
     prev: tuple[jax.Array, jax.Array] | None = ...,
     pass_staged: Literal[True],
-    stage_buffers: int = ...,
-    lane_stats: bool = ...,
     vmem_limit_bytes: int | None = ...,
     cost_estimate: pl.CostEstimate | None = ...,
     debug_checks: bool = ...,
@@ -1077,20 +1348,16 @@ def fwd_staged(
     meta: training_meta.UnionMeta,
     *,
     d_nope: int,
-    d_rope: int,
+    d_rope: int = 0,
     q_rope: jax.Array | None = None,
     attention_sinks: jax.Array | None = None,
     sm_scale: float = 1.0,
     row_split: int = 2,
-    with_max: bool = True,
-    own_max: bool = True,
-    out_f32: bool = False,
+    with_lse_ns: bool = False,
     blocked: bool = False,
     blk_off: int = 0,
     prev: tuple[jax.Array, jax.Array] | None = None,
     pass_staged: bool = False,
-    stage_buffers: int = 2,
-    lane_stats: bool = False,
     vmem_limit_bytes: int | None = None,
     cost_estimate: pl.CostEstimate | None = None,
     debug_checks: bool = False,
@@ -1099,29 +1366,24 @@ def fwd_staged(
   """Runs TensorCore streaming forward on staged `[cap * SEG, W_pad]` rows.
 
   Args:
-    q: `[T, H, D_tot]` (unified) or `[T, H, D_nope]` (with `q_rope`), or
-      blocked `[NB, QB * H, ...]` when `blocked=True`.
+    q: `[T, H, D_tot]` (unified) or `[T, H, D_nope]` (with `q_rope` or
+      `d_rope=0`), or blocked `[NB, QB * H, ...]` when `blocked=True`.
     staged: `[cap * SEG, W_pad]` uint32 packed latent rows in segment order.
     meta: `UnionMeta` for this query chunk.
     d_nope: Latent KV / output head dimension.
-    d_rope: RoPE key head dimension.
+    d_rope: RoPE key head dimension (`0` when `k_rope` is omitted).
     q_rope: Optional `[T, H, D_rope]` (or blocked `[NB, QB * H, D_rope]`) split
       RoPE query.
     attention_sinks: Optional `[H]` per-head sink logits (`None` -> `-inf`).
     sm_scale: Logit scale factor.
     row_split: Number of independent query-row groups (`1` or divisor of `qb`).
-    with_max: Returns `[..., 3]` stats (`[lse, max_logit, lse_ns]`) if True,
-      else `[..., 1]` (`[lse]`).
-    own_max: Computes `lse_ns` under `max_logit` to avoid dominant-sink
-      underflow.
-    out_f32: Emits float32 output instead of `q.dtype`.
+    with_lse_ns: If True, appends sink-free `lse_ns` as a 3rd stats lane
+      (`[lse, max_logit, lse_ns]`) for KD; otherwise returns `[lse, max_logit]`.
     blocked: Inputs/outputs use block layout `[NB, QB * H, ...]`.
     blk_off: Block index offset inside `prev` when accumulating multiple chunks.
     prev: Optional `(o_buf, lse_buf)` aliased in place for multi-chunk loops.
     pass_staged: If True (`blocked=True`), aliases and returns `staged` as a
       third output to chain rotating gather slots.
-    stage_buffers: Pipeline buffer depth for staged latent blocks (`>= 2`).
-    lane_stats: Replicates running stats across 128 lanes in VMEM.
     vmem_limit_bytes: Optional VMEM limit override.
     cost_estimate: Optional scheduling `CostEstimate` (defaults to `>= 3 ms`).
     debug_checks: Enables Mosaic bounds checks when True.
@@ -1130,10 +1392,6 @@ def fwd_staged(
   Returns:
     `(out, stats)` (or `(out, stats, staged)` when `pass_staged=True`).
   """
-  _require(
-      meta.num_parts == 1,
-      f"fwd_staged requires meta.num_parts == 1, got {meta.num_parts}.",
-  )
   qb, seg, cap = meta.qb, meta.seg, meta.num_seg_cap
   _, w_pad = packed_row_width(d_nope, d_rope)
   _require(
@@ -1143,6 +1401,10 @@ def fwd_staged(
   _require(
       row_split >= 1 and qb % row_split == 0,
       f"row_split ({row_split}) must be positive and divide qb ({qb}).",
+  )
+  _require(
+      d_rope > 0 or q_rope is None,
+      "fwd_staged: q_rope requires d_rope > 0.",
   )
   split = q_rope is not None
   if blocked:
@@ -1174,19 +1436,9 @@ def fwd_staged(
   else:
     sink_h = attention_sinks.astype(jnp.float32)
   sink_rows = jnp.tile(sink_h, qb).reshape(m_rows, 1)
-  out_dtype = jnp.float32 if out_f32 else q.dtype
-  nl = 3 if with_max else 1
-  sl = LANES if lane_stats else 1
+  nl = 3 if with_lse_ns else 2
   blk = lambda s, ns, g: (g[s] + blk_off, 0, 0)
-  mem = segment_mem(meta)
-  if stage_buffers == 2:
-    stage_spec = pl.BlockSpec((seg, w_pad), lambda s, ns, g: (s, 0))
-  else:
-    stage_spec = pl.BlockSpec(
-        (seg, w_pad),
-        lambda s, ns, g: (s, 0),
-        pipeline_mode=pl.Buffered(stage_buffers),
-    )
+  stage_spec = pl.BlockSpec((seg, w_pad), lambda s, ns, g: (s, 0))
   q_width = d_nope if split else d_nope + d_rope
   qpe_spec = (
       pl.BlockSpec((1, m_rows, d_rope), blk)
@@ -1208,11 +1460,12 @@ def fwd_staged(
           pl.BlockSpec((1, m_rows, nl), blk),
       ],
       scratch_shapes=[
-          pltpu.VMEM((m_rows, sl), jnp.float32),
-          pltpu.VMEM((m_rows, sl), jnp.float32),
+          pltpu.VMEM((m_rows, 1), jnp.float32),
+          pltpu.VMEM((m_rows, 1), jnp.float32),
           pltpu.VMEM((m_rows, d_nope), jnp.float32),
+          pltpu.VMEM((m_rows, 1), jnp.float32),
       ]
-      + ([pltpu.VMEM((m_rows, sl), jnp.float32)] * 2 if with_max else []),
+      + ([pltpu.VMEM((m_rows, 1), jnp.float32)] if with_lse_ns else []),
   )
   kern: Any = functools.partial(
       _fwd_staged_kernel,
@@ -1223,8 +1476,7 @@ def fwd_staged(
       cap=cap,
       sm_scale=sm_scale,
       row_split=row_split,
-      with_max=with_max,
-      own_max=own_max,
+      with_lse_ns=with_lse_ns,
       qsplit=split,
   )
   extra: tuple[jax.Array, ...] = ()
@@ -1244,7 +1496,7 @@ def fwd_staged(
     kern = lambda *refs: kern0(*refs[:n_in], *refs[n_in + 2 :])
 
   out_shape = [
-      jax.ShapeDtypeStruct((nb, m_rows, d_nope), out_dtype),
+      jax.ShapeDtypeStruct((nb, m_rows, d_nope), q.dtype),
       jax.ShapeDtypeStruct((nb, m_rows, nl), jnp.float32),
   ]
   if pass_staged:
@@ -1291,7 +1543,7 @@ def fwd_staged(
       meta.num_seg.reshape(1),
       meta.seg_group,
       staged,
-      mem,
+      meta.x_mem,
       qa,
       qb_in,
       sink_rows,
@@ -1302,15 +1554,13 @@ def fwd_staged(
     return o_out, lse_out, outs[2]
   if blocked:
     return o_out, lse_out
-  if with_max:
-    return o_out.reshape(t, h, d_nope), lse_out.reshape(t, h, nl)
-  return o_out.reshape(t, h, d_nope), lse_out.reshape(t, h)
+  return o_out.reshape(t, h, d_nope), lse_out.reshape(t, h, nl)
 
 
 def sparse_mla_fwd_single(
     q: jax.Array,
     k_nope: jax.Array,
-    k_rope: jax.Array,
+    k_rope: jax.Array | None,
     topk_indices: jax.Array,
     *,
     q_rope: jax.Array | None = None,
@@ -1324,68 +1574,106 @@ def sparse_mla_fwd_single(
     gather_chunk: int = 2048,
     gather_streams: int = 4,
     inflight: int = 2,
-    use_gather_slots: bool = False,
+    use_gather_slots: bool = True,
     use_bitonic_meta: bool = False,
     use_sparse_core: bool | None = None,
     vmem_limit_bytes: int | None = None,
+    meta: TrainingMeta | None = None,
+    check_overflow: bool = True,
     debug_checks: bool = False,
     interpret: bool = False,
 ) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
-  """Runs chunked SparseMLA forward for one unbatched sequence `[T, H, ...]`."""
-  # cap=None uses exact worst-case segment capacity (overflow-free); explicit
-  # cap truncates tail segments on overflow and raises only under checkify.
-  # Setting use_bitonic_meta=True opts into the Pallas bitonic merge kernel
-  # when qb * K >= 1024 and both qb and K are powers of 2, which requires each
-  # query's topk_indices row to be pre-sorted ascending with invalid tail.
+  """Runs chunked SparseMLA forward for one unbatched sequence `[T, H, ...]`.
+
+  Args:
+    q: `[T, H, D_tot]` unified query or `[T, H, D_nope]` with split `q_rope`.
+    k_nope: `[S, D_nope]` latent KV (also values).
+    k_rope: Optional `[S, D_rope]` RoPE keys (`None` sets `D_rope = 0`).
+    topk_indices: `[T, K]` int32 selected key indices.
+    q_rope: Optional `[T, H, D_rope]` split RoPE query.
+    attention_sinks: Optional `[H]` per-head sink logits.
+    sm_scale: Logit scale factor.
+    qb: Queries per block (`<= 32`).
+    seg: Union slots per segment (multiple of 128).
+    num_chunks: Number of query chunks dividing `T // qb`.
+    cap: Optional static segment capacity per chunk (`None` uses worst-case).
+    row_split: Number of query-row groups dividing `qb`.
+    gather_chunk: Rows gathered per SparseCore subcore chunk.
+    gather_streams: Number of concurrent indirect gather streams (`1..4`).
+    inflight: Maximum in-flight gather buffers (`0` disables gating).
+    use_gather_slots: Aliases rotating gather buffers when `num_chunks >
+      inflight > 0`.
+    use_bitonic_meta: Uses Pallas bitonic merge when eligible (requires
+      pre-sorted ascending rows with invalid tail).
+    use_sparse_core: Optional SparseCore gather override (`None` auto-detects).
+    vmem_limit_bytes: Optional VMEM cap override.
+    meta: Optional precomputed `TrainingMeta` (reuses union metadata and lets
+      callers inspect `meta.overflow` / `meta.max_needed` without `checkify`).
+    check_overflow: Emits `checkify.debug_check` when `meta.cap is not None`.
+    debug_checks: Enables Mosaic bounds checks when True.
+    interpret: Runs Pallas kernels in HLO interpret mode off-TPU.
+
+  Returns:
+    `(out [T, H, D_nope], (lse [T, H], max_logit [T, H]))`.
+  """
   t, h, _ = q.shape
   s, d_nope = k_nope.shape
-  d_rope = k_rope.shape[1]
-  metas, overflow, max_needed = build_chunk_metas_fwd(
-      topk_indices,
-      s,
-      qb=qb,
-      seg=seg,
-      num_chunks=num_chunks,
-      cap=cap,
-      keep_every_block=True,
-      use_bitonic=use_bitonic_meta,
-      interpret=interpret,
+  d_rope = 0 if k_rope is None else k_rope.shape[1]
+  _require(
+      d_rope > 0 or q_rope is None,
+      "sparse_mla_fwd_single: q_rope requires k_rope.",
   )
-  if cap is not None:
-    checkify.debug_check(
-        ~jnp.any(overflow),
-        f"sparse_mla_fwd_single segment capacity overflow: cap={cap},"
-        " max_needed={}",
-        max_needed,
+  if meta is None:
+    meta = build_training_meta(
+        topk_indices,
+        s,
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        cap=cap,
+        use_bitonic=use_bitonic_meta,
+        interpret=interpret,
     )
+  else:
+    validate_training_meta(
+        meta, t=t, num_keys=s, qb=qb, seg=seg, num_chunks=num_chunks, cap=cap
+    )
+  if check_overflow and meta.cap is not None:
+    checkify.debug_check(
+        ~jnp.any(meta.overflow),
+        f"sparse_mla_fwd_single segment capacity overflow: cap={meta.cap},"
+        " max_needed={}",
+        meta.max_needed,
+    )
+  metas = meta.metas
   packed_lat = pack_latent_padded(k_nope, k_rope)
   nb = t // qb
-  nb_c = nb // num_chunks
+  nb_c = nb // len(metas)
   m_rows = qb * h
   q_blk = q.reshape(nb, m_rows, q.shape[-1])
   q_rope_blk = (
       q_rope.reshape(nb, m_rows, d_rope) if q_rope is not None else None
   )
 
-  fslots = bool(use_gather_slots and inflight > 0 and len(metas) > inflight)
+  use_slots = bool(use_gather_slots and inflight > 0 and len(metas) > inflight)
   free_stage: dict[int, jax.Array] = {}
   lse_hist: list[jax.Array] = []
 
   o_buf: jax.Array | None = None
   lse_buf: jax.Array | None = None
-  for ci, meta in enumerate(metas):
-    rows_idx = staged_indices(meta, s)
-    if not fslots and inflight > 0 and ci >= inflight:
+  for ci, chunk_meta in enumerate(metas):
+    rows_idx = chunk_meta.x_rows
+    if not use_slots and inflight > 0 and ci >= inflight:
       rows_idx = after(rows_idx, lse_hist[ci - inflight])
     slot = (
         free_stage.pop(ci - inflight)
-        if fslots and ci >= inflight
+        if use_slots and ci >= inflight
         else None
     )
     staged = stage_latent_rows(
         packed_lat,
         rows_idx,
-        meta.num_seg * seg,
+        chunk_meta.num_seg * seg,
         gather_chunk=gather_chunk,
         gather_streams=gather_streams,
         out=slot,
@@ -1393,52 +1681,33 @@ def sparse_mla_fwd_single(
         debug_checks=debug_checks,
     )
     prev = None if (o_buf is None or lse_buf is None) else (o_buf, lse_buf)
-    if fslots:
-      o_buf, lse_buf, free_stage[ci] = fwd_staged(
-          q_blk,
-          staged,
-          meta,
-          d_nope=d_nope,
-          d_rope=d_rope,
-          q_rope=q_rope_blk,
-          attention_sinks=attention_sinks,
-          sm_scale=sm_scale,
-          row_split=row_split,
-          with_max=True,
-          own_max=True,
-          blocked=True,
-          blk_off=ci * nb_c,
-          prev=prev,
-          pass_staged=True,
-          vmem_limit_bytes=vmem_limit_bytes,
-          debug_checks=debug_checks,
-          interpret=interpret,
-      )
-    else:
-      o_buf, lse_buf = fwd_staged(
-          q_blk,
-          staged,
-          meta,
-          d_nope=d_nope,
-          d_rope=d_rope,
-          q_rope=q_rope_blk,
-          attention_sinks=attention_sinks,
-          sm_scale=sm_scale,
-          row_split=row_split,
-          with_max=True,
-          own_max=True,
-          blocked=True,
-          blk_off=ci * nb_c,
-          prev=prev,
-          vmem_limit_bytes=vmem_limit_bytes,
-          debug_checks=debug_checks,
-          interpret=interpret,
-      )
-    blk0 = ci * nb_c
-    lse_hist.append(lse_buf[blk0 : blk0 + 1, :1, :1])
+    fwd_out = fwd_staged(
+        q_blk,
+        staged,
+        chunk_meta,
+        d_nope=d_nope,
+        d_rope=d_rope,
+        q_rope=q_rope_blk,
+        attention_sinks=attention_sinks,
+        sm_scale=sm_scale,
+        row_split=row_split,
+        blocked=True,
+        blk_off=ci * nb_c,
+        prev=prev,
+        pass_staged=use_slots,
+        vmem_limit_bytes=vmem_limit_bytes,
+        debug_checks=debug_checks,
+        interpret=interpret,
+    )
+    o_buf, lse_buf, *passed = fwd_out
+    if use_slots:
+      free_stage[ci] = passed[0]
+    if not use_slots and inflight > 0:
+      blk0 = ci * nb_c
+      lse_hist.append(lse_buf[blk0 : blk0 + 1, :1, :1])
   assert o_buf is not None and lse_buf is not None
   out = o_buf.reshape(t, h, d_nope)
-  stats = lse_buf.reshape(t, h, 3)
+  stats = lse_buf.reshape(t, h, 2)
   return out, (
       jax.lax.stop_gradient(stats[..., 0]),
       jax.lax.stop_gradient(stats[..., 1]),

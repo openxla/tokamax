@@ -71,11 +71,11 @@ class CostEstimateTest(absltest.TestCase):
     )
     self.assertGreater(cost_large.flops, min_flops)
 
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(ValueError, "positive"):
       fwd_kernel.estimate_tc_cost(0, us_per_seg=20.0)
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(ValueError, "positive"):
       fwd_kernel.estimate_tc_cost(8, us_per_seg=0.0)
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(ValueError, "positive"):
       fwd_kernel.estimate_tc_cost(8, us_per_seg=20.0, min_us=-1.0)
 
   def test_hlo_emits_cost_estimate_on_tpu(self):
@@ -93,7 +93,7 @@ class CostEstimateTest(absltest.TestCase):
     meta = metas[0]
     packed = fwd_kernel.pack_latent_padded(kn, kr)
     staged = fwd_kernel.stage_latent_rows(
-        packed, fwd_kernel.staged_indices(meta, s), meta.num_seg * seg
+        packed, meta.x_rows, meta.num_seg * seg
     )
     min_flops_str = str(fwd_kernel.estimate_tc_cost(1, us_per_seg=1.0).flops)
 
@@ -209,6 +209,25 @@ class ForwardSlotsAndAutotuningTest(parameterized.TestCase):
     )
     np.testing.assert_array_equal(np.asarray(lse_gate), np.asarray(lse_slot))
     np.testing.assert_array_equal(np.asarray(mx_gate), np.asarray(mx_slot))
+    out_multi, (lse_multi, mx_multi) = fwd_kernel.sparse_mla_fwd_single(
+        q[0],
+        kn[0],
+        kr[0],
+        topk[0],
+        attention_sinks=sinks,
+        qb=4,
+        seg=128,
+        num_chunks=4,
+        inflight=2,
+        use_gather_slots=True,
+        interpret=_interpret(),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(out_gate.astype(jnp.float32)),
+        np.asarray(out_multi.astype(jnp.float32)),
+    )
+    np.testing.assert_array_equal(np.asarray(lse_gate), np.asarray(lse_multi))
+    np.testing.assert_array_equal(np.asarray(mx_gate), np.asarray(mx_multi))
     np.testing.assert_allclose(
         np.asarray(out_slot.astype(jnp.float32)),
         np.asarray(out_ref[0].astype(jnp.float32)),
@@ -243,7 +262,7 @@ class ForwardSlotsAndAutotuningTest(parameterized.TestCase):
       self.assertLen(set(row.tolist()), 16)
       self.assertTrue(np.all(row[:-1] < row[1:]))
 
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(ValueError, "num_keys"):
       training_arg_specs._DistinctTopKInitializer((1, 4, 16), num_keys=8)
     init_large = training_arg_specs._DistinctTopKInitializer(
         (1, 1024, 1024), 4096, sorted_rows=True
@@ -266,32 +285,44 @@ class ForwardSlotsAndAutotuningTest(parameterized.TestCase):
 
     # Validate autotuning config generation on every registered ArgSpec.
     for spec in training_arg_specs.ARG_SPECS:
-      ba_fwd = fwd_op.bind(**spec.args)
-      heur_fwd = fwd_op._get_heuristics_config(ba_fwd)
-      cfgs_fwd = fwd_op._get_autotuning_configs(ba_fwd)
-      self.assertIn(heur_fwd, cfgs_fwd)
-      self.assertNotEmpty(cfgs_fwd)
-      self.assertTrue(all(c.vmem_limit_bytes is None for c in cfgs_fwd))
+      with self.subTest(spec=spec.name):
+        ba_fwd = fwd_op.bind(**spec.args)
+        heur_fwd = fwd_op._get_heuristics_config(ba_fwd)
+        cfgs_fwd = fwd_op._get_autotuning_configs(ba_fwd)
+        self.assertIn(heur_fwd, cfgs_fwd)
+        self.assertNotEmpty(cfgs_fwd)
+        self.assertTrue(all(c.vmem_limit_bytes is None for c in cfgs_fwd))
+        if any(c.num_chunks > 2 for c in cfgs_fwd):
+          self.assertEqual(
+              {c.use_gather_slots for c in cfgs_fwd if c.num_chunks > 2},
+              {True, False},
+          )
 
-      q_sds = spec.args["q"]
-      kn_sds = spec.args["k_nope"]
-      b, t, h, _ = q_sds.shape
-      d_nope = kn_sds.shape[-1]
-      out_sds = jax.ShapeDtypeStruct((b, t, h, d_nope), q_sds.dtype)
-      res_sds = (
-          jax.ShapeDtypeStruct((b, t, h), jnp.float32),
-          jax.ShapeDtypeStruct((b, t, h), jnp.float32),
-      )
-      ba_bwd = bwd_op.bind(res_sds, out_sds, out_sds, **spec.args)
-      heur_bwd = bwd_op._get_heuristics_config(ba_bwd)
-      cfgs_bwd = bwd_op._get_autotuning_configs(ba_bwd)
-      self.assertIn(heur_bwd, cfgs_bwd)
-      self.assertNotEmpty(cfgs_bwd)
-      self.assertTrue(all(c.vmem_limit_bytes is None for c in cfgs_bwd))
+        q_sds = spec.args["q"]
+        kn_sds = spec.args["k_nope"]
+        b, t, h, _ = q_sds.shape
+        d_nope = kn_sds.shape[-1]
+        out_sds = jax.ShapeDtypeStruct((b, t, h, d_nope), q_sds.dtype)
+        res_sds = (
+            jax.ShapeDtypeStruct((b, t, h), jnp.float32),
+            jax.ShapeDtypeStruct((b, t, h), jnp.float32),
+        )
+        ba_bwd = bwd_op.bind(res_sds, out_sds, out_sds, **spec.args)
+        heur_bwd = bwd_op._get_heuristics_config(ba_bwd)
+        cfgs_bwd = bwd_op._get_autotuning_configs(ba_bwd)
+        self.assertIn(heur_bwd, cfgs_bwd)
+        self.assertNotEmpty(cfgs_bwd)
+        self.assertTrue(all(c.vmem_limit_bytes is None for c in cfgs_bwd))
+        if any(c.num_chunks > 2 for c in cfgs_bwd):
+          self.assertEqual(
+              {c.use_gather_slots for c in cfgs_bwd if c.num_chunks > 2},
+              {True, False},
+          )
 
   @parameterized.named_parameters(
       ("unified_d256", 0),
       ("split_d512", 1),
+      ("nope_only_d256", 2),
   )
   def test_end_to_end_value_and_grad_on_tpu(self, spec_idx: int):
     fwd_op = tpu_op.PallasMosaicTpuSparseMlaTraining()
@@ -309,22 +340,34 @@ class ForwardSlotsAndAutotuningTest(parameterized.TestCase):
     sm_scale = args["sm_scale"]
     topk_is_sorted = args["topk_is_sorted"]
 
-    def _loss(q_, kn_, kr_, qr_, sinks_):
-      out = tokamax.ops.sparse_mla_training(
-          q_,
-          kn_,
-          topk,
-          q_rope=qr_,
-          k_rope=kr_,
-          attention_sinks=sinks_,
-          sm_scale=sm_scale,
-          topk_is_sorted=topk_is_sorted,
-          implementation="mosaic_tpu",
-      )
-      return jnp.sum(out.astype(jnp.float32) ** 2) * 0.5
+    def _make_loss(fn):
+      def _loss(q_, kn_, kr_, qr_, sinks_):
+        out = fn(
+            q_,
+            kn_,
+            topk,
+            q_rope=qr_,
+            k_rope=kr_,
+            attention_sinks=sinks_,
+            sm_scale=sm_scale,
+            topk_is_sorted=topk_is_sorted,
+        )
+        return jnp.sum(out.astype(jnp.float32) ** 2) * 0.5
 
+      return _loss
+
+    argnums = tuple(
+        i for i, v in enumerate((q, kn, kr, qr, sinks)) if v is not None
+    )
     val_tpu, grads_tpu = jax.jit(
-        jax.value_and_grad(_loss, argnums=(0, 1, 2, 3, 4))
+        jax.value_and_grad(
+            _make_loss(
+                lambda *a, **kw: tokamax.ops.sparse_mla_training(
+                    *a, implementation="mosaic_tpu", **kw
+                )
+            ),
+            argnums=argnums,
+        )
     )(q, kn, kr, qr, sinks)
 
     # Also exercise rotating gather slots (num_chunks=2, inflight=1,
@@ -344,40 +387,19 @@ class ForwardSlotsAndAutotuningTest(parameterized.TestCase):
             )
         ),
     )
-
-    def _loss_slots(q_, kn_, kr_, qr_, sinks_):
-      out = slots_op(
-          q_,
-          kn_,
-          topk,
-          q_rope=qr_,
-          k_rope=kr_,
-          attention_sinks=sinks_,
-          sm_scale=sm_scale,
-          topk_is_sorted=topk_is_sorted,
-      )
-      return jnp.sum(out.astype(jnp.float32) ** 2) * 0.5
-
     val_slots, grads_slots = jax.jit(
-        jax.value_and_grad(_loss_slots, argnums=(0, 1, 2, 3, 4))
+        jax.value_and_grad(_make_loss(slots_op), argnums=argnums)
     )(q, kn, kr, qr, sinks)
 
-    def _loss_xla(q_, kn_, kr_, qr_, sinks_):
-      out = api.sparse_mla_training(
-          q_,
-          kn_,
-          topk,
-          q_rope=qr_,
-          k_rope=kr_,
-          attention_sinks=sinks_,
-          sm_scale=sm_scale,
-          topk_is_sorted=topk_is_sorted,
-          implementation="xla",
-      )
-      return jnp.sum(out.astype(jnp.float32) ** 2) * 0.5
-
     val_xla, grads_xla = jax.jit(
-        jax.value_and_grad(_loss_xla, argnums=(0, 1, 2, 3, 4))
+        jax.value_and_grad(
+            _make_loss(
+                lambda *a, **kw: api.sparse_mla_training(
+                    *a, implementation="xla", **kw
+                )
+            ),
+            argnums=argnums,
+        )
     )(q, kn, kr, qr, sinks)
 
     for val_got, grads_got in (
@@ -388,15 +410,71 @@ class ForwardSlotsAndAutotuningTest(parameterized.TestCase):
           np.asarray(val_got), np.asarray(val_xla), rtol=5e-2, atol=5e-2
       )
       for g_t, g_x in zip(grads_got, grads_xla, strict=True):
-        if g_x is None:
-          self.assertIsNone(g_t)
-          continue
         np.testing.assert_allclose(
             np.asarray(g_t.astype(jnp.float32)),
             np.asarray(g_x.astype(jnp.float32)),
             rtol=6e-2,
             atol=6e-2,
         )
+
+    # Also verify differentiable lse (return_residuals=True) end-to-end on TPU.
+    lse_w = jnp.asarray(
+        np.random.default_rng(910 + spec_idx).uniform(
+            -4.0, 4.0, size=q.shape[:3]
+        ),
+        dtype=jnp.float32,
+    )
+
+    def _lse_loss(impl, q_, kn_, kr_, qr_, sinks_, stop_lse: bool = False):
+      out, (lse, _) = tokamax.ops.sparse_mla_training(
+          q_,
+          kn_,
+          topk,
+          q_rope=qr_,
+          k_rope=kr_,
+          attention_sinks=sinks_,
+          sm_scale=sm_scale,
+          topk_is_sorted=topk_is_sorted,
+          return_residuals=True,
+          implementation=impl,
+      )
+      if stop_lse:
+        lse = jax.lax.stop_gradient(lse)
+      return jnp.sum(out.astype(jnp.float32) ** 2) * 0.5 + jnp.sum(lse * lse_w)
+
+    lse_argnums = tuple(i + 1 for i in argnums)
+    val_lse_tpu, grads_lse_tpu = jax.jit(
+        jax.value_and_grad(_lse_loss, argnums=lse_argnums), static_argnums=0
+    )("mosaic_tpu", q, kn, kr, qr, sinks)
+    val_lse_xla, grads_lse_xla = jax.jit(
+        jax.value_and_grad(_lse_loss, argnums=lse_argnums), static_argnums=0
+    )("xla", q, kn, kr, qr, sinks)
+    _, grads_no_lse = jax.jit(
+        jax.value_and_grad(
+            lambda *a: _lse_loss(*a, stop_lse=True), argnums=lse_argnums
+        ),
+        static_argnums=0,
+    )("xla", q, kn, kr, qr, sinks)
+    np.testing.assert_allclose(
+        np.asarray(val_lse_tpu), np.asarray(val_lse_xla), rtol=5e-2, atol=5e-2
+    )
+    for g_t, g_x, g_no in zip(
+        grads_lse_tpu, grads_lse_xla, grads_no_lse, strict=True
+    ):
+      self.assertGreater(
+          float(
+              jnp.max(
+                  jnp.abs(g_x.astype(jnp.float32) - g_no.astype(jnp.float32))
+              )
+          ),
+          0.1,
+      )
+      np.testing.assert_allclose(
+          np.asarray(g_t.astype(jnp.float32)),
+          np.asarray(g_x.astype(jnp.float32)),
+          rtol=6e-2,
+          atol=6e-2,
+      )
 
   def test_jax_export_roundtrip_on_tpu(self):
     fwd_op = tpu_op.PallasMosaicTpuSparseMlaTraining()

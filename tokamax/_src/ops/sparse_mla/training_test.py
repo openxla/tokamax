@@ -79,15 +79,20 @@ def _make_sparse_mla_inputs(
 
 def _dense_mla_ref(
     q_nope: jax.Array,
-    q_rope: jax.Array,
+    q_rope: jax.Array | None,
     k_nope: jax.Array,
-    k_rope: jax.Array,
+    k_rope: jax.Array | None,
     attention_sinks: jax.Array | None,
     sm_scale: float = 1.0,
     mask: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-  q_full = jnp.concatenate([q_nope, q_rope], axis=-1).astype(jnp.float32)
-  k_full = jnp.concatenate([k_nope, k_rope], axis=-1).astype(jnp.float32)
+  if k_rope is None:
+    q_full = q_nope.astype(jnp.float32)
+    k_full = k_nope.astype(jnp.float32)
+  else:
+    assert q_rope is not None
+    q_full = jnp.concatenate([q_nope, q_rope], axis=-1).astype(jnp.float32)
+    k_full = jnp.concatenate([k_nope, k_rope], axis=-1).astype(jnp.float32)
   logits = jnp.einsum(
       "bthc,bsc->bths",
       q_full,
@@ -619,24 +624,22 @@ class TrainingApiTest(parameterized.TestCase):
     np.testing.assert_array_equal(sparse_grads[3][:, 18:], 0.0)
 
     # Union metadata keeps straddling blocks isolated per doc and tail empty.
-    meta = training_meta.build_union_meta(
-        idx[0], num_keys=s, qb=qb, seg=8, use_bitonic=False
+    ukey, umem, usize = training_meta.union_core(
+        idx[0], num_keys=s, qb=qb, seg=8
     )
-    rows, mem = training_meta.segments_dense(meta)
-    rows_np, mem_np = np.asarray(rows), np.asarray(mem)
-    grp_np = np.asarray(meta.seg_group)
-    nseg = int(meta.num_seg)
-    self.assertEqual(int(meta.usize[-1]), 0)
-    for blk in range(meta.nb):
-      b_segs = [si for si in range(nseg) if grp_np[si] == blk]
+    ukey_np = np.asarray(ukey).reshape(t // qb, -1)
+    umem_np = np.asarray(umem).reshape(t // qb, -1)
+    self.assertEqual(int(usize[-1]), 0)
+    for blk in range(t // qb):
+      cnt = int(usize[blk])
       for r in range(qb):
         qi = blk * qb + r
         expected_keys = sorted(int(v) for v in idx_np[0, qi] if 0 <= v < s)
-        actual_keys = []
-        for si in b_segs:
-          for j in range(rows_np.shape[1]):
-            if rows_np[si, j] >= 0 and ((int(mem_np[si, j]) >> r) & 1):
-              actual_keys.append(int(rows_np[si, j]))
+        actual_keys = [
+            int(ukey_np[blk, j])
+            for j in range(cnt)
+            if (int(umem_np[blk, j]) >> r) & 1
+        ]
         self.assertEqual(actual_keys, expected_keys)
 
   def test_public_reexport_and_validation(self):
@@ -664,8 +667,38 @@ class TrainingApiTest(parameterized.TestCase):
     )
     np.testing.assert_array_equal(out_sorted, out)
 
-    with self.assertRaisesRegex(NotImplementedError, "k_rope=None"):
-      api.sparse_mla_training(q_nope, k_nope, idx, implementation="xla")
+    # Lazy implementation lookup succeeds when an earlier backend works.
+    out_lazy = api.sparse_mla_training(
+        q_unified,
+        k_nope,
+        idx,
+        k_rope=k_rope,
+        attention_sinks=sinks,
+        implementation=("xla", cast(Any, "nonexistent_backend")),
+    )
+    np.testing.assert_array_equal(out_lazy, out)
+
+    # XLA return_residuals=True preserves native jax.jvp (forward-mode AD).
+    _, (dout_jvp, (dlse_jvp, _)) = jax.jvp(
+        lambda q_: api.sparse_mla_training(
+            q_,
+            k_nope,
+            idx,
+            k_rope=k_rope,
+            attention_sinks=sinks,
+            return_residuals=True,
+            implementation="xla",
+        ),
+        (q_unified,),
+        (jnp.ones_like(q_unified),),
+    )
+    self.assertEqual(dout_jvp.shape, out.shape)
+    self.assertTrue(bool(jnp.any(dlse_jvp != 0.0)))
+
+    with self.assertRaisesRegex(ValueError, "q_rope requires k_rope"):
+      training_reference.sparse_mla_training_reference(
+          q_nope, k_nope, idx, q_rope=q_rope
+      )
     with self.assertRaisesRegex(ValueError, "q_rope requires k_rope"):
       api.sparse_mla_training(
           q_nope, k_nope, idx, q_rope=q_rope, implementation="xla"
@@ -761,6 +794,218 @@ class TrainingApiTest(parameterized.TestCase):
         )
     )
 
+  @parameterized.product(
+      dtype=[jnp.float32, jnp.bfloat16],
+      with_sinks=[False, True],
+  )
+  def test_k_rope_none_matches_dense_fwd_and_bwd(
+      self, dtype: DTypeLike, with_sinks: bool
+  ):
+    b, t, s, h, d_nope, k = 2, 8, 20, 4, 32, 8
+    sm_scale = 1.0 / math.sqrt(d_nope)
+    q_nope, _, k_nope, _, _, sinks = _make_sparse_mla_inputs(
+        b=b,
+        t=t,
+        s=s,
+        h=h,
+        d_nope=d_nope,
+        d_rope=16,
+        k=k,
+        dtype=dtype,
+        with_sinks=with_sinks,
+        with_invalid=False,
+        seed=21,
+    )
+    rng = np.random.default_rng(22)
+    idx_np = np.full((b, t, k), -1, dtype=np.int32)
+    mask_np = np.zeros((b, t, s), dtype=bool)
+    for bi in range(b):
+      for ti in range(t):
+        if ti == 0:
+          continue
+        n_valid = int(rng.integers(1, k + 1))
+        picked = np.sort(rng.choice(s, size=n_valid, replace=False))
+        idx_np[bi, ti, :n_valid] = picked
+        mask_np[bi, ti, picked] = True
+    idx = jnp.asarray(idx_np)
+    mask = jnp.asarray(mask_np)
+
+    exp_out, exp_lse, exp_mx = _dense_mla_ref(
+        q_nope, None, k_nope, None, sinks, sm_scale=sm_scale, mask=mask
+    )
+    act_out, (act_lse, act_mx) = api.sparse_mla_training(
+        q_nope,
+        k_nope,
+        idx,
+        k_rope=None,
+        attention_sinks=sinks,
+        sm_scale=sm_scale,
+        return_residuals=True,
+        implementation="xla",
+    )
+    tol = 1e-5 if dtype == jnp.float32 else 2e-2
+    np.testing.assert_allclose(
+        act_out.astype(jnp.float32),
+        exp_out.astype(jnp.float32),
+        rtol=tol,
+        atol=tol,
+    )
+    np.testing.assert_allclose(act_lse, exp_lse, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(act_mx, exp_mx, rtol=1e-5, atol=1e-5)
+
+    dout = jnp.asarray(
+        np.random.default_rng(23).standard_normal(exp_out.shape), dtype=dtype
+    )
+
+    def _ref_loss(qn, kn, sk):
+      out, _, _ = _dense_mla_ref(
+          qn, None, kn, None, sk, sm_scale=sm_scale, mask=mask
+      )
+      return jnp.sum(out.astype(jnp.float32) * dout.astype(jnp.float32))
+
+    def _sp_loss(qn, kn, sk):
+      out = api.sparse_mla_training(
+          qn,
+          kn,
+          idx,
+          k_rope=None,
+          attention_sinks=sk,
+          sm_scale=sm_scale,
+          implementation="xla",
+      )
+      return jnp.sum(out.astype(jnp.float32) * dout.astype(jnp.float32))
+
+    argnums = (0, 1, 2) if with_sinks else (0, 1)
+    ref_grads = jax.grad(_ref_loss, argnums=argnums)(q_nope, k_nope, sinks)
+    sp_grads = jax.grad(_sp_loss, argnums=argnums)(q_nope, k_nope, sinks)
+    gtol = 1e-4 if dtype == jnp.float32 else 3e-2
+    for rg, sg in zip(ref_grads, sp_grads, strict=True):
+      np.testing.assert_allclose(
+          sg.astype(jnp.float32),
+          rg.astype(jnp.float32),
+          rtol=gtol,
+          atol=gtol,
+      )
+
+  @parameterized.product(
+      with_sinks=[False, True],
+      with_rope=[True, False],
+  )
+  def test_differentiable_lse_swa_merge_matches_concat_ref(
+      self, with_sinks: bool, with_rope: bool
+  ):
+    b, t, s_sp, s_swa, h, d_nope, k = 2, 8, 16, 4, 4, 32, 6
+    d_rope = 16 if with_rope else 0
+    sm_scale = 1.0 / math.sqrt(d_nope + d_rope)
+    q_nope, q_rope_arr, k_nope, k_rope_arr, _, sinks = _make_sparse_mla_inputs(
+        b=b,
+        t=t,
+        s=s_sp,
+        h=h,
+        d_nope=d_nope,
+        d_rope=max(d_rope, 16),
+        k=k,
+        dtype=jnp.float32,
+        with_sinks=with_sinks,
+        with_invalid=False,
+        seed=29,
+    )
+    q_rope = q_rope_arr if with_rope else None
+    k_rope = k_rope_arr if with_rope else None
+    rng = np.random.default_rng(30)
+    idx_np = np.full((b, t, k), -1, dtype=np.int32)
+    sp_mask_np = np.zeros((b, t, s_sp), dtype=bool)
+    for bi in range(b):
+      for ti in range(t):
+        if ti == 0:
+          continue  # empty sparse row merged with non-empty SWA branch
+        n_valid = int(rng.integers(1, k + 1))
+        picked = np.sort(rng.choice(s_sp, size=n_valid, replace=False))
+        idx_np[bi, ti, :n_valid] = picked
+        sp_mask_np[bi, ti, picked] = True
+    idx = jnp.asarray(idx_np)
+    sp_mask = jnp.asarray(sp_mask_np)
+    swa_kn = jnp.asarray(
+        rng.standard_normal((b, s_swa, d_nope)) * 0.25, dtype=jnp.float32
+    )
+    if with_rope:
+      swa_kr = jnp.asarray(
+          rng.standard_normal((b, s_swa, d_rope)) * 0.25, dtype=jnp.float32
+      )
+    else:
+      swa_kr = None
+    dout = jnp.asarray(
+        rng.standard_normal((b, t, h, d_nope)), dtype=jnp.float32
+    )
+
+    def _merged_loss(qn, qr, kn, kr, sk):
+      o_sp, (lse_sp, _) = api.sparse_mla_training(
+          qn,
+          kn,
+          idx,
+          q_rope=qr,
+          k_rope=kr,
+          attention_sinks=sk,
+          sm_scale=sm_scale,
+          return_residuals=True,
+          implementation="xla",
+      )
+      o_swa, lse_swa, _ = _dense_mla_ref(
+          qn, qr, swa_kn, swa_kr, None, sm_scale=sm_scale
+      )
+      lse_tot = jnp.logaddexp(lse_swa, lse_sp)
+      w_swa = jnp.exp(lse_swa - lse_tot)[..., None]
+      w_sp = jnp.exp(lse_sp - lse_tot)[..., None]
+      out = w_swa * o_swa + w_sp * o_sp
+      return jnp.sum(out * dout)
+
+    def _concat_loss(qn, qr, kn, kr, sk):
+      full_kn = jnp.concatenate([swa_kn, kn], axis=1)
+      full_kr = (
+          None
+          if (kr is None or swa_kr is None)
+          else jnp.concatenate([swa_kr, kr], axis=1)
+      )
+      full_mask = jnp.concatenate(
+          [jnp.ones((b, t, s_swa), dtype=bool), sp_mask], axis=-1
+      )
+      out, _, _ = _dense_mla_ref(
+          qn, qr, full_kn, full_kr, sk, sm_scale=sm_scale, mask=full_mask
+      )
+      return jnp.sum(out * dout)
+
+    argnums = tuple(
+        i
+        for i, v in enumerate((q_nope, q_rope, k_nope, k_rope, sinks))
+        if v is not None
+    )
+    val_m, grads_m = jax.value_and_grad(_merged_loss, argnums=argnums)(
+        q_nope, q_rope, k_nope, k_rope, sinks
+    )
+    val_c, grads_c = jax.value_and_grad(_concat_loss, argnums=argnums)(
+        q_nope, q_rope, k_nope, k_rope, sinks
+    )
+    np.testing.assert_allclose(val_m, val_c, rtol=1e-5, atol=1e-5)
+    for gm, gc in zip(grads_m, grads_c, strict=True):
+      np.testing.assert_allclose(gm, gc, rtol=1e-4, atol=1e-4)
+
+    # max_logit residual remains non-differentiable.
+    def _mx_loss(qn):
+      _, (_, mx) = api.sparse_mla_training(
+          qn,
+          k_nope,
+          idx,
+          q_rope=q_rope,
+          k_rope=k_rope,
+          attention_sinks=sinks,
+          sm_scale=sm_scale,
+          return_residuals=True,
+          implementation="xla",
+      )
+      return jnp.sum(jnp.where(jnp.isfinite(mx), mx, 0.0))
+
+    np.testing.assert_array_equal(jax.grad(_mx_loss)(q_nope), 0.0)
+
 
 class TrainingBitonicTest(parameterized.TestCase):
 
@@ -845,11 +1090,68 @@ class TrainingBitonicTest(parameterized.TestCase):
           empty=training_meta.BIG,
           interpret=_interpret(),
       )
+    with self.assertRaisesRegex(ValueError, "int32 dtype"):
+      training_bitonic.union_rows(
+          jnp.zeros((2, 1024), dtype=jnp.float32),
+          run=256,
+          r_bits=2,
+          qb=4,
+          num_keys=1024,
+          empty=training_meta.BIG,
+          interpret=_interpret(),
+      )
+    with self.assertRaisesRegex(ValueError, "int32 dtype"):
+      training_bitonic.union_rows(
+          jnp.zeros((2, 1024), dtype=jnp.uint32),
+          run=256,
+          r_bits=2,
+          qb=4,
+          num_keys=1024,
+          empty=training_meta.BIG,
+          interpret=_interpret(),
+      )
+    with self.assertRaisesRegex(ValueError, "r_bits <= 5"):
+      training_bitonic.union_rows(
+          x3,
+          run=256,
+          r_bits=6,
+          qb=4,
+          num_keys=1024,
+          empty=training_meta.BIG,
+          interpret=_interpret(),
+      )
+    with self.assertRaisesRegex(ValueError, "overflows"):
+      training_bitonic.union_rows(
+          x3,
+          run=256,
+          r_bits=2,
+          qb=4,
+          num_keys=2**29,
+          empty=training_meta.BIG,
+          interpret=_interpret(),
+      )
+    neg_packed = np.full((1, 1024), 1024 << 2, dtype=np.int32)
+    neg_packed[0, 0] = -8
+    neg_packed[0, 1] = -4
+    neg_packed[0, 2] = 7 << 2
+    ko, vo = training_bitonic.union_rows(
+        jnp.asarray(neg_packed),
+        run=1024,
+        r_bits=2,
+        qb=4,
+        num_keys=1024,
+        empty=training_meta.BIG,
+        interpret=_interpret(),
+    )
+    self.assertEqual(int(ko[0, 0]), 7)
+    self.assertEqual(int(vo[0, 0]), 1)
+    np.testing.assert_array_equal(np.asarray(ko[0, 1:]), training_meta.BIG)
+    np.testing.assert_array_equal(np.asarray(vo[0, 1:]), 0)
 
 
 class TrainingMetaTest(parameterized.TestCase):
 
-  def test_build_union_meta_reconstructs_exact_selection(self):
+  def test_union_core_reconstructs_exact_selection(self):
     t, k, num_keys, qb, seg = 32, 32, 512, 8, 64
     rng = np.random.default_rng(100)
     idx = np.full((t, k), -1, dtype=np.int32)
@@ -861,78 +1163,57 @@ class TrainingMetaTest(parameterized.TestCase):
         idx[qi, :n_valid] = np.sort(
             rng.choice(num_keys, size=n_valid, replace=False)
         )
-    meta = training_meta.build_union_meta(
-        jnp.asarray(idx), num_keys, qb, seg, use_bitonic=False
+    ukey, umem, usize = training_meta.union_core(
+        jnp.asarray(idx), num_keys, qb, seg
     )
-    rows, mem = training_meta.segments_dense(meta)
-    rows_np = np.asarray(rows)
-    mem_np = np.asarray(mem)
-    grp_np = np.asarray(meta.seg_group)
-    nseg = int(meta.num_seg)
-    self.assertEqual(nseg, int(training_meta.needed_segments(meta.usize, seg)))
+    nb = t // qb
+    ukey_np = np.asarray(ukey).reshape(nb, -1)
+    umem_np = np.asarray(umem).reshape(nb, -1)
+    self.assertEqual(int(usize[1]), 0)
 
-    for b in range(meta.nb):
-      b_segs = [s for s in range(nseg) if grp_np[s] == b]
-      self.assertNotEmpty(b_segs)
+    for b in range(nb):
+      cnt = int(usize[b])
+      np.testing.assert_array_equal(ukey_np[b, cnt:], training_meta.BIG)
+      np.testing.assert_array_equal(umem_np[b, cnt:], 0)
       for r in range(qb):
         qi = b * qb + r
         expected_keys = sorted(int(v) for v in idx[qi] if 0 <= v < num_keys)
-        actual_keys = []
-        for s in b_segs:
-          for j in range(seg):
-            if rows_np[s, j] >= 0 and ((int(mem_np[s, j]) >> r) & 1):
-              actual_keys.append(int(rows_np[s, j]))
+        actual_keys = [
+            int(ukey_np[b, j])
+            for j in range(cnt)
+            if (int(umem_np[b, j]) >> r) & 1
+        ]
         self.assertEqual(actual_keys, expected_keys)
 
-  def test_seg_table_multi_part_and_overflow_cap(self):
-    t, k, num_keys, qb, seg = 16, 32, 256, 4, 32
-    rng = np.random.default_rng(101)
-    idx = np.stack([
-        np.sort(rng.choice(num_keys, size=k, replace=False)).astype(np.int32)
-        for _ in range(t)
-    ])
-    meta_parts = training_meta.build_union_meta(
-        jnp.asarray(idx), num_keys, qb, seg, num_parts=4, use_bitonic=False
-    )
-    pstart, pcount, part_size = training_meta.part_bounds(
-        meta_parts.ukey, meta_parts.usize, num_keys, num_parts=4
-    )
-    self.assertEqual(part_size, meta_parts.part_size)
-    self.assertEqual(int(jnp.sum(pcount)), int(jnp.sum(meta_parts.usize)))
-    # Parts are ordered non-decreasingly across active segments.
-    nseg = int(meta_parts.num_seg)
-    parts = np.asarray(meta_parts.seg_part)[:nseg]
-    self.assertTrue(bool(np.all(parts[:-1] <= parts[1:])))
-    self.assertEqual(pstart.shape, (4 * meta_parts.nb,))
-
-    # Overflow capacity clamp: cap smaller than needed_segments.
-    meta_capped = training_meta.build_union_meta(
-        jnp.asarray(idx), num_keys, qb, seg, num_seg_cap=2, use_bitonic=False
-    )
-    self.assertEqual(int(meta_capped.num_seg), 2)
-    self.assertGreater(
-        int(training_meta.needed_segments(meta_capped.usize, seg)), 2
-    )
-
   def test_union_meta_pytree_under_jit(self):
-    idx = jnp.broadcast_to(jnp.arange(16, dtype=jnp.int32), (8, 16))
-    meta = training_meta.build_union_meta(
-        idx, num_keys=64, qb=4, seg=32, use_bitonic=False
+    meta = training_meta.UnionMeta(
+        ukey=jnp.full((2, 3, 32), training_meta.BIG, dtype=jnp.int32),
+        seg_group=jnp.array([0, 1], dtype=jnp.int32),
+        seg_start=jnp.array([0, 0], dtype=jnp.int32),
+        num_seg=jnp.int32(2),
+        x_rows=jnp.zeros((64,), dtype=jnp.int32),
+        x_mem=jnp.zeros((2, 1, 32), dtype=jnp.int32),
+        qb=4,
+        seg=32,
+        num_seg_cap=2,
+        num_keys=64,
     )
 
     @jax.jit
-    def total_keys(m: training_meta.UnionMeta) -> jax.Array:
-      return jnp.sum(m.usize) + m.num_seg
+    def total_segs(m: training_meta.UnionMeta) -> jax.Array:
+      return m.num_seg + m.nb
 
-    self.assertEqual(int(total_keys(meta)), 32 + 2)
+    self.assertEqual(int(total_segs(meta)), 4)
 
-  @parameterized.parameters((32, 16), (512, 64))
-  def test_pack_latent_and_split_q_parameterized(
-      self, d_nope: int, d_rope: int
-  ):
-    rng = np.random.default_rng(102 + d_nope)
+  @parameterized.parameters((32, 16), (512, 64), (32, 0), (512, 0))
+  def test_pack_latent_parameterized(self, d_nope: int, d_rope: int):
+    rng = np.random.default_rng(102 + d_nope + d_rope)
     k_nope = jnp.asarray(rng.standard_normal((4, d_nope)), dtype=jnp.bfloat16)
-    k_rope = jnp.asarray(rng.standard_normal((4, d_rope)), dtype=jnp.bfloat16)
+    k_rope = (
+        jnp.asarray(rng.standard_normal((4, d_rope)), dtype=jnp.bfloat16)
+        if d_rope > 0
+        else None
+    )
     packed = training_meta.pack_latent(k_nope, k_rope)
     self.assertEqual(packed.shape, (4, (d_nope + d_rope) // 2))
     self.assertEqual(packed.dtype, jnp.uint32)
@@ -946,16 +1227,12 @@ class TrainingMetaTest(parameterized.TestCase):
     unpacked_nope = jnp.concatenate(
         [lo_bf16[:, :half_nope], hi_bf16[:, :half_nope]], axis=-1
     )
-    unpacked_rope = jnp.concatenate(
-        [lo_bf16[:, half_nope:], hi_bf16[:, half_nope:]], axis=-1
-    )
     np.testing.assert_array_equal(unpacked_nope, k_nope)
-    np.testing.assert_array_equal(unpacked_rope, k_rope)
-
-    q = jnp.concatenate([k_nope, k_rope], axis=-1)
-    q_lo, q_hi = training_meta.split_q(q, d_nope=d_nope, d_rope=d_rope)
-    np.testing.assert_array_equal(q_lo, lo_bf16)
-    np.testing.assert_array_equal(q_hi, hi_bf16)
+    if k_rope is not None:
+      unpacked_rope = jnp.concatenate(
+          [lo_bf16[:, half_nope:], hi_bf16[:, half_nope:]], axis=-1
+      )
+      np.testing.assert_array_equal(unpacked_rope, k_rope)
 
   def test_segment_capacity_multiple_of_16(self):
     cap = training_meta.segment_capacity(
@@ -1043,31 +1320,6 @@ class TrainingMetaTest(parameterized.TestCase):
     np.testing.assert_array_equal(um_fast, um_xla)
     np.testing.assert_array_equal(us_fast, us_xla)
 
-    meta_fast = training_meta.build_union_meta(
-        idx_j,
-        num_keys,
-        qb,
-        seg,
-        valid=valid_j,
-        num_parts=2,
-        use_bitonic=True,
-        interpret=False,
-    )
-    meta_xla = training_meta.build_union_meta(
-        idx_j,
-        num_keys,
-        qb,
-        seg,
-        valid=valid_j,
-        num_parts=2,
-        use_bitonic=False,
-    )
-    np.testing.assert_array_equal(meta_fast.ukey, meta_xla.ukey)
-    np.testing.assert_array_equal(meta_fast.umem, meta_xla.umem)
-    np.testing.assert_array_equal(meta_fast.usize, meta_xla.usize)
-    np.testing.assert_array_equal(meta_fast.seg_start, meta_xla.seg_start)
-    np.testing.assert_array_equal(meta_fast.seg_count, meta_xla.seg_count)
-
     # Every non-sentinel key must be strictly within [0, num_keys).
     uk_flat = np.asarray(uk_xla).reshape(nb, -1)
     for bi in range(nb):
@@ -1076,53 +1328,22 @@ class TrainingMetaTest(parameterized.TestCase):
       self.assertTrue(np.all(uk_flat[bi, :cnt] < num_keys))
       np.testing.assert_array_equal(uk_flat[bi, cnt:], training_meta.BIG)
 
-  def test_part_bounds_clamps_near_big_and_validates_shapes(self):
-    # num_keys near BIG where num_parts * part_size exceeds BIG (2**30):
-    # 3 * align8(ceil((2**30 - 2) / 3)) = 1073741832 > BIG = 1073741824.
-    num_keys = training_meta.BIG - 2
-    seg = 16
-    nb, nc = 2, 4
-    ukey = np.full((nb, nc, seg), training_meta.BIG, dtype=np.int32)
-    ukey[0, 0, :4] = [0, 10, training_meta.BIG // 2, num_keys - 1]
-    ukey[1, 0, :2] = [100, num_keys - 10]
-    usize = jnp.array([4, 2], dtype=jnp.int32)
-    ukey_j = jnp.asarray(ukey)
-
-    pstart, pcount, _ = training_meta.part_bounds(
-        ukey_j, usize, num_keys, num_parts=3
+  def test_union_core_fast_defaults_to_xla_on_unsorted_inputs(self):
+    qb, k, num_keys, seg = 4, 256, 1024, 128
+    rng = np.random.default_rng(220)
+    idx = jnp.asarray(
+        np.stack([
+            rng.choice(num_keys, size=k, replace=False).astype(np.int32)
+            for _ in range(2 * qb)
+        ])
     )
-    self.assertEqual(int(jnp.sum(pcount)), 6)
-    self.assertTrue(bool(jnp.all(pstart >= 0)))
-    self.assertTrue(bool(jnp.all(pcount >= 0)))
-
-    tb = training_meta.seg_table(ukey_j, usize, num_keys, seg, num_parts=3)
-    self.assertEqual(int(jnp.sum(tb["seg_count"])), 6)
-
-    # Small num_keys where aligned part_size leaves trailing empty partitions.
-    ukey_small = np.full((1, 3, 8), training_meta.BIG, dtype=np.int32)
-    ukey_small[0, 0, :3] = [1, 7, 9]
-    usize_small = jnp.array([3], dtype=jnp.int32)
-    _, pcount_small, part_size_small = training_meta.part_bounds(
-        jnp.asarray(ukey_small), usize_small, num_keys=10, num_parts=4
+    uk_ref, um_ref, us_ref = training_meta.union_core(idx, num_keys, qb, seg)
+    uk_def, um_def, us_def = training_meta.union_core_fast(
+        idx, num_keys, qb, seg, interpret=False
     )
-    self.assertEqual(part_size_small, 8)
-    np.testing.assert_array_equal(pcount_small, np.array([2, 1, 0, 0]))
-
-    # Shape validation in seg_table and part_bounds.
-    with self.assertRaisesRegex(ValueError, "ukey shape"):
-      training_meta.seg_table(ukey_j.reshape(nb, -1), usize, num_keys, seg)
-    with self.assertRaisesRegex(ValueError, "ukey shape"):
-      training_meta.seg_table(ukey_j, usize, num_keys, seg=8)
-    with self.assertRaisesRegex(ValueError, "usize shape"):
-      training_meta.seg_table(
-          ukey_j, jnp.zeros((nb + 1,), jnp.int32), num_keys, seg
-      )
-    with self.assertRaisesRegex(ValueError, "ndim >= 2"):
-      training_meta.part_bounds(jnp.zeros((4,), jnp.int32), usize, num_keys, 2)
-    with self.assertRaisesRegex(ValueError, "usize shape"):
-      training_meta.part_bounds(
-          ukey_j, jnp.zeros((nb + 1,), jnp.int32), num_keys, 2
-      )
+    np.testing.assert_array_equal(uk_def, uk_ref)
+    np.testing.assert_array_equal(um_def, um_ref)
+    np.testing.assert_array_equal(us_def, us_ref)
 
 
 if __name__ == "__main__":

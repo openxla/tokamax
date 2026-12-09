@@ -20,7 +20,7 @@
 #   S_pad   S rounded up to a multiple of (key_tile * ncores)
 #   H       attention heads
 #   D_nope  latent KV / value head dimension (multiple of 256 on TPU)
-#   D_rope  RoPE key head dimension (multiple of 64 on TPU)
+#   D_rope  RoPE key head dimension (0 or multiple of 64 on TPU)
 #   D_tot   D_nope + D_rope
 #   DLW     D_tot rounded up to a 128-lane multiple for partial dL rows
 #   W_pad   (D_nope + D_rope) // 2 rounded up to a 128-lane multiple
@@ -41,6 +41,7 @@ import jax
 from jax.experimental import checkify
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from jax.experimental.pallas import tpu_sc as plsc
 import jax.numpy as jnp
 from tokamax._src.ops.sparse_mla import training_meta
 from tokamax._src.ops.sparse_mla import training_pallas_mosaic_tpu_kernel as fwd_kernel
@@ -63,11 +64,12 @@ def _require(cond: bool, msg: str) -> None:
     raise ValueError(msg)
 
 
-def dl_row_width(d_nope: int, d_rope: int) -> int:
+def dl_row_width(d_nope: int, d_rope: int = 0) -> int:
   """Returns 128-lane-aligned float32 partial-dL width for `(D_nope, D_rope)`."""
   _require(
-      d_nope > 0 and d_rope > 0,
-      f"Expected positive (d_nope, d_rope), got {(d_nope, d_rope)}.",
+      d_nope > 0 and d_rope >= 0,
+      f"Expected positive d_nope and non-negative d_rope, got"
+      f" {(d_nope, d_rope)}.",
   )
   return fwd_kernel.align_up(d_nope + d_rope, LANES)
 
@@ -143,6 +145,32 @@ def _sc_scatter_alignment() -> tuple[int, int]:
   return row_align, num_sublanes
 
 
+def default_scatter_load_slots(
+    dlw: int,
+    *,
+    key_tile: int = 2048,
+    rows_per_desc: int = 16,
+) -> int:
+  """Returns default fenced scatter load slots (`4` or `2`) fitting SPMEM."""
+  tpu_info = None
+  if pltpu.is_tpu_device():
+    try:
+      tpu_info = pltpu.get_tpu_info()
+    except ValueError:
+      tpu_info = None
+  sc_info = None if tpu_info is None else tpu_info.sparse_core
+  if tpu_info is None or sc_info is None:
+    return 4 if dlw <= 640 else 2
+  spmem_bytes = sc_info.num_subcores * sc_info.vmem_capacity_bytes
+  shared_bytes = (
+      fwd_kernel.align_up(key_tile + sc_info.num_lanes, tpu_info.num_sublanes)
+      * dlw
+      * 4
+  )
+  buf4_bytes = sc_info.num_subcores * 4 * rows_per_desc * dlw * 4
+  return 4 if shared_bytes + buf4_bytes <= spmem_bytes - 256 * 1024 else 2
+
+
 def scatter_rows(meta: training_meta.UnionMeta, num_keys: int) -> jax.Array:
   """Returns `[cap * SEG]` int32 keys per staged slot (`BIG` for pad slots)."""
   if meta.x_keys is not None:
@@ -182,9 +210,11 @@ def fine_ranges(
   s_pad = fwd_kernel.align_up(num_keys, key_tile * ncores)
   edges = jnp.arange(s_pad // sub + 1, dtype=jnp.int32) * sub
   flat_ukey = ukey.reshape(ukey.shape[0], -1)
-  pos = jax.vmap(lambda rr: jnp.searchsorted(rr, edges, side="left"))(
-      flat_ukey
-  ).astype(jnp.int32)
+  pos = jax.vmap(
+      lambda rr: jnp.searchsorted(
+          rr, edges, side="left", method="scan_unrolled"
+      )
+  )(flat_ukey).astype(jnp.int32)
   # Clamp each block's positions to its staged segment count so capacity
   # overflow never bleeds a block's range into the next block's rows.
   pos = jnp.minimum(pos, (nseg_b * seg)[:, None])
@@ -228,7 +258,12 @@ def attach_bwd_meta(
         num_sc_cores=num_sc_cores,
     )
     out.append(
-        dataclasses.replace(meta, x_keys=x_keys, x_ranges_fine=x_ranges_fine)
+        dataclasses.replace(
+            meta,
+            x_keys=x_keys,
+            x_ranges_fine=x_ranges_fine,
+            x_key_tile=key_tile,
+        )
     )
   return tuple(out)
 
@@ -266,7 +301,7 @@ def _bwd_staged_kernel(
     lse_vmem_ref,    # [1, M, 1] f32        VMEM saved LSE (with sink)
     delta_vmem_ref,  # [1, M, 1] f32        VMEM rowsum(dO * O)
     # VMEM outputs.
-    dq_vmem_ref,     # [1, M, D_q] dq_dtype VMEM unified dQ or split dQ_nope
+    dq_vmem_ref,     # [1, M, D_q] q.dtype VMEM unified dQ or split dQ_nope
     dl_vmem_ref,     # [SEG, DLW] f32       VMEM partial dL rows
     # Scratch.
     dqc_scratch,     # [M, D_tot] f32       VMEM running dQ accumulator
@@ -320,7 +355,7 @@ def _bwd_staged_kernel(
       rows_tile = rows_vmem_ref[...]
       bits_sub = bits_all
     else:
-      rows_tile = rows_vmem_ref[pl.ds(j * sub, sub), :]
+      rows_tile = rows_vmem_ref[j * sub : (j + 1) * sub, :]
       bits_sub = bits_all[:, j * sub : (j + 1) * sub]
     lat = fwd_kernel.unpack_latent_tile(rows_tile, d_nope, d_rope)
     z = fwd_kernel.dot_nt(qf, lat)
@@ -329,45 +364,43 @@ def _bwd_staged_kernel(
     bias = fwd_kernel.mask_bias(bits_sub, qb, sub)
     p = jnp.exp(fwd_kernel.add_bias(z, bias, heads) - lse)
 
-    if t_vmem_ref is not None:
+    if t_vmem_ref is not None or lq_vmem_ref is not None:
       teacher_sub = jnp.sum(
           (p * r_vmem_ref[0]).reshape(qb, heads, sub), axis=1
       ) * (1.0 / (heads + _KD_EPS))
-      if subt == 1:
-        t_vmem_ref[0] = teacher_sub
-      else:
-        t_vmem_ref[0, :, j * sub : (j + 1) * sub] = teacher_sub
+      if t_vmem_ref is not None:
+        if subt == 1:
+          t_vmem_ref[0] = teacher_sub
+        else:
+          t_vmem_ref[0, :, j * sub : (j + 1) * sub] = teacher_sub
+      if lq_vmem_ref is not None:
+        rr = jax.lax.broadcasted_iota(jnp.int32, (qb, sub), 0)
+        shifted = jnp.right_shift(jnp.broadcast_to(bits_sub, (qb, sub)), rr)
+        sel = jnp.bitwise_and(shifted, 1) == 1
+        tv = jnp.where(sel, teacher_sub, 0.0)
+        if subt == 1:
+          lq_tile = lq_vmem_ref[0]
+        else:
+          lq_tile = lq_vmem_ref[0, :, j * sub : (j + 1) * sub]
+        lqv = jnp.where(sel, lq_tile, 0.0)
+        mq = jnp.minimum(lqv, 0.0)
+        amax = jnp.maximum(mq, _LOG_KD_EPS)
+        lse_q = amax + jnp.log1p(jnp.exp(-jnp.abs(mq - _LOG_KD_EPS)))
+        kl_acc = kl_acc + jnp.sum(
+            jnp.where(sel, tv * (jnp.log(tv + _KD_EPS) - lse_q), 0.0)
+        )
+        bal = jnp.where(lqv < 0.0, 1.0, jnp.where(lqv == 0.0, 0.5, 0.0))
+        logi = jax.nn.sigmoid(mq - _LOG_KD_EPS)
+        dlq_tile = jnp.where(
+            sel, -(g_vmem_ref[0:1, 0:1] * tv) * logi * bal, 0.0
+        )
+        if subt == 1:
+          dlq_vmem_ref[0] = dlq_tile
+        else:
+          dlq_vmem_ref[0, :, j * sub : (j + 1) * sub] = dlq_tile
 
-    if lq_vmem_ref is not None:
-      teacher_sub = jnp.sum(
-          (p * r_vmem_ref[0]).reshape(qb, heads, sub), axis=1
-      ) * (1.0 / (heads + _KD_EPS))
-      rr = jax.lax.broadcasted_iota(jnp.int32, (qb, sub), 0)
-      shifted = jnp.right_shift(jnp.broadcast_to(bits_sub, (qb, sub)), rr)
-      sel = jnp.bitwise_and(shifted, 1) == 1
-      tv = jnp.where(sel, teacher_sub, 0.0)
-      if subt == 1:
-        lq_tile = lq_vmem_ref[0]
-      else:
-        lq_tile = lq_vmem_ref[0, :, j * sub : (j + 1) * sub]
-      lqv = jnp.where(sel, lq_tile, 0.0)
-      mq = jnp.minimum(lqv, 0.0)
-      amax = jnp.maximum(mq, _LOG_KD_EPS)
-      lse_q = amax + jnp.log1p(jnp.exp(-jnp.abs(mq - _LOG_KD_EPS)))
-      kl_acc = kl_acc + jnp.sum(
-          jnp.where(sel, tv * (jnp.log(tv + _KD_EPS) - lse_q), 0.0)
-      )
-      bal = jnp.where(lqv < 0.0, 1.0, jnp.where(lqv == 0.0, 0.5, 0.0))
-      logi = 1.0 / (1.0 + jnp.exp(-(mq - _LOG_KD_EPS)))
-      dlq_tile = jnp.where(
-          sel, -(g_vmem_ref[0:1, 0:1] * tv) * logi * bal, 0.0
-      )
-      if subt == 1:
-        dlq_vmem_ref[0] = dlq_tile
-      else:
-        dlq_vmem_ref[0, :, j * sub : (j + 1) * sub] = dlq_tile
-
-    dp = fwd_kernel.dot_nt(do, lat[:, :d_nope])
+    lat_nope = lat if d_rope == 0 else lat[:, :d_nope]
+    dp = fwd_kernel.dot_nt(do, lat_nope)
     ds = p * (dp - delta)
     if sm_scale != 1.0:
       ds = ds * jnp.float32(sm_scale)
@@ -375,19 +408,16 @@ def _bwd_staged_kernel(
     pb = p.astype(jnp.bfloat16)
     dq_acc = dq_acc + fwd_kernel.dot_nn(dsb, lat)
     dlq = _dot_tn(dsb, qf)
-    dl_nope = dlq[:, :d_nope] + _dot_tn(pb, do)
-    dl_rope = dlq[:, d_nope:]
+    dlq_nope = dlq if d_rope == 0 else dlq[:, :d_nope]
+    dl_nope = dlq_nope + _dot_tn(pb, do)
+    parts = [dl_nope, dlq[:, d_nope:]] if d_rope > 0 else [dl_nope]
     if dlw > d_tot:
-      dl_tail = jnp.concatenate(
-          [dl_rope, jnp.zeros((sub, dlw - d_tot), jnp.float32)], axis=1
-      )
-    else:
-      dl_tail = dl_rope
-    dl_full = jnp.concatenate([dl_nope, dl_tail], axis=1)
+      parts.append(jnp.zeros((sub, dlw - d_tot), jnp.float32))
+    dl_full = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1)
     if subt == 1:
       dl_vmem_ref[...] = dl_full
     else:
-      dl_vmem_ref[pl.ds(j * sub, sub), :] = dl_full
+      dl_vmem_ref[j * sub : (j + 1) * sub, :] = dl_full
 
   dqc_scratch[...] = dq_acc
   if kl_vmem_ref is not None:
@@ -411,11 +441,10 @@ def bwd_staged(
     do: jax.Array,
     *,
     d_nope: int,
-    d_rope: int,
+    d_rope: int = 0,
     q_rope: jax.Array | None = None,
     sm_scale: float = 1.0,
     subt: int = 2,
-    dq_f32: bool = False,
     blocked: bool = False,
     blk_off: int = 0,
     prev: jax.Array | tuple[jax.Array, jax.Array] | None = None,
@@ -424,7 +453,6 @@ def bwd_staged(
     kd_lq: jax.Array | None = None,
     kd_g: jax.Array | float | None = None,
     pass_staged: bool = False,
-    stage_buffers: int = 2,
     vmem_limit_bytes: int | None = None,
     cost_estimate: pl.CostEstimate | None = None,
     debug_checks: bool = False,
@@ -433,19 +461,18 @@ def bwd_staged(
   """Runs TensorCore streaming SparseMLA backward on staged latent rows.
 
   Args:
-    q: `[T, H, D_tot]` (unified) or `[T, H, D_nope]` (with `q_rope`), or
-      blocked `[NB, QB * H, ...]` when `blocked=True`.
+    q: `[T, H, D_tot]` (unified) or `[T, H, D_nope]` (with `q_rope` or
+      `d_rope=0`), or blocked `[NB, QB * H, ...]` when `blocked=True`.
     staged: `[cap * SEG, W_pad]` uint32 packed latent rows in segment order.
     meta: `UnionMeta` for this query chunk.
     lse: Saved log-sum-exp `[T, H]` or blocked `[NB, QB * H, 1]`.
-    delta: `rowsum(dO * O)` `[T, H]` or blocked `[NB, QB * H, 1]`.
+    delta: `rowsum(dO * O) - dLSE` `[T, H]` or blocked `[NB, QB * H, 1]`.
     do: Output cotangent `[T, H, D_nope]` or blocked `[NB, QB * H, D_nope]`.
     d_nope: Latent KV / output head dimension.
-    d_rope: RoPE key head dimension.
+    d_rope: RoPE key head dimension (`0` when `k_rope` is omitted).
     q_rope: Optional split RoPE query `[T, H, D_rope]` or blocked.
     sm_scale: Logit scale factor.
     subt: Sub-tiles per segment (`1` or divisor of `seg // 128`).
-    dq_f32: Emits float32 `dQ` instead of `q.dtype`.
     blocked: Inputs/outputs use block layout `[NB, QB * H, ...]`.
     blk_off: Block index offset inside `prev` when accumulating chunks.
     prev: Optional whole-layer `dQ` buffer aliased in place across chunks.
@@ -454,7 +481,6 @@ def bwd_staged(
     kd_lq: Optional `[cap, QB, SEG]` student `logq` for fused in-bwd KL.
     kd_g: Optional scalar KL loss cotangent (required with `kd_lq`).
     pass_staged: If True (`blocked=True`), aliases `staged` back last.
-    stage_buffers: Pipeline buffer depth for staged latent blocks (`>= 2`).
     vmem_limit_bytes: Optional VMEM limit override.
     cost_estimate: Optional scheduling `CostEstimate` (defaults to `>= 3 ms`).
     debug_checks: Enables Mosaic bounds checks when True.
@@ -469,8 +495,8 @@ def bwd_staged(
     across the 128 lanes.
   """
   _require(
-      meta.num_parts == 1,
-      f"bwd_staged requires meta.num_parts == 1, got {meta.num_parts}.",
+      d_rope > 0 or q_rope is None,
+      "bwd_staged: q_rope requires d_rope > 0.",
   )
   qb, seg, cap = meta.qb, meta.seg, meta.num_seg_cap
   d_tot = d_nope + d_rope
@@ -511,18 +537,9 @@ def bwd_staged(
       f"qb * heads ({m_rows}) must be a multiple of 8.",
   )
 
-  dq_dtype = jnp.float32 if dq_f32 else q.dtype
   blk = lambda s, ns, g: (g[s] + blk_off, 0, 0)
   seg3 = lambda s, ns, g: (s, 0, 0)
-  mem = fwd_kernel.segment_mem(meta)
-  if stage_buffers == 2:
-    stage_spec = pl.BlockSpec((seg, w_pad), lambda s, ns, g: (s, 0))
-  else:
-    stage_spec = pl.BlockSpec(
-        (seg, w_pad),
-        lambda s, ns, g: (s, 0),
-        pipeline_mode=pl.Buffered(stage_buffers),
-    )
+  stage_spec = pl.BlockSpec((seg, w_pad), lambda s, ns, g: (s, 0))
   q_width = d_nope if split else d_tot
   if split:
     qpe_spec = pl.BlockSpec((1, m_rows, d_rope), blk)
@@ -543,7 +560,7 @@ def bwd_staged(
       pl.BlockSpec((seg, dlw), lambda s, ns, g: (s, 0)),
   ]
   out_shape: list[jax.ShapeDtypeStruct] = [
-      jax.ShapeDtypeStruct((nb, m_rows, q_width), dq_dtype),
+      jax.ShapeDtypeStruct((nb, m_rows, q_width), q.dtype),
       jax.ShapeDtypeStruct((cap * seg, dlw), jnp.float32),
   ]
 
@@ -577,7 +594,7 @@ def bwd_staged(
 
   if split:
     out_specs.append(pl.BlockSpec((1, m_rows, d_rope), blk))
-    out_shape.append(jax.ShapeDtypeStruct((nb, m_rows, d_rope), dq_dtype))
+    out_shape.append(jax.ShapeDtypeStruct((nb, m_rows, d_rope), q.dtype))
   n_out = len(out_specs)
 
   if prev is not None:
@@ -674,7 +691,7 @@ def bwd_staged(
       meta.num_seg.reshape(1),
       meta.seg_group,
       staged,
-      mem,
+      meta.x_mem,
       qa,
       qb_in,
       do.reshape(nb, m_rows, d_nope).astype(jnp.bfloat16),
@@ -770,7 +787,7 @@ def kd_teacher_staged(
     *,
     heads: int,
     d_nope: int,
-    d_rope: int,
+    d_rope: int = 0,
     q_rope_blk: jax.Array | None = None,
     sm_scale: float = 1.0,
     blk_off: int = 0,
@@ -779,10 +796,32 @@ def kd_teacher_staged(
     debug_checks: bool = False,
     interpret: bool = False,
 ) -> jax.Array:
-  """Computes sparse KD teacher `[cap, QB, SEG]` f32; slices >= num_seg unset."""
+  """Computes sparse KD teacher `[cap, QB, SEG]` f32; slices >= num_seg unset.
+
+  Args:
+    q_blk: Blocked query `[NB, QB * H, D_q]` (`D_nope + D_rope` or `D_nope`).
+    staged: `[cap * SEG, W_pad]` uint32 packed latent rows in segment order.
+    lns_blk: Blocked sink-free LSE `[NB, QB * H, NL]` (uses last lane).
+    meta: `UnionMeta` for this query chunk.
+    heads: Number of attention heads `H`.
+    d_nope: Latent KV / output head dimension.
+    d_rope: RoPE key head dimension (`0` when `k_rope` is omitted).
+    q_rope_blk: Optional split RoPE query `[NB, QB * H, D_rope]`; `None` uses
+      unified `q_blk`.
+    sm_scale: Logit scale factor.
+    blk_off: Block index offset inside `q_blk` / `lns_blk`.
+    vmem_limit_bytes: Optional VMEM limit override (`None` uses device info).
+    cost_estimate: Optional scheduling `CostEstimate` (`None` uses default).
+    debug_checks: Enables Mosaic bounds checks when True.
+    interpret: Runs `pallas_call` in HLO interpret mode off-TPU.
+
+  Returns:
+    `[cap, QB, SEG]` float32 head-averaged sink-free softmax teacher
+    probabilities.
+  """
   _require(
-      meta.num_parts == 1,
-      f"kd_teacher_staged requires meta.num_parts == 1, got {meta.num_parts}.",
+      d_rope > 0 or q_rope_blk is None,
+      "kd_teacher_staged: q_rope_blk requires d_rope > 0.",
   )
   qb, seg, cap = meta.qb, meta.seg, meta.num_seg_cap
   _, w_pad = fwd_kernel.packed_row_width(d_nope, d_rope)
@@ -879,7 +918,7 @@ def kd_teacher_staged(
       meta.num_seg.reshape(1),
       meta.seg_group,
       staged,
-      fwd_kernel.segment_mem(meta),
+      meta.x_mem,
       q_blk,
       qpe_in,
       lns_blk.astype(jnp.float32),
@@ -908,63 +947,68 @@ def reduce_dl_xla(
   return jax.ops.segment_sum(vals, safe_idx, num_segments=num_keys)
 
 
-def sc_scatter_add_det_inplace(
+@dataclasses.dataclass(frozen=True)
+class _ScScatterSetup:
+  """Validated geometry and host-prepared buffers for SparseCore scatter."""
+
+  row_align: int
+  fence_rows: int
+  n_in: int
+  d: int
+  lanes: int
+  ncores: int
+  nsub: int
+  sub_keys: int
+  num_tiles: int
+  r_pad: int
+  r_buf: int
+  bnd: jax.Array
+  flags: jax.Array
+  mesh: Any
+  inp_rows: tuple[int, ...]
+
+
+def _prepare_sc_scatter(
+    name: str,
     dls: Sequence[jax.Array],
     keyss: Sequence[jax.Array],
     rngs: Sequence[jax.Array],
     acc: jax.Array,
     *,
-    key_tile: int = 2048,
-    rows_per_desc: int = 16,
-    nbuf: int = 2,
-    deps: Sequence[jax.Array] = (),
-    prefetch: bool = True,
-    fence: bool = True,
-    num_sc_cores: int | None = None,
-    debug_checks: bool = False,
-) -> jax.Array:
-  """Updates `acc [S_pad, DLW]` in place via deterministic SparseCore add-DMAs."""
-  # With fence=True (default), issues a synchronous push-stream fence copy into
-  # discard rows after each non-empty query block's add-DMA drain so each key's
-  # partial rows land in exact (input, block) order across runs. Uses desc_rows
-  # tail clamping so DMAs never read past n_rows.
-  from jax.experimental.pallas import tpu_sc as plsc  # pylint: disable=g-import-not-at-top
-
+    key_tile: int,
+    rows_per_desc: int,
+    num_sc_cores: int | None,
+    extra_lanes: int = 1,
+) -> _ScScatterSetup:
+  """Validates inputs and prepares shared metadata for SparseCore scatter."""
   sc = pltpu.get_tpu_info().sparse_core
   if sc is None:
-    raise NotImplementedError(
-        "sc_scatter_add_det_inplace requires a TPU with SparseCore."
-    )
+    raise NotImplementedError(f"{name} requires a TPU with SparseCore.")
   row_align, fence_rows = _sc_scatter_alignment()
-  _require(bool(dls), "sc_scatter_add_det_inplace: dls must be non-empty.")
-  _require(
-      nbuf >= 1,
-      f"sc_scatter_add_det_inplace: nbuf ({nbuf}) must be >= 1.",
-  )
-  _require(
-      nbuf == 2 or not prefetch,
-      "sc_scatter_add_det_inplace: prefetch requires nbuf == 2.",
-  )
+  _require(bool(dls), f"{name}: dls must be non-empty.")
   fwd_kernel.require_scatter_rows(
-      "sc_scatter_add_det_inplace", dls, keyss, rows_per_desc, align=row_align
+      name, dls, keyss, rows_per_desc, align=row_align
   )
   n_in = len(dls)
   _require(
       len(rngs) == n_in,
-      f"sc_scatter_add_det_inplace: len(rngs) ({len(rngs)}) != len(dls)"
-      f" ({n_in}).",
+      f"{name}: len(rngs) ({len(rngs)}) != len(dls) ({n_in}).",
   )
   d = dls[0].shape[1]
   _require(
       d > 0 and d % LANES == 0,
-      f"sc_scatter_add_det_inplace: width ({d}) must be a positive multiple of"
-      f" {LANES}.",
+      f"{name}: width ({d}) must be a positive multiple of {LANES}.",
   )
   lanes, ncores, nsub = _sc_geometry(num_sc_cores)
   _require(
       key_tile > 0 and key_tile % nsub == 0,
-      f"sc_scatter_add_det_inplace: key_tile ({key_tile}) must be a positive"
-      f" multiple of nsub ({nsub}).",
+      f"{name}: key_tile ({key_tile}) must be a positive multiple of nsub"
+      f" ({nsub}).",
+  )
+  _require(
+      rows_per_desc % lanes == 0,
+      f"{name}: rows_per_desc ({rows_per_desc}) must be a multiple of"
+      f" {lanes}.",
   )
   sub_keys = key_tile // nsub
   s_pad = acc.shape[0]
@@ -972,22 +1016,20 @@ def sc_scatter_add_det_inplace(
       s_pad % (key_tile * ncores) == 0
       and acc.shape[1] == d
       and acc.dtype == jnp.float32,
-      f"sc_scatter_add_det_inplace: acc {acc.shape} {acc.dtype} must be f32"
+      f"{name}: acc {acc.shape} {acc.dtype} must be f32"
       f" [k * {key_tile * ncores}, {d}].",
   )
+  expected_edges = s_pad // sub_keys + 1
   _require(
-      all(r.shape[0] == s_pad // sub_keys + 1 for r in rngs),
-      f"sc_scatter_add_det_inplace: expected {s_pad // sub_keys + 1} edges.",
+      all(
+          r.ndim == 2 and r.shape[0] == expected_edges and r.shape[1] > 0
+          for r in rngs
+      ),
+      f"{name}: expected 2D rngs with shape ({expected_edges}, NB_c > 0).",
   )
   num_tiles = s_pad // key_tile
-  rpd = rows_per_desc
-  _require(
-      rpd % lanes == 0,
-      f"sc_scatter_add_det_inplace: rows_per_desc ({rpd}) must be a multiple"
-      f" of {lanes}.",
-  )
   r_pad = fwd_kernel.align_up(max(r.shape[1] for r in rngs), lanes)
-  r_buf = r_pad + lanes
+  r_buf = r_pad + extra_lanes * lanes
   bnd = jnp.stack(
       [jnp.pad(r, ((0, 0), (0, r_buf - r.shape[1]))) for r in rngs]
   ).reshape(n_in, rngs[0].shape[0], 1, r_buf)
@@ -998,8 +1040,91 @@ def sc_scatter_add_det_inplace(
       core_axis_name="core",
       subcore_axis_name="subcore",
   )
+  return _ScScatterSetup(
+      row_align=row_align,
+      fence_rows=fence_rows,
+      n_in=n_in,
+      d=d,
+      lanes=lanes,
+      ncores=ncores,
+      nsub=nsub,
+      sub_keys=sub_keys,
+      num_tiles=num_tiles,
+      r_pad=r_pad,
+      r_buf=r_buf,
+      bnd=bnd,
+      flags=flags,
+      mesh=mesh,
+      inp_rows=tuple(dl.shape[0] for dl in dls),
+  )
+
+
+def sc_scatter_add_det_inplace(
+    dls: Sequence[jax.Array],
+    keyss: Sequence[jax.Array],
+    rngs: Sequence[jax.Array],
+    acc: jax.Array,
+    *,
+    key_tile: int = 2048,
+    rows_per_desc: int = 16,
+    load_slots: int = 4,
+    deps: Sequence[jax.Array] = (),
+    fence: bool = True,
+    num_sc_cores: int | None = None,
+    debug_checks: bool = False,
+) -> jax.Array:
+  """Updates `acc [S_pad, DLW]` in place via deterministic SparseCore add-DMAs.
+
+  With `fence=True` (default), issues a synchronous push-stream fence copy into
+  discard rows after each non-empty query block's add-DMA drain so each key's
+  partial rows land in exact `(input, block)` order across runs. Pipelines
+  partial-row loads up to `load_slots - 1` descriptors ahead across block drains
+  and fences while preserving bitwise-identical add order.
+
+  Args:
+    dls: Sequence of `[cap * SEG, DLW]` float32 partial `dL` buffers.
+    keyss: Sequence of `[cap * SEG]` int32 key indices per partial row.
+    rngs: Sequence of `[E + 1, NB_c]` int32 sub-tile range tables.
+    acc: `[S_pad, DLW]` float32 accumulator updated in place.
+    key_tile: Keys per SparseCore tile (multiple of subcores).
+    rows_per_desc: Partial rows loaded per DMA descriptor (multiple of lanes).
+    load_slots: Number of partial-row load slots (`>= 2`).
+    deps: Optional unread HBM dependency tokens ordering aliased phases.
+    fence: Enables per-block push-stream fence for strict determinism.
+    num_sc_cores: Optional cap on SparseCores used (`None` uses all cores).
+    debug_checks: Enables Mosaic bounds checks when True.
+
+  Returns:
+    Updated `acc [S_pad, DLW]` float32 array.
+  """
+  nbuf = int(load_slots)
+  _require(
+      nbuf >= 2,
+      f"sc_scatter_add_det_inplace: load_slots ({nbuf}) must be >= 2.",
+  )
+  setup = _prepare_sc_scatter(
+      "sc_scatter_add_det_inplace",
+      dls,
+      keyss,
+      rngs,
+      acc,
+      key_tile=key_tile,
+      rows_per_desc=rows_per_desc,
+      num_sc_cores=num_sc_cores,
+      extra_lanes=1,
+  )
+  rpd = rows_per_desc
+  ahead = nbuf - 1
+  n_in = setup.n_in
   n_dep = len(deps)
-  inp_rows = tuple(dl.shape[0] for dl in dls)
+  lanes = setup.lanes
+  ncores = setup.ncores
+  nsub = setup.nsub
+  sub_keys = setup.sub_keys
+  row_align = setup.row_align
+  fence_rows = setup.fence_rows
+  r_pad = setup.r_pad
+  inp_rows = setup.inp_rows
 
   def kernel(
       # Inputs.
@@ -1014,21 +1139,39 @@ def sc_scatter_add_det_inplace(
     core = jax.lax.axis_index("core")
     sub = jax.lax.axis_index("subcore")
 
-    def wfence(nch: jax.Array) -> None:
-      if fence:
-
-        @pl.when(nch > 0)
-        def _():
-          pltpu.sync_copy(
-              fz[0], shared.at[pl.ds(key_tile, fence_rows), pl.ds(0, LANES)]
-          )
-
     def sc_add(slot_b: Any) -> Any:
       return pltpu.make_async_copy(
           buf.at[slot_b], shared.at[lv.at[slot_b]], ssem.at[slot_b]
       )
 
-    @pl.loop(0, num_tiles // ncores)
+    # Stream state: (lb, lk, lloa, lnch, nl, na, nw) tracking the next load
+    # descriptor (block, index, aligned start, block desc count) and cumulative
+    # loads issued, adds issued, and adds waited.
+    def wait_add(st):
+      sc_add(st[6] % nbuf).wait()
+      return st[:6] + (st[6] + 1,)
+
+    def bounds(b: jax.Array) -> tuple[jax.Array, jax.Array]:
+      return (
+          bnd_s[0, 0, pl.ds(b, lanes)][0],
+          bnd_s[1, 0, pl.ds(b, lanes)][0],
+      )
+
+    def blk(b: jax.Array) -> tuple[jax.Array, jax.Array]:
+      lo, hi = bounds(b)
+      loa = (lo // row_align) * row_align
+      return loa, jnp.where(
+          hi > lo, (hi - loa + rpd - 1) // rpd, jnp.int32(0)
+      )
+
+    def next_nonempty(b: jax.Array) -> jax.Array:
+      return jax.lax.while_loop(
+          lambda bb: (bb < r_pad) & (blk(jnp.minimum(bb, r_pad - 1))[1] == 0),
+          lambda bb: bb + 1,
+          b,
+      )
+
+    @pl.loop(0, setup.num_tiles // ncores)
     def _(ti):
       tile = ti * ncores + core
       k0 = tile * key_tile
@@ -1059,157 +1202,88 @@ def sc_scatter_add_det_inplace(
           pltpu.sync_copy(bnd_hbm_ref.at[inp, e], bnd_s.at[0])
           pltpu.sync_copy(bnd_hbm_ref.at[inp, e + 1], bnd_s.at[1])
 
-          def fill_lv(slot_b, r0, logical_start, lo, hi):
-            win_lo = jnp.maximum(lo, logical_start)
-            win_hi = jnp.minimum(hi, logical_start + rpd)
-            for q_i in range(rpd // lanes):
-              rid = r0 + q_i * lanes + jax.lax.iota(jnp.int32, lanes)
-              live_r = (rid >= win_lo) & (rid < win_hi)
-              key = iv[slot_b, pl.ds(q_i * lanes, lanes)]
-              in_tile = live_r & (key >= k0) & (key < k0 + key_tile)
-              lv[slot_b, pl.ds(q_i * lanes, lanes)] = jnp.where(
-                  in_tile,
-                  key - k0,
-                  key_tile + jax.lax.iota(jnp.int32, lanes),
-              )
-
-          def seg_body(lo, hi, ld=ld, fill_lv=fill_lv, n_rows_i=n_rows_i):
-            loa = (lo // row_align) * row_align
-            nch = jnp.where(hi > lo, (hi - loa + rpd - 1) // rpd, 0)
-
-            @pl.when(nch > 0)
-            def _():
-              r0_0, _ = fwd_kernel.desc_rows(
-                  loa, 0, rpd, n_rows_i, align=row_align
-              )
-              for c_ in ld(r0_0, 0):
-                c_.start()
-
-            def ch_body(k, carry):
-              slot_b = k % nbuf
-              r0, logical_start = fwd_kernel.desc_rows(
-                  loa, k, rpd, n_rows_i, align=row_align
-              )
-              for c_ in ld(r0, slot_b):
-                c_.wait()
-              fill_lv(slot_b, r0, logical_start, lo, hi)
-              sc_add(slot_b).start(add=True)
-
-              @pl.when(k + 1 < nch)
-              def _():
-                @pl.when(k + 1 >= nbuf)
-                def _():
-                  sc_add((k + 1) % nbuf).wait()
-
-                r0_n, _ = fwd_kernel.desc_rows(
-                    loa, k + 1, rpd, n_rows_i, align=row_align
-                )
-                for c_ in ld(r0_n, (k + 1) % nbuf):
-                  c_.start()
-
-              return carry
-
-            jax.lax.fori_loop(0, nch, ch_body, 0)
-
-            def drain(k, carry):
-              sc_add(k % nbuf).wait()
-              return carry
-
-            jax.lax.fori_loop(jnp.maximum(nch - nbuf, 0), nch, drain, 0)
-            wfence(nch)
-
-          def range_pf(
-              lo, hi, lo_n, hi_n, g, pend, ld=ld, fill_lv=fill_lv,
-              n_rows_i=n_rows_i,
-          ):
-            loa = (lo // row_align) * row_align
-            nch = jnp.where(hi > lo, (hi - loa + rpd - 1) // rpd, 0)
-            loa_n = (lo_n // row_align) * row_align
-            nxt = hi_n > lo_n
-
-            @pl.when((nch > 0) & (pend == 0))
-            def _():
-              r0_0, _ = fwd_kernel.desc_rows(
-                  loa, 0, rpd, n_rows_i, align=row_align
-              )
-              for c_ in ld(r0_0, g % 2):
-                c_.start()
-
-            def ch_body(k, carry):
-              slot_b = (g + k) % 2
-              r0, logical_start = fwd_kernel.desc_rows(
-                  loa, k, rpd, n_rows_i, align=row_align
-              )
-              for c_ in ld(r0, slot_b):
-                c_.wait()
-              fill_lv(slot_b, r0, logical_start, lo, hi)
-              sc_add(slot_b).start(add=True)
-
-              @pl.when(k + 1 < nch)
-              def _():
-                @pl.when(k + 1 >= 2)
-                def _():
-                  sc_add((g + k + 1) % 2).wait()
-
-                r0_n, _ = fwd_kernel.desc_rows(
-                    loa, k + 1, rpd, n_rows_i, align=row_align
-                )
-                for c_ in ld(r0_n, (g + k + 1) % 2):
-                  c_.start()
-
-              return carry
-
-            jax.lax.fori_loop(0, nch, ch_body, 0)
-            early = nxt & (nch >= 2)
-
-            @pl.when(early)
-            def _():
-              sc_add((g + nch) % 2).wait()
-
-            @pl.when(nxt)
-            def _():
-              r0_nxt, _ = fwd_kernel.desc_rows(
-                  loa_n, 0, rpd, n_rows_i, align=row_align
-              )
-              for c_ in ld(r0_nxt, (g + nch) % 2):
-                c_.start()
-
-            def drain(k, carry):
-              sc_add((g + k) % 2).wait()
-              return carry
-
-            start_d = jnp.maximum(nch - 2, 0) + jnp.where(early, 1, 0)
-            jax.lax.fori_loop(start_d, nch, drain, 0)
-            wfence(nch)
-            return g + nch, nxt.astype(jnp.int32)
-
-          if prefetch:
-
-            def jb_body(jb, carry, range_pf=range_pf):
-              g, pend = carry
-              lov = bnd_s[0, 0, pl.ds(jb * lanes, lanes)]
-              hiv = bnd_s[1, 0, pl.ds(jb * lanes, lanes)]
-              lon = bnd_s[0, 0, pl.ds((jb + 1) * lanes, lanes)]
-              hin = bnd_s[1, 0, pl.ds((jb + 1) * lanes, lanes)]
-              for l_i in range(lanes):
-                if l_i + 1 < lanes:
-                  lo_n, hi_n = lov[l_i + 1], hiv[l_i + 1]
-                else:
-                  lo_n, hi_n = lon[0], hin[0]
-                g, pend = range_pf(lov[l_i], hiv[l_i], lo_n, hi_n, g, pend)
-              return g, pend
-
-            jax.lax.fori_loop(
-                0, r_pad // lanes, jb_body, (jnp.int32(0), jnp.int32(0))
+          def issue_load(st, ld=ld, n_rows_i=n_rows_i):
+            st = jax.lax.while_loop(
+                lambda s_: s_[6] <= s_[4] - nbuf, wait_add, st
             )
-          else:
+            lb, lk, lloa, lnch, nl, na, nw = st
+            r0_ld, _ = fwd_kernel.desc_rows(
+                lloa, lk, rpd, n_rows_i, align=row_align
+            )
+            for c_ in ld(r0_ld, nl % nbuf):
+              c_.start()
+            lk = lk + 1
+            done_blk = lk >= lnch
 
-            @pl.loop(0, r_pad // lanes)
-            def _(jb):
-              lov = bnd_s[0, 0, pl.ds(jb * lanes, lanes)]
-              hiv = bnd_s[1, 0, pl.ds(jb * lanes, lanes)]
-              for l_i in range(lanes):
-                seg_body(lov[l_i], hiv[l_i])  # pylint: disable=cell-var-from-loop
+            def _advance(_):
+              lb_n = next_nonempty(lb + 1)
+              loa_n, nch_n = blk(jnp.minimum(lb_n, r_pad - 1))
+              return lb_n, jnp.int32(0), loa_n, nch_n
+
+            lb2, lk2, loa2, nch2 = jax.lax.cond(
+                done_blk, _advance, lambda _: (lb, lk, lloa, lnch), None
+            )
+            return (lb2, lk2, loa2, nch2, nl + 1, na, nw)
+
+          def topup(st, issue_load=issue_load):
+            return jax.lax.while_loop(
+                lambda s_: (s_[4] < s_[5] + ahead) & (s_[0] < r_pad),
+                issue_load,
+                st,
+            )
+
+          lb0 = next_nonempty(jnp.int32(0))
+          loa0, nch0 = blk(jnp.minimum(lb0, r_pad - 1))
+          z = jnp.int32(0)
+
+          def blk_body(b, st, ld=ld, topup=topup, n_rows_i=n_rows_i):
+            lo, hi = bounds(b)
+            loa = (lo // row_align) * row_align
+            nch = jnp.where(
+                hi > lo, (hi - loa + rpd - 1) // rpd, jnp.int32(0)
+            )
+
+            def k_body(k, st):
+              st = topup(st)
+              slot_b = st[5] % nbuf
+              r0, logical_start = fwd_kernel.desc_rows(
+                  loa, k, rpd, n_rows_i, align=row_align
+              )
+              for c_ in ld(r0, slot_b):
+                c_.wait()
+              win_lo = jnp.maximum(lo, logical_start)
+              win_hi = jnp.minimum(hi, logical_start + rpd)
+              sub_k0 = k0 + my0
+              for q_i in range(rpd // lanes):
+                rid = r0 + q_i * lanes + jax.lax.iota(jnp.int32, lanes)
+                live_r = (rid >= win_lo) & (rid < win_hi)
+                key = iv[slot_b, q_i * lanes : (q_i + 1) * lanes]
+                in_tile = live_r & (key >= sub_k0) & (key < sub_k0 + sub_keys)
+                lv[slot_b, q_i * lanes : (q_i + 1) * lanes] = jnp.where(
+                    in_tile,
+                    key - k0,
+                    key_tile + jax.lax.iota(jnp.int32, lanes),
+                )
+              sc_add(slot_b).start(add=True)
+              return st[:5] + (st[5] + 1, st[6])
+
+            st = jax.lax.fori_loop(0, nch, k_body, st)
+            st = topup(st)
+            st = jax.lax.while_loop(lambda s_: s_[6] < s_[5], wait_add, st)
+            if fence:
+
+              @pl.when(nch > 0)
+              def _():
+                pltpu.sync_copy(
+                    fz[0],
+                    shared.at[key_tile : key_tile + fence_rows, :LANES],
+                )
+
+            return st
+
+          jax.lax.fori_loop(
+              0, r_pad, blk_body, (lb0, z, loa0, nch0, z, z, z)
+          )
 
         pltpu.sync_copy(
             shared.at[pl.ds(my0, sub_keys)],
@@ -1218,12 +1292,12 @@ def sc_scatter_add_det_inplace(
 
   acc_ref = jax.new_ref(acc)
   scratch: list[Any] = [
-      pltpu.VMEM((2, 1, r_buf), jnp.int32),
+      pltpu.VMEM((2, 1, setup.r_buf), jnp.int32),
       pltpu.VMEM((lanes,), jnp.int32),
-      pltpu.VMEM((nbuf, rpd, d), jnp.float32),
+      pltpu.VMEM((nbuf, rpd, setup.d), jnp.float32),
       pltpu.VMEM((nbuf, rpd), jnp.int32),
       pltpu.VMEM((nbuf, rpd), jnp.int32),
-      pltpu.VMEM_SHARED((key_tile + lanes, d), jnp.float32),
+      pltpu.VMEM_SHARED((key_tile + lanes, setup.d), jnp.float32),
       pltpu.SemaphoreType.DMA((nbuf,)),
       pltpu.SemaphoreType.DMA((nbuf,)),
   ]
@@ -1232,14 +1306,14 @@ def sc_scatter_add_det_inplace(
   pl.kernel(
       kernel,
       out_type=(),
-      mesh=mesh,
+      mesh=setup.mesh,
       compiler_params=pltpu.CompilerParams(
           use_tc_tiling_on_sc=True,
           disable_bounds_checks=not debug_checks,
       ),
       scratch_types=scratch,
       name="sparse_mla_sc_scatter_add_det_inplace",
-  )(bnd, flags, *keyss, *dls, *deps, acc_ref)
+  )(setup.bnd, setup.flags, *keyss, *dls, *deps, acc_ref)
   return jax.freeze(acc_ref)
 
 
@@ -1256,70 +1330,29 @@ def sc_scatter_add_det_vec(
     debug_checks: bool = False,
 ) -> jax.Array:
   """Updates `acc [S_pad, DLW]` in place via deterministic vector adds."""
-  from jax.experimental.pallas import tpu_sc as plsc  # pylint: disable=g-import-not-at-top
-
-  sc = pltpu.get_tpu_info().sparse_core
-  if sc is None:
-    raise NotImplementedError(
-        "sc_scatter_add_det_vec requires a TPU with SparseCore."
-    )
-  row_align, _ = _sc_scatter_alignment()
-  _require(bool(dls), "sc_scatter_add_det_vec: dls must be non-empty.")
-  fwd_kernel.require_scatter_rows(
-      "sc_scatter_add_det_vec", dls, keyss, rows_per_desc, align=row_align
+  setup = _prepare_sc_scatter(
+      "sc_scatter_add_det_vec",
+      dls,
+      keyss,
+      rngs,
+      acc,
+      key_tile=key_tile,
+      rows_per_desc=rows_per_desc,
+      num_sc_cores=num_sc_cores,
+      extra_lanes=2,
   )
-  n_in = len(dls)
-  _require(
-      len(rngs) == n_in,
-      f"sc_scatter_add_det_vec: len(rngs) ({len(rngs)}) != len(dls) ({n_in}).",
-  )
-  d = dls[0].shape[1]
-  lanes, ncores, nsub = _sc_geometry(num_sc_cores)
-  _require(
-      key_tile > 0 and key_tile % nsub == 0,
-      f"sc_scatter_add_det_vec: key_tile ({key_tile}) must be a positive"
-      f" multiple of nsub ({nsub}).",
-  )
-  sub_keys = key_tile // nsub
   band = LANES
   rpd = rows_per_desc
-  s_pad = acc.shape[0]
-  _require(
-      d % band == 0,
-      f"sc_scatter_add_det_vec: width {d} must be a multiple of {band}.",
-  )
-  _require(
-      rpd % lanes == 0,
-      f"sc_scatter_add_det_vec: rows_per_desc ({rpd}) must be a multiple of"
-      f" {lanes}.",
-  )
-  _require(
-      s_pad % (key_tile * ncores) == 0
-      and acc.shape[1] == d
-      and acc.dtype == jnp.float32,
-      f"sc_scatter_add_det_vec: acc {acc.shape} {acc.dtype} must be f32"
-      f" [k * {key_tile * ncores}, {d}].",
-  )
-  _require(
-      all(r.shape[0] == s_pad // sub_keys + 1 for r in rngs),
-      f"sc_scatter_add_det_vec: expected {s_pad // sub_keys + 1} edges.",
-  )
-  num_tiles = s_pad // key_tile
-  n_pass = d // band
-  r_pad = fwd_kernel.align_up(max(r.shape[1] for r in rngs), lanes)
-  r_buf = r_pad + 2 * lanes
-  bnd = jnp.stack(
-      [jnp.pad(r, ((0, 0), (0, r_buf - r.shape[1]))) for r in rngs]
-  ).reshape(n_in, rngs[0].shape[0], 1, r_buf)
-  flags = touched_subtiles(rngs, lanes)
-  mesh = plsc.VectorSubcoreMesh(
-      num_cores=ncores,
-      num_subcores=nsub,
-      core_axis_name="core",
-      subcore_axis_name="subcore",
-  )
+  n_in = setup.n_in
   n_dep = len(deps)
-  inp_rows = tuple(dl.shape[0] for dl in dls)
+  lanes = setup.lanes
+  ncores = setup.ncores
+  nsub = setup.nsub
+  sub_keys = setup.sub_keys
+  row_align = setup.row_align
+  r_pad = setup.r_pad
+  inp_rows = setup.inp_rows
+  n_pass = setup.d // band
 
   def kernel(
       # Inputs.
@@ -1333,7 +1366,7 @@ def sc_scatter_add_det_vec(
     core = jax.lax.axis_index("core")
     sub = jax.lax.axis_index("subcore")
 
-    @pl.loop(0, num_tiles // ncores)
+    @pl.loop(0, setup.num_tiles // ncores)
     def _(ti):
       tile = ti * ncores + core
       k0 = tile * key_tile
@@ -1362,7 +1395,7 @@ def sc_scatter_add_det_vec(
                   ),
                   pltpu.make_async_copy(
                       i_cur.at[pl.ds(r0, rpd)],
-                      iv.at[slot_b, pl.ds(0, rpd)],
+                      iv.at[slot_b, :rpd],
                       lsem.at[slot_b, 1],
                   ),
               )
@@ -1384,9 +1417,9 @@ def sc_scatter_add_det_vec(
                 def _():
                   kk = key - sub_k0
                   for c_off in range(0, band, lanes):
-                    accv[kk, pl.ds(c_off, lanes)] = (
-                        accv[kk, pl.ds(c_off, lanes)]
-                        + buf[slot_b, row, pl.ds(c_off, lanes)]
+                    accv[kk, c_off : c_off + lanes] = (
+                        accv[kk, c_off : c_off + lanes]
+                        + buf[slot_b, row, c_off : c_off + lanes]
                     )
 
                 return carry
@@ -1459,13 +1492,13 @@ def sc_scatter_add_det_vec(
   pl.kernel(
       kernel,
       out_type=(),
-      mesh=mesh,
+      mesh=setup.mesh,
       compiler_params=pltpu.CompilerParams(
           use_tc_tiling_on_sc=True,
           disable_bounds_checks=not debug_checks,
       ),
       scratch_types=[
-          pltpu.VMEM((2, 1, r_buf), jnp.int32),
+          pltpu.VMEM((2, 1, setup.r_buf), jnp.int32),
           pltpu.VMEM((lanes,), jnp.int32),
           pltpu.VMEM((sub_keys, band), jnp.float32),
           pltpu.VMEM((2, rpd, band), jnp.float32),
@@ -1473,7 +1506,7 @@ def sc_scatter_add_det_vec(
           pltpu.SemaphoreType.DMA((2, 2)),
       ],
       name="sparse_mla_sc_scatter_add_det_vec",
-  )(bnd, flags, *keyss, *dls, *deps, acc_ref)
+  )(setup.bnd, setup.flags, *keyss, *dls, *deps, acc_ref)
   return jax.freeze(acc_ref)
 
 
@@ -1485,7 +1518,7 @@ def sc_scatter_add_det_vec(
 def sparse_mla_bwd_single(
     q: jax.Array,
     k_nope: jax.Array,
-    k_rope: jax.Array,
+    k_rope: jax.Array | None,
     topk_indices: jax.Array,
     out: jax.Array,
     lse: jax.Array,
@@ -1493,6 +1526,7 @@ def sparse_mla_bwd_single(
     *,
     q_rope: jax.Array | None = None,
     attention_sinks: jax.Array | None = None,
+    dlse: jax.Array | None = None,
     sm_scale: float = 1.0,
     qb: int,
     seg: int,
@@ -1504,66 +1538,147 @@ def sparse_mla_bwd_single(
     scatter_mode: Literal["fence", "vec"] = "fence",
     scatter_key_tile: int = 2048,
     scatter_rows_per_desc: int = 16,
+    scatter_load_slots: int | None = None,
     inflight: int = 2,
-    use_gather_slots: bool = False,
+    use_gather_slots: bool = True,
     use_bitonic_meta: bool = False,
     use_sparse_core: bool | None = None,
     vmem_limit_bytes: int | None = None,
+    meta: fwd_kernel.TrainingMeta | None = None,
+    check_overflow: bool = True,
     debug_checks: bool = False,
     interpret: bool = False,
 ) -> tuple[
     jax.Array,
     jax.Array | None,
     jax.Array,
-    jax.Array,
+    jax.Array | None,
     jax.Array | None,
 ]:
-  """Computes SparseMLA backward gradients (float32 dsinks) for one sequence."""
-  # cap=None uses exact worst-case segment capacity (overflow-free); explicit
-  # cap truncates tail segments on overflow and raises only under checkify.
-  # dsinks is kept in float32 (or None) so batched callers accumulate in
-  # float32 before casting. Setting use_bitonic_meta=True opts into the Pallas
-  # bitonic merge kernel when qb * K >= 1024 and both qb and K are powers of 2,
-  # which requires each query's topk_indices row to be pre-sorted ascending
-  # with invalid tail.
+  """Computes SparseMLA backward gradients (float32 dsinks) for one sequence.
+
+  Args:
+    q: `[T, H, D_tot]` unified query or `[T, H, D_nope]` with split `q_rope` or
+      `k_rope=None`.
+    k_nope: `[S, D_nope]` latent KV (also values).
+    k_rope: Optional `[S, D_rope]` RoPE keys (`None` sets `D_rope = 0`).
+    topk_indices: `[T, K]` int32 selected key indices.
+    out: Forward attention output `[T, H, D_nope]`.
+    lse: Saved forward log-sum-exp `[T, H]`.
+    do: Output cotangent `[T, H, D_nope]`.
+    q_rope: Optional `[T, H, D_rope]` split RoPE query.
+    attention_sinks: Optional `[H]` per-head sink logits.
+    dlse: Optional `[T, H]` cotangent on `lse` (folded into
+      `delta = rowsum(dO * O) - dLSE` for SWA / online-softmax merging).
+    sm_scale: Logit scale factor.
+    qb: Queries per block (`<= 32`).
+    seg: Union slots per segment (multiple of 128).
+    num_chunks: Number of query chunks dividing `T // qb`.
+    cap: Optional static segment capacity per chunk (`None` uses worst-case).
+    subt_bwd: Backward sub-tiles per segment (`1` or divisor of `seg // 128`).
+    gather_chunk: Rows gathered per SparseCore subcore chunk.
+    gather_streams: Number of concurrent indirect gather streams (`1..4`).
+    scatter_mode: Deterministic SparseCore scatter kernel (`"fence"` or
+      `"vec"`).
+    scatter_key_tile: Keys per SparseCore scatter tile.
+    scatter_rows_per_desc: Partial rows per scatter DMA descriptor.
+    scatter_load_slots: Partial-row load slots for `"fence"` scatter (`>= 2`;
+      `None` selects `4` when it fits SparseCore tile memory, else `2`).
+    inflight: Maximum in-flight gather buffers (`0` disables gating).
+    use_gather_slots: Aliases rotating gather buffers when
+      `num_chunks > inflight > 0`.
+    use_bitonic_meta: Uses Pallas bitonic merge when eligible (requires
+      pre-sorted ascending rows with invalid tail).
+    use_sparse_core: Optional SparseCore override (`None` auto-detects).
+    vmem_limit_bytes: Optional VMEM cap override.
+    meta: Optional precomputed `TrainingMeta` to reuse across forward/backward
+      or inspect overflow without `checkify`.
+    check_overflow: Emits `checkify.debug_check` when `meta.cap is not None`.
+    debug_checks: Enables Mosaic bounds checks when True.
+    interpret: Runs Pallas kernels in HLO interpret mode off-TPU.
+
+  Returns:
+    `(dq, dq_rope, dk_nope, dk_rope, dsinks)` where `dsinks` is kept in float32
+    (or `None`) for batched float32 accumulation and `dk_rope` is `None` when
+    `k_rope` is `None`.
+  """
   _require(
       scatter_mode in ("fence", "vec"),
       f"Unsupported scatter_mode: {scatter_mode!r}. Expected 'fence' or 'vec'.",
   )
   t, h, _ = q.shape
   s, d_nope = k_nope.shape
-  d_rope = k_rope.shape[1]
+  d_rope = 0 if k_rope is None else k_rope.shape[1]
+  _require(
+      d_rope > 0 or q_rope is None,
+      "sparse_mla_bwd_single: q_rope requires k_rope.",
+  )
   d_tot = d_nope + d_rope
   dlw = dl_row_width(d_nope, d_rope)
+  if scatter_load_slots is None:
+    eff_load_slots = default_scatter_load_slots(
+        dlw,
+        key_tile=scatter_key_tile,
+        rows_per_desc=scatter_rows_per_desc,
+    )
+  else:
+    eff_load_slots = scatter_load_slots
+  _require(
+      eff_load_slots >= 2,
+      f"scatter_load_slots ({eff_load_slots}) must be >= 2.",
+  )
   use_sc = (
       fwd_kernel.has_sparse_core()
       if use_sparse_core is None
       else use_sparse_core
   )
-  metas, overflow, max_needed = fwd_kernel.build_chunk_metas_fwd(
-      topk_indices,
-      s,
-      qb=qb,
-      seg=seg,
-      num_chunks=num_chunks,
-      cap=cap,
-      keep_every_block=True,
-      use_bitonic=use_bitonic_meta,
-      interpret=interpret,
-  )
-  if cap is not None:
-    checkify.debug_check(
-        ~jnp.any(overflow),
-        f"sparse_mla_bwd_single segment capacity overflow: cap={cap},"
-        " max_needed={}",
-        max_needed,
+  if meta is None:
+    meta = fwd_kernel.build_training_meta(
+        topk_indices,
+        s,
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        cap=cap,
+        use_bitonic=use_bitonic_meta,
+        interpret=interpret,
     )
+  else:
+    fwd_kernel.validate_training_meta(
+        meta, t=t, num_keys=s, qb=qb, seg=seg, num_chunks=num_chunks, cap=cap
+    )
+  if check_overflow and meta.cap is not None:
+    checkify.debug_check(
+        ~jnp.any(meta.overflow),
+        f"sparse_mla_bwd_single segment capacity overflow: cap={meta.cap},"
+        " max_needed={}",
+        meta.max_needed,
+    )
+  metas = meta.metas
+  dkv_acc: jax.Array | None = None
   if use_sc:
-    metas = attach_bwd_meta(metas, s, key_tile=scatter_key_tile)
+    _, ncores, nsub = _sc_geometry()
+    _require(
+        scatter_key_tile > 0 and scatter_key_tile % nsub == 0,
+        f"scatter_key_tile ({scatter_key_tile}) must be a positive multiple"
+        f" of nsub ({nsub}).",
+    )
+    sub_keys = scatter_key_tile // nsub
+    s_pad = fwd_kernel.align_up(s, scatter_key_tile * ncores)
+    expected_edges = s_pad // sub_keys + 1
+    if any(
+        m.x_keys is None
+        or m.x_ranges_fine is None
+        or m.x_key_tile != scatter_key_tile
+        or m.x_ranges_fine.shape != (expected_edges, m.nb)
+        for m in metas
+    ):
+      metas = attach_bwd_meta(metas, s, key_tile=scatter_key_tile)
+    dkv_acc = jnp.zeros((s_pad, dlw), dtype=jnp.float32)
 
   packed_lat = fwd_kernel.pack_latent_padded(k_nope, k_rope)
   nb = t // qb
-  nb_c = nb // num_chunks
+  nb_c = nb // len(metas)
   m_rows = qb * h
   split = q_rope is not None
   q_blk = q.reshape(nb, m_rows, q.shape[-1])
@@ -1575,6 +1690,12 @@ def sparse_mla_bwd_single(
   delta = jnp.sum(
       do.astype(jnp.float32) * out.astype(jnp.float32), axis=-1
   )
+  if dlse is not None:
+    _require(
+        dlse.shape == (t, h),
+        f"Expected dlse shape ({t}, {h}), got {dlse.shape}.",
+    )
+    delta = delta - dlse.astype(jnp.float32)
   delta_blk = delta.reshape(nb, m_rows, 1)
 
   # Rotating gather slots are valid when inflight > 0 and chunks reuse slots.
@@ -1586,17 +1707,11 @@ def sparse_mla_bwd_single(
   dq_full: jax.Array | tuple[jax.Array, jax.Array] | None = None
   dq_tok: jax.Array | None = None
   dq_hist: list[jax.Array] = []
-  dkv_acc: jax.Array | None = None
   dkv_tok: jax.Array | None = None
   dkv_hist: list[jax.Array] = []
 
-  if use_sc:
-    _, ncores, _ = _sc_geometry()
-    s_pad = fwd_kernel.align_up(s, scatter_key_tile * ncores)
-    dkv_acc = jnp.zeros((s_pad, dlw), dtype=jnp.float32)
-
-  for ci, meta in enumerate(metas):
-    rows_idx = fwd_kernel.staged_indices(meta, s)
+  for ci, chunk_meta in enumerate(metas):
+    rows_idx = chunk_meta.x_rows
     if not stage_slots and inflight > 0 and ci >= inflight:
       rows_idx = after(rows_idx, dq_hist[ci - inflight])
     if inflight > 0 and ci >= inflight + 1:
@@ -1609,7 +1724,7 @@ def sparse_mla_bwd_single(
     staged = fwd_kernel.stage_latent_rows(
         packed_lat,
         rows_idx,
-        meta.num_seg * seg,
+        chunk_meta.num_seg * seg,
         gather_chunk=gather_chunk,
         gather_streams=gather_streams,
         out=slot,
@@ -1619,7 +1734,7 @@ def sparse_mla_bwd_single(
     bwd_res = bwd_staged(
         q_blk,
         staged,
-        meta,
+        chunk_meta,
         lse_blk,
         delta_blk,
         do_blk,
@@ -1645,47 +1760,45 @@ def sparse_mla_bwd_single(
     blk0 = ci * nb_c
     dq_tok_i = dq_lead[blk0 : blk0 + 1, :1, :1]
     dq_tok = dq_tok_i
-    dq_hist.append(dq_tok_i)
+    if not stage_slots and inflight > 0:
+      dq_hist.append(dq_tok_i)
 
-    keys_i = scatter_rows(meta, s)
+    keys_i = scatter_rows(chunk_meta, s)
     if use_sc:
-      assert dkv_acc is not None and meta.x_ranges_fine is not None
+      assert dkv_acc is not None and chunk_meta.x_ranges_fine is not None
       deps = () if dkv_tok is None else (dkv_tok,)
       if scatter_mode == "vec":
         dkv_acc = sc_scatter_add_det_vec(
             [dl_i],
             [keys_i],
-            [meta.x_ranges_fine],
+            [chunk_meta.x_ranges_fine],
             dkv_acc,
             key_tile=scatter_key_tile,
             rows_per_desc=scatter_rows_per_desc,
             deps=deps,
-            debug_checks=debug_checks,
-        )
-      elif scatter_mode == "fence":
-        dkv_acc = sc_scatter_add_det_inplace(
-            [dl_i],
-            [keys_i],
-            [meta.x_ranges_fine],
-            dkv_acc,
-            key_tile=scatter_key_tile,
-            rows_per_desc=scatter_rows_per_desc,
-            deps=deps,
-            prefetch=True,
-            fence=True,
             debug_checks=debug_checks,
         )
       else:
-        raise ValueError(
-            f"Unsupported scatter_mode: {scatter_mode!r}. Expected 'fence' or"
-            " 'vec'."
+        dkv_acc = sc_scatter_add_det_inplace(
+            [dl_i],
+            [keys_i],
+            [chunk_meta.x_ranges_fine],
+            dkv_acc,
+            key_tile=scatter_key_tile,
+            rows_per_desc=scatter_rows_per_desc,
+            load_slots=eff_load_slots,
+            deps=deps,
+            fence=True,
+            debug_checks=debug_checks,
         )
       dkv_tok = dkv_acc[:1, :1]
-      dkv_hist.append(dkv_tok)
+      if inflight > 0:
+        dkv_hist.append(dkv_tok)
     else:
-      dkv_chunk = reduce_dl_xla(dl_i, keys_i, meta, s, d_tot)
+      dkv_chunk = reduce_dl_xla(dl_i, keys_i, chunk_meta, s, d_tot)
       dkv_acc = dkv_chunk if dkv_acc is None else (dkv_acc + dkv_chunk)
-      dkv_hist.append(dkv_acc[:1, :1])
+      if inflight > 0:
+        dkv_hist.append(dkv_acc[:1, :1])
 
   assert dq_full is not None and dkv_acc is not None
   if split:
@@ -1697,7 +1810,11 @@ def sparse_mla_bwd_single(
     dq_out = dq_full.reshape(t, h, d_tot)
     dq_rope_out = None
   dk_nope = dkv_acc[:s, :d_nope].astype(k_nope.dtype)
-  dk_rope = dkv_acc[:s, d_nope:d_tot].astype(k_rope.dtype)
+  dk_rope = (
+      None
+      if k_rope is None
+      else dkv_acc[:s, d_nope:d_tot].astype(k_rope.dtype)
+  )
   dsinks = (
       sink_grad(attention_sinks, lse, delta)
       if attention_sinks is not None

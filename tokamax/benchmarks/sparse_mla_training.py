@@ -96,18 +96,28 @@ class SparseMlaTrainingBenchmark(parameterized.TestCase):
         Literal["hermetic_xprof", "xprof", "wallclock"], _TIMING_METHOD.value
     )
     res = tokamax.benchmark(fn, args, method=method)
-    res_wallclock = tokamax.benchmark(fn, args, method="wallclock")
 
-    logging.info(
-        "benchmark=%s/%s/%s xprof_median_ms=%.3f wallclock_median_ms=%.3f"
-        " xprof_url=%s",
-        args_spec_name,
-        implementation,
-        benchmark_mode,
-        res.median_evaluation_time_ms,
-        res_wallclock.median_evaluation_time_ms,
-        res.metadata.get("xprof_url"),
-    )
+    if method == "wallclock":
+      logging.info(
+          "benchmark=%s/%s/%s wallclock_median_ms=%.3f",
+          args_spec_name,
+          implementation,
+          benchmark_mode,
+          res.median_evaluation_time_ms,
+      )
+    else:
+      res_wallclock = tokamax.benchmark(fn, args, method="wallclock")
+      logging.info(
+          "benchmark=%s/%s/%s %s_median_ms=%.3f wallclock_median_ms=%.3f"
+          " xprof_url=%s",
+          args_spec_name,
+          implementation,
+          benchmark_mode,
+          method,
+          res.median_evaluation_time_ms,
+          res_wallclock.median_evaluation_time_ms,
+          res.metadata.get("xprof_url"),
+      )
 
     common.write_tensorboard_logs(
         tensorboard_output=_TENSORBOARD_OUTPUT_ENV_VAR.value,
