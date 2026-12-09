@@ -13,9 +13,11 @@
 # limitations under the License.
 # ==============================================================================
 
+import contextlib
 import dataclasses
 import functools
 import os
+import pathlib
 import re
 from typing import cast, override
 from unittest import mock
@@ -1553,6 +1555,81 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
     count = int(group_sizes.sum())
     chex.assert_trees_all_equal(actual[:count], expected[:count])
 
+  @parameterized.named_parameters(
+      ("single_group_dynamic_hint", 1, (64,), False),
+      ("multi_group_skewed_with_zero", 4, (8, 0, 16, 64), False),
+      ("multi_group_skewed_pdl_prefetch", 4, (8, 0, 16, 64), True),
+  )
+  def test_dynamic_per_expert_w_l2_hint_gpu_parity_and_ptx(
+      self, num_groups, group_sizes, pdl_weight_prefetch
+  ):
+    m, k, n, sub = 128, 256, 256, 128
+    a, b, _ = self._create_inputs(
+        num_groups,
+        m,
+        k,
+        n,
+        jnp.bfloat16,
+        use_as_qarray=False,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, sub),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, sub, 1),
+    )
+    gs = jnp.array(group_sizes, dtype=jnp.int32)
+    count = sum(group_sizes)
+    run_kernel = functools.partial(
+        sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel,
+        a,
+        b,
+        gs,
+        jnp.bfloat16,
+        _CONFIG,
+        None,
+        pdl_weight_prefetch=pdl_weight_prefetch,
+    )
+    group_ctx = (
+        self._precomputed_group_info()
+        if pdl_weight_prefetch
+        else contextlib.nullcontext()
+    )
+    with (
+        group_ctx,
+        mock.patch.object(
+            mgpu_lib, "supports_l2_cache_hint", return_value=False
+        ),
+    ):
+      no_l2 = run_kernel()
+
+    dump_dir = self.create_tempdir().full_path
+    with (
+        group_ctx,
+        mock.patch.object(mgpu_lib, "get_l2_cache_capacity", return_value=1024),
+        mock.patch.dict(os.environ, {"MOSAIC_GPU_DUMP_TO": dump_dir}),
+    ):
+      actual = run_kernel()
+      jax.block_until_ready(actual)
+
+    chex.assert_trees_all_equal(actual[:count], no_l2[:count])
+    expected = test_base.ref(a, b, list(group_sizes), None)
+    chex.assert_trees_all_close(
+        actual[:count], expected[:count], atol=0.02, rtol=0.02
+    )
+    if mgpu_lib.supports_l2_cache_hint(warpgroup_semantics=True):
+      ptx_files = sorted(
+          pathlib.Path(dump_dir).glob("*ragged_dot_fp8_quant_sm100*.ptx")
+      )
+      self.assertNotEmpty(ptx_files)
+      ptx = ptx_files[-1].read_text()
+      self.assertIn("createpolicy.fractional.L2::evict_first.b64", ptx)
+      self.assertIn("createpolicy.fractional.L2::evict_unchanged.b64", ptx)
+      self.assertNotIn("createpolicy.fractional.L2::evict_last.b64", ptx)
+      self.assertNotIn("createpolicy.fractional.L2::evict_normal.b64", ptx)
+      if pdl_weight_prefetch and num_groups > 1:
+        self.assertGreaterEqual(
+            len(re.findall(r"ld\.acquire\.gpu\.global\.s32\b", ptx)), 10
+        )
+
 
 class PallasMosaicGpuKernelSm100I8QuantTest(_Sm100QuantTestBase):
   """Tests for Pallas Mosaic GPU kernel with i8xi4 quantization."""
@@ -1770,6 +1847,76 @@ class SelectKernelConfigTest(parameterized.TestCase):
       with self.assertRaises(ValueError):
         sm100_quant_x8._select_kernel_config(8192, 64, invalid, 2)  # pylint: disable=protected-access
 
+  def test_per_expert_w_l2_hint(self):
+    ef = int(mgpu_lib.L2CacheHint.EVICT_FIRST)
+    eu = int(mgpu_lib.L2CacheHint.EVICT_UNCHANGED)
+    g1 = jnp.array([0, 0, 0], dtype=jnp.int32)
+    for tile_idx, m_iters, n_iters, expected in (
+        (0, 1, 2, ef),
+        (1, 2, 2, ef),
+        (0, 3, 2, eu),
+        (0, 1, 1, ef),
+        (1, 2, 1, eu),
+    ):
+      got = sm100_quant_x8._per_expert_w_l2_hint(
+          g1,
+          jnp.int32(tile_idx),
+          jnp.int32(m_iters),
+          jnp.int32(0),
+          num_groups=1,
+          n_iters=n_iters,
+      )
+      self.assertEqual(int(got), expected)
+
+    for gids, m_iters, n_iters, expected in (
+        (
+            [0, 0, 1, 2, 2, 2, 3, 3, 3, 3],
+            8,
+            2,
+            [ef, ef, ef, eu, eu, eu, ef, ef],
+        ),
+        (
+            [0, 0, 1, 2, 2, 2, 3, 3, 3, 3],
+            8,
+            1,
+            [eu, eu, ef, eu, eu, eu, eu, eu],
+        ),
+        ([0, 0, 0, 1, 1, 1], 6, 2, [eu] * 6),
+    ):
+      group_ids = jnp.array(gids, dtype=jnp.int32)
+      got = [
+          int(
+              sm100_quant_x8._per_expert_w_l2_hint(
+                  group_ids,
+                  jnp.int32(t),
+                  jnp.int32(m_iters),
+                  group_ids[t],
+                  num_groups=4,
+                  n_iters=n_iters,
+              )
+          )
+          for t in range(m_iters)
+      ]
+      self.assertEqual(got, expected)
+
+    gids = jnp.array([0, 1, 1, 1], dtype=jnp.int32)
+    with mock.patch.object(
+        pallas_mosaic_gpu.common,
+        "load_group_info_i32",
+        side_effect=lambda ref, idx, *, bypass_l1=False: ref[idx],
+    ) as load_spy:
+      got = sm100_quant_x8._per_expert_w_l2_hint(
+          gids,
+          jnp.int32(2),
+          jnp.int32(4),
+          jnp.int32(1),
+          num_groups=2,
+          n_iters=2,
+          bypass_l1=True,
+      )
+    self.assertEqual(int(got), eu)
+    self.assertLen(load_spy.call_args_list, 4)
+    self.assertTrue(all(c.kwargs["bypass_l1"] for c in load_spy.call_args_list))
 
 if __name__ == "__main__":
   absltest.main()

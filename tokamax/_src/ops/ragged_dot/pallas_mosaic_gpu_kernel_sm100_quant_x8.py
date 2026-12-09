@@ -17,6 +17,7 @@
 from collections.abc import Sequence
 import dataclasses
 import functools
+from typing import Any
 from absl import logging
 import jax
 from jax import lax
@@ -174,6 +175,73 @@ def _scale_smem_rows(cluster_block_m: int, dtype: jax.typing.DTypeLike) -> int:
   """Rows of one activation scale stage in SMEM, padded to 128-byte alignment."""
   align = 128 // jnp.dtype(dtype).itemsize
   return -(-max(cluster_block_m, 64) // align) * align
+
+
+def _per_expert_w_l2_hint(
+    group_id_gmem: Any,
+    tid_m: jax.Array,
+    m_iters: jax.Array,
+    group_id: jax.Array,
+    *,
+    num_groups: int,
+    n_iters: int,
+    bypass_l1: bool = False,
+) -> jax.Array:
+  """Selects a runtime per-expert weight L2 eviction hint.
+
+  Assumes `group_id_gmem[:m_iters]` assigns each expert a contiguous range of
+  M-tile indices (as produced by `GroupInfo.create_aligned`). When `n_iters > 1`
+  (activations are reused across N-tiles), streams experts with <= 2 active
+  M-tiles (`EVICT_FIRST`) and leaves 3+ tile experts at `EVICT_UNCHANGED`. When
+  `n_iters == 1` (1x activation reuse), streams only 1-tile experts so 2-tile
+  weights remain eligible for L2 reuse.
+
+  Args:
+    group_id_gmem: Global-memory array mapping M-tile index to expert group ID.
+    tid_m: Current M-tile index.
+    m_iters: Active M-tile count for the current launch.
+    group_id: Expert group ID for `tid_m`.
+    num_groups: Total number of expert groups.
+    n_iters: Number of N-tiles per M-tile.
+    bypass_l1: Whether neighbor group-ID reads should bypass L1.
+
+  Returns:
+    Scalar `int32` `L2CacheHint` value (`EVICT_FIRST` or `EVICT_UNCHANGED`).
+  """
+  if num_groups == 1:
+    threshold = 1 if n_iters == 1 else 2
+    has_many_tiles = m_iters.astype(jnp.int32) > jnp.int32(threshold)
+  else:
+    zero = jnp.int32(0)
+    tid_m_i32 = tid_m.astype(jnp.int32)
+    last_tid = lax.max(m_iters.astype(jnp.int32) - jnp.int32(1), zero)
+
+    def _neighbor_matches(delta: int) -> jax.Array:
+      d = jnp.int32(abs(delta))
+      if delta < 0:
+        in_bounds = tid_m_i32 >= d
+        idx = lax.max(tid_m_i32 - d, zero)
+      else:
+        in_bounds = tid_m_i32 + d <= last_tid
+        idx = lax.min(tid_m_i32 + d, last_tid)
+      return in_bounds & (
+          common.load_group_info_i32(group_id_gmem, idx, bypass_l1=bypass_l1)
+          == group_id
+      )
+
+    if n_iters == 1:
+      has_many_tiles = _neighbor_matches(-1) | _neighbor_matches(1)
+    else:
+      has_many_tiles = (
+          _neighbor_matches(-2)
+          | _neighbor_matches(2)
+          | (_neighbor_matches(-1) & _neighbor_matches(1))
+      )
+  return jnp.where(
+      has_many_tiles,
+      jnp.int32(mgpu_lib.L2CacheHint.EVICT_UNCHANGED),
+      jnp.int32(mgpu_lib.L2CacheHint.EVICT_FIRST),
+  )
 
 
 def _compute_stages(
@@ -550,6 +618,15 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
   )
 
   n_iters = pl.cdiv(n, cluster_block_n)
+  w_bytes = w.size * mgpu_lib.num_bits(w.dtype) // 8
+  l2_cache_bytes = mgpu_lib.get_l2_cache_capacity()
+  use_dynamic_w_l2 = (
+      l2_cache_bytes is not None
+      and m > 0
+      and num_groups > 0
+      and w_bytes > l2_cache_bytes
+      and mgpu_lib.supports_l2_cache_hint(warpgroup_semantics=True)
+  )
   align_tile = 8
   group_info = common.resolve_group_info(
       group_sizes,
@@ -682,6 +759,18 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
 
           @pl.when(warp_id == _W_TMA_WARP)
           def w_tma_warp():
+            if use_dynamic_w_l2:
+              w_tile_l2_hint = _per_expert_w_l2_hint(
+                  group_id_gmem,
+                  tid_m,
+                  m_iters,
+                  group_id,
+                  num_groups=num_groups,
+                  n_iters=n_iters,
+                  bypass_l1=pdl_weight_prefetch,
+              )
+            else:
+              w_tile_l2_hint = None
 
             @pl.loop(0, num_k_iters)
             def loop_body(ki):
@@ -693,10 +782,11 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
                 plgpu.barrier_wait(w_consumed_barrier.at[slot])
 
               # For 2CTA we still use a non-collective due to dequantization
-              plgpu.copy_gmem_to_smem(
+              mgpu_lib.copy_gmem_to_smem_with_l2_hint(
                   w_gmem.at[group_id, slice_n, pl.ds(ki * block_k, block_k)],
                   w_smem.at[slot],
                   w_barrier.at[slot],
+                  l2_cache_hint=w_tile_l2_hint,
               )
 
           @pl.when(warp_id == _SCALE_TMA_WARP)
