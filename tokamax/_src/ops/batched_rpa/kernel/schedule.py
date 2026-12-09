@@ -282,10 +282,10 @@ class RpaSchedule:
       cls, cfgs: configs.RpaConfigs, children: tuple[Any, Any]
   ) -> Self:
     data, actual_steps = children
-    return cls._from_buffers(data, actual_steps, cfgs)
+    return cls.from_buffers(data, actual_steps, cfgs)
 
   @classmethod
-  def _from_buffers(
+  def from_buffers(
       cls, data: Any, actual_steps: Any, cfgs: configs.RpaConfigs
   ) -> Self:
     """Builds `RpaSchedule` and its step-strided views over `data`."""
@@ -359,7 +359,7 @@ class RpaSchedule:
     """Creates the `ShapeDtypeStruct` PyTree for SMEM (`1`) or HBM (`>1`)."""
     steps = cls.max_steps_ub(cfgs) * multiplier
     words_per_step = cls.bytes_per_step(cfgs) // 4
-    return cls._from_buffers(
+    return cls.from_buffers(
         jax.ShapeDtypeStruct((steps * words_per_step,), jnp.int32),
         jax.ShapeDtypeStruct((1,), jnp.int32),
         cfgs,
@@ -371,7 +371,7 @@ class RpaSchedule:
 
   def in_specs(self) -> Any:
     """Returns input `BlockSpec`s (`HBM` for step tape, `SMEM` for count)."""
-    return self._from_buffers(
+    return self.from_buffers(
         pl.BlockSpec(memory_space=pltpu.HBM),
         pl.BlockSpec(memory_space=pltpu.SMEM),
         self.cfgs,
