@@ -18,7 +18,9 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
+import numpy as np
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import compute_gdn
+from tokamax._src.ops.causal_conv1d_gated_delta_rule import config
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import reference
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import test_base
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import wrapper
@@ -186,6 +188,143 @@ class GDNReferenceL2NormTest(parameterized.TestCase):
         f"least 10× tighter than bf16 MXU err {bf16_out_err:.4g}",
     )
     self.assertLess(test_state_err, 1e-4)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="ratio_1", n_kq=2, n_v=2, valid_len=16),
+      dict(testcase_name="ratio_2", n_kq=2, n_v=4, valid_len=16),
+      dict(testcase_name="ratio_4", n_kq=2, n_v=8, valid_len=16),
+      dict(testcase_name="ratio_8", n_kq=2, n_v=16, valid_len=16),
+      dict(
+          testcase_name="partial_chunk_zero_trailing_beta",
+          n_kq=2,
+          n_v=16,
+          valid_len=11,
+      ),
+  )
+  def test_chunked_gdn_per_seq_shared_kq_heads_matches_recurrent_ref(
+      self, n_kq: int, n_v: int, valid_len: int
+  ):
+    chunk, d = 16, 128
+    k0, k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(41), 6)
+    q_norm = compute_gdn.l2_norm(jax.random.normal(k0, (n_kq, chunk, d)))
+    q = q_norm * d**-0.5
+    k = compute_gdn.l2_norm(jax.random.normal(k1, (n_kq, chunk, d)))
+    v = jax.random.normal(k2, (n_v, chunk, d))
+    gating_log = -jnp.abs(jax.random.normal(k3, (1, chunk, n_v))) * 0.1
+    beta = jax.nn.sigmoid(jax.random.normal(k4, (1, chunk, n_v)))
+    if valid_len < chunk:
+      valid_mask = (jnp.arange(chunk) < valid_len)[None, :, None]
+      gating_log = jnp.where(valid_mask, gating_log, 0.0)
+      beta = jnp.where(valid_mask, beta, 0.0)
+    state_prev = jax.random.normal(k5, (n_v, d, d))
+    f32 = jnp.dtype(jnp.float32)
+    cfg = config.GDNConfig(
+        mode=config.GDNMode.PER_SEQ,
+        dtypes=config.Dtypes(f32, f32, f32, f32, f32),
+        batch_size=chunk,
+        dim_size=(2 * n_kq + n_v) * d,
+        kernel_size=4,
+        tile_size=chunk,
+        num_kq_heads=n_kq,
+        num_v_heads=n_v,
+        kq_head_dim=d,
+        v_head_dim=d,
+    )
+
+    with jax.default_matmul_precision("float32"):
+      out, state = compute_gdn.chunked_gdn_per_seq(
+          q, k, v, gating_log, beta, state_prev, cfg
+      )
+      v_per_kq = n_v // n_kq
+      q_rep = jnp.repeat(q_norm, v_per_kq, axis=0)
+      k_rep = jnp.repeat(k, v_per_kq, axis=0)
+      ref_state = state_prev[None]
+      ref_outs = []
+      for t in range(chunk):
+        step_out, ref_state = reference._recurrent_gated_delta_rule_step(
+            q_rep[None, :, t : t + 1, :],
+            k_rep[None, :, t : t + 1, :],
+            v[None, :, t : t + 1, :],
+            gating_log[:, t : t + 1, :].swapaxes(1, 2),
+            beta[:, t : t + 1, :].swapaxes(1, 2),
+            ref_state,
+        )
+        ref_outs.append(step_out[0, :, 0, :])
+      ref_out = jnp.stack(ref_outs, axis=0)
+
+    self.assertLess(float(jnp.max(jnp.abs(out - ref_out.swapaxes(0, 1)))), 1e-4)
+    self.assertLess(float(jnp.max(jnp.abs(state - ref_state[0]))), 1e-4)
+
+
+class GDNReferencePaddingTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="decode_only",
+          lengths=[1, 1],
+          num_decodes=2,
+          padding_slots=[3, 4],
+      ),
+      dict(
+          testcase_name="prefill",
+          lengths=[3, 2],
+          num_decodes=0,
+          padding_slots=[3, 4],
+      ),
+      dict(
+          testcase_name="prefill_with_padding_on_null_block",
+          lengths=[3, 2],
+          num_decodes=0,
+          padding_slots=[0, 0],
+      ),
+  )
+  def test_padding_sequences_keep_their_state(
+      self, lengths, num_decodes, padding_slots
+  ):
+    n_kq, n_v, d_k, d_v, kernel_size = 1, 2, 8, 8, 4
+    dim = 2 * n_kq * d_k + n_v * d_v
+    num_seqs = len(lengths)
+    num_tokens = sum(lengths)
+    # Slot 0 is the null block; slots 1 and 2 belong to the real sequences.
+    num_blocks = 5
+    keys = iter(jax.random.split(jax.random.key(0), 9))
+    normal = lambda *shape: jax.random.normal(next(keys), shape)
+    conv_state = normal(num_blocks, kernel_size - 1, dim)
+    recurrent_state = normal(num_blocks, n_v, d_k, d_v)
+
+    (new_conv_state, new_recurrent_state), _ = (
+        reference.run_jax_gdn_attention_local_ref(
+            qkv=normal(num_tokens, dim),
+            b=normal(num_tokens, n_v),
+            a=normal(num_tokens, n_v),
+            conv_state=conv_state,
+            recurrent_state=recurrent_state,
+            conv_weight=normal(dim, 1, kernel_size),
+            conv_bias=normal(dim),
+            a_log=normal(n_v),
+            dt_bias=normal(n_v),
+            # Two padding sequences follow the real ones.
+            query_start_loc=jnp.cumsum(jnp.array([0] + lengths + [0, 0])),
+            state_indices=jnp.array([1, 2] + padding_slots),
+            distribution=jnp.array([num_decodes, num_seqs, num_seqs]),
+            # No prior context, so the real sequences start from zero state.
+            seq_lens=jnp.array(lengths + [0, 0]),
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+        )
+    )
+
+    untouched = np.array([0, 3, 4])
+    np.testing.assert_array_equal(
+        new_recurrent_state[untouched], recurrent_state[untouched]
+    )
+    np.testing.assert_array_equal(
+        new_conv_state[untouched], conv_state[untouched]
+    )
+    self.assertFalse(np.array_equal(new_recurrent_state[1], recurrent_state[1]))
 
 
 if __name__ == "__main__":

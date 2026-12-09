@@ -1,0 +1,1157 @@
+{
+  "{\"residuals\":[\"f32[32,32,4096]\",\"f32[32,32,4096]\"],\"out\":\"bf16[32,4096,32,128]\",\"dout\":\"bf16[32,4096,32,128]\",\"q\":\"bf16[32,4096,32,128]\",\"k\":\"bf16[32,4096,8,128]\",\"v\":\"bf16[32,4096,8,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1584.5010869999924,
+      "lower_time_ms": 1872.6419380000011,
+      "evaluation_times_ms": [
+        14.209268,
+        14.015379999999999,
+        14.010352999999999,
+        14.018547,
+        14.492932
+      ],
+      "metadata": {},
+      "peak_memory_mb": 5452.595224
+    }
+  },
+  "{\"residuals\":[\"f32[512,16,1024]\",\"f32[512,16,1024]\"],\"out\":\"bf16[512,1024,16,128]\",\"dout\":\"bf16[512,1024,16,128]\",\"q\":\"bf16[512,1024,16,192]\",\"k\":\"bf16[512,1024,16,192]\",\"v\":\"bf16[512,1024,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.07216878364870323,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":3,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1037.55516599999,
+      "lower_time_ms": 3825.8594459999954,
+      "evaluation_times_ms": [
+        14.29757,
+        14.28528,
+        14.369132999999998,
+        14.820282,
+        15.350292
+      ],
+      "metadata": {},
+      "peak_memory_mb": 21642.608664
+    }
+  },
+  "{\"residuals\":[\"f32[384,4,384]\",\"f32[384,4,384]\"],\"out\":\"bf16[384,384,4,32]\",\"dout\":\"bf16[384,384,4,32]\",\"q\":\"bf16[384,384,4,32]\",\"k\":\"bf16[384,384,4,32]\",\"v\":\"bf16[384,384,4,32]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.17677669529663687,\"bias\":\"bf16[1,4,384,384]\",\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":\"bool[384,1,1,384]\",\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":3,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1061.047633000001,
+      "lower_time_ms": 3467.779157999999,
+      "evaluation_times_ms": [
+        0.880118,
+        0.879797,
+        0.876978,
+        0.876949,
+        0.877588
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1139.834912
+    }
+  },
+  "{\"residuals\":[\"f32[384,4,384]\",\"f32[384,4,384]\"],\"out\":\"bf16[384,384,4,64]\",\"dout\":\"bf16[384,384,4,64]\",\"q\":\"bf16[384,384,4,64]\",\"k\":\"bf16[384,384,4,64]\",\"v\":\"bf16[384,384,4,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":\"bf16[1,4,384,384]\",\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":\"bool[384,1,1,384]\",\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":3,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1030.4757939999972,
+      "lower_time_ms": 3407.2392180000006,
+      "evaluation_times_ms": [
+        0.744607,
+        0.7385269999999999,
+        0.744287,
+        0.74451,
+        0.743998
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1071.415328
+    }
+  },
+  "{\"residuals\":[\"f32[768,4,768]\",\"f32[768,4,768]\"],\"out\":\"bf16[768,768,4,64]\",\"dout\":\"bf16[768,768,4,64]\",\"q\":\"bf16[768,768,4,64]\",\"k\":\"bf16[768,768,4,64]\",\"v\":\"bf16[768,768,4,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":\"bf16[1,4,768,768]\",\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":\"bool[768,1,1,768]\",\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":3,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1235.650824000004,
+      "lower_time_ms": 3979.233761000003,
+      "evaluation_times_ms": [
+        4.373043,
+        4.379664,
+        4.376465,
+        4.37864,
+        4.375024
+      ],
+      "metadata": {},
+      "peak_memory_mb": 6097.600544
+    }
+  },
+  "{\"residuals\":[\"f32[32,32,512]\",\"f32[32,32,512]\"],\"out\":\"bf16[32,512,32,64]\",\"dout\":\"bf16[32,512,32,64]\",\"q\":\"bf16[32,512,32,64]\",\"k\":\"bf16[32,512,32,64]\",\"v\":\"bf16[32,512,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1471.9300470000007,
+      "lower_time_ms": 5137.700123000002,
+      "evaluation_times_ms": [
+        0.486801,
+        0.48420799999999997,
+        0.484689,
+        0.48507200000000006,
+        0.484945
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[32,32,512]\",\"f32[32,32,512]\"],\"out\":\"f16[32,512,32,64]\",\"dout\":\"f16[32,512,32,64]\",\"q\":\"f16[32,512,32,64]\",\"k\":\"f16[32,512,32,64]\",\"v\":\"f16[32,512,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1571.624724000003,
+      "lower_time_ms": 5034.614325999996,
+      "evaluation_times_ms": [
+        0.490416,
+        0.488048,
+        0.48814399999999997,
+        0.48862500000000003,
+        0.48891100000000004
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[32,32,512]\",\"f32[32,32,512]\"],\"out\":\"bf16[32,512,32,64]\",\"dout\":\"bf16[32,512,32,64]\",\"q\":\"bf16[32,512,32,64]\",\"k\":\"bf16[32,512,32,64]\",\"v\":\"bf16[32,512,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":3,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1112.5051409999996,
+      "lower_time_ms": 4273.079158000001,
+      "evaluation_times_ms": [
+        0.574785,
+        0.573377,
+        0.573633,
+        0.572896,
+        0.571298
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[8,8,2048]\",\"f32[8,8,2048]\"],\"out\":\"f16[8,2048,8,256]\",\"dout\":\"f16[8,2048,8,256]\",\"q\":\"f16[8,2048,8,256]\",\"k\":\"f16[8,2048,8,256]\",\"v\":\"f16[8,2048,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1383.750784,
+      "lower_time_ms": 2064.7355050000015,
+      "evaluation_times_ms": [
+        1.698142,
+        1.697276,
+        1.6968940000000001,
+        1.7012129999999999,
+        1.698429
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[4,32,4096]\",\"f32[4,32,4096]\"],\"out\":\"bf16[4,4096,32,64]\",\"dout\":\"bf16[4,4096,32,64]\",\"q\":\"bf16[4,4096,32,64]\",\"k\":\"bf16[4,4096,32,64]\",\"v\":\"bf16[4,4096,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1696.940049999995,
+      "lower_time_ms": 5360.278165000011,
+      "evaluation_times_ms": [
+        1.7054729999999998,
+        1.7025599999999999,
+        1.701153,
+        1.705632,
+        1.705503
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[4,32,4096]\",\"f32[4,32,4096]\"],\"out\":\"f16[4,4096,32,64]\",\"dout\":\"f16[4,4096,32,64]\",\"q\":\"f16[4,4096,32,64]\",\"k\":\"f16[4,4096,32,64]\",\"v\":\"f16[4,4096,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1740.6613550000002,
+      "lower_time_ms": 4926.947493999989,
+      "evaluation_times_ms": [
+        1.71098,
+        1.707908,
+        1.7096339999999999,
+        1.710501,
+        1.709667
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[4,32,4096]\",\"f32[4,32,4096]\"],\"out\":\"bf16[4,4096,32,64]\",\"dout\":\"bf16[4,4096,32,64]\",\"q\":\"bf16[4,4096,32,64]\",\"k\":\"bf16[4,4096,32,64]\",\"v\":\"bf16[4,4096,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 745.2757690000027,
+      "lower_time_ms": 4334.521086999999,
+      "evaluation_times_ms": [
+        2.776985,
+        2.779195,
+        2.7765050000000002,
+        2.779354,
+        2.785308
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[4,32,4096]\",\"f32[4,32,4096]\"],\"out\":\"f16[4,4096,32,64]\",\"dout\":\"f16[4,4096,32,64]\",\"q\":\"f16[4,4096,32,64]\",\"k\":\"f16[4,4096,32,64]\",\"v\":\"f16[4,4096,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1050.174229999996,
+      "lower_time_ms": 4352.920195999999,
+      "evaluation_times_ms": [
+        2.7835490000000003,
+        2.77923,
+        2.78499,
+        2.784541,
+        2.786973
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[4,16,4096]\",\"f32[4,16,4096]\"],\"out\":\"bf16[4,4096,16,128]\",\"dout\":\"bf16[4,4096,16,128]\",\"q\":\"bf16[4,4096,16,128]\",\"k\":\"bf16[4,4096,16,128]\",\"v\":\"bf16[4,4096,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1282.0332369999933,
+      "lower_time_ms": 1818.3153920000022,
+      "evaluation_times_ms": [
+        1.071411,
+        1.063156,
+        1.061587,
+        1.065812,
+        1.064434
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[4,16,4096]\",\"f32[4,16,4096]\"],\"out\":\"f16[4,4096,16,128]\",\"dout\":\"f16[4,4096,16,128]\",\"q\":\"f16[4,4096,16,128]\",\"k\":\"f16[4,4096,16,128]\",\"v\":\"f16[4,4096,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1310.0571209999998,
+      "lower_time_ms": 1701.8093169999986,
+      "evaluation_times_ms": [
+        1.071762,
+        1.064657,
+        1.0642420000000001,
+        1.0653629999999998,
+        1.064402
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[4,16,4096]\",\"f32[4,16,4096]\"],\"out\":\"bf16[4,4096,16,128]\",\"dout\":\"bf16[4,4096,16,128]\",\"q\":\"bf16[4,4096,16,128]\",\"k\":\"bf16[4,4096,16,128]\",\"v\":\"bf16[4,4096,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 781.72610499999,
+      "lower_time_ms": 1395.7305640000045,
+      "evaluation_times_ms": [
+        1.771456,
+        1.770529,
+        1.755265,
+        1.747554,
+        1.751075
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[4,16,4096]\",\"f32[4,16,4096]\"],\"out\":\"f16[4,4096,16,128]\",\"dout\":\"f16[4,4096,16,128]\",\"q\":\"f16[4,4096,16,128]\",\"k\":\"f16[4,4096,16,128]\",\"v\":\"f16[4,4096,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1179.7443870000138,
+      "lower_time_ms": 1559.7880800000041,
+      "evaluation_times_ms": [
+        1.805447,
+        1.760705,
+        1.742942,
+        1.758176,
+        1.753889
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[4,8,4096]\",\"f32[4,8,4096]\"],\"out\":\"bf16[4,4096,8,256]\",\"dout\":\"bf16[4,4096,8,256]\",\"q\":\"bf16[4,4096,8,256]\",\"k\":\"bf16[4,4096,8,256]\",\"v\":\"bf16[4,4096,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1288.7512439999966,
+      "lower_time_ms": 2762.276193000005,
+      "evaluation_times_ms": [
+        1.7887110000000002,
+        1.783623,
+        1.784421,
+        1.787015,
+        1.7857349999999999
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[4,8,4096]\",\"f32[4,8,4096]\"],\"out\":\"f16[4,4096,8,256]\",\"dout\":\"f16[4,4096,8,256]\",\"q\":\"f16[4,4096,8,256]\",\"k\":\"f16[4,4096,8,256]\",\"v\":\"f16[4,4096,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1315.4476010000026,
+      "lower_time_ms": 2325.3514140000107,
+      "evaluation_times_ms": [
+        1.7940909999999999,
+        1.793322,
+        1.794345,
+        1.79188,
+        1.791848
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[4,8,4096]\",\"f32[4,8,4096]\"],\"out\":\"bf16[4,4096,8,256]\",\"dout\":\"bf16[4,4096,8,256]\",\"q\":\"bf16[4,4096,8,256]\",\"k\":\"bf16[4,4096,8,256]\",\"v\":\"bf16[4,4096,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1000.7418519999902,
+      "lower_time_ms": 1922.2013669999997,
+      "evaluation_times_ms": [
+        3.232505,
+        3.2351929999999998,
+        3.233306,
+        3.2293369999999997,
+        3.242298
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[4,8,4096]\",\"f32[4,8,4096]\"],\"out\":\"f16[4,4096,8,256]\",\"dout\":\"f16[4,4096,8,256]\",\"q\":\"f16[4,4096,8,256]\",\"k\":\"f16[4,4096,8,256]\",\"v\":\"f16[4,4096,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1310.1149699999864,
+      "lower_time_ms": 2074.0127159999984,
+      "evaluation_times_ms": [
+        3.229937,
+        3.220115,
+        3.223891,
+        3.223635,
+        3.231536
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[2,32,8192]\",\"f32[2,32,8192]\"],\"out\":\"bf16[2,8192,32,64]\",\"dout\":\"bf16[2,8192,32,64]\",\"q\":\"bf16[2,8192,32,64]\",\"k\":\"bf16[2,8192,32,64]\",\"v\":\"bf16[2,8192,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1452.8018919999965,
+      "lower_time_ms": 4971.752756000001,
+      "evaluation_times_ms": [
+        3.068583,
+        3.0626640000000003,
+        3.052842,
+        3.049036,
+        3.048874
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[2,32,8192]\",\"f32[2,32,8192]\"],\"out\":\"f16[2,8192,32,64]\",\"dout\":\"f16[2,8192,32,64]\",\"q\":\"f16[2,8192,32,64]\",\"k\":\"f16[2,8192,32,64]\",\"v\":\"f16[2,8192,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1182.7430400000053,
+      "lower_time_ms": 5158.336767000009,
+      "evaluation_times_ms": [
+        3.060679,
+        3.061576,
+        3.06116,
+        3.0640080000000003,
+        3.066119
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[2,32,8192]\",\"f32[2,32,8192]\"],\"out\":\"bf16[2,8192,32,64]\",\"dout\":\"bf16[2,8192,32,64]\",\"q\":\"bf16[2,8192,32,64]\",\"k\":\"bf16[2,8192,32,64]\",\"v\":\"bf16[2,8192,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 502.58684099999584,
+      "lower_time_ms": 4157.261797000004,
+      "evaluation_times_ms": [
+        5.27218,
+        5.267797,
+        5.268887,
+        5.264661,
+        5.268021
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[2,32,8192]\",\"f32[2,32,8192]\"],\"out\":\"f16[2,8192,32,64]\",\"dout\":\"f16[2,8192,32,64]\",\"q\":\"f16[2,8192,32,64]\",\"k\":\"f16[2,8192,32,64]\",\"v\":\"f16[2,8192,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1104.065828000003,
+      "lower_time_ms": 4406.743040999999,
+      "evaluation_times_ms": [
+        5.279456,
+        5.304157,
+        5.289054,
+        5.282079,
+        5.277985
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[2,16,8192]\",\"f32[2,16,8192]\"],\"out\":\"bf16[2,8192,16,128]\",\"dout\":\"bf16[2,8192,16,128]\",\"q\":\"bf16[2,8192,16,128]\",\"k\":\"bf16[2,8192,16,128]\",\"v\":\"bf16[2,8192,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1276.6884450000048,
+      "lower_time_ms": 1777.3285079999964,
+      "evaluation_times_ms": [
+        1.877963,
+        1.8783480000000001,
+        1.852911,
+        1.853936,
+        1.853073
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[2,16,8192]\",\"f32[2,16,8192]\"],\"out\":\"f16[2,8192,16,128]\",\"dout\":\"f16[2,8192,16,128]\",\"q\":\"f16[2,8192,16,128]\",\"k\":\"f16[2,8192,16,128]\",\"v\":\"f16[2,8192,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1279.4325289999904,
+      "lower_time_ms": 1705.8860359999953,
+      "evaluation_times_ms": [
+        1.8926479999999999,
+        1.887657,
+        1.8663150000000002,
+        1.869931,
+        1.871499
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[2,16,8192]\",\"f32[2,16,8192]\"],\"out\":\"bf16[2,8192,16,128]\",\"dout\":\"bf16[2,8192,16,128]\",\"q\":\"bf16[2,8192,16,128]\",\"k\":\"bf16[2,8192,16,128]\",\"v\":\"bf16[2,8192,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 816.8314589999994,
+      "lower_time_ms": 1384.0211920000058,
+      "evaluation_times_ms": [
+        3.28765,
+        3.248295,
+        3.228428,
+        3.230857,
+        3.2159809999999998
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[2,16,8192]\",\"f32[2,16,8192]\"],\"out\":\"f16[2,8192,16,128]\",\"dout\":\"f16[2,8192,16,128]\",\"q\":\"f16[2,8192,16,128]\",\"k\":\"f16[2,8192,16,128]\",\"v\":\"f16[2,8192,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1196.829858000001,
+      "lower_time_ms": 1540.5633489999957,
+      "evaluation_times_ms": [
+        3.262277,
+        3.2520379999999998,
+        3.241542,
+        3.271588,
+        3.241927
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[2,8,8192]\",\"f32[2,8,8192]\"],\"out\":\"bf16[2,8192,8,256]\",\"dout\":\"bf16[2,8192,8,256]\",\"q\":\"bf16[2,8192,8,256]\",\"k\":\"bf16[2,8192,8,256]\",\"v\":\"bf16[2,8192,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1343.9418800000026,
+      "lower_time_ms": 2732.854531000001,
+      "evaluation_times_ms": [
+        3.231976,
+        3.241094,
+        3.2271769999999997,
+        3.226026,
+        3.229673
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[2,8,8192]\",\"f32[2,8,8192]\"],\"out\":\"f16[2,8192,8,256]\",\"dout\":\"f16[2,8192,8,256]\",\"q\":\"f16[2,8192,8,256]\",\"k\":\"f16[2,8192,8,256]\",\"v\":\"f16[2,8192,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1308.746737000007,
+      "lower_time_ms": 2373.964974000003,
+      "evaluation_times_ms": [
+        3.226952,
+        3.2331909999999997,
+        3.232807,
+        3.2617290000000003,
+        3.2397159999999996
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[2,8,8192]\",\"f32[2,8,8192]\"],\"out\":\"bf16[2,8192,8,256]\",\"dout\":\"bf16[2,8192,8,256]\",\"q\":\"bf16[2,8192,8,256]\",\"k\":\"bf16[2,8192,8,256]\",\"v\":\"bf16[2,8192,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1004.0326100000101,
+      "lower_time_ms": 1878.3688110000014,
+      "evaluation_times_ms": [
+        6.073802,
+        6.020595,
+        5.990583,
+        6.097029,
+        6.038001
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[2,8,8192]\",\"f32[2,8,8192]\"],\"out\":\"f16[2,8192,8,256]\",\"dout\":\"f16[2,8192,8,256]\",\"q\":\"f16[2,8192,8,256]\",\"k\":\"f16[2,8192,8,256]\",\"v\":\"f16[2,8192,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1345.7147810000124,
+      "lower_time_ms": 2060.2488829999998,
+      "evaluation_times_ms": [
+        6.0360380000000005,
+        6.071435,
+        6.117138,
+        6.060201,
+        6.08555
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[1,32,16384]\",\"f32[1,32,16384]\"],\"out\":\"bf16[1,16384,32,64]\",\"dout\":\"bf16[1,16384,32,64]\",\"q\":\"bf16[1,16384,32,64]\",\"k\":\"bf16[1,16384,32,64]\",\"v\":\"bf16[1,16384,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1508.8094789999927,
+      "lower_time_ms": 4481.895723999997,
+      "evaluation_times_ms": [
+        5.7007200000000005,
+        5.700433,
+        5.704211,
+        5.704723,
+        5.704883000000001
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[1,32,16384]\",\"f32[1,32,16384]\"],\"out\":\"f16[1,16384,32,64]\",\"dout\":\"f16[1,16384,32,64]\",\"q\":\"f16[1,16384,32,64]\",\"k\":\"f16[1,16384,32,64]\",\"v\":\"f16[1,16384,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1305.5847139999912,
+      "lower_time_ms": 4178.647432999995,
+      "evaluation_times_ms": [
+        5.710684,
+        5.705689,
+        5.705209,
+        5.709530999999999,
+        5.709307
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[1,32,16384]\",\"f32[1,32,16384]\"],\"out\":\"bf16[1,16384,32,64]\",\"dout\":\"bf16[1,16384,32,64]\",\"q\":\"bf16[1,16384,32,64]\",\"k\":\"bf16[1,16384,32,64]\",\"v\":\"bf16[1,16384,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 902.3036110000078,
+      "lower_time_ms": 2969.5996220000043,
+      "evaluation_times_ms": [
+        10.298144,
+        10.276252,
+        10.261305,
+        10.250008,
+        10.284957
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[1,32,16384]\",\"f32[1,32,16384]\"],\"out\":\"f16[1,16384,32,64]\",\"dout\":\"f16[1,16384,32,64]\",\"q\":\"f16[1,16384,32,64]\",\"k\":\"f16[1,16384,32,64]\",\"v\":\"f16[1,16384,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 955.9295910000003,
+      "lower_time_ms": 3777.5664650000067,
+      "evaluation_times_ms": [
+        10.253260000000001,
+        10.247085,
+        10.251819,
+        10.254412,
+        10.23899
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[1,16,16384]\",\"f32[1,16,16384]\"],\"out\":\"bf16[1,16384,16,128]\",\"dout\":\"bf16[1,16384,16,128]\",\"q\":\"bf16[1,16384,16,128]\",\"k\":\"bf16[1,16384,16,128]\",\"v\":\"bf16[1,16384,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1196.6583300000052,
+      "lower_time_ms": 1513.1323239999972,
+      "evaluation_times_ms": [
+        3.361173,
+        3.35756,
+        3.357399,
+        3.3556079999999997,
+        3.358038
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[1,16,16384]\",\"f32[1,16,16384]\"],\"out\":\"f16[1,16384,16,128]\",\"dout\":\"f16[1,16384,16,128]\",\"q\":\"f16[1,16384,16,128]\",\"k\":\"f16[1,16384,16,128]\",\"v\":\"f16[1,16384,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1222.936531000002,
+      "lower_time_ms": 1484.3503519999927,
+      "evaluation_times_ms": [
+        3.436585,
+        3.436295,
+        3.3988609999999997,
+        3.3998850000000003,
+        3.397615
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[1,16,16384]\",\"f32[1,16,16384]\"],\"out\":\"bf16[1,16384,16,128]\",\"dout\":\"bf16[1,16384,16,128]\",\"q\":\"bf16[1,16384,16,128]\",\"k\":\"bf16[1,16384,16,128]\",\"v\":\"bf16[1,16384,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1212.502637,
+      "lower_time_ms": 1334.9027410000076,
+      "evaluation_times_ms": [
+        6.246451,
+        6.153921,
+        6.083404,
+        6.11367,
+        6.135203000000001
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[1,16,16384]\",\"f32[1,16,16384]\"],\"out\":\"f16[1,16384,16,128]\",\"dout\":\"f16[1,16384,16,128]\",\"q\":\"f16[1,16384,16,128]\",\"k\":\"f16[1,16384,16,128]\",\"v\":\"f16[1,16384,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 802.0205119999986,
+      "lower_time_ms": 1158.8058720000022,
+      "evaluation_times_ms": [
+        6.241331,
+        6.221205,
+        6.1738539999999995,
+        6.153377,
+        6.2085680000000005
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[1,8,16384]\",\"f32[1,8,16384]\"],\"out\":\"bf16[1,16384,8,256]\",\"dout\":\"bf16[1,16384,8,256]\",\"q\":\"bf16[1,16384,8,256]\",\"k\":\"bf16[1,16384,8,256]\",\"v\":\"bf16[1,16384,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1297.7597480000043,
+      "lower_time_ms": 2377.5457560000036,
+      "evaluation_times_ms": [
+        5.892877,
+        5.905644,
+        5.898124,
+        5.900235,
+        5.910087
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[1,8,16384]\",\"f32[1,8,16384]\"],\"out\":\"f16[1,16384,8,256]\",\"dout\":\"f16[1,16384,8,256]\",\"q\":\"f16[1,16384,8,256]\",\"k\":\"f16[1,16384,8,256]\",\"v\":\"f16[1,16384,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1664.2324110000004,
+      "lower_time_ms": 2092.65092199999,
+      "evaluation_times_ms": [
+        5.906957,
+        5.909935,
+        5.9052929999999995,
+        5.92155,
+        5.898762
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[1,8,16384]\",\"f32[1,8,16384]\"],\"out\":\"bf16[1,16384,8,256]\",\"dout\":\"bf16[1,16384,8,256]\",\"q\":\"bf16[1,16384,8,256]\",\"k\":\"bf16[1,16384,8,256]\",\"v\":\"bf16[1,16384,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 995.7342569999952,
+      "lower_time_ms": 1556.1733440000012,
+      "evaluation_times_ms": [
+        11.837565,
+        11.801622,
+        11.839804,
+        11.828796,
+        11.803064
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[1,8,16384]\",\"f32[1,8,16384]\"],\"out\":\"f16[1,16384,8,256]\",\"dout\":\"f16[1,16384,8,256]\",\"q\":\"f16[1,16384,8,256]\",\"k\":\"f16[1,16384,8,256]\",\"v\":\"f16[1,16384,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 980.4515149999986,
+      "lower_time_ms": 1569.5950510000075,
+      "evaluation_times_ms": [
+        11.756206,
+        11.709702,
+        11.76872,
+        11.833432,
+        11.74974
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[32,32,512]\",\"f32[32,32,512]\"],\"out\":\"f16[32,512,32,64]\",\"dout\":\"f16[32,512,32,64]\",\"q\":\"f16[32,512,32,64]\",\"k\":\"f16[32,512,32,64]\",\"v\":\"f16[32,512,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":3,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1210.2359729999962,
+      "lower_time_ms": 4516.608180000006,
+      "evaluation_times_ms": [
+        0.57923,
+        0.575934,
+        0.575804,
+        0.5754859999999999,
+        0.575422
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[32,16,512]\",\"f32[32,16,512]\"],\"out\":\"bf16[32,512,16,128]\",\"dout\":\"bf16[32,512,16,128]\",\"q\":\"bf16[32,512,16,128]\",\"k\":\"bf16[32,512,16,128]\",\"v\":\"bf16[32,512,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1276.9530679999975,
+      "lower_time_ms": 1777.7481229999948,
+      "evaluation_times_ms": [
+        0.320469,
+        0.318676,
+        0.317653,
+        0.318581,
+        0.31877300000000003
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[32,16,512]\",\"f32[32,16,512]\"],\"out\":\"f16[32,512,16,128]\",\"dout\":\"f16[32,512,16,128]\",\"q\":\"f16[32,512,16,128]\",\"k\":\"f16[32,512,16,128]\",\"v\":\"f16[32,512,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1228.9702309999911,
+      "lower_time_ms": 1765.769062000004,
+      "evaluation_times_ms": [
+        0.32072500000000004,
+        0.319253,
+        0.318516,
+        0.318614,
+        0.31957199999999997
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[32,16,512]\",\"f32[32,16,512]\"],\"out\":\"bf16[32,512,16,128]\",\"dout\":\"bf16[32,512,16,128]\",\"q\":\"bf16[32,512,16,128]\",\"k\":\"bf16[32,512,16,128]\",\"v\":\"bf16[32,512,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 765.4098269999992,
+      "lower_time_ms": 1400.108466000006,
+      "evaluation_times_ms": [
+        0.37923,
+        0.377919,
+        0.376446,
+        0.37615899999999997,
+        0.377088
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[32,16,512]\",\"f32[32,16,512]\"],\"out\":\"f16[32,512,16,128]\",\"dout\":\"f16[32,512,16,128]\",\"q\":\"f16[32,512,16,128]\",\"k\":\"f16[32,512,16,128]\",\"v\":\"f16[32,512,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1074.5099749999981,
+      "lower_time_ms": 1534.5632980000019,
+      "evaluation_times_ms": [
+        0.380926,
+        0.378271,
+        0.377247,
+        0.377567,
+        0.377565
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[32,8,512]\",\"f32[32,8,512]\"],\"out\":\"bf16[32,512,8,256]\",\"dout\":\"bf16[32,512,8,256]\",\"q\":\"bf16[32,512,8,256]\",\"k\":\"bf16[32,512,8,256]\",\"v\":\"bf16[32,512,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1349.1534529999994,
+      "lower_time_ms": 2736.3524749999897,
+      "evaluation_times_ms": [
+        0.41763700000000004,
+        0.41808399999999996,
+        0.416229,
+        0.414916,
+        0.415943
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[32,8,512]\",\"f32[32,8,512]\"],\"out\":\"f16[32,512,8,256]\",\"dout\":\"f16[32,512,8,256]\",\"q\":\"f16[32,512,8,256]\",\"k\":\"f16[32,512,8,256]\",\"v\":\"f16[32,512,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1293.1403700000033,
+      "lower_time_ms": 2380.343792000005,
+      "evaluation_times_ms": [
+        0.418694,
+        0.416933,
+        0.41549200000000003,
+        0.4161,
+        0.415365
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[32,8,512]\",\"f32[32,8,512]\"],\"out\":\"bf16[32,512,8,256]\",\"dout\":\"bf16[32,512,8,256]\",\"q\":\"bf16[32,512,8,256]\",\"k\":\"bf16[32,512,8,256]\",\"v\":\"bf16[32,512,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1051.2459640000031,
+      "lower_time_ms": 1924.2245020000014,
+      "evaluation_times_ms": [
+        0.554012,
+        0.5486340000000001,
+        0.55145,
+        0.551738,
+        0.548027
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[32,8,512]\",\"f32[32,8,512]\"],\"out\":\"f16[32,512,8,256]\",\"dout\":\"f16[32,512,8,256]\",\"q\":\"f16[32,512,8,256]\",\"k\":\"f16[32,512,8,256]\",\"v\":\"f16[32,512,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1399.8840260000093,
+      "lower_time_ms": 2055.069225000011,
+      "evaluation_times_ms": [
+        0.559362,
+        0.555205,
+        0.548742,
+        0.551941,
+        0.553029
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[16,32,1024]\",\"f32[16,32,1024]\"],\"out\":\"bf16[16,1024,32,64]\",\"dout\":\"bf16[16,1024,32,64]\",\"q\":\"bf16[16,1024,32,64]\",\"k\":\"bf16[16,1024,32,64]\",\"v\":\"bf16[16,1024,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1541.264573999996,
+      "lower_time_ms": 5401.139029999996,
+      "evaluation_times_ms": [
+        0.6708310000000001,
+        0.667315,
+        0.667443,
+        0.6675059999999999,
+        0.667697
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[16,32,1024]\",\"f32[16,32,1024]\"],\"out\":\"f16[16,1024,32,64]\",\"dout\":\"f16[16,1024,32,64]\",\"q\":\"f16[16,1024,32,64]\",\"k\":\"f16[16,1024,32,64]\",\"v\":\"f16[16,1024,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1337.3913140000013,
+      "lower_time_ms": 5006.896441999998,
+      "evaluation_times_ms": [
+        0.676592,
+        0.6717920000000001,
+        0.672176,
+        0.6719849999999999,
+        0.6730740000000001
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[16,32,1024]\",\"f32[16,32,1024]\"],\"out\":\"bf16[16,1024,32,64]\",\"dout\":\"bf16[16,1024,32,64]\",\"q\":\"bf16[16,1024,32,64]\",\"k\":\"bf16[16,1024,32,64]\",\"v\":\"bf16[16,1024,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1029.153657000009,
+      "lower_time_ms": 4335.9862500000045,
+      "evaluation_times_ms": [
+        0.904234,
+        0.895147,
+        0.8934840000000001,
+        0.896811,
+        0.8977390000000001
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[16,32,1024]\",\"f32[16,32,1024]\"],\"out\":\"f16[16,1024,32,64]\",\"dout\":\"f16[16,1024,32,64]\",\"q\":\"f16[16,1024,32,64]\",\"k\":\"f16[16,1024,32,64]\",\"v\":\"f16[16,1024,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1095.1994609999929,
+      "lower_time_ms": 4447.246387999996,
+      "evaluation_times_ms": [
+        0.905066,
+        0.899051,
+        0.900298,
+        0.900458,
+        0.901098
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[16,16,1024]\",\"f32[16,16,1024]\"],\"out\":\"bf16[16,1024,16,128]\",\"dout\":\"bf16[16,1024,16,128]\",\"q\":\"bf16[16,1024,16,128]\",\"k\":\"bf16[16,1024,16,128]\",\"v\":\"bf16[16,1024,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1241.7434969999874,
+      "lower_time_ms": 1785.198591000011,
+      "evaluation_times_ms": [
+        0.432441,
+        0.429913,
+        0.429018,
+        0.43004,
+        0.429368
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[16,16,1024]\",\"f32[16,16,1024]\"],\"out\":\"f16[16,1024,16,128]\",\"dout\":\"f16[16,1024,16,128]\",\"q\":\"f16[16,1024,16,128]\",\"k\":\"f16[16,1024,16,128]\",\"v\":\"f16[16,1024,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1242.0922830000052,
+      "lower_time_ms": 1743.6583650000016,
+      "evaluation_times_ms": [
+        0.434231,
+        0.43234500000000003,
+        0.430552,
+        0.429977,
+        0.43032899999999996
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[16,16,1024]\",\"f32[16,16,1024]\"],\"out\":\"bf16[16,1024,16,128]\",\"dout\":\"bf16[16,1024,16,128]\",\"q\":\"bf16[16,1024,16,128]\",\"k\":\"bf16[16,1024,16,128]\",\"v\":\"bf16[16,1024,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 802.074551000004,
+      "lower_time_ms": 1394.0095339999914,
+      "evaluation_times_ms": [
+        0.585279,
+        0.579326,
+        0.578336,
+        0.577823,
+        0.578017
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[16,16,1024]\",\"f32[16,16,1024]\"],\"out\":\"f16[16,1024,16,128]\",\"dout\":\"f16[16,1024,16,128]\",\"q\":\"f16[16,1024,16,128]\",\"k\":\"f16[16,1024,16,128]\",\"v\":\"f16[16,1024,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1231.521268999998,
+      "lower_time_ms": 1581.8807619999973,
+      "evaluation_times_ms": [
+        0.582978,
+        0.57709,
+        0.577761,
+        0.580224,
+        0.578434
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[16,8,1024]\",\"f32[16,8,1024]\"],\"out\":\"bf16[16,1024,8,256]\",\"dout\":\"bf16[16,1024,8,256]\",\"q\":\"bf16[16,1024,8,256]\",\"k\":\"bf16[16,1024,8,256]\",\"v\":\"bf16[16,1024,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1294.7537400000044,
+      "lower_time_ms": 2411.912603999994,
+      "evaluation_times_ms": [
+        0.622249,
+        0.622504,
+        0.620745,
+        0.620969,
+        0.621481
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[16,8,1024]\",\"f32[16,8,1024]\"],\"out\":\"f16[16,1024,8,256]\",\"dout\":\"f16[16,1024,8,256]\",\"q\":\"f16[16,1024,8,256]\",\"k\":\"f16[16,1024,8,256]\",\"v\":\"f16[16,1024,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1304.0264119999988,
+      "lower_time_ms": 2778.402706999998,
+      "evaluation_times_ms": [
+        0.625,
+        0.619817,
+        0.620296,
+        0.623241,
+        0.621704
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[16,8,1024]\",\"f32[16,8,1024]\"],\"out\":\"bf16[16,1024,8,256]\",\"dout\":\"bf16[16,1024,8,256]\",\"q\":\"bf16[16,1024,8,256]\",\"k\":\"bf16[16,1024,8,256]\",\"v\":\"bf16[16,1024,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1072.1799739999938,
+      "lower_time_ms": 1907.7307750000045,
+      "evaluation_times_ms": [
+        0.938335,
+        0.936191,
+        0.938272,
+        0.93715,
+        0.9381740000000001
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[16,8,1024]\",\"f32[16,8,1024]\"],\"out\":\"f16[16,1024,8,256]\",\"dout\":\"f16[16,1024,8,256]\",\"q\":\"f16[16,1024,8,256]\",\"k\":\"f16[16,1024,8,256]\",\"v\":\"f16[16,1024,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1210.839037999996,
+      "lower_time_ms": 1537.5507779999964,
+      "evaluation_times_ms": [
+        0.940419,
+        0.930052,
+        0.92868,
+        0.927398,
+        0.930855
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[8,32,2048]\",\"f32[8,32,2048]\"],\"out\":\"bf16[8,2048,32,64]\",\"dout\":\"bf16[8,2048,32,64]\",\"q\":\"bf16[8,2048,32,64]\",\"k\":\"bf16[8,2048,32,64]\",\"v\":\"bf16[8,2048,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 890.5901199999988,
+      "lower_time_ms": 3772.766549999993,
+      "evaluation_times_ms": [
+        1.015779,
+        1.0097639999999999,
+        1.009061,
+        1.008773,
+        1.00935
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[8,32,2048]\",\"f32[8,32,2048]\"],\"out\":\"f16[8,2048,32,64]\",\"dout\":\"f16[8,2048,32,64]\",\"q\":\"f16[8,2048,32,64]\",\"k\":\"f16[8,2048,32,64]\",\"v\":\"f16[8,2048,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 836.3404109999948,
+      "lower_time_ms": 3508.3612230000085,
+      "evaluation_times_ms": [
+        1.0175340000000002,
+        1.008608,
+        1.00797,
+        1.0083199999999999,
+        1.009569
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[8,32,2048]\",\"f32[8,32,2048]\"],\"out\":\"bf16[8,2048,32,64]\",\"dout\":\"bf16[8,2048,32,64]\",\"q\":\"bf16[8,2048,32,64]\",\"k\":\"bf16[8,2048,32,64]\",\"v\":\"bf16[8,2048,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 803.890502999991,
+      "lower_time_ms": 2823.166569999998,
+      "evaluation_times_ms": [
+        1.531635,
+        1.521782,
+        1.522838,
+        1.522261,
+        1.523733
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[8,32,2048]\",\"f32[8,32,2048]\"],\"out\":\"f16[8,2048,32,64]\",\"dout\":\"f16[8,2048,32,64]\",\"q\":\"f16[8,2048,32,64]\",\"k\":\"f16[8,2048,32,64]\",\"v\":\"f16[8,2048,32,64]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.125,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":4,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 1066.6679870000025,
+      "lower_time_ms": 3053.252407999999,
+      "evaluation_times_ms": [
+        1.530985,
+        1.520813,
+        1.522445,
+        1.5242689999999999,
+        1.5262200000000001
+      ],
+      "metadata": {},
+      "peak_memory_mb": 547.356696
+    }
+  },
+  "{\"residuals\":[\"f32[8,16,2048]\",\"f32[8,16,2048]\"],\"out\":\"bf16[8,2048,16,128]\",\"dout\":\"bf16[8,2048,16,128]\",\"q\":\"bf16[8,2048,16,128]\",\"k\":\"bf16[8,2048,16,128]\",\"v\":\"bf16[8,2048,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 915.3130120000058,
+      "lower_time_ms": 1285.6184070000013,
+      "evaluation_times_ms": [
+        0.649999,
+        0.643154,
+        0.642675,
+        0.640787,
+        0.6414259999999999
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[8,16,2048]\",\"f32[8,16,2048]\"],\"out\":\"f16[8,2048,16,128]\",\"dout\":\"f16[8,2048,16,128]\",\"q\":\"f16[8,2048,16,128]\",\"k\":\"f16[8,2048,16,128]\",\"v\":\"f16[8,2048,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 942.7873180000006,
+      "lower_time_ms": 1219.0352479999974,
+      "evaluation_times_ms": [
+        0.651342,
+        0.645103,
+        0.64539,
+        0.645775,
+        0.645072
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[8,16,2048]\",\"f32[8,16,2048]\"],\"out\":\"bf16[8,2048,16,128]\",\"dout\":\"bf16[8,2048,16,128]\",\"q\":\"bf16[8,2048,16,128]\",\"k\":\"bf16[8,2048,16,128]\",\"v\":\"bf16[8,2048,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":1}": {
+      "compile_time_ms": 597.3080670000002,
+      "lower_time_ms": 1020.7616710000025,
+      "evaluation_times_ms": [
+        0.995495,
+        0.9806549999999999,
+        0.9760479999999999,
+        0.973936,
+        0.974128
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[8,16,2048]\",\"f32[8,16,2048]\"],\"out\":\"f16[8,2048,16,128]\",\"dout\":\"f16[8,2048,16,128]\",\"q\":\"f16[8,2048,16,128]\",\"k\":\"f16[8,2048,16,128]\",\"v\":\"f16[8,2048,16,128]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.08838834764831843,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":128,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":128,\"num_stages\":2,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1195.8067550000067,
+      "lower_time_ms": 1525.1332030000099,
+      "evaluation_times_ms": [
+        0.9913249999999999,
+        0.9829110000000001,
+        0.982525,
+        0.9838380000000001,
+        0.984415
+      ],
+      "metadata": {},
+      "peak_memory_mb": 542.113816
+    }
+  },
+  "{\"residuals\":[\"f32[8,8,2048]\",\"f32[8,8,2048]\"],\"out\":\"bf16[8,2048,8,256]\",\"dout\":\"bf16[8,2048,8,256]\",\"q\":\"bf16[8,2048,8,256]\",\"k\":\"bf16[8,2048,8,256]\",\"v\":\"bf16[8,2048,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1314.2840690000098,
+      "lower_time_ms": 2757.5606040000052,
+      "evaluation_times_ms": [
+        1.025237,
+        1.020823,
+        1.0212700000000001,
+        1.021207,
+        1.021941
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[8,8,2048]\",\"f32[8,8,2048]\"],\"out\":\"f16[8,2048,8,256]\",\"dout\":\"f16[8,2048,8,256]\",\"q\":\"f16[8,2048,8,256]\",\"k\":\"f16[8,2048,8,256]\",\"v\":\"f16[8,2048,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":{\"offset\":0,\"window_size\":null},\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 1289.646418000004,
+      "lower_time_ms": 2358.936770999989,
+      "evaluation_times_ms": [
+        1.028181,
+        1.022966,
+        1.024117,
+        1.023798,
+        1.024148
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  },
+  "{\"residuals\":[\"f32[8,8,2048]\",\"f32[8,8,2048]\"],\"out\":\"bf16[8,2048,8,256]\",\"dout\":\"bf16[8,2048,8,256]\",\"q\":\"bf16[8,2048,8,256]\",\"k\":\"bf16[8,2048,8,256]\",\"v\":\"bf16[8,2048,8,256]\",\"precision\":[[\"DEFAULT\",\"DEFAULT\"],[\"DEFAULT\",\"DEFAULT\"]],\"logits_dtype\":\"float32\",\"logits_scale\":0.0625,\"bias\":null,\"logits_soft_cap\":null,\"mask\":{\"bool_mask\":null,\"causal_mask\":null,\"q_start\":null,\"q_end\":null,\"k_start\":null,\"k_end\":null},\"dropout_mask\":null,\"dropout_rate\":0.0,\"paging_info\":null,\"q_indices\":null,\"k_indices\":null,\"normalize_output\":true,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":64,\"block_kv_dkv\":128,\"block_q_dq\":128,\"block_kv_dq\":64,\"num_stages\":1,\"compute_wgs\":2,\"residual_stages\":2}": {
+      "compile_time_ms": 990.3384610000074,
+      "lower_time_ms": 1885.3288359999992,
+      "evaluation_times_ms": [
+        1.696676,
+        1.692645,
+        1.6928349999999999,
+        1.687621,
+        1.695012
+      ],
+      "metadata": {},
+      "peak_memory_mb": 539.492376
+    }
+  }
+}

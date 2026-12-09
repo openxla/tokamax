@@ -15,21 +15,21 @@ benchmarks {
   environment_configs {
     id: "gpu-h100"
     runner_label: "linux-x86-a3-8g-h100-1gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:98d10696f84ab6b4dff4356c8c654c3f142f002e804a80d22817450ca9574a7d"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:1ebee34f8e809dcd23afe30edc2893afd56af7ffe6fd46f15ea77021c1532a43"
     workload_action_inputs { key: "extras_hw" value: "cuda" }
   }
 
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-1gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:98d10696f84ab6b4dff4356c8c654c3f142f002e804a80d22817450ca9574a7d"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:1ebee34f8e809dcd23afe30edc2893afd56af7ffe6fd46f15ea77021c1532a43"
     workload_action_inputs { key: "extras_hw" value: "cuda" }
   }
 
   environment_configs {
     id: "tpu-v6e"
     runner_label: "linux-x86-ct6e-44-1tpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:43c523372c4b7f7ce649a1ff204b908727bd338353303c0444af34cb305e5832"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "extras_hw" value: "tpu" }
     workload_action_inputs { key: "runtime_flags_hw" value: "--skip_implementations=triton,cudnn" }
   }
@@ -37,7 +37,7 @@ benchmarks {
   environment_configs {
     id: "tpu-v7"
     runner_label: "linux-x86-tpu7x-56-1tpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:43c523372c4b7f7ce649a1ff204b908727bd338353303c0444af34cb305e5832"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "extras_hw" value: "tpu" }
     workload_action_inputs { key: "runtime_flags_hw" value: "--skip_implementations=triton,cudnn" }
   }
@@ -72,14 +72,14 @@ benchmarks {
   environment_configs {
     id: "gpu-h100"
     runner_label: "linux-x86-a3-8g-h100-1gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:98d10696f84ab6b4dff4356c8c654c3f142f002e804a80d22817450ca9574a7d"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:1ebee34f8e809dcd23afe30edc2893afd56af7ffe6fd46f15ea77021c1532a43"
     workload_action_inputs { key: "extras_hw" value: "cuda" }
   }
 
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-1gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:98d10696f84ab6b4dff4356c8c654c3f142f002e804a80d22817450ca9574a7d"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:1ebee34f8e809dcd23afe30edc2893afd56af7ffe6fd46f15ea77021c1532a43"
     workload_action_inputs { key: "extras_hw" value: "cuda" }
   }
 
@@ -113,28 +113,28 @@ benchmarks {
   environment_configs {
     id: "gpu-h100"
     runner_label: "linux-x86-a3-8g-h100-1gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:98d10696f84ab6b4dff4356c8c654c3f142f002e804a80d22817450ca9574a7d"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:1ebee34f8e809dcd23afe30edc2893afd56af7ffe6fd46f15ea77021c1532a43"
     workload_action_inputs { key: "extras_hw" value: "cuda" }
   }
 
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-1gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:98d10696f84ab6b4dff4356c8c654c3f142f002e804a80d22817450ca9574a7d"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:1ebee34f8e809dcd23afe30edc2893afd56af7ffe6fd46f15ea77021c1532a43"
     workload_action_inputs { key: "extras_hw" value: "cuda" }
   }
 
   environment_configs {
     id: "tpu-v6e"
     runner_label: "linux-x86-ct6e-44-1tpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:43c523372c4b7f7ce649a1ff204b908727bd338353303c0444af34cb305e5832"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "extras_hw" value: "tpu" }
   }
 
   environment_configs {
     id: "tpu-v7"
     runner_label: "linux-x86-tpu7x-56-1tpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:43c523372c4b7f7ce649a1ff204b908727bd338353303c0444af34cb305e5832"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "extras_hw" value: "tpu" }
   }
 
@@ -161,7 +161,7 @@ benchmarks {
   environment_configs {
     id: "gpu-h100"
     runner_label: "linux-x86-a3-8g-h100-1gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:98d10696f84ab6b4dff4356c8c654c3f142f002e804a80d22817450ca9574a7d"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:1ebee34f8e809dcd23afe30edc2893afd56af7ffe6fd46f15ea77021c1532a43"
     workload_action_inputs { key: "extras_hw" value: "cuda" }
     # Disable 'xla' as this OOM on GPU.
     workload_action_inputs { key: "runtime_flags_hw" value: "--skip_implementations=xla" }
@@ -170,7 +170,7 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-1gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:98d10696f84ab6b4dff4356c8c654c3f142f002e804a80d22817450ca9574a7d"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:1ebee34f8e809dcd23afe30edc2893afd56af7ffe6fd46f15ea77021c1532a43"
     workload_action_inputs { key: "extras_hw" value: "cuda" }
     # Disable 'xla' as this OOM on GPU.
     # TODO: enable 'mosaic' and None once the bug is fixed.
@@ -180,7 +180,7 @@ benchmarks {
   environment_configs {
     id: "tpu-v6e"
     runner_label: "linux-x86-ct6e-44-1tpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:43c523372c4b7f7ce649a1ff204b908727bd338353303c0444af34cb305e5832"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "extras_hw" value: "tpu" }
     # Disable 'xla' as this OOM on v6e.
     workload_action_inputs { key: "runtime_flags_hw" value: "--skip_implementations=triton,xla" }
@@ -189,7 +189,7 @@ benchmarks {
   environment_configs {
     id: "tpu-v7"
     runner_label: "linux-x86-tpu7x-56-1tpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:43c523372c4b7f7ce649a1ff204b908727bd338353303c0444af34cb305e5832"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "extras_hw" value: "tpu" }
     workload_action_inputs { key: "runtime_flags_hw" value: "--skip_implementations=triton" }
   }
@@ -217,21 +217,21 @@ benchmarks {
   environment_configs {
     id: "gpu-h100"
     runner_label: "linux-x86-a3-8g-h100-1gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:98d10696f84ab6b4dff4356c8c654c3f142f002e804a80d22817450ca9574a7d"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:1ebee34f8e809dcd23afe30edc2893afd56af7ffe6fd46f15ea77021c1532a43"
     workload_action_inputs { key: "extras_hw" value: "cuda" }
   }
 
   environment_configs {
     id: "tpu-v6e"
     runner_label: "linux-x86-ct6e-44-1tpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:43c523372c4b7f7ce649a1ff204b908727bd338353303c0444af34cb305e5832"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "extras_hw" value: "tpu" }
   }
 
   environment_configs {
     id: "tpu-v7"
     runner_label: "linux-x86-tpu7x-56-1tpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:43c523372c4b7f7ce649a1ff204b908727bd338353303c0444af34cb305e5832"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "extras_hw" value: "tpu" }
   }
 
@@ -258,7 +258,7 @@ benchmarks {
   environment_configs {
     id: "tpu-v7"
     runner_label: "linux-x86-tpu7x-56-1tpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:43c523372c4b7f7ce649a1ff204b908727bd338353303c0444af34cb305e5832"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "extras_hw" value: "tpu" }
   }
 
@@ -285,7 +285,7 @@ benchmarks {
   environment_configs {
     id: "tpu-v7"
     runner_label: "linux-x86-tpu7x-56-1tpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:43c523372c4b7f7ce649a1ff204b908727bd338353303c0444af34cb305e5832"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "extras_hw" value: "tpu" }
   }
 
@@ -312,7 +312,7 @@ benchmarks {
   environment_configs {
     id: "tpu-v7"
     runner_label: "linux-x86-tpu7x-56-1tpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:43c523372c4b7f7ce649a1ff204b908727bd338353303c0444af34cb305e5832"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "extras_hw" value: "tpu" }
   }
 

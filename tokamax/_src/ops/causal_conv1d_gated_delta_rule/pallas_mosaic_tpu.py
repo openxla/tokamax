@@ -129,26 +129,43 @@ class PallasMosaicTpuCausalConv1dGatedDeltaRule(
     # explicit configs and is serialized as null tile sizes in the cache.
     args = ba.arguments
     qkv = args["qkv"]
-    batch_size = qkv.shape[0]
+    batch_size, dim = qkv.shape
     num_seqs = args["state_indices"].shape[0]
     window_size = args["num_spec_tokens"] + 1
+    d_k = args["d_k"]
+    d_v = args["d_v"]
+    tpu_info = pltpu.get_tpu_info()
+    num_lanes = tpu_info.num_lanes
+    num_sublanes = tpu_info.num_sublanes
     packing = 4 // jnp.dtype(qkv.dtype).itemsize
+    use_2d_bf16 = tiling.can_use_2d_bf16(
+        qkv.dtype,
+        batch_size,
+        dim,
+        d_k,
+        d_v,
+        num_sublanes=num_sublanes,
+        num_lanes=num_lanes,
+    )
+    batch_align = num_sublanes * packing if use_2d_bf16 else packing
     decode_tile_size, mixed_tile_size = tiling.get_tile_sizes(
         batch_size=batch_size,
         num_seqs=num_seqs,
-        padded_batch_size=pl.cdiv(batch_size, packing) * packing,
+        padded_batch_size=pl.cdiv(batch_size, batch_align) * batch_align,
         n_kq=args["n_kq"],
         n_v=args["n_v"],
-        d_k=args["d_k"],
-        d_v=args["d_v"],
+        d_k=d_k,
+        d_v=d_v,
         kernel_size=args["kernel_size"],
         conv_state_dim_size=args["conv_state"].shape[-1],
         act_out_dtype=qkv.dtype,
         recurrent_state_dtype=args["recurrent_state"].dtype,
-        num_lanes=pltpu.get_tpu_info().num_lanes,
+        num_lanes=num_lanes,
         decode_vmem_limit_bytes=GDNConfig.get_vmem_limit_bytes(window_size),
         mixed_vmem_limit_bytes=GDNConfig.get_vmem_limit_bytes(),
         window_size=window_size,
+        is_2d_bf16=use_2d_bf16,
+        num_sublanes=num_sublanes,
     )
     return Config(
         decode_tile_size=decode_tile_size, mixed_tile_size=mixed_tile_size
@@ -169,7 +186,18 @@ class PallasMosaicTpuCausalConv1dGatedDeltaRule(
     d_v = args["d_v"]
     kernel_size = args["kernel_size"]
     window_size = args["num_spec_tokens"] + 1
-    num_lanes = pltpu.get_tpu_info().num_lanes
+    tpu_info = pltpu.get_tpu_info()
+    num_lanes = tpu_info.num_lanes
+    num_sublanes = tpu_info.num_sublanes
+    use_2d_bf16 = tiling.can_use_2d_bf16(
+        qkv.dtype,
+        num_tokens,
+        dim,
+        d_k,
+        d_v,
+        num_sublanes=num_sublanes,
+        num_lanes=num_lanes,
+    )
     decode_vmem_limit_bytes = GDNConfig.get_vmem_limit_bytes(window_size)
     mixed_vmem_limit_bytes = GDNConfig.get_vmem_limit_bytes()
     max_decode_size = min(
@@ -187,6 +215,8 @@ class PallasMosaicTpuCausalConv1dGatedDeltaRule(
             vmem_capacity_limit_bytes=decode_vmem_limit_bytes,
             kernel_size=kernel_size,
             window_size=window_size,
+            is_2d_bf16=use_2d_bf16,
+            num_sublanes=num_sublanes,
         ),
     )
     max_mixed_size = min(
@@ -203,6 +233,8 @@ class PallasMosaicTpuCausalConv1dGatedDeltaRule(
             num_lanes=num_lanes,
             vmem_capacity_limit_bytes=mixed_vmem_limit_bytes,
             kernel_size=kernel_size,
+            is_2d_bf16=use_2d_bf16,
+            num_sublanes=num_sublanes,
         ),
     )
     return {

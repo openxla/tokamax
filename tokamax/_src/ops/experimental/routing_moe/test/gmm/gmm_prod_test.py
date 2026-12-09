@@ -21,6 +21,7 @@ import jax
 from jax import sharding
 import jax.numpy as jnp
 import numpy as np
+from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.test.gmm import gmm_test_lib
@@ -36,6 +37,24 @@ NamedSharding = sharding.NamedSharding
 jax.config.parse_flags_with_absl()
 
 
+_PROD_CASES_BY_NAME = {c.name: c for c in helper_cases.PROD_CASES}
+# One decode and one prefill fp8 sub-channel case per model, which pre-quantized
+# x needs, including tp8 shardings.
+_PREQUANT_PROD_CASES = tuple(
+    _PROD_CASES_BY_NAME[name]
+    for name in (
+        "qwen_38_flash_next_8_ep1_tp4",
+        "qwen_38_flash_next_16384_ep1_tp4",
+        "qwen_35_397b_8_ep8_tp1",
+        "qwen_35_397b_8192_ep1_tp8",
+        "qwen_coder_480b_64_ep8_tp1_load1.67x",
+        "qwen_coder_480b_8192_ep1_tp8_load1.67x",
+        "mistral_3_large_32768_ep1_tp8_load1.67x",
+        "glm_5_3_8_ep8_tp1",
+    )
+)
+
+
 class RoutingGmmProdTest(parameterized.TestCase):
 
   def setUp(self):
@@ -48,18 +67,19 @@ class RoutingGmmProdTest(parameterized.TestCase):
       gmm_only: helper_util.Timed,
       unfused: helper_util.Timed,
       *,
-      actual_rows: jax.Array | np.ndarray,
-      expected_rows: jax.Array | np.ndarray,
+      rows: jax.Array | np.ndarray,
   ) -> None:
-    """Checks `fused` numerics against `gmm_only` and logs latencies."""
-    actual = gmm_test_lib.to_large_layout(fused.fn(fused.args))[actual_rows]
-    expected = gmm_only.fn(gmm_only.args)[expected_rows]
+    """Checks `fused` numerics against `unfused` and logs latencies."""
+    fused_out, fused_us = fused.profile()
+    unfused_out, unfused_us = unfused.profile(trace=False)
+    actual = gmm_test_lib.to_large_layout(fused_out)[rows]
+    expected = gmm_test_lib.to_large_layout(unfused_out)[rows]
     rtol = 5e-2
     atol = max(8e-2, rtol * float(np.abs(expected).max()))
     np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
-    logging.info("gmm_only: %.1f us", gmm_only.latency_us())
-    logging.info("unfused: %.1f us", unfused.latency_us())
-    logging.info("fused: %.1f us %s", fused.latency_us(), fused.trace())
+    logging.info("gmm_only: %.1f us", gmm_only.profile(trace=False)[1])
+    logging.info("unfused: %.1f us", unfused_us)
+    logging.info("fused: %.1f us", fused_us)
 
   @parameterized.product(case_spec=helper_cases.PROD_CASES)
   def test_gather_gmm(self, case_spec: helper_cases.Case):
@@ -79,21 +99,21 @@ class RoutingGmmProdTest(parameterized.TestCase):
             **routing.kernel_kwargs,
         ),
         gmm_only=helper_util.Timed.create(
-            helper_reference.reference_gmm,
-            case.x_sorted,
+            helper_reference.reference_routing_gmm,
+            case.x_sorted_compact,
             case.w1,
-            routing.local_group_sizes,
+            routing.group_sizes,
             fuse_act="silu",
         ),
         unfused=helper_util.Timed.create(
-            helper_reference.unfused_gather_gmm,
-            case.x,
+            helper_reference.reference_routing_gmm,
+            case.x_compact,
             case.w1,
-            routing.local_group_sizes,
-            routing.gather_indices,
+            routing.group_sizes,
+            gather=routing.gather,
+            fuse_act="silu",
         ),
-        actual_rows=routing.sorted_rows,
-        expected_rows=routing.sorted_rows,
+        rows=routing.sorted_rows,
     )
 
   @parameterized.product(case_spec=helper_cases.PROD_CASES)
@@ -113,21 +133,59 @@ class RoutingGmmProdTest(parameterized.TestCase):
             **routing.kernel_kwargs,
         ),
         gmm_only=helper_util.Timed.create(
-            helper_reference.reference_gmm,
-            case.x_sorted,
+            helper_reference.reference_routing_gmm,
+            case.x_sorted_compact,
             case.w1,
-            routing.local_group_sizes,
+            routing.group_sizes,
         ),
         unfused=helper_util.Timed.create(
-            helper_reference.unfused_gmm_scatter,
-            case.x_sorted,
+            helper_reference.reference_routing_gmm,
+            case.x_sorted_compact,
             case.w1,
-            routing.local_group_sizes,
-            routing.sorted_to_flat,
+            routing.group_sizes,
+            scatter=routing.scatter,
         ),
-        actual_rows=routing.scattered_rows,
-        expected_rows=routing.sorted_rows,
+        rows=routing.scattered_rows,
     )
+
+  @parameterized.product(case_spec=_PREQUANT_PROD_CASES)
+  def test_prequantized_x_gather_gmm_gmm_scatter(
+      self, case_spec: helper_cases.Case
+  ):
+    """Times fused gather-gmm-gmm-scatter on bf16 vs per-row pre-quantized x."""
+    case = gmm_test_lib.GmmCase.make_case(case_spec, fused_up_and_down=True)
+    routing = case.routing
+    kwargs = dict(
+        w2=case.w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        **routing.kernel_kwargs,
+    )
+    bf16_x = helper_util.Timed.create(
+        kernel.routing_gmm, case.x_compact, case.w1, **kwargs
+    )
+    x_format = out_format.ActivationFormat(
+        dtype=jnp.float8_e4m3fn,
+        quant=out_format.Subchannel(block_size=out_format.tile_size),
+    )
+    prequant_x = helper_util.Timed.create(
+        kernel.routing_gmm,
+        helper_reference.reference_input_pack(case.x, x_format),
+        case.w1,
+        **kwargs,
+    )
+    rows = routing.scattered_rows
+    out, prequant_x_us = prequant_x.profile()
+    actual = np.asarray(gmm_test_lib.to_large_layout(out)[rows], np.float32)
+    out, bf16_x_us = bf16_x.profile()
+    expected = np.asarray(gmm_test_lib.to_large_layout(out)[rows], np.float32)
+    # Per-row fp8 x differs from the default x quantization, so only check
+    # that the results stay close.
+    rel_diff = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
+    self.assertLess(rel_diff, 0.1)
+    logging.info("bf16_x: %.1f us", bf16_x_us)
+    logging.info("prequant_x: %.1f us", prequant_x_us)
 
   @parameterized.product(case_spec=helper_cases.PROD_CASES)
   def test_gather_gmm_gmm_scatter(self, case_spec: helper_cases.Case):
@@ -149,24 +207,24 @@ class RoutingGmmProdTest(parameterized.TestCase):
             **routing.kernel_kwargs,
         ),
         gmm_only=helper_util.Timed.create(
-            helper_reference.reference_gmm,
-            case.x_sorted,
+            helper_reference.reference_routing_gmm,
+            case.x_sorted_compact,
             case.w1,
-            routing.local_group_sizes,
+            routing.group_sizes,
             w2=case.w2,
             fuse_act="silu",
         ),
         unfused=helper_util.Timed.create(
-            helper_reference.unfused_gather_gmm_gmm_scatter,
-            case.x,
+            helper_reference.reference_routing_gmm,
+            case.x_compact,
             case.w1,
-            case.w2,
-            routing.local_group_sizes,
-            routing.gather_indices,
-            routing.sorted_to_flat,
+            routing.group_sizes,
+            w2=case.w2,
+            gather=routing.gather,
+            scatter=routing.scatter,
+            fuse_act="silu",
         ),
-        actual_rows=routing.scattered_rows,
-        expected_rows=routing.sorted_rows,
+        rows=routing.scattered_rows,
     )
 
   @parameterized.product(
@@ -198,10 +256,11 @@ class RoutingGmmProdTest(parameterized.TestCase):
         ),
     }
     for name, (x, written, kwargs) in calls.items():
+      timed = {}
       outs = {}
-      report = {}
+      latency = {}
       for live_group_walk in (False, True):
-        timed = helper_util.Timed.create(
+        timed[live_group_walk] = helper_util.Timed.create(
             kernel.routing_gmm,
             x,
             case.w1,
@@ -211,23 +270,22 @@ class RoutingGmmProdTest(parameterized.TestCase):
             **kwargs,
             **routing.kernel_kwargs,
         )
-        outs[live_group_walk] = gmm_test_lib.to_large_layout(
-            timed.fn(timed.args)
-        )[written]
-        report[live_group_walk] = (timed.latency_us(), timed.trace())
+        out, latency[live_group_walk] = timed[live_group_walk].profile()
+        outs[live_group_walk] = gmm_test_lib.to_large_layout(out)[written]
       np.testing.assert_array_equal(outs[True], outs[False])
       logging.info(
-          "%s %s: all groups %.1f us %s, live groups %.1f us %s",
+          "%s %s: all groups %.1f us, live groups %.1f us",
           case_spec.name,
           name,
-          *report[False],
-          *report[True],
+          latency[False],
+          latency[True],
       )
       # At one token the walk over 512 local groups is a large share of the
       # kernel (about 3 us of 20-25 us). With more tokens the matmul dominates,
-      # and with 64 groups the gap is within noise, so those only log.
+      # and with 64 groups the gap is within noise, so those only log. The
+      # check uses the median of several runs rather than the profiled one.
       if case_spec.num_local_experts >= 512 and case_spec.num_tokens == 1:
-        self.assertLess(report[True][0], report[False][0])
+        self.assertLess(timed[True].latency_us(), timed[False].latency_us())
 
 
 class RemoteRoutingGmmProdTest(parameterized.TestCase):
@@ -238,7 +296,7 @@ class RemoteRoutingGmmProdTest(parameterized.TestCase):
 
   @parameterized.product(
       num_tokens=[1280, 2560, 5120, 10240],
-      out_dtype=[None, gmm_test_lib.FP8],
+      out_dtype=[None, jnp.float8_e4m3fn],
   )
   def test_remote_vs_local_scatter(
       self, num_tokens: int, out_dtype: jax.typing.DTypeLike | None
@@ -288,20 +346,17 @@ class RemoteRoutingGmmProdTest(parameterized.TestCase):
         remote_scatter=True,
         out_dtype=out_dtype,
     )
+    remote_out, remote_us = remote.profile()
+    local_out, local_us = local.profile()
     # Bytes, not values: an fp8 scale chunk is f32 bits, some of them fp8 NaNs.
     np.testing.assert_array_equal(
-        np.asarray(remote.fn(remote.args)).view(np.uint8),
-        np.asarray(local.fn(local.args)).view(np.uint8),
+        np.asarray(remote_out).view(np.uint8),
+        np.asarray(local_out).view(np.uint8),
     )
-    local_us = local.latency_us()
-    kernel_us = local_kernel.latency_us()
-    remote_us = remote.latency_us()
-    with helper_util.XprofTrace() as xprof:
-      for timed in (local, remote):
-        jax.block_until_ready(jax.jit(timed.fn)(timed.args))
+    kernel_us = local_kernel.profile(trace=False)[1]
     logging.info(
         "tokens=%d out=%s: local_total=%.0f us, local_kernel=%.0f us,"
-        " local_a2a=%.0f us, remote=%.0f us (%.2fx) %s",
+        " local_a2a=%.0f us, remote=%.0f us (%.2fx)",
         num_tokens,
         jnp.dtype(out_dtype or jnp.bfloat16).name,
         local_us,
@@ -309,7 +364,6 @@ class RemoteRoutingGmmProdTest(parameterized.TestCase):
         local_us - kernel_us,
         remote_us,
         remote_us / local_us,
-        xprof.links,
     )
 
 

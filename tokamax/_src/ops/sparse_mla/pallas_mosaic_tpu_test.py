@@ -59,7 +59,10 @@ class PallasTpuSparseMlaTest(test_base.SparseMlaTestBase):
   def test_tc_gather_configs(self):
     """Checks TensorCore gather path matches the reference."""
     tpu_info = pltpu.get_tpu_info()
-    if tpu_info.generation >= 8 or tpu_info.sparse_core is None:
+    if (
+        tpu_info.chip_version == pltpu.ChipVersion.TPU_8I
+        or tpu_info.sparse_core is None
+    ):
       self.skipTest("Default path already uses TensorCore gather.")
     inputs, actual_tokens = test_base.make_inputs(
         batch_size=4, topk=512, pad_tokens=True

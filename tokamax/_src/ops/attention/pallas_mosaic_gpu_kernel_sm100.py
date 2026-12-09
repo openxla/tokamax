@@ -16,22 +16,18 @@
 
 import dataclasses
 import functools
+import inspect
 import itertools
 import math
 from typing import Any, Literal, cast
 
 import jax
 from jax import lax
-from jax.experimental.mosaic import gpu as mgpu
 import jax.experimental.pallas as pl
 import jax.experimental.pallas.mosaic_gpu as plgpu
 from jax.extend import backend
 import jax.numpy as jnp
 from jaxtyping import Array, Bool, Float, Int  # pylint: disable=g-multiple-import,g-importing-member
-from jaxlib.mlir import ir
-from jaxlib.mlir.dialects import arith
-from jaxlib.mlir.dialects import nvvm
-from jaxlib.mlir.dialects import vector
 import pydantic
 from tokamax._src import jaxtyping
 from tokamax._src import mosaic_gpu as mgpu_lib
@@ -51,7 +47,6 @@ _TMEM_COL = _TMEM.reduce(0)
 _TMEM_ROW = _TMEM.reduce(1)
 _TCGEN05 = plgpu.Layout.TCGEN05
 _TCGEN05_ROW = _TCGEN05.reduce(1)
-_WG_SPLAT = plgpu.Layout.WG_SPLAT
 
 _MMA_TMA_WG = 0
 _SOFTMAX_WG = 1
@@ -67,6 +62,10 @@ _ALPHA_PRODUCED = 6  # There are two barriers for alpha.
 _load_bcast = common.load_bcast
 _MASK_PACKED_BITS = common.MASK_PACKED_BITS
 _FORBID_EXTRA = pydantic.ConfigDict(extra="forbid")
+# Dynamic scheduling needs `allocations` to run one loop per warpgroup.
+_HAS_DYNAMIC_LOOP_ALLOCATIONS = (
+    "allocations" in inspect.signature(plgpu.dynamic_scheduling_loop).parameters
+)
 
 
 @pydantic.dataclasses.dataclass(
@@ -127,7 +126,7 @@ def _get_scratch_types(
     tile_k = config.block_kv
     maybe_cluster_barrier = plgpu.Barrier
 
-  epi_tile_d = 1024 // mgpu_lib.num_bits(out_dtype)
+  epi_tile_d = 512 // mgpu_lib.num_bits(out_dtype)
   if head_dim_out % epi_tile_d != 0:
     epi_tile_d = head_dim_out
   num_epi_slots = min(2, head_dim_out // epi_tile_d)
@@ -252,6 +251,9 @@ def get_heuristics_config(
       split_k -= 1
 
   q, k, v, bias, mask = eval_in_shapes(split_k=split_k)
+  persistent: bool | Literal["static"] = not ba.kwargs["mask"].is_causal
+  if persistent and not _HAS_DYNAMIC_LOOP_ALLOCATIONS:
+    persistent = "static"
   config = Config(
       block_q=block_q,
       block_kv=block_kv,
@@ -260,7 +262,7 @@ def get_heuristics_config(
       num_tma_splits=num_tma_splits,
       split_k=split_k,
       fold_q_sequence_heads=fold_q_sequence_heads,
-      persistent=not ba.kwargs["mask"].is_causal,
+      persistent=persistent,
   )
 
   while config.num_stages > 1:
@@ -285,6 +287,10 @@ def get_autotuning_configs(ba: op.BoundArguments) -> set[Config]:
       _eval_input_shapes, ba, fold_q_sequence_heads=False
   )
 
+  persistent_modes = [False, "static"]
+  if _HAS_DYNAMIC_LOOP_ALLOCATIONS:
+    persistent_modes.append(True)
+
   configs = set()
   for block_kv in [64, 128]:
     for num_stages in [1, 2, 3, 4]:
@@ -292,7 +298,7 @@ def get_autotuning_configs(ba: op.BoundArguments) -> set[Config]:
         # TODO: Investigate why split_k=2 doesn't work with block_kv=128.
         for split_k in [1, 2] if block_kv == 64 else [1]:
           for collective in [False, True] if split_k == 1 else [False]:
-            for persistent in [False, True, "static"]:
+            for persistent in persistent_modes:
               q, k, v, bias, mask = eval_in_shapes(
                   collective=collective, split_k=split_k
               )
@@ -429,8 +435,9 @@ def flash_attention_kernel(
     wg = lax.axis_index("wg")
     cluster_idx = lax.axis_index("cluster")
 
-    @grid_loop(init_carry=0)
-    def grid_loop_body(gmems, loop_info: plgpu.NDLoopInfo, carry):
+    def grid_loop_body(
+        gmems, loop_info: plgpu.NDLoopInfo, carry, *, wg_id: int
+    ):
       is_first_grid_iter = jnp.asarray(loop_info.local_index == 0)
       prev_iters = carry
       (
@@ -479,10 +486,7 @@ def flash_attention_kernel(
         k_end_min, k_end_max = map(load_k_bound, k_end_minmax_gmems)
         ub = lax.min(ub, mgpu_lib.ucdiv(lax.max(k_end_max, 0), block_kv))
 
-      @pl.when(wg == _MMA_TMA_WG)
       def mma_tma_wg():
-        plgpu.set_max_registers(80, action="decrease")
-
         qs_cluster = pl.ds(q_base_cluster, block_q)
         q_leader_tracked = (
             plgpu.CopyPartition.PARTITIONED(0) if collective else None
@@ -645,9 +649,7 @@ def flash_attention_kernel(
               plgpu.tcgen05_commit_arrive(q_consumed, collective_axis)
             pv_mma(ub - 1)
 
-      @pl.when(wg == _SOFTMAX_WG)
       def softmax_wg():
-        plgpu.set_max_registers(256, action="increase")
         plgpu.barrier_arrive(s_consumed, predicate=is_first_grid_iter)
         if bias_consumed is not None:
           plgpu.barrier_arrive(bias_consumed, predicate=is_first_grid_iter)
@@ -755,11 +757,8 @@ def flash_attention_kernel(
                   lambda: s,
               )
               scale *= math.log2(math.e)
-              if jax.__version_info__ >= (0, 12, 0):
-                max_ilp = (tile_q // 64) * (4 if bias_gmem is None else 2)
-                s_max = plgpu.max(s, axis=1, accumulator_ilp=max_ilp)
-              else:
-                s_max = s.max(axis=1)
+              max_ilp = (tile_q // 64) * (4 if bias_gmem is None else 2)
+              s_max = plgpu.max(s, axis=1, accumulator_ilp=max_ilp)
               m_i = jnp.maximum(m_i, s_max * scale)
               cannot_be_inf = mask_gmem is None and not has_k_range
               m_valid = cannot_be_inf | (m_i != -jnp.inf)
@@ -779,13 +778,10 @@ def flash_attention_kernel(
               bcast = lambda x: lax.broadcast_in_dim(x, s.shape, [0])
               p = jnp.exp2(s * scale - bcast(jnp.where(m_valid, m_scale, 0.0)))
               l_i = jnp.where(needs_rescale, l_i * alpha, l_i)
-              if jax.__version_info__ >= (0, 12, 0):
-                sum_ilp = (tile_q // 64) * 4
-                if bias_gmem is None and block_kv > 64:
-                  sum_ilp *= 2
-                l_i += plgpu.sum(p, axis=1, accumulator_ilp=sum_ilp)
-              else:
-                l_i += p.sum(axis=1)
+              sum_ilp = (tile_q // 64) * 4
+              if bias_gmem is None and block_kv > 64:
+                sum_ilp *= 2
+              l_i += plgpu.sum(p, axis=1, accumulator_ilp=sum_ilp)
 
               with jax.named_scope("write qk_tmem"):
                 plgpu.async_store_tmem(p_tmem.at[si], p.astype(p_tmem.dtype))
@@ -826,15 +822,13 @@ def flash_attention_kernel(
               l_i *= alpha
             m_i *= 1 / math.log2(math.e)
             for residual, gmem_ref in zip((m_i, l_i), residual_gmems):
-              mgpu_lib.store(
+              plgpu.store(
                   gmem_ref.at[hi, qs],
                   residual.astype(gmem_ref.dtype),
                   optimized=False,
               )
 
-      @pl.when(wg == _SCALE_WG)
       def scale_wg():
-        plgpu.set_max_registers(160, action="decrease")
 
         @pl.when(loop_info.local_index == 0)
         def prologue():
@@ -870,18 +864,6 @@ def flash_attention_kernel(
               | ((not normalize_output) & (ki == ub - 1))
           )
 
-          per_warp_type = plgpu.ShapeDtypeStruct((), jnp.bool_, _WG_SPLAT)  # pyrefly: ignore[bad-argument-type]
-
-          @plgpu.inline_mgpu(arg_types=(_TMEM_ROW,), return_type=per_warp_type)
-          def warp_any(_, needs_rescale):
-            regs_flat = needs_rescale.registers.flat
-            thread_val = functools.reduce(arith.ori, regs_flat)
-            thread_val = vector.extract(thread_val, [], [0])
-            i32 = ir.IntegerType.get_signless(32)
-            mask = arith.constant(i32, 0xFFFFFFFF)
-            warp_val = nvvm.vote_sync(mask, thread_val, "any")
-            return mgpu.FragmentedArray.splat(warp_val, (), is_signed=False)
-
           def rescale_acc(ds=ds, acc=acc):
             for i in range(num_tma_splits):
               for _ in range(0, head_dim_out // num_tma_splits, tile_d):
@@ -912,7 +894,9 @@ def flash_attention_kernel(
             # If none of the threads in the warp need to rescale, then we can
             # skip loading the accumulator from tmem entirely as the warps
             # operate independently.
-            rescale_warp = (rescale_threshold == 1.0) or warp_any(needs_rescale)
+            rescale_warp = (rescale_threshold == 1.0) or common.warp_any(
+                needs_rescale, _TMEM_ROW
+            )
             lax.cond(rescale_warp, rescale_acc, no_rescale)
 
         with jax.named_scope("epilogue"):
@@ -963,10 +947,31 @@ def flash_attention_kernel(
                   o_smem.at[si], o_gmem_.at[:, ds], commit_group=False
               )
             plgpu.commit_smem_to_gmem_group()
+            # Every copy reads `o_smem[si]`, which the next tile may reuse.
+            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
 
           lax.cond(ub > lb, write_acc, write_zeros)
 
+      if wg_id == _MMA_TMA_WG:
+        mma_tma_wg()
+      elif wg_id == _SOFTMAX_WG:
+        softmax_wg()
+      elif wg_id == _SCALE_WG:
+        scale_wg()
+
       return prev_iters + lax.max(0, ub - lb)
+
+    def run_wg(
+        wg_id: int, max_regs: int, action: Literal["decrease", "increase"]
+    ):
+      @pl.when(wg == wg_id)
+      def _():
+        plgpu.set_max_registers(max_regs, action=action)
+        grid_loop(init_carry=0)(functools.partial(grid_loop_body, wg_id=wg_id))
+
+    run_wg(_MMA_TMA_WG, 80, "decrease")
+    run_wg(_SOFTMAX_WG, 256, "increase")
+    run_wg(_SCALE_WG, 160, "decrease")
 
     plgpu.wait_smem_to_gmem(0, wait_read_only=True)
 

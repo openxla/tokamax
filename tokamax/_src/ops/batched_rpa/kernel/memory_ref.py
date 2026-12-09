@@ -201,6 +201,8 @@ class KVBufferedRefSeqAlongLane(BypassRef):
             sem,
         ).start()
 
+      if self.cfgs.bkv_p_new == 0:
+        continue  # skip_kv_update: no new-KV fetch.
       # Entry 0 carries the single coalesced fetch for contiguous new tokens.
       new_dma = schedule_ref.dma_kv_new[block_idx, b, 0]
       src_new_off = pl.multiple_of(new_dma.fetch_hbm, num_lanes)
@@ -218,6 +220,8 @@ class KVBufferedRefSeqAlongLane(BypassRef):
       slot: int | jax.Array,
       total_steps: int | jax.Array,
   ):
+    if self.cfgs.bkv_p_new == 0:
+      return  # skip_kv_update: no KV writeback.
     is_no_op, block_idx = _step_guard(step, total_steps)
     kv_out_ref, _, schedule_ref = self.dst_ref
     sem = self.sem_sends.at[slot]
@@ -263,6 +267,8 @@ class KVBufferedRefSeqAlongLane(BypassRef):
       slot: int | jax.Array,
       total_steps: int | jax.Array,
   ):
+    if self.cfgs.bkv_p_new == 0:
+      return  # skip_kv_update: no KV writeback.
     is_no_op, block_idx = _step_guard(step, total_steps)
     _, _, schedule_ref = self.dst_ref
     wait_lanes = jnp.where(is_no_op, 0, schedule_ref.waits[block_idx].kv_out)
@@ -328,6 +334,8 @@ class KVBufferedRefHeadAlongSublane(BypassRef):
             sem,
         ).start()
 
+      if self.cfgs.bkv_p_new == 0:
+        continue  # skip_kv_update: no new-KV fetch.
       new_dma_0 = schedule_ref.dma_kv_new[block_idx, b, 0]
       src_new_off = new_dma_0.fetch_hbm
       dst_vmem_off = new_dma_0.fetch_vmem
@@ -347,6 +355,8 @@ class KVBufferedRefHeadAlongSublane(BypassRef):
       slot: int | jax.Array,
       total_steps: int | jax.Array,
   ):
+    if self.cfgs.bkv_p_new == 0:
+      return  # skip_kv_update: no KV writeback.
     is_no_op, block_idx = _step_guard(step, total_steps)
     kv_out_ref, _, schedule_ref = self.dst_ref
     sem = self.sem_sends.at[slot]
@@ -392,6 +402,8 @@ class KVBufferedRefHeadAlongSublane(BypassRef):
       slot: int | jax.Array,
       total_steps: int | jax.Array,
   ):
+    if self.cfgs.bkv_p_new == 0:
+      return  # skip_kv_update: no KV writeback.
     is_no_op, block_idx = _step_guard(step, total_steps)
     _, _, schedule_ref = self.dst_ref
     wait_lanes = jnp.where(is_no_op, 0, schedule_ref.waits[block_idx].kv_out)

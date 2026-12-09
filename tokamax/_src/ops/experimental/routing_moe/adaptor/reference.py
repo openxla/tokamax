@@ -17,6 +17,7 @@
 import functools
 import jax
 import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.gmm_v2 import gmm_v2
 
 
@@ -122,14 +123,14 @@ def routing_moe_reference(
     w2_bias: jax.Array | None = None,
     mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None,
     activation: str = "silu",
-    tp_axis: str | None = None,
-    ep_axis: str | None = None,
+    tp_axis: tensor_spec.AxisSpec = None,
+    ep_axis: tensor_spec.AxisSpec = None,
     use_sp: bool = False,
     reduce_output: bool = True,
 ) -> jax.Array:
   """Unsharded XLA reference for routing_moe using jax.lax.ragged_dot."""
   del mesh, ep_axis, use_sp
-  if tp_axis is not None:
+  if tensor_spec.normalize_axis(tp_axis):
     raise NotImplementedError(
         f"Unsharded XLA reference does not support tp_axis={tp_axis!r}."
     )

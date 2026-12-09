@@ -158,7 +158,8 @@ class PallasTpuRaggedGatherReduce(base.RaggedGatherReduce[Config]):
   def supported_on(self, device) -> bool:
     if device.platform != "tpu":
       return False
-    sc_info = pltpu.get_tpu_info().sparse_core
+    with jax.default_device(device):
+      sc_info = pltpu.get_tpu_info().sparse_core
     return (
         sc_info is not None
         and sc_info.num_lanes == pallas_mosaic_tpu_kernel.TOKEN_SUBCHUNK

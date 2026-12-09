@@ -15,13 +15,13 @@
 """Self-contained RpaSchedule tape schema and SMEM/HBM chunk DMA helpers."""
 
 import dataclasses
-from typing import Any, ClassVar, NamedTuple
+import math
+from typing import Any, ClassVar, NamedTuple, Self
 
 import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
-import numpy as np
 from tokamax._src.ops.batched_rpa.kernel import configs
 from tokamax._src.ops.batched_rpa.kernel import utils
 
@@ -92,7 +92,7 @@ class TileMeta(StructView):
   do_writeback = FieldOffset(2)  # 0 / 1: scatter new KV tokens into kv_cache
   causal_offset = FieldOffset(3)  # k_global - q_global (mask: q - k >= offset)
   k_min = FieldOffset(4)  # lower KV tile token bound (NEW_TOKENS_ONLY)
-  k_max = FieldOffset(5)  # upper KV tile token bound (CACHE_ONLY)
+  k_max = FieldOffset(5)  # upper KV tile token bound (CACHE_ONLY, non-causal)
 
   @property
   def has_writeback(self) -> Any:
@@ -112,6 +112,30 @@ class SeqAlongLaneTileMeta(TileMeta):
   stitch_dst = FieldOffset(6)  # cache prefix length in VMEM [0, bkv_sz]
   stitch_src = FieldOffset(7)  # staged new-KV start offset in VMEM
   stitch_len = FieldOffset(8)  # valid new-KV token count to stitch
+
+
+class PageBitmaskTileMeta(TileMeta):
+  """`TileMeta` extended with logical KV tile index `k_idx`."""
+
+  NUM_WORDS = 7
+  k_idx = FieldOffset(6)  # logical KV tile index within the sequence
+
+
+class SeqAlongLanePageBitmaskTileMeta(SeqAlongLaneTileMeta):
+  """`SeqAlongLaneTileMeta` extended with `k_idx` (10 words)."""
+
+  NUM_WORDS = 10
+  k_idx = FieldOffset(9)  # logical KV tile index within the sequence
+
+
+def _tile_meta_cls(cfgs: configs.RpaConfigs) -> type[TileMeta]:
+  if cfgs.is_seq_along_lane and cfgs.serve.has_page_bitmask:
+    return SeqAlongLanePageBitmaskTileMeta
+  if cfgs.serve.has_page_bitmask:
+    return PageBitmaskTileMeta
+  if cfgs.is_seq_along_lane:
+    return SeqAlongLaneTileMeta
+  return TileMeta
 
 
 class QFetchDma(StructView):
@@ -167,64 +191,139 @@ class StepWaits(StructView):
   lse_out = FieldOffset(4)
 
 
-@jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class SmemStructArray:
-  """Maps a flat 1-D `int32` buffer onto an N-D array of `StructView`s."""
+  """Maps a step-strided slice of `RpaSchedule.data` onto `StructView`s."""
 
   data: Any
-  shape: tuple[int, ...] = dataclasses.field(metadata=dict(static=True))
-  struct_cls: type[StructView] = dataclasses.field(metadata=dict(static=True))
-
-  @classmethod
-  def create_shape_dtype(
-      cls, shape: tuple[int, ...], struct_cls: type[StructView]
-  ) -> "SmemStructArray":
-    num_words = int(np.prod(shape)) * struct_cls.NUM_WORDS
-    return cls(
-        data=jax.ShapeDtypeStruct((num_words,), jnp.int32),
-        shape=shape,
-        struct_cls=struct_cls,
-    )
+  inner_shape: tuple[int, ...]
+  struct_cls: type[StructView]
+  step_stride: int
+  table_offset: int
 
   def _get_pos(self, indices: Any) -> Any:
+    """Computes the flat word offset in `data` for `indices`, checking bounds."""
     if not isinstance(indices, tuple):
       indices = (indices,)
-    strides = pl.strides_from_shape(self.shape)
-    assert len(strides) == len(indices)
+    expected = 1 + len(self.inner_shape)
+    if len(indices) != expected:
+      raise IndexError(
+          f"{self.struct_cls.__name__} expects {expected} indices,"
+          f" got {len(indices)}"
+      )
+    step, *inner = indices
     pos = 0
-    for stride, idx in zip(strides, indices):
-      pos += stride * idx
-    return pos * self.struct_cls.NUM_WORDS
+    for idx, dim in zip(inner, self.inner_shape):
+      if dim == 0:
+        raise IndexError(f"Cannot index empty {self.struct_cls.__name__} table")
+      if isinstance(idx, int) and not 0 <= idx < dim:
+        raise IndexError(
+            f"Index {idx} out of bounds for {self.struct_cls.__name__}"
+            f" (size {dim})"
+        )
+      pos = pos * dim + idx
+    return (
+        step * self.step_stride
+        + self.table_offset
+        + pos * self.struct_cls.NUM_WORDS
+    )
 
   def __getitem__(self, indices: Any) -> Any:
     return self.struct_cls(self.data, self._get_pos(indices))
 
 
-@jax.tree_util.register_dataclass
+@jax.tree_util.register_pytree_node_class
 @dataclasses.dataclass(frozen=True)
 class RpaSchedule:
-  """Self-contained schedule tape connecting planner and attention executor."""
+  """Self-contained schedule tape connecting planner and attention executor.
+
+  All per-step tables (`tile_meta`, `dma_q`, `dma_kv_cache`, `dma_kv_new`,
+  `waits`) are packed row-major by step into one flat `int32` buffer `data`, so
+  each chunk transfer is one contiguous DMA and empty tables (`bkv_p_cache == 0`
+  or `bkv_p_new == 0`) add zero words without creating zero-size buffers.
+  """
 
   # HBM <-> SMEM schedule chunk DMAs align step offsets to 128 and pad SMEM
   # chunk reads to 1024 int32 words.
   DMA_STEP_ALIGN: ClassVar[int] = 128
   READ_WORD_ALIGN: ClassVar[int] = 1024
 
-  tile_meta: (
-      SmemStructArray  # [steps, batch] -> TileMeta | SeqAlongLaneTileMeta
-  )
+  data: Any  # int32[steps * words_per_step]
+  actual_steps: Any  # int32[1]
+  cfgs: configs.RpaConfigs
+  tile_meta: SmemStructArray  # [steps, batch] -> _tile_meta_cls(cfgs)
   dma_q: SmemStructArray  # [steps, batch] -> QFetchDma
   dma_kv_cache: SmemStructArray  # [steps, batch, bkv_p_cache] -> CacheFetchDma
   dma_kv_new: SmemStructArray  # [steps, batch, bkv_p_new] -> NewKvDma
   waits: SmemStructArray  # [steps] -> StepWaits
-  actual_steps: Any  # int32[1]
-  cfgs: configs.RpaConfigs = dataclasses.field(metadata=dict(static=True))
+  words_per_step: int
+
+  def __post_init__(self) -> None:
+    expected = self.bytes_per_step(self.cfgs) // 4
+    assert self.words_per_step == expected
+    offset = 0
+    for view in (
+        self.tile_meta,
+        self.dma_q,
+        self.dma_kv_cache,
+        self.dma_kv_new,
+        self.waits,
+    ):
+      assert view.step_stride == self.words_per_step
+      assert view.table_offset == offset
+      offset += math.prod(view.inner_shape) * view.struct_cls.NUM_WORDS
+    assert offset == self.words_per_step
+
+  def tree_flatten(self) -> tuple[tuple[Any, Any], configs.RpaConfigs]:
+    return (self.data, self.actual_steps), self.cfgs
+
+  @classmethod
+  def tree_unflatten(
+      cls, cfgs: configs.RpaConfigs, children: tuple[Any, Any]
+  ) -> Self:
+    data, actual_steps = children
+    return cls._from_buffers(data, actual_steps, cfgs)
+
+  @classmethod
+  def _from_buffers(
+      cls, data: Any, actual_steps: Any, cfgs: configs.RpaConfigs
+  ) -> Self:
+    """Builds `RpaSchedule` and its step-strided views over `data`."""
+    batch = cfgs.batch_size
+    meta_cls = _tile_meta_cls(cfgs)
+    words_per_step = cls.bytes_per_step(cfgs) // 4
+    offset = 0
+
+    def _slice(
+        inner_shape: tuple[int, ...], struct_cls: type[StructView]
+    ) -> SmemStructArray:
+      nonlocal offset
+      view = SmemStructArray(
+          data=data,
+          inner_shape=inner_shape,
+          struct_cls=struct_cls,
+          step_stride=words_per_step,
+          table_offset=offset,
+      )
+      offset += math.prod(inner_shape) * struct_cls.NUM_WORDS
+      return view
+
+    return cls(
+        data=data,
+        actual_steps=actual_steps,
+        cfgs=cfgs,
+        tile_meta=_slice((batch,), meta_cls),
+        dma_q=_slice((batch,), QFetchDma),
+        dma_kv_cache=_slice((batch, cfgs.bkv_p_cache), CacheFetchDma),
+        dma_kv_new=_slice((batch, cfgs.bkv_p_new), NewKvDma),
+        waits=_slice((), StepWaits),
+        words_per_step=words_per_step,
+    )
 
   @classmethod
   def bytes_per_step(cls, cfgs: configs.RpaConfigs) -> int:
     """Returns exact SMEM bytes per step summed from struct `NUM_WORDS`."""
-    meta_cls = SeqAlongLaneTileMeta if cfgs.is_seq_along_lane else TileMeta
+    meta_cls = _tile_meta_cls(cfgs)
     lane_words = (
         meta_cls.NUM_WORDS
         + QFetchDma.NUM_WORDS
@@ -256,36 +355,14 @@ class RpaSchedule:
   @classmethod
   def create_shape_dtype(
       cls, cfgs: configs.RpaConfigs, multiplier: int = 1
-  ) -> "RpaSchedule":
+  ) -> Self:
     """Creates the `ShapeDtypeStruct` PyTree for SMEM (`1`) or HBM (`>1`)."""
     steps = cls.max_steps_ub(cfgs) * multiplier
-    batch = cfgs.batch_size
-    meta_cls = SeqAlongLaneTileMeta if cfgs.is_seq_along_lane else TileMeta
-    sched = cls(
-        tile_meta=SmemStructArray.create_shape_dtype((steps, batch), meta_cls),
-        dma_q=SmemStructArray.create_shape_dtype((steps, batch), QFetchDma),
-        dma_kv_cache=SmemStructArray.create_shape_dtype(
-            (steps, batch, cfgs.bkv_p_cache), CacheFetchDma
-        ),
-        dma_kv_new=SmemStructArray.create_shape_dtype(
-            (steps, batch, cfgs.bkv_p_new), NewKvDma
-        ),
-        waits=SmemStructArray.create_shape_dtype((steps,), StepWaits),
-        actual_steps=jax.ShapeDtypeStruct((1,), jnp.int32),
-        cfgs=cfgs,
-    )
-    words_per_step = sum(a.data.shape[0] for a in sched.step_arrays()) // steps
-    assert words_per_step * 4 == cls.bytes_per_step(cfgs)
-    return sched
-
-  def step_arrays(self) -> tuple[SmemStructArray, ...]:
-    """Returns the step-indexed `SmemStructArray` leaves in deterministic order."""
-    return (
-        self.tile_meta,
-        self.dma_q,
-        self.dma_kv_cache,
-        self.dma_kv_new,
-        self.waits,
+    words_per_step = cls.bytes_per_step(cfgs) // 4
+    return cls._from_buffers(
+        jax.ShapeDtypeStruct((steps * words_per_step,), jnp.int32),
+        jax.ShapeDtypeStruct((1,), jnp.int32),
+        cfgs,
     )
 
   def scratch_shapes(self) -> Any:
@@ -293,18 +370,11 @@ class RpaSchedule:
     return jax.tree.map(lambda x: pltpu.SMEM(x.shape, x.dtype), self)
 
   def in_specs(self) -> Any:
-    """Returns input `BlockSpec`s (`HBM` for step tables, `SMEM` for count)."""
-    hbm_spec = lambda arr: jax.tree.map(
-        lambda _: pl.BlockSpec(memory_space=pltpu.HBM), arr
-    )
-    return dataclasses.replace(
-        self,
-        tile_meta=hbm_spec(self.tile_meta),
-        dma_q=hbm_spec(self.dma_q),
-        dma_kv_cache=hbm_spec(self.dma_kv_cache),
-        dma_kv_new=hbm_spec(self.dma_kv_new),
-        waits=hbm_spec(self.waits),
-        actual_steps=pl.BlockSpec(memory_space=pltpu.SMEM),
+    """Returns input `BlockSpec`s (`HBM` for step tape, `SMEM` for count)."""
+    return self._from_buffers(
+        pl.BlockSpec(memory_space=pltpu.HBM),
+        pl.BlockSpec(memory_space=pltpu.SMEM),
+        self.cfgs,
     )
 
   def out_specs(self) -> Any:
@@ -375,37 +445,27 @@ class RpaSchedule:
       dma_sem: jax.Ref,
   ) -> None:
     """Writes `num_steps` of SMEM schedule (`self`) to `schedule_hbm_ref`."""
-    max_steps = self.max_steps_ub(self.cfgs)
     hbm_offset_aligned = pl.multiple_of(
         jnp.asarray(hbm_offset), self.DMA_STEP_ALIGN
     )
-    dma_list = []
-    for h_arr, s_arr in zip(schedule_hbm_ref.step_arrays(), self.step_arrays()):
-      s = s_arr.data
-      h = h_arr.data
-      if s.shape[0] == 0:
-        continue
-      element_size = s.shape[0] // max_steps
-      write_size = utils.align_to(num_steps * element_size, self.DMA_STEP_ALIGN)
-      output_offset = hbm_offset_aligned * element_size
-      dma_list.append(
-          pltpu.make_async_copy(
-              s.at[pl.ds(0, write_size)],
-              h.at[pl.ds(output_offset, write_size)],
-              dma_sem.at[0],
-          )
-      )
-    dma_list.append(
+    write_size = utils.align_to(
+        num_steps * self.words_per_step, self.DMA_STEP_ALIGN
+    )
+    output_offset = hbm_offset_aligned * self.words_per_step
+    copies = (
+        pltpu.make_async_copy(
+            self.data.at[pl.ds(0, write_size)],
+            schedule_hbm_ref.data.at[pl.ds(output_offset, write_size)],
+            dma_sem.at[0],
+        ),
         pltpu.make_async_copy(
             self.actual_steps.at[pl.ds(0, 1)],
             schedule_hbm_ref.actual_steps.at[pl.ds(0, 1)],
             dma_sem.at[0],
-        )
+        ),
     )
-    for copy in dma_list:
-      copy.start()
-    for copy in dma_list:
-      copy.wait()
+    jax.tree.map(lambda x: x.start(), copies)
+    jax.tree.map(lambda x: x.wait(), copies)
 
   def chunk_copies(
       self,
@@ -427,27 +487,21 @@ class RpaSchedule:
     Returns:
       Async copy descriptors, not yet started.
     """
-    max_steps = self.max_steps_ub(self.cfgs)
-    copies = []
-    for h_arr, s_arr in zip(schedule_hbm_ref.step_arrays(), self.step_arrays()):
-      s = s_arr.data
-      h = h_arr.data
-      if s.shape[0] == 0:
-        continue
-      element_size = s.shape[0] // max_steps
-      read_size = utils.align_to(element_size * num_steps, self.READ_WORD_ALIGN)
-      read_size = jnp.minimum(read_size, s.shape[0])
-      src_off = pl.multiple_of(
-          jnp.asarray(element_size * aligned_start_step), self.DMA_STEP_ALIGN
-      )
-      copies.append(
-          pltpu.make_async_copy(
-              h.at[pl.ds(src_off, read_size)],
-              s.at[pl.ds(0, read_size)],
-              dma_sem,
-          )
-      )
-    return copies
+    read_size = utils.align_to(
+        self.words_per_step * num_steps, self.READ_WORD_ALIGN
+    )
+    read_size = jnp.minimum(read_size, self.data.shape[0])
+    src_off = pl.multiple_of(
+        jnp.asarray(self.words_per_step * aligned_start_step),
+        self.DMA_STEP_ALIGN,
+    )
+    return [
+        pltpu.make_async_copy(
+            schedule_hbm_ref.data.at[pl.ds(src_off, read_size)],
+            self.data.at[pl.ds(0, read_size)],
+            dma_sem,
+        )
+    ]
 
   def read_chunk_from_hbm(
       self,

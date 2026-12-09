@@ -139,8 +139,10 @@ def ragged_gated_delta_rule_ref(
   valid_mask = token_idx < last_valid_loc
 
   gathered_states = recurrent_state[state_indices]
+  # Padding sequences keep the state in their slot.
+  keeps_state = has_initial_state | (jnp.arange(max_reqs) >= num_valid_seqs)
   masked_initial_states = jnp.where(
-      has_initial_state[:, None, None, None],
+      keeps_state[:, None, None, None],
       gathered_states,
       jnp.zeros_like(gathered_states),
   )

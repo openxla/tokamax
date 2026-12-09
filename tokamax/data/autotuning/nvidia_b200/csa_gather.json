@@ -1,0 +1,47 @@
+{
+  "{\"nope_cache\":\"i32[1000,256,128]\",\"rope_cache\":\"i32[1000,64,128]\",\"indices\":\"i32[4096]\",\"num_valid_indices\":null,\"top_k\":512,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 228.07764499998484,
+      "lower_time_ms": 55.114405999916016,
+      "evaluation_times_ms": [
+        0.004064,
+        0.0041270000000000005,
+        0.004096,
+        0.0041270000000000005,
+        0.004096
+      ],
+      "metadata": {},
+      "peak_memory_mb": 166.47784
+    }
+  },
+  "{\"nope_cache\":\"i32[1000,256,128]\",\"rope_cache\":\"i32[1000,64,128]\",\"indices\":\"i32[131072]\",\"num_valid_indices\":null,\"top_k\":1024,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 297.7926949999983,
+      "lower_time_ms": 56.65288000000146,
+      "evaluation_times_ms": [
+        0.044537,
+        0.044569,
+        0.044889,
+        0.044634,
+        0.044569
+      ],
+      "metadata": {},
+      "peak_memory_mb": 248.250384
+    }
+  },
+  "{\"nope_cache\":\"i32[1000,256,128]\",\"rope_cache\":\"i32[1000,64,128]\",\"indices\":\"i32[131072]\",\"num_valid_indices\":null,\"top_k\":2048,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 264.5024309999826,
+      "lower_time_ms": 56.697515999985626,
+      "evaluation_times_ms": [
+        0.044579999999999995,
+        0.044708,
+        0.044932,
+        0.044580999999999996,
+        0.045188
+      ],
+      "metadata": {},
+      "peak_memory_mb": 248.250384
+    }
+  }
+}

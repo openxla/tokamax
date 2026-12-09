@@ -31,6 +31,7 @@ weights, so each needs its own oracle.
 """
 
 from typing import Any
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -1259,6 +1260,172 @@ class KdaAttentionTest(parameterized.TestCase):
           np.testing.assert_allclose(
               np.asarray(state[3, 3], np.float32),
               np.asarray(state[3, 0], np.float32),
+              rtol=1e-5,
+              atol=1e-5,
+          )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="partial_last_chunk_195_f32",
+          lengths=(195,),
+          compute_precision=jnp.float32,
+      ),
+      dict(
+          testcase_name="partial_last_chunk_300_bf16",
+          lengths=(300,),
+          compute_precision=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="short_tail_130_f32",
+          lengths=(130,),
+          compute_precision=jnp.float32,
+      ),
+      dict(
+          testcase_name="short_tail_258_bf16",
+          lengths=(258,),
+          compute_precision=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="multi_seq_partial_and_short_tail_f32",
+          lengths=(195, 2),
+          compute_precision=jnp.float32,
+      ),
+      dict(
+          testcase_name="multi_seq_partial_and_short_tail_bf16",
+          lengths=(195, 2),
+          compute_precision=jnp.bfloat16,
+      ),
+  )
+  def test_kda_per_seq_2d_conv_parity(self, lengths, compute_precision):
+    """KDA PER_SEQ 2D conv matches recurrence across partial tails."""
+    n_kq = n_v = 4
+    d_k = d_v = 128
+    kernel_size = 4
+    num_tokens = sum(lengths)
+    num_seqs = len(lengths)
+    dim_size = 2 * n_kq * d_k + n_v * d_v
+    num_blocks = num_seqs + 1
+
+    tpu_info = pltpu.get_tpu_info()
+    self.assertEqual(dim_size % tpu_info.num_lanes, 0)
+    _, mixed_tile_size = tiling.get_tile_sizes(
+        batch_size=num_tokens,
+        num_seqs=num_seqs,
+        padded_batch_size=num_tokens,
+        n_kq=n_kq,
+        n_v=n_v,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        conv_state_dim_size=dim_size,
+        act_out_dtype=jnp.dtype(jnp.float32),
+        recurrent_state_dtype=jnp.dtype(jnp.float32),
+        num_lanes=tpu_info.num_lanes,
+        decode_vmem_limit_bytes=config.GDNConfig.get_vmem_limit_bytes(),
+        mixed_vmem_limit_bytes=config.GDNConfig.get_vmem_limit_bytes(),
+        window_size=1,
+        attention_mode=config.AttentionMode.KDA,
+    )
+    self.assertGreaterEqual(mixed_tile_size, max(16, tpu_info.num_sublanes))
+    self.assertGreater(num_tokens, mixed_tile_size)
+
+    rngs = iter(
+        jax.random.split(jax.random.key(900 + num_tokens + num_seqs), 9)
+    )
+    qkv = jax.random.normal(next(rngs), (num_tokens, dim_size), jnp.float32)
+    beta_in = jax.random.normal(next(rngs), (num_tokens, n_v), jnp.float32)
+    gate_in = jax.random.normal(
+        next(rngs), (num_tokens, n_v * d_k), jnp.float32
+    )
+    conv_state = jax.random.normal(
+        next(rngs), (num_blocks, kernel_size - 1, dim_size), jnp.float32
+    )
+    recurrent_state = jax.random.normal(
+        next(rngs), (num_blocks, n_v, d_k, d_v), jnp.float32
+    )
+    conv_weight = jax.random.normal(
+        next(rngs), (dim_size, 1, kernel_size), jnp.float32
+    )
+    conv_bias = jax.random.normal(next(rngs), (dim_size,), jnp.float32)
+    a_log = jax.random.normal(next(rngs), (n_v,), jnp.float32)
+    dt_bias = jax.random.normal(next(rngs), (n_v, d_k), jnp.float32)
+    q_loc = jnp.array(
+        np.concatenate([[0], np.cumsum(lengths)]), dtype=jnp.int32
+    )
+    state_indices = jnp.arange(1, num_seqs + 1, dtype=jnp.int32)
+    distribution = jnp.array([0, num_seqs, num_seqs], dtype=jnp.int32)
+
+    for has_init, extra_ctx in ((False, 0), (True, 128)):
+      with self.subTest(has_initial_state=has_init):
+        seq_lens = jnp.array(
+            [length + extra_ctx for length in lengths], dtype=jnp.int32
+        )
+        common_kwargs: dict[str, Any] = dict(
+            qkv=qkv,
+            b=beta_in,
+            a=gate_in,
+            conv_weight=conv_weight,
+            conv_bias=conv_bias,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            query_start_loc=q_loc,
+            state_indices=state_indices,
+            distribution=distribution,
+            seq_lens=seq_lens,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            attention_mode=config.AttentionMode.KDA,
+        )
+        (ref_conv, ref_rec), ref_out = kda_attention_ref(
+            conv_state=conv_state,
+            recurrent_state=recurrent_state,
+            **common_kwargs,
+        )
+        if not has_init:
+          jax.clear_caches()
+        with mock.patch.object(
+            wrapper.compute_conv1d,
+            "causal_conv1d_2d_silu_strip",
+            wraps=wrapper.compute_conv1d.causal_conv1d_2d_silu_strip,
+        ) as spy:
+          (out_conv, out_rec), out = wrapper.fused_conv1d_gdn(
+              states=(conv_state.copy(), recurrent_state.copy()),
+              compute_precision=jnp.dtype(compute_precision),
+              **common_kwargs,
+          )
+        if not has_init:
+          self.assertGreater(spy.call_count, 0)
+
+        out_atol = 2e-2 if compute_precision == jnp.bfloat16 else 5e-3
+        np.testing.assert_allclose(
+            np.asarray(out, np.float64), ref_out, rtol=2e-2, atol=out_atol
+        )
+        for seq_idx in range(num_seqs):
+          slot = seq_idx + 1
+          np.testing.assert_allclose(
+              np.asarray(out_conv[slot], np.float64),
+              np.asarray(ref_conv[slot], np.float64),
+              rtol=2e-2,
+              atol=5e-3,
+          )
+          np.testing.assert_allclose(
+              np.asarray(out_rec[slot], np.float64),
+              np.asarray(ref_rec[slot], np.float64),
+              rtol=2e-2,
+              atol=1e-2,
+          )
+        if compute_precision == jnp.bfloat16:
+          (_, f32_rec), _ = wrapper.fused_conv1d_gdn(
+              states=(conv_state.copy(), recurrent_state.copy()),
+              compute_precision=jnp.dtype(jnp.float32),
+              **common_kwargs,
+          )
+          np.testing.assert_allclose(
+              np.asarray(out_rec, np.float32),
+              np.asarray(f32_rec, np.float32),
               rtol=1e-5,
               atol=1e-5,
           )

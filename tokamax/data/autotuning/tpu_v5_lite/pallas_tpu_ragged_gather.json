@@ -1,0 +1,152 @@
+{
+  "{\"x\":\"bf16[8192,4096]\",\"indices\":\"i32[81920]\",\"start\":\"i32[1]\",\"end\":\"i32[1]\",\"max_row_subchunks\":4,\"trim_rows\":true,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 229.74232293199748,
+      "lower_time_ms": 12.126390007324517,
+      "evaluation_times_ms": [
+        1.024,
+        1.022,
+        1.023,
+        1.024,
+        1.023
+      ],
+      "metadata": {},
+      "peak_memory_mb": 805.962752
+    }
+  },
+  "{\"x\":\"bf16[8192,4096]\",\"indices\":\"i32[81920]\",\"start\":\"i32[1]\",\"end\":\"i32[1]\",\"max_row_subchunks\":4,\"trim_rows\":true,\"return_residuals\":true}": {
+    "{}": {
+      "compile_time_ms": 268.6206930084154,
+      "lower_time_ms": 13.116660993546247,
+      "evaluation_times_ms": [
+        1.024,
+        1.024,
+        1.023,
+        1.024,
+        1.023
+      ],
+      "metadata": {},
+      "peak_memory_mb": 805.962752
+    }
+  },
+  "{\"x\":\"bf16[512,512]\",\"indices\":\"i32[1024]\",\"start\":\"i32[1]\",\"end\":\"i32[1]\",\"max_row_subchunks\":4,\"trim_rows\":true,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 128.4663329133764,
+      "lower_time_ms": 17.375648953020573,
+      "evaluation_times_ms": [
+        0.004,
+        0.004,
+        0.004,
+        0.004,
+        0.004
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2.106368
+    }
+  },
+  "{\"x\":\"bf16[512,512]\",\"indices\":\"i32[1024]\",\"start\":\"i32[1]\",\"end\":\"i32[1]\",\"max_row_subchunks\":4,\"trim_rows\":true,\"return_residuals\":true}": {
+    "{}": {
+      "compile_time_ms": 96.73540096264333,
+      "lower_time_ms": 12.544258963316679,
+      "evaluation_times_ms": [
+        0.004,
+        0.004,
+        0.004,
+        0.004,
+        0.004
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2.106368
+    }
+  },
+  "{\"x\":\"bf16[512,8192]\",\"indices\":\"i32[1024]\",\"start\":\"i32[1]\",\"end\":\"i32[1]\",\"max_row_subchunks\":4,\"trim_rows\":true,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 565.0060359912459,
+      "lower_time_ms": 12.401579995639622,
+      "evaluation_times_ms": [
+        0.121,
+        0.121,
+        0.121,
+        0.121,
+        0.121
+      ],
+      "metadata": {},
+      "peak_memory_mb": 33.563648
+    }
+  },
+  "{\"x\":\"bf16[512,8192]\",\"indices\":\"i32[1024]\",\"start\":\"i32[1]\",\"end\":\"i32[1]\",\"max_row_subchunks\":4,\"trim_rows\":true,\"return_residuals\":true}": {
+    "{}": {
+      "compile_time_ms": 547.6471178699285,
+      "lower_time_ms": 12.625321047380567,
+      "evaluation_times_ms": [
+        0.121,
+        0.121,
+        0.121,
+        0.121,
+        0.121
+      ],
+      "metadata": {},
+      "peak_memory_mb": 33.563648
+    }
+  },
+  "{\"x\":\"bf16[1024,8192]\",\"indices\":\"i32[2048]\",\"start\":\"i32[1]\",\"end\":\"i32[1]\",\"max_row_subchunks\":4,\"trim_rows\":true,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 553.3286470454186,
+      "lower_time_ms": 12.538320035673678,
+      "evaluation_times_ms": [
+        0.24,
+        0.239,
+        0.239,
+        0.24,
+        0.24
+      ],
+      "metadata": {},
+      "peak_memory_mb": 67.126272
+    }
+  },
+  "{\"x\":\"bf16[1024,8192]\",\"indices\":\"i32[2048]\",\"start\":\"i32[1]\",\"end\":\"i32[1]\",\"max_row_subchunks\":4,\"trim_rows\":true,\"return_residuals\":true}": {
+    "{}": {
+      "compile_time_ms": 601.5540510416031,
+      "lower_time_ms": 12.108331080526114,
+      "evaluation_times_ms": [
+        0.24,
+        0.24,
+        0.24,
+        0.239,
+        0.24
+      ],
+      "metadata": {},
+      "peak_memory_mb": 67.126272
+    }
+  },
+  "{\"x\":\"bf16[2048,8192]\",\"indices\":\"i32[4096]\",\"start\":\"i32[1]\",\"end\":\"i32[1]\",\"max_row_subchunks\":4,\"trim_rows\":true,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 559.3043679837137,
+      "lower_time_ms": 12.172891001682729,
+      "evaluation_times_ms": [
+        0.477,
+        0.476,
+        0.476,
+        0.477,
+        0.476
+      ],
+      "metadata": {},
+      "peak_memory_mb": 134.25152
+    }
+  },
+  "{\"x\":\"bf16[2048,8192]\",\"indices\":\"i32[4096]\",\"start\":\"i32[1]\",\"end\":\"i32[1]\",\"max_row_subchunks\":4,\"trim_rows\":true,\"return_residuals\":true}": {
+    "{}": {
+      "compile_time_ms": 690.6288408208638,
+      "lower_time_ms": 14.682880137115717,
+      "evaluation_times_ms": [
+        0.477,
+        0.476,
+        0.476,
+        0.476,
+        0.476
+      ],
+      "metadata": {},
+      "peak_memory_mb": 134.25152
+    }
+  }
+}

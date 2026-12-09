@@ -78,5 +78,9 @@ class PallasTpuTopK(base.TopK[Config]):
     return {Config()}
 
   @override
-  def supported_on(self, device) -> bool:
-    return device.platform == "tpu" and pltpu.get_tpu_info().generation >= 7
+  def supported_on(self, device: jax.Device) -> bool:
+    if device.platform != "tpu":
+      return False
+    with jax.default_device(device):
+      tpu_info = pltpu.get_tpu_info()
+    return tpu_info.generation >= 7 and tpu_info.sparse_core is not None

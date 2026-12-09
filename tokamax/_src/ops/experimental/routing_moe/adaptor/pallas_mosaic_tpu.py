@@ -17,7 +17,6 @@
 import itertools
 from typing import ClassVar
 import jax
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from jaxtyping import Array
 from jaxtyping import Float
@@ -26,13 +25,15 @@ import pydantic
 from tokamax._src import jaxtyping
 from tokamax._src.ops import op
 from tokamax._src.ops.experimental.routing_moe.adaptor import base
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
+from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import modular
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from typing_extensions import override
 
 
-@pydantic.dataclasses.dataclass(frozen=True)
+@pydantic.dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
 class Config:
   """Autotuning parameters for the routing MoE implementation."""
 
@@ -44,18 +45,11 @@ class Config:
   num_w_buffers: pydantic.PositiveInt | None = None
 
 
-def _tpu_generation() -> int | None:
-  try:
-    return pltpu.get_tpu_info().generation
-  except (RuntimeError, ValueError, AttributeError):
-    return None
-
-
 def _is_fp8_weight(w: Array) -> bool:
   return jnp.issubdtype(w.dtype, jnp.floating) and w.dtype.itemsize == 1
 
 
-class PallasMosaicTpuRoutingMoe(base.RoutingMoe):
+class PallasMosaicTpuRoutingMoe(base.RoutingMoe[Config]):
   """Mosaic TPU implementation for routing MoE."""
 
   config_cls: ClassVar[type[Config]] = Config
@@ -75,8 +69,8 @@ class PallasMosaicTpuRoutingMoe(base.RoutingMoe):
       w2_bias: Array | None = None,
       mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None,
       activation: str = "silu",
-      tp_axis: str | None = None,
-      ep_axis: str | None = None,
+      tp_axis: tensor_spec.AxisSpec = None,
+      ep_axis: tensor_spec.AxisSpec = None,
       use_sp: bool = False,
       reduce_output: bool = True,
       *,
@@ -88,14 +82,10 @@ class PallasMosaicTpuRoutingMoe(base.RoutingMoe):
       config = Config()
     if not isinstance(mesh, jax.sharding.Mesh):
       raise NotImplementedError("Routing MoE requires a concrete device mesh.")
-    if w1_bias is not None or w2_bias is not None:
-      raise NotImplementedError("Bias is currently not supported.")
 
-    tpu_gen = _tpu_generation()
     if (
-        tpu_gen is not None
-        and tpu_gen < 7
-        and (_is_fp8_weight(w1) or _is_fp8_weight(w2))
+        (_is_fp8_weight(w1) or _is_fp8_weight(w2))
+        and extended_tpu_info.get_extended_tpu_info(mesh=mesh).generation < 7
     ):
       raise NotImplementedError(
           "Routing MoE Mosaic TPU kernel requires TPU generation >= 7 for FP8."
@@ -108,7 +98,10 @@ class PallasMosaicTpuRoutingMoe(base.RoutingMoe):
         num_xo_buffers=config.num_xo_buffers,
         num_w_buffers=config.num_w_buffers,
     )
-    moe_plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=config.remote_scatter)
+    plan = moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=config.remote_scatter,
+        gmm_plan=gmm_plan,
+    )
 
     out = modular.routing_moe(
         hidden_states=hidden_states,
@@ -126,8 +119,7 @@ class PallasMosaicTpuRoutingMoe(base.RoutingMoe):
         ep_axis=ep_axis,
         use_sp=use_sp,
         reduce_output=reduce_output,
-        moe_plan=moe_plan,
-        gmm_plan=gmm_plan,
+        plan=plan,
     )
     return out, None
 
@@ -142,8 +134,8 @@ class PallasMosaicTpuRoutingMoe(base.RoutingMoe):
     buffer_candidates = ((3, 2), (3, 3), (4, 2), (4, 3))
     args = ba.arguments
     allow_remote_scatter = (
-        args.get("ep_axis") is not None
-        and args.get("tp_axis") is None
+        bool(tensor_spec.normalize_axis(args.get("ep_axis")))
+        and not tensor_spec.normalize_axis(args.get("tp_axis"))
         and args.get("reduce_output", True)
     )
     remote_scatter_candidates = (

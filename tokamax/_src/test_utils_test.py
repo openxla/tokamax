@@ -83,6 +83,7 @@ class TestUtilsTest(absltest.TestCase):
         ("TPU v6e", 6),
         ("TPU7x", 7),
         ("TPU8i", 8),
+        ("TPU8t", 8),
         ("TPU v5e lite", 5),
         ("TPU6e", 6),
         ("NVIDIA A100", -1),

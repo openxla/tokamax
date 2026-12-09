@@ -265,7 +265,17 @@ def _build_schedule(
         meta.do_writeback = jnp.where(do_writeback, 1, 0)
         meta.causal_offset = k_seq_pos - q_seq_pos
         meta.k_min = q_offset - k_seq_pos
-        meta.k_max = kv_cache_len - k_seq_pos
+        # CACHE_ONLY attends to the cached prefix. Non-causal attention (FULL
+        # scope only) attends to the whole sequence, so its bound also keeps
+        # queries off the stale tail of a partial last tile.
+        kv_end = kv_cache_len if cfgs.model.causal else kv_len
+        meta.k_max = kv_end - k_seq_pos
+        if cfgs.serve.has_page_bitmask:
+          typing.cast(
+              schedule.PageBitmaskTileMeta
+              | schedule.SeqAlongLanePageBitmaskTileMeta,
+              meta,
+          ).k_idx = k_idx
 
         q_dma = schedule_ref.dma_q[step, lane]
         q_dma.src_hbm = q_hbm_src
@@ -318,15 +328,39 @@ def _k_tile_range(
     sw_start_idx = q_offset + q_idx * cfgs.bq_sz - sliding_window + 1
     start_k_idx = jnp.maximum(0, sw_start_idx) // cfgs.bkv_sz
 
-  end_k_idx_causal = (
-      q_offset + q_idx * cfgs.bq_sz + q_tokens - 1
-  ) // cfgs.bkv_sz + 1
-  end_k_idx = jnp.minimum(num_k, end_k_idx_causal)
+  end_k_idx = get_end_k_idx(
+      q_offset=q_offset,
+      q_idx=q_idx,
+      q_tokens=q_tokens,
+      num_k=num_k,
+      cfgs=cfgs,
+  )
 
   if cfgs.serve.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
     start_k_idx = jnp.maximum(start_k_idx, kv_cache_len // cfgs.bkv_sz)
 
   return start_k_idx, end_k_idx
+
+
+def get_end_k_idx(
+    *,
+    q_offset: jax.Array | int,
+    q_idx: jax.Array | int,
+    q_tokens: jax.Array | int,
+    num_k: jax.Array | int,
+    cfgs: configs.RpaConfigs,
+) -> jax.Array:
+  """Returns one past the last KV block a Q block attends to.
+
+  Causal attention stops at the block holding the Q block's last query
+  position. Non-causal attention reads all of the sequence's KV blocks.
+  """
+  if not cfgs.model.causal:
+    return jnp.asarray(num_k)
+  end_k_idx_causal = (
+      q_offset + q_idx * cfgs.bq_sz + q_tokens - 1
+  ) // cfgs.bkv_sz + 1
+  return jnp.minimum(num_k, end_k_idx_causal)
 
 
 def _advance_carry(

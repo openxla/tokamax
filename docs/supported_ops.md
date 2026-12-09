@@ -112,8 +112,8 @@ table.ops-table code {
       <td><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/sparse_mla"><code>sparse_mla</code></a></td>
       <td>TPU</td>
       <td align="center" style="text-align: center;">✅</td>
-      <td align="center" style="text-align: center;"></td>
-      <td>Computes Sparse Multi-Head Latent Attention (SparseMLA) over selected top-k compressed KV entries (invoking <code>csa_gather</code> first to gather them) for DeepSeek-V4 inference.</td>
+      <td align="center" style="text-align: center;">✅</td>
+      <td>Computes Sparse Multi-Head Latent Attention (SparseMLA) over selected top-k compressed KV entries (invoking <code>csa_gather</code> first to gather them) for DeepSeek-V4 inference. For training, <code>sparse_mla_training</code> provides differentiable unpaged SparseMLA (Mosaic TPU forward/backward VJP + XLA fallback) supporting unified or split latent/RoPE queries and optional attention sinks.</td>
     </tr>
     <tr>
       <td><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/masked_dense_mla"><code>masked_dense_mla</code></a></td>
@@ -187,7 +187,7 @@ table.ops-table code {
     </tr>
     <tr>
       <td colspan="2"><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/rwkv7"><code>rwkv7</code></a> (experimental)</td>
-      <td>TPU</td>
+      <td>GPU, TPU</td>
       <td align="center" style="text-align: center;">✅</td>
       <td align="center" style="text-align: center;">✅</td>
       <td>Diagonal-plus-low-rank (DPLR) state-transition linear attention with vector log-decay and in-context learning rate, implementing <a href="https://arxiv.org/abs/2503.14456">RWKV-7 "Goose" with Expressive Dynamic State Evolution</a>.</td>

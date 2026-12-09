@@ -123,7 +123,7 @@ def module_name(path: str) -> str:
     The dotted module name, with any trailing `.__init__` stripped.
   """
   mod = path[: -len('.py')].replace('/', '.')
-  return mod.removesuffix('.__init__') if mod.endswith('.__init__') else mod
+  return mod.removesuffix('.__init__')
 
 
 def _parse(path: str) -> ast.Module | None:

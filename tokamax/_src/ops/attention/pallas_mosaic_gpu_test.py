@@ -215,7 +215,13 @@ class PallasMosaicGpuFlashAttentionTest(test_base.AttentionTestBase):
     configs = vjp_fn._get_autotuning_configs(vjp_ba)
     self.assertNotEmpty(configs)
     if gpu_utils.is_sm100():
-      for cfg in configs:
+      split_configs = [
+          c
+          for c in configs
+          if isinstance(c, fa_vjp.sm100.Config) and c.schedule == "split_dq_dkv"
+      ]
+      self.assertNotEmpty(split_configs)
+      for cfg in split_configs:
         self.assertEqual(cfg.num_stages, 1)
     else:
       for cfg in configs:
@@ -369,6 +375,84 @@ class PallasMosaicGpuFlashAttentionTest(test_base.AttentionTestBase):
         atol=0.02,
         test_vjp=False,
     )
+
+  @parameterized.product(
+      persistent=(True, "static"),
+      head_dim_and_collective=((128, False), (128, True), (256, False)),
+  )
+  def test_sm100_persistent_uneven_tiles(
+      self, persistent, head_dim_and_collective
+  ):
+    if not gpu_utils.is_sm100() or not isinstance(
+        self._attention_fn, fa.PallasMosaicGpuFlashAttention
+    ):
+      self.skipTest("SM100-specific test.")
+    head_dim, collective = head_dim_and_collective
+    config = fa.ConfigSM100(
+        block_q=256 if collective else 128,
+        block_kv=128,
+        num_stages=256 // head_dim,
+        num_tma_splits=head_dim // 128,
+        collective=collective,
+        persistent=persistent,
+    )
+    impl = fa.PallasMosaicGpuFlashAttention(config=config)
+    # More tiles than SMs, so that every CTA loops over several tiles.
+    seq_len, num_heads = 2048, 32
+    q, k, v, *_ = test_base._create_inputs(
+        q_shape=(1, seq_len, num_heads, head_dim), dtype=jnp.bfloat16
+    )
+    # Each 128-row tile is empty, attends to one KV block, or has a causal
+    # window of 512 keys.
+    kind = jax.random.randint(
+        jax.random.key(0), (num_heads, seq_len // 128), 0, 3
+    )
+    kind = jnp.repeat(kind, 128, axis=1)
+    q_pos = jnp.arange(seq_len)
+    k_start = jnp.where(kind == 2, jnp.maximum(q_pos - 511, 0), 0)
+    k_end = jnp.where(kind == 0, 0, jnp.where(kind == 1, 64, q_pos + 1))
+    mask = base.Mask(k_start=k_start, k_end=k_end)
+
+    self._run_test_with_inputs(
+        q,
+        k,
+        v,
+        impl=impl,
+        impl_kwargs=dict(mask=mask),
+        ref_kwargs=dict(mask=mask.as_array(seq_len, seq_len)),
+        atol=0.02,
+        test_vjp=False,
+    )
+
+    # A deadlock between tiles shows up as a test timeout.
+    fn = jax.jit(functools.partial(impl, mask=mask))
+    expected = fn(q, k, v)
+    is_empty_row = (kind == 0).T[None, :, :, None]
+    self.assertFalse(jnp.any(jnp.where(is_empty_row, expected, 0)))
+    for _ in range(50):
+      self.assertTrue(jnp.array_equal(fn(q, k, v), expected))
+
+  @parameterized.parameters(True, False)
+  def test_sm100_heuristic_persistent_mode(self, has_loop_allocations):
+    if not gpu_utils.is_sm100() or not isinstance(
+        self._attention_fn, fa.PallasMosaicGpuFlashAttention
+    ):
+      self.skipTest("SM100-specific test.")
+    q, k, v, *_ = test_base._create_inputs(
+        q_shape=(1, 256, 4, 256), dtype=jnp.bfloat16
+    )
+    q_pos = jnp.arange(256)
+    mask = base.Mask(k_start=jnp.maximum(q_pos - 127, 0), k_end=q_pos + 1)
+    ba = self._attention_fn.bind(q, k, v, mask=mask, normalize_output=True)
+
+    with mock.patch.object(
+        fa.sm100, "_HAS_DYNAMIC_LOOP_ALLOCATIONS", has_loop_allocations
+    ):
+      config = self._attention_fn._get_heuristics_config(ba)
+
+    assert isinstance(config, fa.ConfigSM100)
+    expected = True if has_loop_allocations else "static"
+    self.assertEqual(config.persistent, expected)
 
   def test_unaligned_fp16_and_fully_masked_vjp(self):
     if not self._supports_vjp:
@@ -676,7 +760,10 @@ class PallasMosaicGpuFlashAttentionTest(test_base.AttentionTestBase):
     # 4. `fold_q_sequence_heads=True` forward + VJP.
     fold_impl = fa.PallasMosaicGpuFlashAttention(
         config=fa.ConfigSM80(
-            block_q=64, block_kv=64, num_stages=2, num_wgs=1,
+            block_q=64,
+            block_kv=64,
+            num_stages=2,
+            num_wgs=1,
             fold_q_sequence_heads=True,
         ),
         vjp=vjp_fn,
@@ -696,6 +783,78 @@ class PallasMosaicGpuFlashAttentionTest(test_base.AttentionTestBase):
     with self.assertRaises(NotImplementedError):
       _, vjp_512 = jax.vjp(self._attention_fn, q_512, q_512, q_512)
       vjp_512(q_512)
+
+  @parameterized.product(
+      rescale_threshold=(1.0, 0.5, 2**-6),
+      normalize_output=(True, False),
+  )
+  def test_rescale_skip_late_outlier(self, rescale_threshold, normalize_output):
+    if gpu_utils.is_sm80() and rescale_threshold != 1.0:
+      self.skipTest("rescale_threshold != 1.0 unsupported on SM80.")
+    op_cls = type(self._attention_fn)
+    if not hasattr(op_cls, "rescale_threshold"):
+      self.skipTest("rescale_threshold unsupported for this implementation.")
+    q, k, v, _, _, ss = test_base._create_inputs(
+        q_shape=(1, 128, 2, 64), kv_shape=(1, 512, 2, 64), dtype=jnp.bfloat16
+    )
+    q = (q * 0.25).astype(jnp.bfloat16)
+    k = (k * 0.25).astype(jnp.bfloat16)
+    # Trigger a late-step rescale on only warp 0 of each warpgroup.
+    q = q.at[:, :16, :, :8].set(3.0)
+    q = q.at[:, 64:80, :, :8].set(3.0)
+    k = k.at[:, 384:400, :, :8].set(3.0)
+    impl = op_cls(rescale_threshold=rescale_threshold)
+    self._run_test_with_inputs(
+        q,
+        k,
+        v,
+        impl=impl,
+        normalize_output=normalize_output,
+        return_residuals=True,
+        ref_impl=base.DotProductAttention(),
+        seed_seq=ss,
+        atol=0.02 if normalize_output else 0.4,
+        test_vjp=False,
+    )
+
+  @parameterized.product(
+      persistent=(False, True),
+      with_bias=(False, True),
+      is_causal=(False, True),
+  )
+  def test_sm90_wgmma_pipeline_edge_cases(
+      self, persistent, with_bias, is_causal
+  ):
+    if not gpu_utils.is_sm90() or not isinstance(
+        self._attention_fn, fa.PallasMosaicGpuFlashAttention
+    ):
+      self.skipTest("SM90-specific test.")
+    # Mix empty (k_end=0), single-step (k_end=128), and multi-step tiles.
+    q, k, v, bias, _, ss = test_base._create_inputs(
+        q_shape=(4, 256, 4, 64),
+        kv_shape=(4, 384, 4, 64),
+        bias_shape=(1, 4, 256, 384) if with_bias else None,
+        dtype=jnp.bfloat16,
+    )
+    k_end = jnp.array([0, 128, 256, 384], dtype=jnp.int32)[:, None, None]
+    mask = base.Mask(is_causal=is_causal, k_end=k_end)
+    impl = fa.PallasMosaicGpuFlashAttention(
+        config=fa.ConfigSM90(
+            block_q=64, block_kv=128, num_stages=2, persistent=persistent
+        )
+    )
+    self._run_test_with_inputs(
+        q,
+        k,
+        v,
+        bias=bias,
+        mask=mask,
+        impl=impl,
+        ref_impl=base.DotProductAttention(),
+        seed_seq=ss,
+        atol=0.02,
+        test_vjp=False,
+    )
 
 
 # TODO: Add manual partitioning test.

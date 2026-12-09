@@ -35,9 +35,14 @@ def _flat_pos(shape: tuple[int, ...], indices: tuple[Any, ...]) -> Any:
   return pos
 
 
+def _bf16_sub_align() -> int:
+  return pltpu.get_tpu_info().num_sublanes * 2
+
+
 def granule_view(ref: jax.Ref, leading_shape: tuple[int, ...]) -> jax.Ref:
   num_lanes = pltpu.get_tpu_info().num_lanes
-  return ref.bitcast(jnp.uint32).reshape(*leading_shape, -1, 1, num_lanes)  # pyrefly: ignore[missing-attribute]
+  u32_ref = ref.bitcast(jnp.uint32)  # pyrefly: ignore[missing-attribute]
+  return u32_ref.reshape(*leading_shape, -1, 1, num_lanes)
 
 
 @jax.tree_util.register_dataclass
@@ -280,6 +285,9 @@ class BaseBufferedRef(pltpu.BufferedRef):
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class InBufferedRef(BaseBufferedRef):
+  is_2d_bf16: bool = dataclasses.field(
+      default=False, metadata=dict(static=True)
+  )
 
   def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
     assert self.sem_recvs is not None
@@ -289,13 +297,36 @@ class InBufferedRef(BaseBufferedRef):
     vmem_ref = self.window_ref.at[slot]
     p_id = grid_indices[0]
 
+    if self.is_2d_bf16:
+      sub_align = _bf16_sub_align()
+      for idx in range(self.cfg.seq_tile_size):
+        record = self.metadata_ref.get_record(p_id, idx)
+        r_base = record.r_base
+        r_size = record.r_size
+        start_block = r_base // sub_align
+        end_block = (r_base + r_size + sub_align - 1) // sub_align
+        r_aligned = start_block * sub_align
+        dma_rows = jnp.where(r_size > 0, end_block - start_block, 0) * sub_align
+        dst_vmem = vmem_ref.at[  # pyrefly: ignore[missing-attribute]
+            idx, pl.ds(0, dma_rows)
+        ]
+        pltpu.make_async_copy(
+            src_ref.at[pl.ds(r_aligned, dma_rows)],
+            dst_vmem,
+            sem,
+        ).start()
+      return
+
     for idx in range(self.cfg.seq_tile_size):
       record = self.metadata_ref.get_record(p_id, idx)
       r_base = record.r_base
       dma_size = record.r_size
+      dst_vmem = vmem_ref.at[  # pyrefly: ignore[missing-attribute]
+          idx, pl.ds(0, dma_size)
+      ]
       pltpu.make_async_copy(
           src_ref.at[pl.ds(r_base, dma_size)],
-          vmem_ref.at[idx, pl.ds(0, dma_size)],  # pyrefly: ignore[missing-attribute]
+          dst_vmem,
           sem,
       ).start()
 
@@ -307,6 +338,23 @@ class InBufferedRef(BaseBufferedRef):
     vmem_ref = self.window_ref.at[slot]
     p_id = grid_indices[0]
 
+    if self.is_2d_bf16:
+      sub_align = _bf16_sub_align()
+      dma_blocks = 0
+      for idx in range(self.cfg.seq_tile_size):
+        record = self.metadata_ref.get_record(p_id, idx)
+        r_base = record.r_base
+        r_size = record.r_size
+        start_block = r_base // sub_align
+        end_block = (r_base + r_size + sub_align - 1) // sub_align
+        dma_blocks += jnp.where(r_size > 0, end_block - start_block, 0)
+      dma_rows = dma_blocks * sub_align
+      wait_ref = vmem_ref.at[  # pyrefly: ignore[missing-attribute]
+          0, pl.ds(0, dma_rows)
+      ]
+      pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+      return
+
     dma_size = 0
     for idx in range(self.cfg.seq_tile_size):
       dma_size += self.metadata_ref.get_record(p_id, idx).r_size
@@ -314,13 +362,18 @@ class InBufferedRef(BaseBufferedRef):
     # NOTE: With bounds checks disabled, the self-copy descriptor may
     # nominally exceed the window row; it is never executed, only used
     # to wait for the same number of bytes `copy_in` issued.
-    wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]  # pyrefly: ignore[missing-attribute]
+    wait_ref = vmem_ref.at[  # pyrefly: ignore[missing-attribute]
+        0, pl.ds(0, dma_size)
+    ]
     pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class OutBufferedRef(BaseBufferedRef):
+  is_2d_bf16: bool = dataclasses.field(
+      default=False, metadata=dict(static=True)
+  )
 
   def copy_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
     assert self.sem_sends is not None
@@ -330,12 +383,40 @@ class OutBufferedRef(BaseBufferedRef):
     vmem_ref = self.window_ref.at[slot]
     p_id = grid_indices[0]
 
+    if self.is_2d_bf16:
+      sub_align = _bf16_sub_align()
+
+      def _copy_out_slot(slot_idx: int, dst_start, rows) -> None:
+        @pl.when(rows > 0)
+        def _():
+          src_vmem = vmem_ref.at[  # pyrefly: ignore[missing-attribute]
+              slot_idx, pl.ds(0, rows)
+          ]
+          pltpu.make_async_copy(
+              src_vmem,
+              dst_ref.at[pl.ds(dst_start, rows)],
+              sem,
+          ).start()
+
+      for idx in range(self.cfg.seq_tile_size):
+        record = self.metadata_ref.get_record(p_id, idx)
+        # Caller guarantees r_base is sub_align-aligned so chunks never overlap.
+        r_aligned = (record.r_base // sub_align) * sub_align
+        r_size = record.r_size
+        dma_rows = ((r_size + sub_align - 1) // sub_align) * sub_align
+        _copy_out_slot(idx, r_aligned, dma_rows)
+
+      return
+
     for idx in range(self.cfg.seq_tile_size):
       record = self.metadata_ref.get_record(p_id, idx)
       r_base = record.r_base
       dma_size = record.r_size
+      src_vmem = vmem_ref.at[  # pyrefly: ignore[missing-attribute]
+          idx, pl.ds(0, dma_size)
+      ]
       pltpu.make_async_copy(
-          vmem_ref.at[idx, pl.ds(0, dma_size)],  # pyrefly: ignore[missing-attribute]
+          src_vmem,
           dst_ref.at[pl.ds(r_base, dma_size)],
           sem,
       ).start()
@@ -348,6 +429,22 @@ class OutBufferedRef(BaseBufferedRef):
     vmem_ref = self.window_ref.at[slot]
     p_id = grid_indices[0]
 
+    if self.is_2d_bf16:
+      sub_align = _bf16_sub_align()
+      dma_rows = 0
+      for idx in range(self.cfg.seq_tile_size):
+        r_size = self.metadata_ref.get_record(p_id, idx).r_size
+        dma_rows += ((r_size + sub_align - 1) // sub_align) * sub_align
+
+      @pl.when(dma_rows > 0)
+      def _():
+        wait_ref = vmem_ref.at[  # pyrefly: ignore[missing-attribute]
+            0, pl.ds(0, dma_rows)
+        ]
+        pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+
+      return
+
     dma_size = 0
     for idx in range(self.cfg.seq_tile_size):
       dma_size += self.metadata_ref.get_record(p_id, idx).r_size
@@ -355,7 +452,9 @@ class OutBufferedRef(BaseBufferedRef):
     # NOTE: With bounds checks disabled, the self-copy descriptor may
     # nominally exceed the window row; it is never executed, only used
     # to wait for the same number of bytes `copy_out` issued.
-    wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]  # pyrefly: ignore[missing-attribute]
+    wait_ref = vmem_ref.at[  # pyrefly: ignore[missing-attribute]
+        0, pl.ds(0, dma_size)
+    ]
     pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
 
 
@@ -419,12 +518,15 @@ class StateInBufferedRef(_GranuleStateRef):
       read_ckpt = self.metadata_ref.s_idx_to_read_offset[s_idx]
       state_idx = self._read_ckpt_state_idx(s_idx, read_ckpt)
 
+      dst_vmem = vmem_ref.at[  # pyrefly: ignore[missing-attribute]
+          idx, pl.ds(0, dma_size)
+      ]
       pltpu.make_async_copy(
           src_ref.at[
               pl.ds(state_idx, dma_size),
               pl.ds(self.offset, state_granules),
           ],
-          vmem_ref.at[idx, pl.ds(0, dma_size)],  # pyrefly: ignore[missing-attribute]
+          dst_vmem,
           sem,
       ).start()
 
@@ -448,7 +550,9 @@ class StateInBufferedRef(_GranuleStateRef):
     # NOTE: With bounds checks disabled, the self-copy descriptor may
     # nominally exceed the window row; it is never executed, only used
     # to wait for the same number of bytes `copy_in` issued.
-    wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]  # pyrefly: ignore[missing-attribute]
+    wait_ref = vmem_ref.at[  # pyrefly: ignore[missing-attribute]
+        0, pl.ds(0, dma_size)
+    ]
     pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
 
 
@@ -491,8 +595,11 @@ class StateOutBufferedRef(_GranuleStateRef):
         should_write = jnp.logical_and(is_last_tile, t < num_ckpts)
         dma_size = jnp.where(should_write, 1, 0)
 
+        src_vmem = vmem_ref.at[  # pyrefly: ignore[missing-attribute]
+            pl.ds(idx, dma_size), t
+        ]
         pltpu.make_async_copy(
-            vmem_ref.at[pl.ds(idx, dma_size), t],  # pyrefly: ignore[missing-attribute]
+            src_vmem,
             dst_ref.at[
                 pl.ds(state_idx, dma_size),
                 pl.ds(self.offset, state_granules),
@@ -519,7 +626,9 @@ class StateOutBufferedRef(_GranuleStateRef):
     # NOTE: With bounds checks disabled, the self-copy descriptor may
     # nominally exceed the window row; it is never executed, only used
     # to wait for the same number of bytes `copy_out` issued.
-    wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]  # pyrefly: ignore[missing-attribute]
+    wait_ref = vmem_ref.at[  # pyrefly: ignore[missing-attribute]
+        0, pl.ds(0, dma_size)
+    ]
     pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
 
 
@@ -540,18 +649,47 @@ def create_allocs(
     StateOutBufferedRef,
     StateOutBufferedRef,
 ]:
-  qkv_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.dim_size)
-  b_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_num_v_heads)
+  qkv_is_2d_bf16 = qkv_ref.ndim == 2 and qkv_ref.dtype == jnp.bfloat16
+  b_is_2d_bf16 = b_ref.ndim == 2 and b_ref.dtype == jnp.bfloat16
+  a_is_2d_bf16 = a_ref.ndim == 2 and a_ref.dtype == jnp.bfloat16
+  out_is_2d_bf16 = out_ref.ndim == 2 and out_ref.dtype == jnp.bfloat16
+  sub_align = _bf16_sub_align()
+  vmem_rows_2d_bf16 = (
+      pl.cdiv(cfg.chunk_size + sub_align - 1, sub_align) * sub_align
+  )
+  vmem_rows_out_2d_bf16 = pl.cdiv(cfg.chunk_size, sub_align) * sub_align
+
+  qkv_shape = (
+      (cfg.seq_tile_size, vmem_rows_2d_bf16, cfg.dim_size)
+      if qkv_is_2d_bf16
+      else (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.dim_size)
+  )
+  b_shape = (
+      (cfg.seq_tile_size, vmem_rows_2d_bf16, cfg.aligned_num_v_heads)
+      if b_is_2d_bf16
+      else (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_num_v_heads)
+  )
   # Same shape as b under GDN; under KDA the gate is per-channel, so it is
   # d_k times wider (see GDNConfig.gate_dim).
-  a_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_gate_dim)
-
-  out_shape = (
-      cfg.seq_tile_size,
-      cfg.chunk_size,
-      cfg.num_v_heads,
-      cfg.v_head_dim,
+  a_shape = (
+      (cfg.seq_tile_size, vmem_rows_2d_bf16, cfg.aligned_gate_dim)
+      if a_is_2d_bf16
+      else (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_gate_dim)
   )
+
+  if out_is_2d_bf16:
+    out_shape = (
+        cfg.seq_tile_size,
+        vmem_rows_out_2d_bf16,
+        cfg.num_v_heads * cfg.v_head_dim,
+    )
+  else:
+    out_shape = (
+        cfg.seq_tile_size,
+        cfg.chunk_size,
+        cfg.num_v_heads,
+        cfg.v_head_dim,
+    )
   # Initial state needs only 1 slot per sequence; output holds one checkpoint
   # per window position (1 without speculative decoding).
   # Pack sub-32-bit recurrent state along the sublane dim so the window is a
@@ -605,9 +743,15 @@ def create_allocs(
       cfg=cfg,
       metadata_ref=metadata_ref,
   )
-  qkv_alloc = in_buffered_partial(spec=qkv_spec, dtype_or_type=qkv_ref)
-  b_alloc = in_buffered_partial(spec=b_spec, dtype_or_type=b_ref)
-  a_alloc = in_buffered_partial(spec=a_spec, dtype_or_type=a_ref)
+  qkv_alloc = in_buffered_partial(
+      spec=qkv_spec, dtype_or_type=qkv_ref, is_2d_bf16=qkv_is_2d_bf16
+  )
+  b_alloc = in_buffered_partial(
+      spec=b_spec, dtype_or_type=b_ref, is_2d_bf16=b_is_2d_bf16
+  )
+  a_alloc = in_buffered_partial(
+      spec=a_spec, dtype_or_type=a_ref, is_2d_bf16=a_is_2d_bf16
+  )
 
   out_alloc = OutBufferedRef.output(
       spec=block_spec_partial(block_shape=out_shape),
@@ -616,6 +760,7 @@ def create_allocs(
       use_lookahead=pipeline_mode.use_lookahead,
       cfg=cfg,
       metadata_ref=metadata_ref,
+      is_2d_bf16=out_is_2d_bf16,
   )
 
   state_in_partial = functools.partial(

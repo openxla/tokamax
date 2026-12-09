@@ -12,51 +12,48 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Modular MoE entry point accepting pre-computed top-k weights and indices."""
 
-import dataclasses
 import functools
 
 import jax
 from jax import numpy as jnp
 from jax import sharding
+from tokamax._src.ops.experimental.routing_moe.collective import packed_gather
 from tokamax._src.ops.experimental.routing_moe.combine import kernel as combine
 from tokamax._src.ops.experimental.routing_moe.common import arg
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
+from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel as gmm
-from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import config
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
+from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
 
 
-def _prepare_ep_inputs(
+def _prepare_inputs(
+    topk_indices: jax.Array,
     topk_weights: jax.Array,
-    w2_bias: jax.Array | None,
     ep_shard_idx: jax.Array | None,
     *,
     local_num_experts: int,
     cfg: config.RoutingMoEConfig,
-) -> tuple[int, jax.Array, jax.Array | None, jax.Array]:
+) -> tuple[int, jax.Array, jax.Array, jax.Array]:
   """Derives global expert count, shard group offset, and EP-local inputs."""
-  if cfg.ep_axis is None:
-    return (
-        local_num_experts,
-        jnp.array([0], dtype=jnp.int32),
-        w2_bias,
-        topk_weights,
-    )
-
-  num_ep_shards = jax.lax.axis_size(cfg.ep_axis)
-  global_num_experts = local_num_experts * num_ep_shards
+  num_ep_shards = jax.lax.axis_size(cfg.spec.ep_axis)
   if ep_shard_idx is None:
-    ep_shard_idx = jax.lax.axis_index(cfg.ep_axis)
+    ep_shard_idx = jax.lax.axis_index(cfg.spec.ep_axis)
   elif not jnp.isscalar(ep_shard_idx):
     ep_shard_idx = ep_shard_idx[0]
+  global_num_experts = local_num_experts * num_ep_shards
+
+  # Calculate starting expert group offset of the current shard.
   group_offset = jnp.array([ep_shard_idx * local_num_experts], dtype=jnp.int32)
-  if w2_bias is not None:
-    w2_bias = jnp.where(ep_shard_idx == 0, w2_bias, 0)
-  if cfg.plan.remote_scatter and not cfg.use_sp:
+  # No computation is needed when topk_weights = 0. Setting that value to
+  # global_num_experts cleanly allows GMM to skip the compute.
+  topk_indices = jnp.where(topk_weights == 0, global_num_experts, topk_indices)
+
+  if cfg.plan.remote_scatter and not cfg.spec.use_sp:
     num_local_tokens = topk_weights.shape[0] // num_ep_shards
     topk_weights = jax.lax.dynamic_slice_in_dim(
         topk_weights,
@@ -64,26 +61,7 @@ def _prepare_ep_inputs(
         num_local_tokens,
         axis=0,
     )
-  return global_num_experts, group_offset, w2_bias, topk_weights
-
-
-def _all_gather_activation(
-    x_compact: arg.ActivationWrapper[jax.Array], axis_name: tuple[str, ...]
-) -> arg.ActivationWrapper[jax.Array]:
-  """Perform all-gather with zero-cost compact <-> large layout conversion."""
-  x_shape = x_compact.data.shape
-  # Because XLA all-gather only supports large layout, we need to perform
-  # reshape into large layout first. But since large layout with last dim
-  # of 128 has the same data arrangement as compact layout, the reshape is free.
-  x_large = jax.lax.all_gather(
-      x_compact.data.reshape(-1, x_shape[-1]),
-      axis_name=axis_name,
-      axis=0,
-      tiled=True,
-  )
-  x_new = x_large.reshape(-1, *x_shape[1:])
-  spec_new = dataclasses.replace(x_compact.spec, row_size=x_new.shape[0])
-  return arg.ActivationWrapper(data=x_new, scale=None, spec=spec_new)
+  return global_num_experts, group_offset, topk_indices, topk_weights
 
 
 def _routing_moe_local(
@@ -99,7 +77,6 @@ def _routing_moe_local(
     ep_shard_idx: jax.Array | None,
     *,
     cfg: config.RoutingMoEConfig,
-    gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
 ) -> jax.Array:
   """MPMD MoE function that invokes io kernels and routing gmm."""
 
@@ -107,28 +84,40 @@ def _routing_moe_local(
   topk = topk_indices.shape[-1]
 
   # Step 1: Bookkeep sharding related logistics.
-  global_num_experts, group_offset, w2_bias, topk_weights = _prepare_ep_inputs(
-      topk_weights,
-      w2_bias,
-      ep_shard_idx,
-      local_num_experts=local_num_experts,
-      cfg=cfg,
+  global_num_experts, group_offset, topk_indices, topk_weights = (
+      _prepare_inputs(
+          topk_indices,
+          topk_weights,
+          ep_shard_idx,
+          local_num_experts=local_num_experts,
+          cfg=cfg,
+      )
   )
+
+  # TP shards each produce a partial w2 output that is summed, so each adds an
+  # equal share of w2_bias. This avoids lax.axis_index, which torch_tpu can't
+  # compile outside a Pallas kernel.
+  if w2_bias is not None and cfg.spec.tp_axis:
+    w2_bias = w2_bias / jax.lax.axis_size(cfg.spec.tp_axis)
 
   # Step 2: Preprocess inputs for routing gmm.
   # If SP is used, this must be done before all-gather to reduce cost.
-  x_compact = pack.input_pack(x, cfg.gmm_in_format)
+  x_compact = pack.input_pack(x, cfg.gmm_in_format, plan=cfg.plan.pack_plan)
 
-  if cfg.use_sp:
+  if cfg.spec.use_sp and cfg.spec.reduction_axis:
     # Step 3: If input is not replicated (SP), perform all-gather.
-    if not cfg.plan.remote_scatter:
-      topk_weights = jax.lax.all_gather(
-          topk_weights, axis_name=cfg.reduction_axis, axis=0, tiled=True
+    if cfg.plan.remote_scatter:
+      x_compact, (topk_indices,) = packed_gather.all_gather_data(
+          x_compact,
+          (topk_indices,),
+          axis_name=cfg.spec.reduction_axis,
       )
-    topk_indices = jax.lax.all_gather(
-        topk_indices, axis_name=cfg.reduction_axis, axis=0, tiled=True
-    )
-    x_compact = _all_gather_activation(x_compact, axis_name=cfg.reduction_axis)
+    else:
+      x_compact, (topk_indices, topk_weights) = packed_gather.all_gather_data(
+          x_compact,
+          (topk_indices, topk_weights),
+          axis_name=cfg.spec.reduction_axis,
+      )
 
   # Step 4: Sort indices and compute expert group sizes.
   # NOTE: Unlike topk, index sorting has to be done after all-gather to ensure
@@ -156,19 +145,21 @@ def _routing_moe_local(
       gather=arg.RoutingWrapper.create(topk_argsort_indices // topk),
       scatter=arg.RoutingWrapper.create(
           topk_argsort_indices,
-          remote_axis=cfg.ep_axis if cfg.plan.remote_scatter else None,
+          remote_axis=cfg.spec.ep_axis if cfg.plan.remote_scatter else None,
       ),
-      fuse_act=cfg.activation,
+      fuse_act=cfg.spec.activation,
       out_format=cfg.gmm_out_format,
       group_offset=group_offset,
       row_group=row_group,
-      custom_plan=gmm_plan,
+      custom_plan=cfg.plan.gmm_plan,
   )
 
   # Step 6: Postprocess outputs from routing gmm. With remote_scatter or
   # without EP sharding, every row in gmm_res is valid on this shard.
-  if cfg.plan.remote_scatter or cfg.ep_axis is None:
-    out = combine.output_reduce_unpack(gmm_res, topk_weights)
+  if cfg.plan.remote_scatter or not cfg.spec.ep_axis:
+    out = combine.output_reduce_unpack(
+        gmm_res, topk_weights, plan=cfg.plan.combine_plan
+    )
   else:
     out = combine.output_reduce_unpack(
         gmm_res,
@@ -176,6 +167,7 @@ def _routing_moe_local(
         topk_indices,
         group_offset,
         local_num_experts,
+        plan=cfg.plan.combine_plan,
     )
 
   # Step 7: Combine across devices.
@@ -184,14 +176,17 @@ def _routing_moe_local(
       return out
     case config.OutputCollective.ALL_GATHER:
       return jax.lax.all_gather(
-          out, axis_name=cfg.reduction_axis, axis=0, tiled=True
+          out, axis_name=cfg.spec.reduction_axis, axis=0, tiled=True
       )
     case config.OutputCollective.REDUCE_SCATTER:
       return jax.lax.psum_scatter(
-          out, axis_name=cfg.reduction_axis, scatter_dimension=0, tiled=True
+          out,
+          axis_name=cfg.spec.reduction_axis,
+          scatter_dimension=0,
+          tiled=True,
       )
     case config.OutputCollective.ALL_REDUCE:
-      return jax.lax.psum(out, axis_name=cfg.reduction_axis)
+      return jax.lax.psum(out, axis_name=cfg.spec.reduction_axis)
 
 
 @jax.jit(
@@ -202,8 +197,7 @@ def _routing_moe_local(
         "ep_axis",
         "use_sp",
         "reduce_output",
-        "moe_plan",
-        "gmm_plan",
+        "plan",
     )
 )
 def routing_moe(
@@ -218,15 +212,14 @@ def routing_moe(
     w2_bias: jax.Array | None,
     mesh: sharding.Mesh,
     activation: str,
-    tp_axis: str | None,
-    ep_axis: str | None,
+    tp_axis: tensor_spec.AxisSpec,
+    ep_axis: tensor_spec.AxisSpec,
     use_sp: bool = False,
     reduce_output: bool = True,
-    moe_plan: moe_plan_lib.RoutingMoEPlan | None = None,
-    gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
+    plan: moe_plan_lib.RoutingMoEPlan | None = None,
     ep_shard_idx: jax.Array | None = None,
 ) -> jax.Array:
-  """Route tokens in hidden_states into each experts based on routing.
+  """Route tokens in hidden_states into each expert based on routing.
 
   Args:
     hidden_states: [num_tokens, hidden_size]
@@ -243,57 +236,81 @@ def routing_moe(
     w2_bias: optional bias of w2 [num_experts, 1, hidden_size]
     mesh: mesh to perform moe.
     activation: activation function to perform on the output of w1.
-    tp_axis: tensor parallelism axis name.
-    ep_axis: expert parallelism axis name.
+    tp_axis: tensor parallelism mesh axis name(s).
+    ep_axis: expert parallelism mesh axis name(s).
     use_sp: use sequence parallelism.
     reduce_output: reduce output across devices.
-    moe_plan: optional MoE layer execution plan.
-    gmm_plan: optional GMM kernel execution plan.
+    plan: optional MoE layer execution plan.
     ep_shard_idx: optional int32 [num_shards] that holds each ep_shard's index.
 
   Returns:
     Output of moe operation. [num_tokens, hidden_size] if reduce_output=True,
     else [num_shards * num_tokens, hidden_size].
   """
-  if w1_bias is not None or w2_bias is not None:
-    raise NotImplementedError("Bias is currently not supported.")
+  if hidden_states.ndim != 2:
+    raise ValueError(
+        f"Expected 2D hidden_states, got shape {hidden_states.shape}."
+    )
+  if topk_weights.ndim != 2 or topk_weights.shape != topk_indices.shape:
+    raise ValueError(
+        "Expected 2D topk_weights and topk_indices with matching shapes, got"
+        f" {topk_weights.shape} and {topk_indices.shape}."
+    )
+  if topk_indices.shape[0] != hidden_states.shape[0]:
+    raise ValueError(
+        f"topk_indices tokens ({topk_indices.shape[0]}) must match"
+        f" hidden_states tokens ({hidden_states.shape[0]})."
+    )
 
-  resolved_plan = moe_plan_lib.ResolvedMoEPlan.create(
-      moe_plan, x_dtype=hidden_states.dtype
+  x_spec = tensor_spec.ActivationSpec(
+      row_size=hidden_states.shape[0],
+      col_size=hidden_states.shape[1],
+      dtype=hidden_states.dtype,
+      quant=None,
   )
-  cfg = config.RoutingMoEConfig.create(
-      tp_axis=tp_axis,
+  w1_spec = arg.SingleWeightWrapper.create(
+      w1, w1_scale, w1_bias, fused_gate_up=True
+  ).spec
+  w2_spec = arg.SingleWeightWrapper.create(w2, w2_scale, w2_bias).spec
+  moe_spec = moe_spec_lib.RoutingMoESpec.create(
+      x=x_spec,
+      topk=topk_indices.shape[1],
+      w1=w1_spec,
+      w2=w2_spec,
+      activation=activation,
+      mesh=mesh,
       ep_axis=ep_axis,
+      tp_axis=tp_axis,
       use_sp=use_sp,
       reduce_output=reduce_output,
-      activation=activation,
-      plan=resolved_plan,
-      mesh=mesh,
-      w1_scale_shape=None if w1_scale is None else w1_scale.shape,
-      w2_scale_shape=None if w2_scale is None else w2_scale.shape,
   )
+  resolved_plan = moe_plan_lib.ResolvedMoEPlan.create(
+      plan,
+      spec=moe_spec,
+      tpu_info=extended_tpu_info.get_extended_tpu_info(mesh=mesh),
+  )
+  cfg = config.RoutingMoEConfig(spec=moe_spec, plan=resolved_plan)
 
   # PartitionSpec leaves match None inputs because None has no PyTree leaves.
   return jax.shard_map(
       functools.partial(
           _routing_moe_local,
           cfg=cfg,
-          gmm_plan=gmm_plan,
       ),
       mesh=mesh,
       in_specs=(
-          cfg.act_pspec,
-          cfg.act_pspec,
-          cfg.act_pspec,
-          cfg.w1_pspec,
-          cfg.w2_pspec,
-          cfg.w1_scale_pspec,
-          cfg.w2_scale_pspec,
-          cfg.w1_bias_pspec,
-          cfg.w2_bias_pspec,
-          cfg.ep_shard_idx_pspec,
+          moe_spec.act_pspec,
+          moe_spec.act_pspec,
+          moe_spec.act_pspec,
+          moe_spec.w1_pspec,
+          moe_spec.w2_pspec,
+          moe_spec.w1_scale_pspec,
+          moe_spec.w2_scale_pspec,
+          moe_spec.w1_bias_pspec,
+          moe_spec.w2_bias_pspec,
+          moe_spec.ep_shard_idx_pspec,
       ),
-      out_specs=cfg.out_pspec,
+      out_specs=moe_spec.out_pspec,
       check_vma=False,
   )(
       hidden_states,

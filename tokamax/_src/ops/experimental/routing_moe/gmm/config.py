@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Resolved static configuration of the routing GMM kernel.
 
 Config is the single source of truth that kernel modules read. It assembles
@@ -31,6 +30,7 @@ from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
@@ -90,6 +90,30 @@ class IndexWindow:
   ring_size: int
 
 
+def _check_lhs_not_narrower(lhs_dtype: jnp.dtype, w_dtype: jnp.dtype) -> None:
+  if jax.dtypes.itemsize_bits(lhs_dtype) < jax.dtypes.itemsize_bits(w_dtype):
+    raise ValueError(
+        f"matmul_dtype ({lhs_dtype}) must not be narrower than w dtype"
+        f" ({w_dtype})."
+    )
+
+
+def _is_prequantized_matmul_supported(
+    x_dtype: jnp.dtype,
+    w_dtype: jnp.dtype,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> bool:
+  """Returns whether `tpu_info` supports pre-quantized `x_dtype @ w_dtype`."""
+  if tpu_info.is_matmul_supported(x_dtype, w_dtype):
+    return True
+  if jnp.issubdtype(x_dtype, jnp.floating):
+    return extended_tpu_info.fits_in(
+        w_dtype, x_dtype
+    ) and tpu_info.is_matmul_supported(x_dtype, x_dtype)
+  wi, xi = jnp.iinfo(w_dtype), jnp.iinfo(x_dtype)
+  return wi.min >= xi.min and wi.max <= xi.max
+
+
 @dataclass_util.require_no_default
 @dataclasses.dataclass(frozen=True)
 class ComputeConfig:
@@ -97,22 +121,109 @@ class ComputeConfig:
 
   matmul_mode: MatmulMode
   matmul_dtype: jnp.dtype
+  w_dtype: jnp.dtype
   acc_dtype: jnp.dtype
-  tpu_info: pltpu.TpuInfo
+  tpu_info: extended_tpu_info.ExtendedTpuInfo
   dynamic_quant: tensor_spec.SubchannelQuantSpec | None
+  static_quant: tensor_spec.SubchannelQuantSpec | None
   w_quant: tensor_spec.WeightQuantSpec | None
+
+  def __post_init__(self) -> None:
+    if self.acc_dtype not in (jnp.bfloat16.dtype, jnp.float32.dtype):
+      raise ValueError(
+          f"acc_dtype must be bfloat16 or float32. Got {self.acc_dtype}."
+      )
+    if self.dynamic_quant is not None and self.static_quant is not None:
+      raise ValueError("dynamic_quant and static_quant cannot both be set.")
+    if self.static_quant is not None:
+      self._validate_static_quant()
+    _check_lhs_not_narrower(self.matmul_dtype, self.w_dtype)
+
+  @property
+  def lhs_quant(self) -> tensor_spec.SubchannelQuantSpec | None:
+    if self.dynamic_quant is not None:
+      return self.dynamic_quant
+    return self.static_quant
+
+  def _validate_static_quant(self) -> None:
+    """Validates pre-quantized LHS and weight quantization invariants."""
+    assert self.static_quant is not None
+    if self.matmul_mode != MatmulMode.QUANTIZED:
+      raise ValueError(
+          "static_quant requires MatmulMode.QUANTIZED. Got"
+          f" {self.matmul_mode}."
+      )
+    if not isinstance(self.w_quant, tensor_spec.SubchannelQuantSpec):
+      raise NotImplementedError(
+          "Pre-quantized x requires SubchannelQuantSpec weights."
+      )
+    if self.static_quant.block_size % self.tpu_info.num_lanes != 0:
+      raise ValueError(
+          f"Pre-quantized x block_size ({self.static_quant.block_size}) must be"
+          f" a multiple of num_lanes ({self.tpu_info.num_lanes})."
+      )
+    x_dtype, w_dtype = self.matmul_dtype, self.w_dtype
+    both_float = jnp.issubdtype(x_dtype, jnp.floating) and jnp.issubdtype(
+        w_dtype, jnp.floating
+    )
+    both_int = jnp.issubdtype(x_dtype, jnp.integer) and jnp.issubdtype(
+        w_dtype, jnp.integer
+    )
+    if not (both_float or both_int):
+      raise ValueError(
+          f"Pre-quantized x dtype ({x_dtype}) and w dtype ({w_dtype}) must"
+          " both be floating-point or both be integer."
+      )
+    if jax.dtypes.itemsize_bits(x_dtype) != 8:
+      raise ValueError(
+          f"Pre-quantized x dtype must be 8 bits. Got {x_dtype}."
+      )
+    if not self.tpu_info.is_dtype_supported(
+        x_dtype
+    ) or not self.tpu_info.is_dtype_supported(w_dtype):
+      raise NotImplementedError(
+          f"Pre-quantized dtypes ({x_dtype}, {w_dtype}) are not supported on"
+          f" {self.tpu_info.chip_version}."
+      )
+    if not _is_prequantized_matmul_supported(x_dtype, w_dtype, self.tpu_info):
+      raise ValueError(
+          f"Pre-quantized x dtype ({x_dtype}) with w dtype ({w_dtype}) is not"
+          f" supported on {self.tpu_info.chip_version}."
+      )
 
 
 def _make_compute_config(
     x_dtype: jnp.dtype,
     matmul_dtype: jnp.dtype,
     *,
+    x_quant: tensor_spec.QuantSpec | None = None,
     w: tensor_spec.WeightSpec,
     acc_dtype: jnp.dtype,
     block_size: int | None,
-    tpu_info: pltpu.TpuInfo,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> ComputeConfig:
   """Builds the `ComputeConfig` for one projection from its LHS dtype."""
+  if x_quant is not None:
+    if not isinstance(x_quant, tensor_spec.SubchannelQuantSpec):
+      raise NotImplementedError(
+          "Only Subchannel pre-quantization is supported for x."
+      )
+    if matmul_dtype != x_dtype:
+      raise ValueError(
+          f"matmul_dtype ({matmul_dtype}) must match pre-quantized x dtype"
+          f" ({x_dtype})."
+      )
+    return ComputeConfig(
+        matmul_mode=MatmulMode.QUANTIZED,
+        matmul_dtype=matmul_dtype,
+        w_dtype=w.dtype,
+        acc_dtype=acc_dtype,
+        tpu_info=tpu_info,
+        dynamic_quant=None,
+        static_quant=x_quant,
+        w_quant=w.quant,
+    )
+
   match w.quant:
     case None:
       if matmul_dtype != x_dtype:
@@ -150,19 +261,13 @@ def _make_compute_config(
   return ComputeConfig(
       matmul_mode=matmul_mode,
       matmul_dtype=matmul_dtype,
+      w_dtype=w.dtype,
       acc_dtype=acc_dtype,
       tpu_info=tpu_info,
       dynamic_quant=dynamic_quant,
+      static_quant=None,
       w_quant=w.quant,
   )
-
-
-def _check_lhs_not_narrower(lhs_dtype: jnp.dtype, w_dtype: jnp.dtype) -> None:
-  if jax.dtypes.itemsize_bits(lhs_dtype) < jax.dtypes.itemsize_bits(w_dtype):
-    raise ValueError(
-        f"matmul_dtype ({lhs_dtype}) must not be narrower than w dtype"
-        f" ({w_dtype})."
-    )
 
 
 def _validate_block_scaled_weight(
@@ -172,9 +277,7 @@ def _validate_block_scaled_weight(
   assert isinstance(w_spec.quant, tensor_spec.BlockScaledQuantSpec)
   block_scaled.check_contracting_size(w_spec.in_size, lhs_dtype)
   compact_rows = block_scaled.scale_rows(w_spec.in_size, dtype=lhs_dtype)
-  padded_rows = block_scaled.kernel_scale_rows(
-      w_spec.in_size, dtype=lhs_dtype
-  )
+  padded_rows = block_scaled.kernel_scale_rows(w_spec.in_size, dtype=lhs_dtype)
   if w_spec.quant.scale_rows not in (compact_rows, padded_rows):
     expected = " or ".join(map(str, dict.fromkeys((compact_rows, padded_rows))))
     raise ValueError(
@@ -184,7 +287,7 @@ def _validate_block_scaled_weight(
 
 
 def _resolve_mode(routing: tensor_spec.RoutingSpec | None) -> RoutingMode:
-  """Resolves the DMA routing mode from a routing specification."""
+  """Resolves the routing mode from a routing specification."""
   if routing is None:
     return RoutingMode.DIRECT
   if routing.remote_axis is None:
@@ -213,19 +316,21 @@ def _resolve_out_spec(
 @dataclass_util.require_no_default
 @dataclasses.dataclass(frozen=True)
 class ActivationConfig:
-  """Resolved spec and routing mode of an activation.
+  """Resolved spec, routing mode, and memory space of an activation.
 
   When `spec.quant` is `LaneStridedQuantSpec`, each row in compact layout
-  `[m, n // (packing * lanes) + 1, packing, lanes]` stores its logical chunks
-  followed by one trailing chunk of `f32` per-lane scales (`absmax /
-  dtype_max`, with lane `l` covering columns `l, l + lanes, ...`). Because the
-  trailing chunk stores `f32` bit patterns inside a narrow-dtype buffer,
-  consumers must reinterpret that chunk as raw bytes rather than narrow-float
-  values.
+  `[m, n // (packing * lanes) + num_blocks, packing, lanes]` interleaves
+  `num_blocks = n // block_col_size` blocks, each holding `block_col_size //
+  (packing * lanes)` payload chunks followed by one chunk of `f32` per-lane
+  scales (`absmax / dtype_max`, with lane `l` covering columns `l, l + lanes,
+  ...` within that block). Because scale chunks store `f32` bit patterns inside
+  a narrow-dtype buffer, consumers must reinterpret them as raw bytes rather
+  than narrow-float values.
   """
 
   spec: tensor_spec.ActivationSpec
   mode: RoutingMode
+  memory_space: pltpu.MemorySpace
 
 
 @dataclass_util.require_no_default
@@ -239,7 +344,21 @@ class RoutingGmmConfig:
   compute: ComputeConfig
   compute2: ComputeConfig | None
   out: ActivationConfig
-  tpu_info: pltpu.TpuInfo
+  tpu_info: extended_tpu_info.ExtendedTpuInfo
+
+  @property
+  def inter_dtype(self) -> jnp.dtype:
+    """Unquantized activation dtype for intermediates and unquantized outputs."""
+    return plan_lib.inter_dtype(self.spec.x)
+
+  def __post_init__(self) -> None:
+    self._validate_dtypes()
+    self._validate_out()
+    self._validate_tiling()
+    self._validate_buffers()
+    plan_lib.check_smem(
+        plan_lib.smem_estimate(self.spec, self.plan), self.tpu_info
+    )
 
   @classmethod
   def create(
@@ -248,12 +367,9 @@ class RoutingGmmConfig:
       spec: gmm_spec_lib.RoutingGmmSpec,
       out_format: out_format_lib.ResolvedActivationFormat,
       plan: plan_lib.ResolvedGmmPlan,
-      tpu_info: pltpu.TpuInfo,
+      tpu_info: extended_tpu_info.ExtendedTpuInfo,
   ) -> Self:
     """Assembles the config and validates the plan against specs and HW."""
-    if spec.x.quant is not None:
-      # TODO: Load pre-computed scales in compute.
-      raise NotImplementedError("Pre-quantized x is not supported yet.")
     if spec.w2 is not None and (
         spec.w2.dtype != spec.w.dtype
         or type(spec.w2.quant) is not type(spec.w.quant)
@@ -266,6 +382,7 @@ class RoutingGmmConfig:
     compute_cfg = _make_compute_config(
         spec.x.dtype,
         plan.matmul_dtype,
+        x_quant=spec.x.quant,
         w=spec.w,
         acc_dtype=plan.acc_dtype,
         block_size=plan.x_quant_block_size,
@@ -274,7 +391,7 @@ class RoutingGmmConfig:
     compute2_cfg = None
     if spec.w2 is not None and plan.w2_matmul_dtype is not None:
       compute2_cfg = _make_compute_config(
-          spec.x.dtype,
+          plan_lib.inter_dtype(spec.x),
           plan.w2_matmul_dtype,
           w=spec.w2,
           acc_dtype=plan.acc_dtype,
@@ -283,23 +400,29 @@ class RoutingGmmConfig:
       )
     out_spec = _resolve_out_spec(spec=spec, plan=plan, out_format=out_format)
 
-    cfg = cls(
+    return cls(
         spec=spec,
         plan=plan,
-        x=ActivationConfig(spec=spec.x, mode=_resolve_mode(spec.gather)),
+        x=ActivationConfig(
+            spec=spec.x,
+            mode=_resolve_mode(spec.gather),
+            memory_space=pltpu.VMEM if plan.prefetched_x else pltpu.HBM,
+        ),
         compute=compute_cfg,
         compute2=compute2_cfg,
-        out=ActivationConfig(spec=out_spec, mode=_resolve_mode(spec.scatter)),
+        out=ActivationConfig(
+            spec=out_spec,
+            mode=_resolve_mode(spec.scatter),
+            memory_space=pltpu.HBM,
+        ),
         tpu_info=tpu_info,
     )
-    cfg._validate_dtypes()
-    cfg._validate_out()
-    cfg._validate_tiling()
-    cfg._validate_buffers()
-    return cfg
 
   def _validate_dtypes(self) -> None:
     """Validates precision and quantization invariants."""
+    if self.compute.static_quant != self.spec.x.quant:
+      raise ValueError("compute.static_quant must match spec.x.quant.")
+    self._validate_prequantized_x()
     w, w2 = self.spec.w, self.spec.w2
     if (w2 is None) != (self.plan.w2_matmul_dtype is None):
       raise ValueError("w2 and plan.w2_matmul_dtype must be set together.")
@@ -319,7 +442,7 @@ class RoutingGmmConfig:
     ):
       raise ValueError(
           "plan.x_quant_block_size has no effect when neither x nor the w2"
-          " input is quantized."
+          " input is dynamically quantized."
       )
     if self.plan.acc_dtype not in (jnp.bfloat16.dtype, jnp.float32.dtype):
       raise ValueError(
@@ -329,13 +452,41 @@ class RoutingGmmConfig:
     if w2 is not None and self.plan.w2_matmul_dtype is not None:
       _check_lhs_not_narrower(self.plan.w2_matmul_dtype, w2.dtype)
 
+  def _validate_prequantized_x(self) -> None:
+    """Validates pre-quantized `x` against weight shape and plan dtypes."""
+    x_quant = self.compute.static_quant
+    if x_quant is None:
+      return
+    w = self.spec.w
+    if not isinstance(w.quant, tensor_spec.SubchannelQuantSpec):
+      raise NotImplementedError(
+          "Pre-quantized x requires SubchannelQuantSpec weights."
+      )
+    if self.plan.matmul_dtype != self.spec.x.dtype:
+      raise ValueError(
+          f"matmul_dtype ({self.plan.matmul_dtype}) must match pre-quantized x"
+          f" dtype ({self.spec.x.dtype})."
+      )
+    if x_quant.is_replicated_scale and x_quant.block_size < w.in_size:
+      raise ValueError(
+          "is_replicated_scale=True requires a single block covering the"
+          f" full row ({w.in_size}). Got block_size={x_quant.block_size}."
+      )
+    if w.quant.block_size < w.in_size:
+      block_sizes = (x_quant.block_size, w.quant.block_size)
+      if max(block_sizes) % min(block_sizes) != 0:
+        raise ValueError(
+            f"Pre-quantized x block_size ({x_quant.block_size}) and w"
+            f" block_size ({w.quant.block_size}) must divide one another."
+        )
+
   def _validate_block_scaled_dtypes(self) -> None:
     """Validates block-scaled precision and chip invariants."""
     if self.plan.x_quant_block_size is not None:
       raise ValueError(
           "plan.x_quant_block_size is not supported with BlockScaledQuantSpec."
       )
-    if not plan_lib.is_block_scaled_tpu(self.tpu_info):
+    if not self.tpu_info.supports_block_scaled:
       raise NotImplementedError(
           "Block-scaled quantization requires TPU_8T or newer. Got"
           f" {self.tpu_info.chip_version}."
@@ -363,24 +514,47 @@ class RoutingGmmConfig:
       assert self.plan.w2_matmul_dtype is not None
       _validate_block_scaled_weight(self.spec.w2, self.plan.w2_matmul_dtype)
 
+  def _validate_unquantized_out(
+      self, out_spec: tensor_spec.ActivationSpec
+  ) -> None:
+    """Validates unquantized output dtype and stash overrides."""
+    if out_spec.dtype != self.inter_dtype:
+      raise NotImplementedError(
+          "Unquantized output dtype conversion is not supported yet."
+      )
+    if self.plan.num_stash_buffers is not None:
+      raise ValueError(
+          "plan.num_stash_buffers has no effect when output is not quantized."
+      )
+    if self.plan.stash_dtype is not None:
+      raise ValueError(
+          "plan.stash_dtype has no effect when output is not quantized."
+      )
+
   def _validate_out(self) -> None:
     """Validates output dtype, quantization, and chunk alignment."""
     out_spec = self.out.spec
     if out_spec.quant is None:
-      if out_spec.dtype != self.x.spec.dtype:
-        raise NotImplementedError(
-            "Unquantized output dtype conversion is not supported yet."
-        )
-      if self.plan.num_stash_buffers is not None:
-        raise ValueError(
-            "plan.num_stash_buffers has no effect when output is not quantized."
-        )
-      if self.plan.stash_dtype is not None:
-        raise ValueError(
-            "plan.stash_dtype has no effect when output is not quantized."
-        )
-      return
+      self._validate_unquantized_out(out_spec)
+    else:
+      self._validate_quantized_out(out_spec)
 
+    if self.out.mode == RoutingMode.REMOTE:
+      # Ensure a single positive integer (31-bits) can house both
+      # 1. number of devices.
+      # 2. number of maximum possible received rows.
+      if self.remote_sem_shift <= 0 or out_spec.row_size >= (
+          1 << self.remote_sem_shift
+      ):
+        raise ValueError(
+            "Remote scatter semaphore (31 bits) cannot pack"
+            f" size_ep={self.spec.size_ep} and row_size={out_spec.row_size}."
+        )
+
+  def _validate_quantized_out(
+      self, out_spec: tensor_spec.ActivationSpec
+  ) -> None:
+    """Validates quantized output dtype and stash overrides."""
     if self.spec.scatter is None:
       raise NotImplementedError("Quantized output needs a scatter.")
     if not isinstance(out_spec.quant, tensor_spec.LaneStridedQuantSpec):
@@ -408,11 +582,6 @@ class RoutingGmmConfig:
       raise ValueError(
           f"Output cols {self.spec.size_out_n} must fill whole"
           f" {out_spec.dtype} chunks."
-      )
-    if self.num_n != 1:
-      # The per-lane scale is taken over the whole output row.
-      raise NotImplementedError(
-          "A quantized output does not support N dim tiling yet."
       )
     if out_spec.quant.block_col_size != self.plan.tile_n:
       raise ValueError(
@@ -532,6 +701,16 @@ class RoutingGmmConfig:
       raise ValueError(
           "smem_indices=True requires gather or scatter and size_out_m > 0."
       )
+    if self.plan.prefetched_x and (
+        self.x.mode != RoutingMode.LOCAL
+        or self.x.memory_space != pltpu.VMEM
+        or not self.plan.smem_indices
+        or self.spec.x.row_size <= 0
+    ):
+      raise ValueError(
+          "prefetched_x=True requires LOCAL input routing in VMEM,"
+          " smem_indices=True, and size_m > 0."
+      )
 
   @property
   def idx_window(self) -> IndexWindow:
@@ -594,11 +773,20 @@ class RoutingGmmConfig:
     return name
 
   @property
+  def remote_sem_shift(self) -> int:
+    """Bit shift separating peer arrival count and received row count."""
+    # Following upper bits are used to keep track of number of devices that has
+    # sent semaphore to the current device.
+    # TODO: Optimize further so that only (size_ep - 1).bit_length()
+    # number of bits are needed.
+    return 31 - self.spec.size_ep.bit_length()
+
+  @property
   def kernel_metadata(self) -> dict[str, str]:
     """The JSON-serialized config metadata for XProf."""
 
     def to_json(obj: object) -> object:
-      if isinstance(obj, pltpu.TpuInfo):
+      if isinstance(obj, extended_tpu_info.ExtendedTpuInfo):
         return str(obj.chip_version)
       if dataclasses.is_dataclass(obj):
         return vars(obj)

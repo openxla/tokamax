@@ -302,6 +302,36 @@ class BenchmarkingTest(parameterized.TestCase):
         with benchmarking.XprofProfileSession(use_jax_profiler=True):
           pass
 
+  def test_missing_xprof_raises_on_explicit_xprof_methods(self):
+    f, x = benchmarking.standardize_function(
+        lambda a: a + 1.0, jnp.ones((8, 8))
+    )
+    with mock.patch.object(benchmarking, 'get_kernel_stats_tool', None):
+      with self.assertRaisesRegex(ImportError, 'requires the xprof package'):
+        with benchmarking.XprofProfileSession(hermetic=True):
+          pass
+      with self.assertRaisesRegex(ImportError, 'requires the xprof package'):
+        benchmarking.xprof_timer(jax.jit(f), x)
+      run = benchmarking.compile_benchmark(f, x)
+      for explicit_method in ('xprof', 'hermetic_xprof'):
+        with self.assertRaisesRegex(ImportError, 'requires the xprof package'):
+          run(x, method=explicit_method)
+
+  def test_missing_xprof_default_method(self):
+    f, x = benchmarking.standardize_function(lambda: jnp.ones((8, 8)))
+    run = benchmarking.compile_benchmark(f, x)
+    with mock.patch.object(benchmarking, 'get_kernel_stats_tool', None):
+      with self.subTest('cpu_defaults_to_wallclock'):
+        with mock.patch.object(jax, 'default_backend', return_value='cpu'):
+          bench = run(x, iterations=2, method=None)
+        self.assertLen(bench.evaluation_times_ms, 2)
+      with self.subTest('tpu_default_raises_import_error'):
+        with mock.patch.object(jax, 'default_backend', return_value='tpu'):
+          with self.assertRaisesRegex(
+              ImportError, 'requires the xprof package'
+          ):
+            run(x, iterations=2, method=None)
+
 
 if __name__ == '__main__':
   absltest.main()

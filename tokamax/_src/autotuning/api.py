@@ -44,7 +44,9 @@ def _serialize_bound_args_autotuning_data(
     value: BoundArgsAutotuningData, info
 ) -> tuple[dict[str, Any], dict[str, Any]]:
   ba, data = value
-  ba = ba.replace(op=ba.op.replace(config=None, vjp=None))
+  ba = ba.replace(
+      op=ba.op.replace(config=None, vjp=None, residual_checkpoint_name=None)
+  )
   ba_data = _BOUND_ARGS_ADAPTER.dump_python(ba, info)
   del ba_data["op"]["config"]
   del ba_data["op"]["vjp"]
@@ -214,7 +216,11 @@ def dump_bound_args_to_json(bound_args: Sequence[op_lib.BoundArguments]) -> str:
       bound_arg: op_lib.BoundArguments,
   ) -> op_lib.BoundArguments:
     """Strips the VJP and config from the BoundArguments."""
-    return bound_arg.replace(op=bound_arg.op.replace(vjp=None, config=None))
+    return bound_arg.replace(
+        op=bound_arg.op.replace(
+            vjp=None, config=None, residual_checkpoint_name=None
+        )
+    )
 
   json_list = [
       op_lib.BOUND_ARGS_ADAPTER.dump_python(bound_arg, mode="json")

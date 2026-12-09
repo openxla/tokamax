@@ -37,11 +37,11 @@ class OutputReduceProdTest(parameterized.TestCase):
   def test_prod_cases(self, case: helper_cases.Case):
     case_inputs = combine_test_lib.ReduceCase.make_case(case, seed=54321)
     xla = helper_util.Timed.create(
-        helper_reference.xla_output_reduce_unpack,
-        case_inputs.rows_clean_compact,
+        helper_reference.reference_output_reduce_unpack,
+        case_inputs.rows_compact,
         case_inputs.topk_weights,
         case_inputs.topk_indices,
-        case_inputs.group_offset.reshape(()),
+        case_inputs.group_offset,
         num_local_experts=case_inputs.num_local_experts,
     )
     timed_kernel = helper_util.Timed.create(
@@ -52,11 +52,10 @@ class OutputReduceProdTest(parameterized.TestCase):
         case_inputs.group_offset,
         num_local_experts=case_inputs.num_local_experts,
     )
-    case_inputs.assert_close(timed_kernel.fn(timed_kernel.args))
-    logging.info("xla: %.1f us", xla.latency_us())
-    logging.info(
-        "kernel: %.1f us %s", timed_kernel.latency_us(), timed_kernel.trace()
-    )
+    actual, kernel_us = timed_kernel.profile()
+    case_inputs.assert_close(actual)
+    logging.info("xla: %.1f us", xla.profile(trace=False)[1])
+    logging.info("kernel: %.1f us", kernel_us)
 
 
 if __name__ == "__main__":

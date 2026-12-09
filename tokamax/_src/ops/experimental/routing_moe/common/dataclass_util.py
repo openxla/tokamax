@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
-"""Decorators enforcing invariants on unresolved and resolved dataclasses."""
+"""Decorators enforcing invariants on unresolved and companion dataclasses."""
 
 from collections.abc import Callable, Sequence
 import dataclasses
@@ -71,10 +70,7 @@ def resolves_from[T: type[Any]](
     raise ValueError(
         f"Unknown dropped fields {unknown} not on {unresolved_cls.__name__}."
     )
-  if (
-      dropped_names
-      and unresolved_names[-len(dropped_names) :] != dropped_names
-  ):
+  if dropped_names and unresolved_names[-len(dropped_names) :] != dropped_names:
     raise ValueError(
         f"Dropped fields {dropped_names} must appear at the end of"
         f" {unresolved_cls.__name__}, got {unresolved_names}."
@@ -92,5 +88,94 @@ def resolves_from[T: type[Any]](
           f" {unresolved_cls.__name__} fields {expected_names} in exact order."
       )
     return resolved_cls
+
+  return decorator
+
+
+def defaults_for[T: type[Any]](
+    unresolved_cls: type[Any],
+    *,
+    heuristic: Sequence[str] = (),
+    internal: Sequence[str] = (),
+) -> Callable[[T], T]:
+  """Verifies that a defaults dataclass aligns with `unresolved_cls` in order.
+
+  Args:
+    unresolved_cls: Unresolved dataclass whose unset fields default to `None`.
+    heuristic: Field names on `unresolved_cls` resolved by heuristic instead of
+      having a static or hardware-only default, listed in `unresolved_cls` field
+      order.
+    internal: Trailing field names on the defaults dataclass that hold planner
+      baselines not exposed on `unresolved_cls`.
+
+  Returns:
+    Class decorator enforcing default, partition, and field-order invariants.
+
+  Raises:
+    ValueError: If defaults, `heuristic`/`internal` entries, or field order are
+      invalid.
+  """
+  require_none_default(unresolved_cls)
+  unresolved_names = tuple(f.name for f in dataclasses.fields(unresolved_cls))
+  heuristic_names = tuple(heuristic)
+  internal_names = tuple(internal)
+
+  unknown = [name for name in heuristic_names if name not in unresolved_names]
+  if unknown:
+    raise ValueError(
+        f"Unknown heuristic fields {unknown} not on {unresolved_cls.__name__}."
+    )
+  heuristic_set = set(heuristic_names)
+  if len(heuristic_set) != len(heuristic_names):
+    raise ValueError(
+        f"Duplicate heuristic fields {heuristic_names} for"
+        f" {unresolved_cls.__name__}."
+    )
+  expected_heuristic = tuple(
+      name for name in unresolved_names if name in heuristic_set
+  )
+  if heuristic_names != expected_heuristic:
+    raise ValueError(
+        f"Heuristic fields {heuristic_names} must match"
+        f" {unresolved_cls.__name__} field order {expected_heuristic}."
+    )
+  if len(set(internal_names)) != len(internal_names):
+    raise ValueError(
+        f"Duplicate internal fields {internal_names} for"
+        f" {unresolved_cls.__name__}."
+    )
+  overlapping_internal = [
+      name for name in internal_names if name in unresolved_names
+  ]
+  if overlapping_internal:
+    raise ValueError(
+        f"Internal fields {overlapping_internal} must not exist on"
+        f" {unresolved_cls.__name__}."
+    )
+  expected_plan_names = tuple(
+      name for name in unresolved_names if name not in heuristic_set
+  )
+
+  def decorator(defaults_cls: T) -> T:
+    require_no_default(defaults_cls)
+    defaults_names = tuple(f.name for f in dataclasses.fields(defaults_cls))
+    if (
+        internal_names
+        and defaults_names[-len(internal_names) :] != internal_names
+    ):
+      raise ValueError(
+          f"Internal fields {internal_names} must appear at the end of"
+          f" {defaults_cls.__name__}, got {defaults_names}."
+      )
+    non_internal_names = defaults_names[
+        : len(defaults_names) - len(internal_names)
+    ]
+    if non_internal_names != expected_plan_names:
+      raise ValueError(
+          f"{defaults_cls.__name__} fields {non_internal_names} must match"
+          f" {unresolved_cls.__name__} non-heuristic fields"
+          f" {expected_plan_names} in exact order."
+      )
+    return defaults_cls
 
   return decorator

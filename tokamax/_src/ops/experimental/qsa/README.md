@@ -1,0 +1,43 @@
+# Query-Selected Sparse Attention (QSA)
+
+## High-Level Summary
+
+- Model-agnostic composite attention layer: each query attends to top-k selected
+  KV blocks plus its own open tail block.
+- Composes existing Tokamax kernels instead of forking them:
+  - Attention runs on `batched_rpa` over a `compress_ratio`-token virtual-page
+    view of the main KV pool.
+  - Block selection sits behind `select_blocks`, making it easy to swap in a
+    fused indexer kernel.
+- Parameterized via `QsaConfig` (head counts/dims, `compress_ratio`,
+  `topk_blocks`, RoPE/norm params, KV layout).
+
+## Status & Roadmap
+
+- **v1 (current):** `q_len = 1` per query token (dense + sparse in one
+  `batched_rpa` path), pure-JAX `select_blocks` placeholder, XLA scatter
+  writebacks, bfloat16 and FP8 main pools, float32 reference.
+- **Next:** swap `select_blocks` to fused `lightning_indexer` once
+  QSA-compatible, cross-layer schedule reuse, and v2 grouped query blocks
+  (`BQ = 16` prefill / `BQ = 4` verify) with a 2D query-by-page mask.
+
+## Folder Structure
+
+```text
+qsa/
+├── common/
+│   ├── batch.py: Ragged batch -> per-token request IDs and positions.
+│   └── config.py: `QsaConfig`, main-pool row layout, and input validation.
+├── index_cache/
+│   └── update.py: RoPE, RMSNorm, block pooling, and paged index pool updates.
+├── layer/
+│   └── qsa.py: `qsa_attention` entry point, KV write, and `select_blocks`.
+├── page_table/
+│   └── virtual_pages.py: Dense + sparse virtual page table construction.
+├── reference.py: Float32 pure-JAX reference implementation.
+└── test/
+    ├── index_cache_test.py: Index cache, block selection, and reference.
+    ├── kv_write_test.py: Main-pool layout parity and token chunking.
+    ├── page_table_test.py: Config, batch metadata, and virtual page tables.
+    └── qsa_layer_test.py: End-to-end TPU tests against the reference.
+```

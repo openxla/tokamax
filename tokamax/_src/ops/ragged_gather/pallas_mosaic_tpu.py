@@ -80,4 +80,7 @@ class PallasTpuRaggedGather[C](base.RaggedGather[C]):
 
   @override
   def supported_on(self, device) -> bool:
-    return device.platform == "tpu" and pltpu.get_tpu_info().generation >= 5
+    if device.platform != "tpu":
+      return False
+    with jax.default_device(device):
+      return pltpu.get_tpu_info().generation >= 5

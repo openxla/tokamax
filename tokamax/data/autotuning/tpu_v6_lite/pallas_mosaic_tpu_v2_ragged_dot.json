@@ -1790,5 +1790,630 @@
       "metadata": {},
       "peak_memory_mb": 1073.742848
     }
+  },
+  "{\"lhs\":\"bf16[98304,7168]\",\"rhs\":{\"qvalue\":\"f8_e4m3fn[24,7168,6144]\",\"scale\":\"bf16[24,14,6144]\",\"zero_point\":null,\"qtype\":\"float8_e4m3fn\"},\"group_sizes\":[4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096],\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[1]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":null,\"zero_initialize\":true,\"fuse_gateup_activation\":\"silu\"}": {
+    "{\"tile_m\":1024,\"tile_k\":7168,\"tile_n\":1024,\"bucket_base\":1024,\"lhs_buffer_count\":2}": {
+      "compile_time_ms": 115548.81451744586,
+      "lower_time_ms": 81650.38823988289,
+      "evaluation_times_ms": [
+        9.735,
+        9.734,
+        9.737,
+        9.738,
+        9.737
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3090.875904
+    }
+  },
+  "{\"lhs\":\"bf16[98304,7168]\",\"rhs\":{\"qvalue\":\"f8_e4m3fn[24,7168,6144]\",\"scale\":\"bf16[24,14,6144]\",\"zero_point\":null,\"qtype\":\"float8_e4m3fn\"},\"group_sizes\":{\"num_groups\":24,\"total_size\":98304},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[1]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":null,\"zero_initialize\":true,\"fuse_gateup_activation\":\"silu\"}": {
+    "{\"tile_m\":256,\"tile_k\":7168,\"tile_n\":1536,\"bucket_base\":64,\"lhs_buffer_count\":2}": {
+      "compile_time_ms": 86907.33502618968,
+      "lower_time_ms": 169081.0092855245,
+      "evaluation_times_ms": [
+        10.38,
+        10.379,
+        10.377,
+        10.379,
+        10.379
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3090.875904
+    }
+  },
+  "{\"lhs\":\"bf16[98304,3072]\",\"rhs\":{\"qvalue\":\"f8_e4m3fn[24,3072,7168]\",\"scale\":\"bf16[24,6,7168]\",\"zero_point\":null,\"qtype\":\"float8_e4m3fn\"},\"group_sizes\":[4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096,4096],\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[1]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":null,\"zero_initialize\":true,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":512,\"tile_k\":3072,\"tile_n\":7168,\"bucket_base\":512,\"lhs_buffer_count\":3}": {
+      "compile_time_ms": 9468.61168788746,
+      "lower_time_ms": 72480.35437008366,
+      "evaluation_times_ms": [
+        4.891,
+        4.89,
+        4.89,
+        4.89,
+        4.891
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2552.07168
+    }
+  },
+  "{\"lhs\":\"bf16[98304,3072]\",\"rhs\":{\"qvalue\":\"f8_e4m3fn[24,3072,7168]\",\"scale\":\"bf16[24,6,7168]\",\"zero_point\":null,\"qtype\":\"float8_e4m3fn\"},\"group_sizes\":{\"num_groups\":24,\"total_size\":98304},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[1]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":null,\"zero_initialize\":true,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":256,\"tile_k\":3072,\"tile_n\":7168,\"bucket_base\":64,\"lhs_buffer_count\":3}": {
+      "compile_time_ms": 61388.25808977708,
+      "lower_time_ms": 58267.17586629093,
+      "evaluation_times_ms": [
+        5.145,
+        5.146,
+        5.147,
+        5.147,
+        5.147
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2552.07168
+    }
+  },
+  "{\"lhs\":\"bf16[40960,8192]\",\"rhs\":{\"qvalue\":\"f8_e4m3fn[16,8192,4096]\",\"scale\":\"bf16[16,32,4096]\",\"zero_point\":null,\"qtype\":\"float8_e4m3fn\"},\"group_sizes\":[2560,2560,2560,2560,2560,2560,2560,2560,2560,2560,2560,2560,2560,2560,2560,2560],\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[1]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":null,\"zero_initialize\":true,\"fuse_gateup_activation\":\"silu\"}": {
+    "{\"tile_m\":512,\"tile_k\":8192,\"tile_n\":1024,\"bucket_base\":512,\"lhs_buffer_count\":3}": {
+      "compile_time_ms": 6228.607576107606,
+      "lower_time_ms": 189502.17443099245,
+      "evaluation_times_ms": [
+        3.155,
+        3.154,
+        3.154,
+        3.155,
+        3.155
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1388.315648
+    },
+    "{\"tile_m\":512,\"tile_k\":4096,\"tile_n\":1024,\"bucket_base\":512,\"lhs_buffer_count\":2}": {
+      "compile_time_ms": 113841.22477611527,
+      "lower_time_ms": 162394.01056431234,
+      "evaluation_times_ms": [
+        3.235,
+        3.235,
+        3.235,
+        3.234,
+        3.234
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1388.315648
+    }
+  },
+  "{\"lhs\":\"bf16[40960,8192]\",\"rhs\":{\"qvalue\":\"f8_e4m3fn[16,8192,4096]\",\"scale\":\"bf16[16,32,4096]\",\"zero_point\":null,\"qtype\":\"float8_e4m3fn\"},\"group_sizes\":{\"num_groups\":16,\"total_size\":40960},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[1]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":null,\"zero_initialize\":true,\"fuse_gateup_activation\":\"silu\"}": {
+    "{\"tile_m\":256,\"tile_k\":8192,\"tile_n\":2048,\"bucket_base\":128,\"lhs_buffer_count\":2}": {
+      "compile_time_ms": 54054.00194693357,
+      "lower_time_ms": 263424.3358538952,
+      "evaluation_times_ms": [
+        3.331,
+        3.33,
+        3.33,
+        3.331,
+        3.331
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1388.315648
+    },
+    "{\"tile_m\":256,\"tile_k\":8192,\"tile_n\":1024,\"bucket_base\":64,\"lhs_buffer_count\":3}": {
+      "compile_time_ms": 109336.64488513023,
+      "lower_time_ms": 298699.87127091736,
+      "evaluation_times_ms": [
+        3.426,
+        3.427,
+        3.426,
+        3.425,
+        3.426
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1388.315648
+    }
+  },
+  "{\"lhs\":\"bf16[131072,8192]\",\"rhs\":{\"qvalue\":\"f8_e4m3fn[16,8192,4096]\",\"scale\":\"bf16[16,32,4096]\",\"zero_point\":null,\"qtype\":\"float8_e4m3fn\"},\"group_sizes\":[8192,8192,8192,8192,8192,8192,8192,8192,8192,8192,8192,8192,8192,8192,8192,8192],\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[1]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":null,\"zero_initialize\":true,\"fuse_gateup_activation\":\"silu\"}": {
+    "{\"tile_m\":512,\"tile_k\":8192,\"tile_n\":1024,\"bucket_base\":512,\"lhs_buffer_count\":3}": {
+      "compile_time_ms": 101785.63156699965,
+      "lower_time_ms": 120584.86390500002,
+      "evaluation_times_ms": [
+        10.027,
+        10.032,
+        10.038,
+        10.036,
+        10.038
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3233.809408
+    }
+  },
+  "{\"lhs\":\"bf16[131072,8192]\",\"rhs\":{\"qvalue\":\"f8_e4m3fn[16,8192,4096]\",\"scale\":\"bf16[16,32,4096]\",\"zero_point\":null,\"qtype\":\"float8_e4m3fn\"},\"group_sizes\":{\"num_groups\":16,\"total_size\":131072},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[1]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":null,\"zero_initialize\":true,\"fuse_gateup_activation\":\"silu\"}": {
+    "{\"tile_m\":256,\"tile_k\":8192,\"tile_n\":2048,\"bucket_base\":128,\"lhs_buffer_count\":2}": {
+      "compile_time_ms": 47499.68420500045,
+      "lower_time_ms": 238410.4501710008,
+      "evaluation_times_ms": [
+        10.294,
+        10.29,
+        10.291,
+        10.29,
+        10.292
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3233.809408
+    },
+    "{\"tile_m\":512,\"tile_k\":8192,\"tile_n\":1024,\"bucket_base\":512,\"lhs_buffer_count\":3}": {
+      "compile_time_ms": 121000.74719300028,
+      "lower_time_ms": 91495.63443599982,
+      "evaluation_times_ms": [
+        10.412,
+        10.414,
+        10.418,
+        10.42,
+        10.419
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3233.809408
+    }
+  },
+  "{\"lhs\":\"bf16[262144,7168]\",\"rhs\":\"bf16[256,256,7168]\",\"group_sizes\":{\"num_groups\":256,\"total_size\":262144},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[2]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":512,\"tile_k\":7168,\"tile_n\":256,\"bucket_base\":512,\"lhs_buffer_count\":3}": {
+      "compile_time_ms": 12729.334874078631,
+      "lower_time_ms": 22145.49676515162,
+      "evaluation_times_ms": [
+        3.308,
+        3.31,
+        3.308,
+        3.308,
+        3.309
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4831.839744
+    }
+  },
+  "{\"lhs\":\"bf16[262144,256]\",\"rhs\":\"bf16[262144,7168]\",\"group_sizes\":{\"num_groups\":256,\"total_size\":262144},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":256,\"tile_k\":256,\"tile_n\":7168,\"bucket_base\":256,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 12116.177225000683,
+      "lower_time_ms": 15583.487678999518,
+      "evaluation_times_ms": [
+        3.645,
+        3.647,
+        3.65,
+        3.647,
+        3.649
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4831.839744
+    },
+    "{\"tile_m\":256,\"tile_k\":256,\"tile_n\":7168,\"bucket_base\":64,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 5456.115269567817,
+      "lower_time_ms": 4839.66537611559,
+      "evaluation_times_ms": [
+        3.663,
+        3.666,
+        3.658,
+        3.66,
+        3.667
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4831.839744
+    }
+  },
+  "{\"lhs\":\"bf16[262144,7168]\",\"rhs\":\"bf16[256,1024,7168]\",\"group_sizes\":{\"num_groups\":256,\"total_size\":262144},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[2]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":1024,\"tile_k\":7168,\"tile_n\":1024,\"bucket_base\":512,\"lhs_buffer_count\":3}": {
+      "compile_time_ms": 23231.023074127734,
+      "lower_time_ms": 25144.309476949275,
+      "evaluation_times_ms": [
+        5.781,
+        5.78,
+        5.779,
+        5.781,
+        5.777
+      ],
+      "metadata": {},
+      "peak_memory_mb": 8053.065216
+    }
+  },
+  "{\"lhs\":\"bf16[262144,1024]\",\"rhs\":\"bf16[262144,7168]\",\"group_sizes\":{\"num_groups\":256,\"total_size\":262144},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":256,\"tile_k\":1024,\"tile_n\":7168,\"bucket_base\":256,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 10935.046499999771,
+      "lower_time_ms": 21488.660082000024,
+      "evaluation_times_ms": [
+        7.484,
+        7.482,
+        7.485,
+        7.486,
+        7.487
+      ],
+      "metadata": {},
+      "peak_memory_mb": 8053.065216
+    },
+    "{\"tile_m\":512,\"tile_k\":1024,\"tile_n\":7168,\"bucket_base\":512,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 14323.041781783104,
+      "lower_time_ms": 26265.252436045557,
+      "evaluation_times_ms": [
+        7.493,
+        7.494,
+        7.496,
+        7.496,
+        7.496
+      ],
+      "metadata": {},
+      "peak_memory_mb": 8053.065216
+    }
+  },
+  "{\"lhs\":\"bf16[262144,1024]\",\"rhs\":\"bf16[256,7168,1024]\",\"group_sizes\":{\"num_groups\":256,\"total_size\":262144},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[2]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":512,\"tile_k\":1024,\"tile_n\":7168,\"bucket_base\":512,\"lhs_buffer_count\":2}": {
+      "compile_time_ms": 27293.53175405413,
+      "lower_time_ms": 15333.087631966919,
+      "evaluation_times_ms": [
+        6.702,
+        6.697,
+        6.698,
+        6.7,
+        6.698
+      ],
+      "metadata": {},
+      "peak_memory_mb": 8053.065216
+    }
+  },
+  "{\"lhs\":\"bf16[262144,7168]\",\"rhs\":\"bf16[262144,1024]\",\"group_sizes\":{\"num_groups\":256,\"total_size\":262144},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":256,\"tile_k\":7168,\"tile_n\":1024,\"bucket_base\":256,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 11437.874705065042,
+      "lower_time_ms": 22169.030665419996,
+      "evaluation_times_ms": [
+        7.561,
+        7.558,
+        7.558,
+        7.556,
+        7.558
+      ],
+      "metadata": {},
+      "peak_memory_mb": 8053.065216
+    }
+  },
+  "{\"lhs\":\"bf16[524288,1536]\",\"rhs\":\"bf16[128,4096,1536]\",\"group_sizes\":{\"num_groups\":128,\"total_size\":524288},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[2]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":1024,\"tile_k\":1536,\"tile_n\":4096,\"bucket_base\":512,\"lhs_buffer_count\":2}": {
+      "compile_time_ms": 18407.817346043885,
+      "lower_time_ms": 17674.958435003646,
+      "evaluation_times_ms": [
+        8.039,
+        8.039,
+        8.041,
+        8.04,
+        8.038
+      ],
+      "metadata": {},
+      "peak_memory_mb": 7516.193792
+    }
+  },
+  "{\"lhs\":\"bf16[524288,4096]\",\"rhs\":\"bf16[524288,1536]\",\"group_sizes\":{\"num_groups\":128,\"total_size\":524288},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":512,\"tile_k\":4096,\"tile_n\":1536,\"bucket_base\":256,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 27615.87433202658,
+      "lower_time_ms": 15985.866546048783,
+      "evaluation_times_ms": [
+        8.937,
+        8.936,
+        8.936,
+        8.935,
+        8.936
+      ],
+      "metadata": {},
+      "peak_memory_mb": 7516.193792
+    }
+  },
+  "{\"lhs\":\"bf16[524288,4096]\",\"rhs\":\"bf16[128,1536,4096]\",\"group_sizes\":{\"num_groups\":128,\"total_size\":524288},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[2]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":1024,\"tile_k\":4096,\"tile_n\":1536,\"bucket_base\":256,\"lhs_buffer_count\":3}": {
+      "compile_time_ms": 20809.222490992397,
+      "lower_time_ms": 19167.68702864647,
+      "evaluation_times_ms": [
+        7.916,
+        7.914,
+        7.917,
+        7.917,
+        7.916
+      ],
+      "metadata": {},
+      "peak_memory_mb": 7516.193792
+    },
+    "{\"tile_m\":null,\"tile_k\":null,\"tile_n\":null,\"bucket_base\":null,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 28808.691704995,
+      "lower_time_ms": 35388.96971894428,
+      "evaluation_times_ms": [
+        7.946,
+        7.948,
+        7.946,
+        7.946,
+        7.947
+      ],
+      "metadata": {},
+      "peak_memory_mb": 7516.193792
+    }
+  },
+  "{\"lhs\":\"bf16[524288,1536]\",\"rhs\":\"bf16[524288,4096]\",\"group_sizes\":{\"num_groups\":128,\"total_size\":524288},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":null,\"tile_k\":null,\"tile_n\":null,\"bucket_base\":null,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 8693.692040629685,
+      "lower_time_ms": 4264.085152186453,
+      "evaluation_times_ms": [
+        8.63,
+        8.631,
+        8.63,
+        8.631,
+        8.63
+      ],
+      "metadata": {},
+      "peak_memory_mb": 7516.193792
+    },
+    "{\"tile_m\":512,\"tile_k\":1536,\"tile_n\":4096,\"bucket_base\":256,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 9916.770406998694,
+      "lower_time_ms": 11084.436987992376,
+      "evaluation_times_ms": [
+        8.643,
+        8.644,
+        8.646,
+        8.644,
+        8.647
+      ],
+      "metadata": {},
+      "peak_memory_mb": 7516.193792
+    }
+  },
+  "{\"lhs\":\"bf16[262144,4096]\",\"rhs\":\"bf16[128,1536,4096]\",\"group_sizes\":{\"num_groups\":128,\"total_size\":262144},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[2]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":null,\"tile_k\":null,\"tile_n\":null,\"bucket_base\":null,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 23277.500421740115,
+      "lower_time_ms": 19864.265566226095,
+      "evaluation_times_ms": [
+        4.132,
+        4.128,
+        4.132,
+        4.131,
+        4.13
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4563.403776
+    }
+  },
+  "{\"lhs\":\"bf16[262144,1536]\",\"rhs\":\"bf16[262144,4096]\",\"group_sizes\":{\"num_groups\":128,\"total_size\":262144},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":null,\"tile_k\":null,\"tile_n\":null,\"bucket_base\":null,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 20399.97652999591,
+      "lower_time_ms": 7604.702778044157,
+      "evaluation_times_ms": [
+        4.785,
+        4.784,
+        4.786,
+        4.784,
+        4.785
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4563.403776
+    },
+    "{\"tile_m\":512,\"tile_k\":1536,\"tile_n\":4096,\"bucket_base\":256,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 11305.770147126168,
+      "lower_time_ms": 16599.843431729823,
+      "evaluation_times_ms": [
+        4.809,
+        4.812,
+        4.81,
+        4.812,
+        4.811
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4563.403776
+    }
+  },
+  "{\"lhs\":\"bf16[131072,2048]\",\"rhs\":\"bf16[128,7168,2048]\",\"group_sizes\":{\"num_groups\":128,\"total_size\":131072},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[2]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":512,\"tile_k\":2048,\"tile_n\":7168,\"bucket_base\":256,\"lhs_buffer_count\":3}": {
+      "compile_time_ms": 22141.868461854756,
+      "lower_time_ms": 12723.268757108599,
+      "evaluation_times_ms": [
+        5.536,
+        5.534,
+        5.536,
+        5.534,
+        5.534
+      ],
+      "metadata": {},
+      "peak_memory_mb": 6174.016512
+    }
+  },
+  "{\"lhs\":\"bf16[131072,7168]\",\"rhs\":\"bf16[131072,2048]\",\"group_sizes\":{\"num_groups\":128,\"total_size\":131072},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":512,\"tile_k\":1792,\"tile_n\":2048,\"bucket_base\":256,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 12219.81651103124,
+      "lower_time_ms": 11656.992616131902,
+      "evaluation_times_ms": [
+        7.055,
+        7.059,
+        7.055,
+        7.055,
+        7.059
+      ],
+      "metadata": {},
+      "peak_memory_mb": 6174.016512
+    }
+  },
+  "{\"lhs\":\"bf16[65536,7168]\",\"rhs\":\"bf16[65536,2048]\",\"group_sizes\":{\"num_groups\":256,\"total_size\":65536},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":512,\"tile_k\":3584,\"tile_n\":2048,\"bucket_base\":512,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 19566.164498000944,
+      "lower_time_ms": 13403.958168000827,
+      "evaluation_times_ms": [
+        6.3,
+        6.302,
+        6.299,
+        6.3,
+        6.301
+      ],
+      "metadata": {},
+      "peak_memory_mb": 8724.153856
+    }
+  },
+  "{\"lhs\":\"bf16[262144,7168]\",\"rhs\":\"bf16[256,512,7168]\",\"group_sizes\":{\"num_groups\":256,\"total_size\":262144},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[2]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":1024,\"tile_k\":7168,\"tile_n\":512,\"bucket_base\":256,\"lhs_buffer_count\":3}": {
+      "compile_time_ms": 17319.520360999377,
+      "lower_time_ms": 13953.557868000644,
+      "evaluation_times_ms": [
+        4.026,
+        4.028,
+        4.038,
+        4.025,
+        4.039
+      ],
+      "metadata": {},
+      "peak_memory_mb": 5905.581568
+    }
+  },
+  "{\"lhs\":\"bf16[262144,512]\",\"rhs\":\"bf16[262144,7168]\",\"group_sizes\":{\"num_groups\":256,\"total_size\":262144},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":256,\"tile_k\":512,\"tile_n\":7168,\"bucket_base\":128,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 8090.3147460194305,
+      "lower_time_ms": 17015.501840040088,
+      "evaluation_times_ms": [
+        4.583,
+        4.586,
+        4.583,
+        4.589,
+        4.579
+      ],
+      "metadata": {},
+      "peak_memory_mb": 5905.581568
+    },
+    "{\"tile_m\":256,\"tile_k\":512,\"tile_n\":7168,\"bucket_base\":256,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 6022.8341029996955,
+      "lower_time_ms": 18435.37779699909,
+      "evaluation_times_ms": [
+        4.578,
+        4.576,
+        4.579,
+        4.58,
+        4.578
+      ],
+      "metadata": {},
+      "peak_memory_mb": 5905.581568
+    }
+  },
+  "{\"lhs\":\"bf16[262144,1024]\",\"rhs\":\"f32[256,7168,1024]\",\"group_sizes\":[1219,516,78,31,1557,1748,1161,1397,1041,1790,1562,5,1642,64,1397,336,1653,1037,574,809,54,238,1284,1239,1178,734,1909,1878,1313,1245,1318,744,258,1381,1006,594,930,1703,1788,685,1094,616,1138,647,750,1705,435,1193,160,1594,1507,458,1678,112,643,287,862,1525,441,99,774,380,173,1111,572,1287,382,1804,699,202,1204,1775,843,1828,957,814,1187,1905,1817,881,1451,952,1013,1505,794,1406,1362,1785,220,1396,1776,1853,28,1654,1879,1833,284,1862,1704,1575,919,445,1535,1768,509,1032,848,1783,77,1402,1176,54,1377,30,1451,982,1779,126,1611,127,659,824,1850,1076,495,462,1701,432,238,552,1122,1061,1550,1073,552,790,1566,1199,1836,707,1058,1137,1624,278,778,1742,82,1575,795,1589,19,699,150,1249,524,1345,1807,242,1656,113,729,823,936,1870,1485,591,516,1653,1687,978,659,1905,605,349,1685,1555,1279,1835,1773,1433,1648,473,270,1283,1368,319,757,1743,1075,1107,371,1007,1002,170,1880,1094,12,1479,1873,1129,612,359,1288,373,1106,1153,1843,138,957,1425,339,743,120,1390,168,756,1673,904,1747,1466,1753,244,140,134,1664,1214,951,313,1290,609,1361,881,971,1512,177,1108,377,1547,936,1893,350,1844,1534,921,1558,1154,1254,1750,125,1599,731,623,1903,1496,929,127],\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[2]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":1024,\"tile_k\":1024,\"tile_n\":3584,\"bucket_base\":256,\"lhs_buffer_count\":3}": {
+      "compile_time_ms": 23600.128265097737,
+      "lower_time_ms": 24964.681981131434,
+      "evaluation_times_ms": [
+        8.66,
+        8.66,
+        8.655,
+        8.659,
+        8.654
+      ],
+      "metadata": {},
+      "peak_memory_mb": 11811.1616
+    }
+  },
+  "{\"lhs\":\"bf16[262144,7168]\",\"rhs\":\"bf16[262144,1024]\",\"group_sizes\":[1219,516,78,31,1557,1748,1161,1397,1041,1790,1562,5,1642,64,1397,336,1653,1037,574,809,54,238,1284,1239,1178,734,1909,1878,1313,1245,1318,744,258,1381,1006,594,930,1703,1788,685,1094,616,1138,647,750,1705,435,1193,160,1594,1507,458,1678,112,643,287,862,1525,441,99,774,380,173,1111,572,1287,382,1804,699,202,1204,1775,843,1828,957,814,1187,1905,1817,881,1451,952,1013,1505,794,1406,1362,1785,220,1396,1776,1853,28,1654,1879,1833,284,1862,1704,1575,919,445,1535,1768,509,1032,848,1783,77,1402,1176,54,1377,30,1451,982,1779,126,1611,127,659,824,1850,1076,495,462,1701,432,238,552,1122,1061,1550,1073,552,790,1566,1199,1836,707,1058,1137,1624,278,778,1742,82,1575,795,1589,19,699,150,1249,524,1345,1807,242,1656,113,729,823,936,1870,1485,591,516,1653,1687,978,659,1905,605,349,1685,1555,1279,1835,1773,1433,1648,473,270,1283,1368,319,757,1743,1075,1107,371,1007,1002,170,1880,1094,12,1479,1873,1129,612,359,1288,373,1106,1153,1843,138,957,1425,339,743,120,1390,168,756,1673,904,1747,1466,1753,244,140,134,1664,1214,951,313,1290,609,1361,881,971,1512,177,1108,377,1547,936,1893,350,1844,1534,921,1558,1154,1254,1750,125,1599,731,623,1903,1496,929,127],\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":256,\"tile_k\":7168,\"tile_n\":1024,\"bucket_base\":128,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 18933.053948916495,
+      "lower_time_ms": 3439.353666268289,
+      "evaluation_times_ms": [
+        7.494,
+        7.493,
+        7.496,
+        7.495,
+        7.496
+      ],
+      "metadata": {},
+      "peak_memory_mb": 8053.065216
+    },
+    "{\"tile_m\":512,\"tile_k\":3584,\"tile_n\":1024,\"bucket_base\":128,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 20380.713273771107,
+      "lower_time_ms": 6714.0005407854915,
+      "evaluation_times_ms": [
+        7.565,
+        7.557,
+        7.56,
+        7.553,
+        7.561
+      ],
+      "metadata": {},
+      "peak_memory_mb": 8053.065216
+    }
+  },
+  "{\"lhs\":\"bf16[524288,7168]\",\"rhs\":\"bf16[256,7168,2048]\",\"group_sizes\":{\"num_groups\":256,\"total_size\":524288},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[1]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":true,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":null,\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":512,\"tile_k\":7168,\"tile_n\":2048,\"bucket_base\":256,\"lhs_buffer_count\":2}": {
+      "compile_time_ms": 11234.98493200168,
+      "lower_time_ms": 19651.583469938487,
+      "evaluation_times_ms": [
+        23.599,
+        23.662,
+        23.672,
+        23.656,
+        23.674
+      ],
+      "metadata": {},
+      "peak_memory_mb": 19327.3544
+    }
+  },
+  "{\"lhs\":\"f8_e4m3fn[262144,7168]\",\"rhs\":{\"qvalue\":\"f8_e5m2[262144,1024]\",\"scale\":\"f32[1,1024]\",\"zero_point\":null,\"qtype\":\"float8_e5m2\"},\"group_sizes\":[1219,516,78,31,1557,1748,1161,1397,1041,1790,1562,5,1642,64,1397,336,1653,1037,574,809,54,238,1284,1239,1178,734,1909,1878,1313,1245,1318,744,258,1381,1006,594,930,1703,1788,685,1094,616,1138,647,750,1705,435,1193,160,1594,1507,458,1678,112,643,287,862,1525,441,99,774,380,173,1111,572,1287,382,1804,699,202,1204,1775,843,1828,957,814,1187,1905,1817,881,1451,952,1013,1505,794,1406,1362,1785,220,1396,1776,1853,28,1654,1879,1833,284,1862,1704,1575,919,445,1535,1768,509,1032,848,1783,77,1402,1176,54,1377,30,1451,982,1779,126,1611,127,659,824,1850,1076,495,462,1701,432,238,552,1122,1061,1550,1073,552,790,1566,1199,1836,707,1058,1137,1624,278,778,1742,82,1575,795,1589,19,699,150,1249,524,1345,1807,242,1656,113,729,823,936,1870,1485,591,516,1653,1687,978,659,1905,605,349,1685,1555,1279,1835,1773,1433,1648,473,270,1283,1368,319,757,1743,1075,1107,371,1007,1002,170,1880,1094,12,1479,1873,1129,612,359,1288,373,1106,1153,1843,138,957,1425,339,743,120,1390,168,756,1673,904,1747,1466,1753,244,140,134,1664,1214,951,313,1290,609,1361,881,971,1512,177,1108,377,1547,936,1893,350,1844,1534,921,1558,1154,1254,1750,125,1599,731,623,1903,1496,929,127],\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":null,\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":512,\"tile_k\":3584,\"tile_n\":1024,\"bucket_base\":128,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 10976.146274013445,
+      "lower_time_ms": 4764.089089003392,
+      "evaluation_times_ms": [
+        6.643,
+        6.642,
+        6.642,
+        6.647,
+        6.642
+      ],
+      "metadata": {},
+      "peak_memory_mb": 5905.585664
+    }
+  },
+  "{\"lhs\":\"bf16[524288,2048]\",\"rhs\":\"bf16[256,7168,2048]\",\"group_sizes\":{\"num_groups\":256,\"total_size\":524288},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[2]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":512,\"tile_k\":2048,\"tile_n\":7168,\"bucket_base\":256,\"lhs_buffer_count\":3}": {
+      "compile_time_ms": 19153.52960000746,
+      "lower_time_ms": 16272.72576210089,
+      "evaluation_times_ms": [
+        20.012,
+        20.031,
+        20.068,
+        20.072,
+        20.083
+      ],
+      "metadata": {},
+      "peak_memory_mb": 17179.87072
+    }
+  },
+  "{\"lhs\":\"bf16[524288,7168]\",\"rhs\":\"bf16[524288,2048]\",\"group_sizes\":{\"num_groups\":256,\"total_size\":524288},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":512,\"tile_k\":1792,\"tile_n\":2048,\"bucket_base\":256,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 7201.024596113712,
+      "lower_time_ms": 14099.62617396377,
+      "evaluation_times_ms": [
+        23.523,
+        23.52,
+        23.525,
+        23.522,
+        23.523
+      ],
+      "metadata": {},
+      "peak_memory_mb": 17179.87072
+    }
+  },
+  "{\"lhs\":\"bf16[262144,1536]\",\"rhs\":\"bf16[128,4096,1536]\",\"group_sizes\":{\"num_groups\":128,\"total_size\":262144},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[2]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":1024,\"tile_k\":1536,\"tile_n\":4096,\"bucket_base\":512,\"lhs_buffer_count\":2}": {
+      "compile_time_ms": 19923.81917394232,
+      "lower_time_ms": 34356.634550960734,
+      "evaluation_times_ms": [
+        4.286,
+        4.287,
+        4.287,
+        4.288,
+        4.288
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4563.403776
+    }
+  },
+  "{\"lhs\":\"bf16[262144,4096]\",\"rhs\":\"bf16[262144,1536]\",\"group_sizes\":{\"num_groups\":128,\"total_size\":262144},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":false,\"group_offset\":null,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"tile_m\":null,\"tile_k\":null,\"tile_n\":null,\"bucket_base\":null,\"lhs_buffer_count\":null}": {
+      "compile_time_ms": 7890.375397051685,
+      "lower_time_ms": 3657.804189948365,
+      "evaluation_times_ms": [
+        4.92,
+        4.917,
+        4.918,
+        4.919,
+        4.92
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4563.403776
+    }
   }
 }

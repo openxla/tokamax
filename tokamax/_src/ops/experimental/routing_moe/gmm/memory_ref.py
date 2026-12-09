@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Module that encapsulates memory references, BlockSpecs, and DMA logic."""
 
 import abc
@@ -137,20 +136,26 @@ class ContiguousFusedWeightRef[T](SingleWeightRef[T]):
     return layout_util.large_interleave_lane(b_gate, b_up)
 
 
-class _BypassBufferedRef(pltpu.BufferedRef):
-
-  # NOTE: This is extremely hacky and only here until JAX version update
-  # arrives which WILL eliminate the need for this hack.
-  # TODO: Remove this after JAX version update.
-  def __post_init__(self) -> None:
-    # pallas doesn't allow you to set buffer_count > 2 for output refs, so
-    # we override to bypass this check.
-    pass
+def _read_compact_scale_chunks(
+    vmem_ref: hijax.TransformedRef,
+    *,
+    num_logical_chunks: int,
+    num_scale_chunks: int,
+    lanes: int,
+) -> jax.Array:
+  """Loads the trailing `[rows, num_scale_chunks * lanes]` f32 scale chunks."""
+  stride = vmem_ref.shape[1]
+  words = vmem_ref.bitcast(jnp.uint32).reshape(-1, lanes)
+  chunks = [
+      pltpu.bitcast(words[num_logical_chunks + i :: stride], jnp.float32)
+      for i in range(num_scale_chunks)
+  ]
+  return jnp.concat(chunks, axis=-1)
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class RoutingBufferedRef(_BypassBufferedRef):
+class RoutingBufferedRef(pltpu.BufferedRef):
   """Shared interface for routed activation BufferedRef instances.
 
   Attributes:
@@ -189,7 +194,7 @@ class RoutingBufferedRef(_BypassBufferedRef):
       act_cfg: config.ActivationConfig,
       **kwargs: Any,
   ) -> Self:
-    standard_ref = _BypassBufferedRef.create(
+    standard_ref = pltpu.BufferedRef.create(
         spec, dtype_or_type, buffer_type, buffer_count, grid_rank, *args
     )
     return cls(
@@ -207,7 +212,7 @@ class RoutingBufferedRef(_BypassBufferedRef):
       self,
       vmem_ref: hijax.TransformedRef,
       grid_indices: GridIndices,
-  ) -> jax.Array:
+  ) -> tuple[jax.Array, list[jax.Array] | None]:
     """Loads the input tile at `grid_indices` from VMEM into the large layout.
 
     Args:
@@ -215,11 +220,33 @@ class RoutingBufferedRef(_BypassBufferedRef):
       grid_indices: Grid coordinates `(n_id, gm_id, k2_id, k1_id)` of the tile.
 
     Returns:
-      The loaded activation tile in `[rows, tile_k]` large layout.
+      A tuple `(act, act_scales)` with `act` in `[rows, tile_k]` large layout
+      and optional split/broadcast static quantization scales `act_scales`.
     """
     del grid_indices
     assert self.is_input
-    return layout_util.load_compact_to_large(vmem_ref, self.cfg.plan.tile_k)
+    act = layout_util.load_compact_to_large(vmem_ref, self.cfg.plan.tile_k)
+    if self.cfg.compute.static_quant is None:
+      return act, None
+    assert self.cfg.num_k == 1
+    quant = self.act_cfg.spec.quant
+    assert isinstance(quant, spec_lib.SubchannelQuantSpec)
+    raw_scale = _read_compact_scale_chunks(
+        vmem_ref,
+        num_logical_chunks=self.act_cfg.spec.num_logical_chunks,
+        num_scale_chunks=self.act_cfg.spec.num_scale_chunks,
+        lanes=self.cfg.tpu_info.num_lanes,
+    )
+    n_tile = self.cfg.plan.w_tile_n * (2 if self.cfg.spec.is_fused_act else 1)
+    num_split = pl.cdiv(self.cfg.plan.tile_k, quant.block_size)
+    act_scales = layout_util.split_along_lane(
+        raw_scale,
+        num_split,
+        is_replicated=quant.is_replicated_scale,
+        broadcast_size=min(n_tile, self.cfg.tpu_info.mxu_column_size),
+        lanesize=self.cfg.tpu_info.num_lanes,
+    )
+    return act, act_scales
 
   def write_vmem(
       self,
@@ -298,10 +325,10 @@ class IndexBufferedRef(pltpu.BufferedRef):
   """Streams per-row routing indices from HBM into an SMEM ring buffer.
 
   This class is carefully designed to ensure downstream consumer object does
-  not need to know about implementations details about how indices are buffered.
+  not need to know about implementation details about how indices are buffered.
   To do so, we implement following core ideas.
 
-  1: Beside semaphore management, there is no concrete concept of "slots".
+  1: Besides semaphore management, there is no concrete concept of "slots".
     Each copy_in treats the buffer as a continuous memory space and performs
     write with respect to its global memory space without concerning which step
     that this copy_in is being invoked.
@@ -322,7 +349,7 @@ class IndexBufferedRef(pltpu.BufferedRef):
   Here is more concrete example:
 
   In below example, the maximum DMA transfer size is 2 elements and each
-  number indicate indices needed for each step.
+  number indicates indices needed for each step.
   | 0 1 | 1 2 | 2 3 | 3 4 | 4 5 |
 
   If we implement a naive ring buffer, at step 2, the data in SMEM will be
@@ -333,11 +360,11 @@ class IndexBufferedRef(pltpu.BufferedRef):
   1: When copy_in for the step 3 is being done in parallel, it will attempt
     to overwrite the data in "| 1 2 |" into "| 3 4 |" and cause numeric issues.
   2: To ensure local_row_offset + i does not trigger out-of-bound read, it
-    need to introduce idx[(offset + i) % total_buffer_size]
+    needs to introduce idx[(offset + i) % total_buffer_size]
 
   To combat this, we slightly overallocate the buffer than what is strictly
   necessary. For instance, at step 4, the data will look like this (note:
-  acutal allocation introduces even more padding but it was ultimately choosen
+  actual allocation introduces even more padding but it was ultimately chosen
   as it simplified many of the other core logics.)
   | 0 1 | 1 2 | 2 3 || 3 4 |
 
@@ -448,7 +475,7 @@ class IndexBufferedRef(pltpu.BufferedRef):
     pltpu.make_async_copy(copied, copied, sem_recvs.at[slot]).wait()
 
     if self.fetch_offset < 0:
-      # One of the unfortunate side-effect of piggy-backing on emit_pipeline
+      # One of the unfortunate side effect of piggy-backing on emit_pipeline
       # is that it fails to fetch a data for gm_id step because the last fetch
       # ends at (num_gm - 1) - fetch_offset. Therefore, we have to manually
       # perform fetch for the last gm_id.
@@ -534,13 +561,12 @@ class QuantStash:
         ratio=ratio,
     )
 
-  def _stash_slot(self, gm_id: jax.Array | int) -> jax.Array:
-    count = self.stash.shape[0]
-    # Tiles cycle through the stash slots, and adding count keeps the dividend
-    # non-negative when gm_id is -1.
-    return lax.rem(gm_id + count, count)
+  @property
+  def buffer_count(self) -> int:
+    """Number of VMEM stash ring slots."""
+    return int(self.stash.shape[0])
 
-  def store(self, value: jax.Array, gm_id: jax.Array | int) -> None:
+  def store(self, value: jax.Array, slot: jax.Array | int) -> None:
     """Computes quantization scales and stashes `value` and scales in VMEM."""
     quant = self.act_cfg.spec.quant
     assert isinstance(quant, spec_lib.LaneStridedQuantSpec)
@@ -548,7 +574,6 @@ class QuantStash:
     scale, inv_scale = quant_util.compute_scale(
         value, self.act_cfg.spec.dtype, quant
     )
-    slot = self._stash_slot(gm_id)
     rows = value.shape[0]
     stash_dtype = self.stash.dtype
     chunks = jnp.split(value.astype(stash_dtype), self.stash.shape[1], axis=-1)
@@ -564,10 +589,9 @@ class QuantStash:
       self.inv_scale[slot, pl.ds(word, rows, stride=self.ratio)] = packed_inv
 
   def load_and_quantize_rows(
-      self, gm_id: jax.Array | int, first_row: int, num_rows: int
+      self, slot: jax.Array | int, first_row: int, num_rows: int
   ) -> tuple[list[jax.Array], jax.Array]:
     """Loads and quantizes `num_rows` stashed rows starting at `first_row`."""
-    slot = self._stash_slot(gm_id)
     lanes = self.scale.shape[-1]
     stash_dtype = self.stash.dtype
     stash_rows = pl.ds(self.ratio * first_row, self.ratio * num_rows)
@@ -587,7 +611,7 @@ class QuantStash:
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class BranchlessBufferedRef(RoutingBufferedRef):
-  """BufferedRef that performs branchless DMAs to allow matmul overlap.
+  """BufferedRef that performs branchless DMAs (or VMEM gathers) for overlap.
 
   Attributes:
     quant_stash: VMEM stash that quantizes output tiles before copy-out DMAs, or
@@ -605,10 +629,15 @@ class BranchlessBufferedRef(RoutingBufferedRef):
       act_cfg: config.ActivationConfig,
       **kwargs: Any,
   ) -> Self:
-    assert act_cfg.spec.quant is None
-    return super().input(
+    assert act_cfg.spec.quant is None or isinstance(
+        act_cfg.spec.quant, spec_lib.SubchannelQuantSpec
+    )
+    bref = super().input(
         *args, cfg=cfg, act_cfg=act_cfg, quant_stash=None, **kwargs
     )
+    if act_cfg.memory_space == pltpu.VMEM:
+      return dataclasses.replace(bref, sem_recvs=None)
+    return bref
 
   @classmethod
   @override
@@ -619,6 +648,8 @@ class BranchlessBufferedRef(RoutingBufferedRef):
       act_cfg: config.ActivationConfig,
       **kwargs: Any,
   ) -> Self:
+    if act_cfg.memory_space == pltpu.VMEM:
+      raise NotImplementedError("VMEM scatter is not supported yet.")
     quant_stash = (
         QuantStash.create(cfg, act_cfg)
         if act_cfg.spec.quant is not None
@@ -635,7 +666,7 @@ class BranchlessBufferedRef(RoutingBufferedRef):
     window = self.cfg.idx_window
     n_id, *_ = self.metadata_ref.resolve(*grid_indices, dtype=jnp.uint32)
     # Buffer is divided into two where only even/odd n_id can use to avoid
-    # first step of n_id oveerwriting value of last step at n_id - 1.
+    # first step of n_id overwriting value of last step at n_id - 1.
     n_offset = lax.rem(n_id, jnp.uint32(window.num_buffers)) * jnp.uint32(
         window.buffer_size
     )
@@ -661,40 +692,65 @@ class BranchlessBufferedRef(RoutingBufferedRef):
     if self.quant_stash is None:
       super().write_vmem(vmem_ref, value, grid_indices)
     else:
-      self.quant_stash.store(value, grid_indices[1])
+      slot = self.metadata_ref.slot(
+          *grid_indices, self.quant_stash.buffer_count
+      )
+      self.quant_stash.store(value, slot)
+
+  def _copy_in_row(
+      self,
+      src_ref: hijax.TransformedRef,
+      dst_ref: hijax.TransformedRef,
+      src_row: jax.Array,
+      dst_row: int,
+      size: jax.Array,
+      cols_ds: pl.Slice,
+      slot: jax.Array,
+  ) -> None:
+    """Copies one input row `src_row` to VMEM `dst_ref` at `dst_row`."""
+    if self.act_cfg.memory_space == pltpu.VMEM:
+      chunks, stride, lanes = cols_ds.size, dst_ref.shape[1], src_ref.shape[3]
+      src_u32 = src_ref.bitcast(jnp.uint32).reshape(-1, lanes)
+      dst_u32 = dst_ref.bitcast(jnp.uint32).reshape(-1, lanes)
+      src_start = src_row * src_ref.shape[1] + cols_ds.start
+      dst_u32[pl.ds(dst_row * stride, chunks)] = src_u32[
+          pl.ds(src_start, chunks)
+      ]
+      return
+    assert self.sem_recvs is not None
+    pltpu.make_async_copy(
+        src_ref=src_ref.at[pl.ds(src_row, size), cols_ds],
+        dst_ref=dst_ref.at[pl.ds(dst_row, size), pl.ds(0, cols_ds.size)],
+        sem=self.sem_recvs.at[slot],
+    ).start()
 
   @override
   def branchless_copy_in(
       self, src_ref: hijax.TransformedRef, grid_indices: GridIndices
   ) -> None:
-    assert self.sem_recvs is not None
     assert self.idx_ref is not None
 
     slot = self.metadata_ref.slot(*grid_indices, self.buffer_count)
     rows_ds, cols_ds, *_ = self.compute_index(*grid_indices)
-    sem = self.sem_recvs.at[slot]
+    src = src_ref
+    if self.act_cfg.memory_space == pltpu.VMEM:
+      src = pltpu.annotate(src_ref, no_store=True)
     vmem_dst = pltpu.annotate(self._window_ref_at(slot), no_hazard_no_deps=True)
     offset = self._idx_offset(grid_indices, rows_ds)
 
     for r in range(self.cfg.plan.tile_m):
       size = jnp.where(r < rows_ds.size, 1, 0)
       row = self._read_idx(offset, r)
-      pltpu.make_async_copy(
-          src_ref=src_ref.at[pl.ds(row, size), cols_ds],
-          dst_ref=vmem_dst.at[pl.ds(r, size), pl.ds(0, cols_ds.size)],
-          sem=sem,
-      ).start()
+      self._copy_in_row(src, vmem_dst, row, r, size, cols_ds, slot)
 
   @override
   def branchless_copy_out(
       self, dst_ref: hijax.TransformedRef, grid_indices: GridIndices
   ) -> None:
-    assert self.sem_sends is not None
     assert self.idx_ref is not None
 
     slot = self.metadata_ref.slot(*grid_indices, self.buffer_count)
     rows_ds, cols_ds, *_ = self.compute_index(*grid_indices)
-    sem = self.sem_sends.at[slot]
     offset = self._idx_offset(grid_indices, rows_ds)
 
     vmem_src = self._window_ref_at(slot)
@@ -703,13 +759,19 @@ class BranchlessBufferedRef(RoutingBufferedRef):
       # quant_stash writes vmem_src right before the row DMAs below.
       vmem_src = pltpu.annotate(vmem_src, no_hazard_no_deps=True)
 
+    stash_slot = None
+    if self.quant_stash is not None:
+      stash_slot = self.metadata_ref.slot(
+          *grid_indices, self.quant_stash.buffer_count
+      )
     sublanes = self.cfg.tpu_info.num_sublanes
     for r in range(self.cfg.plan.tile_m):
       if self.quant_stash is not None and r % sublanes == 0:
+        assert stash_slot is not None
         # Quantizing sublanes rows at a time bounds the VREG live range and
         # lets row DMAs start before the full tile is quantized.
         q_chunks, scale = self.quant_stash.load_and_quantize_rows(
-            grid_indices[1], r, sublanes
+            stash_slot, r, sublanes
         )
         layout_util.store_compact_chunk(
             vmem_src, r, len(q_chunks), pltpu.bitcast(scale, jnp.uint32)
@@ -720,26 +782,29 @@ class BranchlessBufferedRef(RoutingBufferedRef):
           )
       live = r < rows_ds.size
       size = jnp.where(live, 1, 0)
-      src = vmem_src.at[pl.ds(r, size), pl.ds(0, cols_ds.size)]
       row = self._read_idx(offset, r)
-      self._copy_out_row(src, dst_ref, row, size, cols_ds, live, sem)
+      self._copy_out_row(vmem_src, dst_ref, r, row, size, cols_ds, live, slot)
 
   def _copy_out_row(
       self,
       src_ref: hijax.TransformedRef,
       dst_ref: hijax.TransformedRef,
-      idx: jax.Array,
+      src_row: int,
+      dst_row: jax.Array,
       size: jax.Array,
       cols_ds: pl.Slice,
       live: jax.Array,
-      sem: Any,
+      slot: jax.Array,
   ) -> None:
-    """Starts the DMA of one VMEM row src to output row idx."""
+    """Copies one output row `src_row` from VMEM `src_ref` to `dst_row`."""
     del live
+    if self.act_cfg.memory_space == pltpu.VMEM:
+      raise NotImplementedError("VMEM scatter is not supported yet.")
+    assert self.sem_sends is not None
     pltpu.make_async_copy(
-        src_ref=src_ref,
-        dst_ref=dst_ref.at[pl.ds(idx, size), cols_ds],
-        sem=sem,
+        src_ref=src_ref.at[pl.ds(src_row, size), pl.ds(0, cols_ds.size)],
+        dst_ref=dst_ref.at[pl.ds(dst_row, size), cols_ds],
+        sem=self.sem_sends.at[slot],
     ).start(priority=1)
 
   @override
@@ -747,6 +812,8 @@ class BranchlessBufferedRef(RoutingBufferedRef):
       self, src_ref: hijax.TransformedRef, grid_indices: GridIndices
   ) -> None:
     del src_ref
+    if self.act_cfg.memory_space == pltpu.VMEM:
+      return
     assert self.sem_recvs is not None
 
     slot = self.metadata_ref.slot(*grid_indices, self.buffer_count)
@@ -784,9 +851,14 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
   Attributes:
     recv_sem: DMA semaphore counting the rows this device receives from all
       devices.
+    sent_counts: Tuple of per-destination SMEM histograms of size `[size_ep]`
+      that tracks number of rows sent to each peer device.
+    remote_sem: Semaphore for receiving bitpacked counts from each peer device.
   """
 
   recv_sem: hijax.TransformedRef
+  sent_counts: tuple[hijax.TransformedRef, ...]
+  remote_sem: hijax.TransformedRef
 
   @classmethod
   @override
@@ -795,37 +867,55 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
 
   @classmethod
   @override
-  def output(cls, *args: Any, **kwargs: Any) -> Self:
-    return super().output(*args, recv_sem=pltpu.SemaphoreType.DMA(()), **kwargs)
+  def output(
+      cls, *args: Any, cfg: config.RoutingGmmConfig, **kwargs: Any
+  ) -> Self:
+    return super().output(
+        *args,
+        cfg=cfg,
+        recv_sem=pltpu.SemaphoreType.DMA(()),
+        sent_counts=tuple(
+            pltpu.SMEM((cfg.spec.size_ep,), jnp.int32)
+            for _ in range(cfg.plan.num_sent_slots)
+        ),
+        remote_sem=pltpu.SemaphoreType.REGULAR(()),
+        **kwargs,
+    )
 
   @override
   def _copy_out_row(
       self,
       src_ref: hijax.TransformedRef,
       dst_ref: hijax.TransformedRef,
-      idx: jax.Array,
+      src_row: int,
+      dst_row: jax.Array,
       size: jax.Array,
       cols_ds: pl.Slice,
       live: jax.Array,
-      sem: Any,
+      slot: jax.Array,
   ) -> None:
     assert self.cfg.spec.scatter is not None
     axis = self.cfg.spec.scatter.remote_axis
     assert axis is not None
+    assert self.sem_sends is not None
     # Unsigned lax div/rem skip the sign fixups of int32 jnp.divmod.
     rows_per_dev = jnp.uint32(self.act_cfg.spec.row_size)
-    uidx = idx.astype(jnp.uint32)
+    uidx = dst_row.astype(jnp.uint32)
     dev = lax.div(uidx, rows_per_dev).astype(jnp.int32)
     row = lax.rem(uidx, rows_per_dev).astype(jnp.int32)
     # Remote DMAs must use priority 0. A dead row may read a stale index, so
     # its empty DMA is aimed at a real device.
+    safe_dev = jnp.where(live, dev, 0)
     pltpu.make_async_remote_copy(
-        src_ref=src_ref,
+        src_ref=src_ref.at[pl.ds(src_row, size), pl.ds(0, cols_ds.size)],
         dst_ref=dst_ref.at[pl.ds(row, size), cols_ds],
-        send_sem=sem,
+        send_sem=self.sem_sends.at[slot],
         recv_sem=self.recv_sem,
-        device_id={axis: jnp.where(live, dev, 0)},
+        device_id={axis: safe_dev},
     ).start()
+    # Accumulation slot is selected statically to avoid RAW hazard latency.
+    count_ref = self.sent_counts[src_row % self.cfg.plan.num_sent_slots]
+    count_ref[safe_dev] += size
 
   @override
   def prologue(self) -> None:
@@ -834,18 +924,96 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
     axis, ep = self.cfg.spec.scatter.remote_axis, self.cfg.spec.size_ep
     assert axis is not None
 
-    def signal_all(sem):
-      for i in range(ep):
-        pl.semaphore_signal(sem, 1, device_id={axis: jnp.int32(i)})
-      pl.semaphore_wait(sem, ep)
+    barrier_sem = pltpu.get_barrier_semaphore()
+    for i in range(ep):
+      pl.semaphore_signal(barrier_sem, 1, device_id={axis: jnp.int32(i)})
 
-    signal_all(pltpu.get_barrier_semaphore())
-    pl.run_scoped(signal_all, pltpu.SemaphoreType.REGULAR)
+    @pl.loop(0, ep)
+    @jax.named_scope("init_count_ref")
+    def init_count_ref(i: jax.Array) -> None:
+      for count_ref in self.sent_counts:
+        count_ref[i] = jnp.int32(0)
+
+    # TODO: Perform wait just before first copy out and
+    # allow the wait to be overlapped with compute.
+    pl.semaphore_wait(barrier_sem, ep)
 
   @override
   def epilogue(self, dst_ref: hijax.TransformedRef) -> None:
+    assert self.cfg.spec.scatter is not None
+    axis, ep = self.cfg.spec.scatter.remote_axis, self.cfg.spec.size_ep
+    assert axis is not None
+
+    # Following algorithm signals remote devices with the number of rows it
+    # has sent using a single semaphore without needing a separate data buffer
+    # sized [num_devices] - which typically requires padding due DMA granularity
+    # alignment - and also a separate reduce sum operation after DMA wait.
+
+    # For simplicity, assume we have 8-bits semaphore (thus 7-bits for
+    # positive integers) on a system with 4 devices.
+    # Out of 7-bits, upper 3-bits (4 requires 3-bits to represent) are
+    # used for "device bits" while lower 4-bits are used for "num rows bits".
+
+    # bit 7: sign bits
+    # bits 6-4: device bits
+    # bits 0-3: num rows bits
+
+    # Step 1 - Signal: Each devices send signal to increment the destination
+    # semaphore by a following amount - which encodes the number of sent rows:
+    # bits: | 7 | 6 5 4 | 3 2 1 0 |
+    # data: | 0 | 0 0 1 | <rows>  |
+
+    # Step 2 - Wait: Each devices first wait until semaphore value has reached
+    # at least (num_devices << 4) - which is represented as below.
+    # bits: | 7 | 6 5 4 | 3 2 1 0 |
+    # data: | 0 | 1 0 0 | 0 0 0 0 |
+
+    # Because each devices MUST send data with value "0 0 1" for bits 6-4,
+    # those bits can only reach "1 0 0" iff all devices has sent a data.
+
+    # Step 3 - Read: After step 2, bit 6 of semaphore has been substracted and
+    # we are left with the following semaphore. Because it is guaranteed that
+    # all devices has written to this semaphore, we can safely read from this
+    # to get the total number of received rows.
+    # bits: | 7 | 6 5 4 | 3 2 1 0 |
+    # data: | 0 | 0 0 0 | <total> |
+
+    # NOTE: This means number of devices and number of maximum received rows
+    # are coupled. However, 31-bits give us plenty of room to work with. For
+    # instance, 2048 devices translate to 12-bits and thus leave us with
+    # 19-bits for row bits - which translates to 512k rows. And this can be
+    # optimized even further by excluding the signal to itself and only
+    # require 2047 - which translates to having 1024k rows available.
+
+    remote_shift = self.cfg.remote_sem_shift
+    @pl.loop(0, ep)
+    @jax.named_scope("send_remote_signal")
+    def send_remote_signal(i: jax.Array) -> None:
+      num_sent = sum(
+          (count_ref[i] for count_ref in self.sent_counts), jnp.int32(0)
+      )
+
+      # Remove redundant counting when N-tiling is applied.
+      if self.cfg.num_n > 1:
+        num_sent = lax.div(
+            num_sent.astype(jnp.uint32), jnp.uint32(self.cfg.num_n)
+        ).astype(jnp.int32)
+
+      # Step 1: pack the data and signal them.
+      packed = jnp.bitwise_or(jnp.int32(1 << remote_shift), num_sent)
+      pl.semaphore_signal(
+          self.remote_sem, packed, device_id={axis: jnp.int32(i)}
+      )
+
+    # Step 2: Wait until all devices has written to semaphore.
+    pl.semaphore_wait(self.remote_sem, jnp.int32(ep << remote_shift))
+    # Step 3: Read the data to get number of rows in the semaphore.
+    num_recv_rows = pl.semaphore_read(self.remote_sem)
+    # (Almost) No-op. Simply drain the semaphore.
+    pl.semaphore_wait(self.remote_sem, num_recv_rows)
+
     # Wait for every row owned here before the output is read.
-    recv = dst_ref.at[pl.ds(0, self.act_cfg.spec.row_size)]
+    recv = dst_ref.at[pl.ds(0, num_recv_rows)]
     pltpu.make_async_copy(recv, recv, self.recv_sem).wait()
 
 
@@ -987,9 +1155,6 @@ class PipelineIndexMaps:
 class PipelineBlockSpecs:
   """Factory for routing GMM pipeline BlockSpecs.
 
-  Both DMA paths locate a tile through these index maps, while buffer sizing
-  is decided here alone.
-
   Attributes:
     cfg: Static configuration for the routing GMM kernel.
     index_map_provider: Provider for grid-to-tile index mapping functions.
@@ -1011,7 +1176,11 @@ class PipelineBlockSpecs:
     """Builds the VMEM BlockSpec for a compact activation tensor."""
     hbm_shape = act_cfg.spec.physical_compact_shape
     tile_chunks = hbm_shape[1] // num_tiles
-    num_tile_chunks = layout_util.to_bank_conflict_aware_stride(tile_chunks)
+    num_tile_chunks = layout_util.to_bank_conflict_aware_stride(
+        tile_chunks,
+        bank_size=self.cfg.tpu_info.num_vmem_banks,
+        num_steps=self.cfg.tpu_info.num_sublanes,
+    )
     block_shape = (
         pl.BoundedSlice(self.cfg.plan.tile_m),
         pl.BoundedSlice(num_tile_chunks),
@@ -1022,9 +1191,6 @@ class PipelineBlockSpecs:
         block_shape=block_shape,
         index_map=index_map,
         memory_space=pltpu.VMEM,
-        # TODO: This is redundant in later JAX versions, remove this
-        # after JAX version update.
-        pipeline_mode=pl.Buffered(buffer_count=self.cfg.plan.num_xo_buffers),
     )
 
   def get_x_spec(self) -> pl.BlockSpec:
@@ -1057,12 +1223,6 @@ class PipelineBlockSpecs:
         block_shape=block_shape,
         index_map=self._weight_index_map(is_w2=is_w2),
         memory_space=pltpu.VMEM,
-        # TODO: This is redundant in later JAX versions, remove this
-        # after JAX version update.
-        pipeline_mode=pl.Buffered(
-            buffer_count=self.cfg.plan.num_w_buffers,
-            use_lookahead=self.cfg.plan.weight_lookahead,
-        ),
     )
 
   def get_scale_spec(
@@ -1101,12 +1261,6 @@ class PipelineBlockSpecs:
         block_shape=block_shape,
         index_map=index_map,
         memory_space=pltpu.VMEM,
-        # TODO: This is redundant in later JAX versions, remove this
-        # after JAX version update.
-        pipeline_mode=pl.Buffered(
-            buffer_count=self.cfg.plan.num_w_buffers,
-            use_lookahead=self.cfg.plan.weight_lookahead,
-        ),
     )
 
   def get_bias_spec(
@@ -1126,17 +1280,11 @@ class PipelineBlockSpecs:
             self.index_map_provider.bias_index, is_w2=is_w2
         ),
         memory_space=pltpu.VMEM,
-        # TODO: This is redundant in later JAX versions, remove this
-        # after JAX version update.
-        pipeline_mode=pl.Buffered(
-            buffer_count=self.cfg.plan.num_w_buffers,
-            use_lookahead=self.cfg.plan.weight_lookahead,
-        ),
     )
 
   def get_index_spec(self) -> pl.BlockSpec:
     """Returns the BlockSpec for the routing index."""
-    # Single index buffer can houses not just one, but up-to entire
+    # Single index buffer can house not just one, but up-to entire
     # num_xo_buffers amount of data. Despite this, the consumer does not need
     # to know about this kind of additional padded allocation.
     block_shape = (self.cfg.plan.idx_buffer_size,)
@@ -1145,9 +1293,6 @@ class PipelineBlockSpecs:
         block_shape=block_shape,
         index_map=self.index_map_provider.idx_index,
         memory_space=pltpu.SMEM,
-        # TODO: This is redundant in later JAX versions, remove this
-        # after JAX version update.
-        pipeline_mode=pl.Buffered(buffer_count=self.cfg.plan.num_idx_buffers),
     )
 
 
@@ -1175,12 +1320,15 @@ class PipelineInputs[T]:
   scatter_idx: T | None = None
 
   def with_memory_constraints(
-      self, *, idx_space: pltpu.MemorySpace = pltpu.HBM
+      self,
+      *,
+      x_space: pltpu.MemorySpace = pltpu.HBM,
+      idx_space: pltpu.MemorySpace = pltpu.HBM,
   ) -> Self:
-    """Applies HBM constraints to operands and `idx_space` to index tables."""
+    """Applies memory constraints to operands and index tables."""
     return dataclasses.replace(
         self,
-        x=map_memory_constraint(self.x, pltpu.HBM),
+        x=map_memory_constraint(self.x, x_space),
         w=map_memory_constraint(self.w, pltpu.HBM),
         w2=map_memory_constraint(self.w2, pltpu.HBM),
         gather_idx=map_memory_constraint(self.gather_idx, idx_space),
@@ -1274,7 +1422,7 @@ def _make_index_bref(
       spec=block_specs.get_index_spec(),
       dtype_or_type=idx_ref.dtype,
       # IndexBufferedRef alternates two buffers by n. This ensures first tile
-      # of n + 1 never overwrites the last tile's n.
+      # of n + 1 never overwrites the last tile of n.
       buffer_count=cfg.plan.num_idx_buffers,
       cfg=cfg,
       metadata_ref=metadata_ref,
@@ -1335,12 +1483,11 @@ class PipelineAllocs:
     pipeline_index_maps = PipelineIndexMaps(metadata_ref, cfg)
     pipeline_block_specs = PipelineBlockSpecs(cfg, pipeline_index_maps)
 
-    w_tile_n = cfg.plan.tile_n if cfg.plan.tile_k2 is None else cfg.plan.tile_k2
     w_bref = _make_weight_bref(
         in_hbm_ref.w,
         cfg.spec.w,
         cfg.plan.tile_k,
-        w_tile_n,
+        cfg.plan.w_tile_n,
         block_specs=pipeline_block_specs,
         cfg=cfg,
         fuse_act=cfg.spec.is_fused_act,

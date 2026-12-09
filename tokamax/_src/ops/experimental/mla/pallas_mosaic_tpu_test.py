@@ -31,7 +31,6 @@ from tokamax._src.ops.experimental.mla import arg_specs
 from tokamax._src.ops.experimental.mla import base
 from tokamax._src.ops.experimental.mla import pallas_mosaic_tpu
 from tokamax._src.ops.experimental.mla import test_base
-from tokamax._src.ops.experimental.mla.kernel import bref_override
 from tokamax._src.ops.experimental.mla.kernel import configs as mla_configs
 
 jax.config.parse_flags_with_absl()
@@ -108,8 +107,6 @@ class PallasTpuMultiHeadLatentAttentionTest(parameterized.TestCase):
         or pltpu.get_tpu_info().generation < 7
     ):
       self.skipTest("Only supported on TPU v7+.")
-    if not bref_override.SUPPORTS_IN_OUT_BUFFER_COUNT:
-      self.skipTest("Requires (in, out) buffer_count support in Pallas.")
 
   @parameterized.product(
       seq_lens=(_DECODE_SEQ_LENS, _MIXED_SEQ_LENS),
@@ -235,8 +232,6 @@ class AutotuningTest(parameterized.TestCase):
         or pltpu.get_tpu_info().generation < 7
     ):
       self.skipTest("Only supported on TPU v7+.")
-    if not bref_override.SUPPORTS_IN_OUT_BUFFER_COUNT:
-      self.skipTest("Requires (in, out) buffer_count support in Pallas.")
 
   def test_cache_key_ignores_page_count_and_scales(self):
     args = dict(_arg_spec("mla_decode_rr05_t8").args)

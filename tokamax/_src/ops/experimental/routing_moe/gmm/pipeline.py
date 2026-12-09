@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Main kernel module for orchestrating DMA and computation pipeline."""
 
 import dataclasses
@@ -34,6 +33,7 @@ def _matmuls(
     act: jax.Array,
     in_ref: memory_ref.PipelineInputs,
     *,
+    act_scale: list[jax.Array] | None = None,
     act_dtype: jnp.dtype,
     cfg: config.RoutingGmmConfig,
     is_last_k2_step: bool,
@@ -42,7 +42,9 @@ def _matmuls(
   weight = in_ref.w.get_weight()
   weight_scale = in_ref.w.get_scale() if cfg.spec.w.has_scale else None
   weight_bias = in_ref.w.get_bias() if cfg.spec.w.has_bias else None
-  act = compute.matmul(cfg.compute, act, weight, weight_scale, weight_bias)
+  act = compute.matmul(
+      cfg.compute, act, weight, weight_scale, weight_bias, act_scale
+  )
   act = compute.apply_act_fn(act, cfg.spec.fuse_act)
   if cfg.spec.w2 is None:
     return act
@@ -126,13 +128,14 @@ def _inner_pipeline(
       x_bref.branchless_copy_in(x_hbm_ref, _at(num_xo_buffers - 1))
 
     # Step 3: Read input from VMEM.
-    act = x_bref.read_vmem(x_ref.at[:bucket_m], _at(0))
+    act, act_scale = x_bref.read_vmem(x_ref.at[:bucket_m], _at(0))
 
     # Step 4: Perform computation.
     act = _matmuls(
         act,
         in_ref,
-        act_dtype=x_ref.dtype,
+        act_scale=act_scale,
+        act_dtype=cfg.inter_dtype,
         cfg=cfg,
         is_last_k2_step=is_last_k2_step,
     )
@@ -217,8 +220,8 @@ def _prologue(
       gather_idx.copy_in(in_hbm_ref.gather_idx, (0, gm_id - offset, 0, 0))
     # NOTE: Even if number of gather idx buffers is smaller than
     # num_xo_buffers - 1, it does not cause any race condition as semaphores
-    # merely counts the size of the total data transfer without concerning
-    # each individual DMA instructions.
+    # merely count the size of the total data transfer without concerning
+    # each individual DMA instruction.
     for gm_id in range(cfg.plan.num_xo_buffers - 1):
       gather_idx.wait_in(in_hbm_ref.gather_idx, (0, gm_id - offset, 0, 0))
 
@@ -248,7 +251,7 @@ def _epilogue(
   # Issue DMA for final compute tile and drain all output buffers.
   # NOTE: If output is written into VMEM at step i, output DMA is performed
   # at step i + 1. Therefore, output from last compute step had no
-  # crresponding copy_out dma performed. Below code ensures that the output
+  # corresponding copy_out dma performed. Below code ensures that the output
   # from the last step is correctly issued.
   final_allocs.out.branchless_copy_out(out_hbm_ref, (last_n, num_gm - 1, 0, 0))
   for buf_idx in range(cfg.plan.num_xo_buffers):

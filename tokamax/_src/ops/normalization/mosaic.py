@@ -31,7 +31,6 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 import jax.numpy as jnp
 import pydantic
 from tokamax._src import gpu_utils
-from tokamax._src import mosaic_gpu as mgpu_lib
 from tokamax._src.ops import op
 from tokamax._src.ops.normalization import base
 
@@ -234,10 +233,10 @@ class PallasMosaicGpuNormalization(base.Normalization[Config, Any]):
         mean = jnp.mean(x, axis=red)
         x -= bcast_stat(mean)
         if mean_gmem is not None:
-          mgpu_lib.store(mean_gmem.at[stat_index], mean, optimized=False)
+          plgpu.store(mean_gmem.at[stat_index], mean, optimized=False)
       rstddev = jax.lax.rsqrt(jnp.mean(x * x, axis=red) + epsilon)
       if rstd_gmem is not None:
-        mgpu_lib.store(rstd_gmem.at[stat_index], rstddev, optimized=False)
+        plgpu.store(rstd_gmem.at[stat_index], rstddev, optimized=False)
 
       x = x * bcast_stat(rstddev)
       bcast_param = lambda a: jax.lax.broadcast_in_dim(a, tile, (red,))
@@ -251,7 +250,7 @@ class PallasMosaicGpuNormalization(base.Normalization[Config, Any]):
             plgpu.load(offset_ref, optimized=False).astype(jnp.float32)
         )
         x += offset
-      mgpu_lib.store(y_gmem.at[slc], x.astype(dtype), optimized=False)
+      plgpu.store(y_gmem.at[slc], x.astype(dtype), optimized=False)
 
     stat = jax.ShapeDtypeStruct(x_shape[:1] + x_shape[2:], jnp.float32)
     # `block_n` divides `n` and M is padded, so every block divides its axis.
@@ -430,11 +429,11 @@ class PallasMosaicGpuNormalizationVjp(base.NormalizationVjp[Config, Any]):
       )
 
       if doffset_gmem is not None:
-        mgpu_lib.store(
+        plgpu.store(
             doffset_gmem.at[dparam_index], reduce_mn(dout), optimized=False
         )
       if dscale_gmem is not None:
-        mgpu_lib.store(
+        plgpu.store(
             dscale_gmem.at[dparam_index],
             reduce_mn(dout * x_norm),
             optimized=False,
@@ -445,7 +444,7 @@ class PallasMosaicGpuNormalizationVjp(base.NormalizationVjp[Config, Any]):
       dx = dout - bcast(jnp.mean(dout * x_norm, axis=red)) * x_norm
       if mean_gmem is not None:
         dx -= bcast(jnp.mean(dout, axis=red))
-      mgpu_lib.store(
+      plgpu.store(
           dx_gmem.at[index],
           (dx * bcast(rstddev)).astype(dtype),
           optimized=False,

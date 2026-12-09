@@ -276,7 +276,7 @@ def gated_linear_unit(
         def store_tile(gmem_ref, val):
           out_smem[...] = val.astype(store_dtype)
           staged = plgpu.layout_cast(out_smem[...], copy_layout)
-          mgpu_lib.store(gmem_ref, staged, optimized=False)
+          plgpu.store(gmem_ref, staged, optimized=False)
 
         ms = pl.ds(mi * tile_m, tile_m)
         ns = pl.ds(ni * tile_n, tile_n)

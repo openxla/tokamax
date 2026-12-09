@@ -252,7 +252,10 @@ OPS: tuple[Op, ...] = (
     ),
     Op(
         name="sparse_mla",
-        apis=("tokamax.ops.sparse_mla",),
+        apis=(
+            "tokamax.ops.sparse_mla",
+            "tokamax.ops.sparse_mla_training",
+        ),
         impls=(
             Impl(
                 name="xla",
@@ -466,9 +469,14 @@ OPS: tuple[Op, ...] = (
                 module="_src/ops/experimental/rwkv7/base.py",
             ),
             Impl(
-                name="mosaic",
+                name="mosaic_tpu",
                 backend=MOSAIC_TPU,
                 module="_src/ops/experimental/rwkv7/pallas_mosaic_tpu.py",
+            ),
+            Impl(
+                name="mosaic_gpu",
+                backend=MOSAIC_GPU,
+                module="_src/ops/experimental/rwkv7/pallas_mosaic_gpu.py",
             ),
         ),
     ),
@@ -664,13 +672,6 @@ OPS: tuple[Op, ...] = (
                 name="xla",
                 backend=XLA,
                 module="_src/ops/linear_softmax_cross_entropy_loss/base.py",
-            ),
-            Impl(
-                name="chunked_xla",
-                backend=XLA,
-                module=(
-                    "_src/ops/linear_softmax_cross_entropy_loss/chunked_xla.py"
-                ),
             ),
             Impl(
                 name="mosaic_tpu",

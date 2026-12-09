@@ -63,6 +63,7 @@ def splash_attention(
     mask_value: float = reference.DEFAULT_MASK_VALUE,
     is_causal: bool = False,
     attn_logits_soft_cap: float | None = None,
+    sm_scale: float = 1.0,
     dropout_rate: float = 0.0,
     prng_key: jax.Array | None = None,
     implementation: Implementation | Sequence[Implementation] | None = None,
@@ -82,6 +83,7 @@ def splash_attention(
     mask_value: Additive mask value for masked-out positions (defaults to -1e30)
     is_causal: Boolean indicating whether the mask is a causal mask
     attn_logits_soft_cap: Optional logits soft cap.
+    sm_scale: Optional logits scaling factor.
     dropout_rate: Dropout probability in [0, 1).
     prng_key: PRNG key for generating dropout masks when dropout_rate > 0.
     implementation: The implementation to use ('mosaic_tpu', 'base', or None for
@@ -126,6 +128,7 @@ def splash_attention(
           mask_value=mask_value,
           is_causal=is_causal,
           attn_logits_soft_cap=attn_logits_soft_cap,
+          sm_scale=sm_scale,
           dropout_rate=dropout_rate,
           prng_key=prng_key,
           q_sharding=q_sharding,

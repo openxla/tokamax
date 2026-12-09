@@ -23,7 +23,6 @@ import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.routing_moe.combine import kernel
 from tokamax._src.ops.experimental.routing_moe.common import out_format
-from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
 from tokamax._src.ops.experimental.routing_moe.test.combine import combine_test_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -46,6 +45,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
       *,
       in_dtype: jax.typing.DTypeLike = jnp.bfloat16,
   ) -> None:
+    helper_util.check_reference_hbm(case_spec)
     case = combine_test_lib.ReduceCase.make_case(
         case_spec, in_dtype=in_dtype, seed=42
     )
@@ -113,6 +113,30 @@ class OutputReduceUnitTest(parameterized.TestCase):
     )
     self._assert_matches_reference(case_spec, jnp.bfloat16)
 
+  @parameterized.named_parameters(
+      # The default 128-token batch overflows VMEM, so it is split in two.
+      dict(
+          testcase_name="split_batches",
+          num_tokens=128,
+          top_k=4,
+          hidden_size=16384,
+      ),
+      # 2 input buffers: even a 16-token batch overflows VMEM with the default
+      # 3 input buffers, so the kernel runs 3 batches through 2 input buffers.
+      dict(
+          testcase_name="two_input_buffers",
+          num_tokens=48,
+          top_k=20,
+          hidden_size=32768,
+      ),
+  )
+  def test_shapes_over_default_batching(
+      self, num_tokens: int, top_k: int, hidden_size: int
+  ):
+    shape = helper_shapes.MoEShape("large", 512, top_k, hidden_size, 1024)
+    case_spec = helper_cases.Case("large", shape, num_tokens)
+    self._assert_matches_reference(case_spec, jnp.bfloat16)
+
   @parameterized.parameters(jnp.bfloat16, jnp.float8_e4m3fn)
   def test_ragged_sum(self, in_dtype: jax.typing.DTypeLike):
     """Each shard reduces only its picks, so the shard outputs sum to all."""
@@ -131,20 +155,15 @@ class OutputReduceUnitTest(parameterized.TestCase):
     )
     local = case.num_local_experts
 
+    clean = case.rows_clean_compact
     shard_sum = jnp.zeros((256, shape.hidden_size), dtype=jnp.float32)
     for shard in range(ep_size):
       w_shard = helper_reference.local_pick_weights(
           case.topk_weights, case.topk_indices, shard * local, local
       )
-      valid = w_shard.reshape(-1) != 0
-      if in_dtype.itemsize == 1:
-        rows_shard = combine_test_lib.quantize_to_compact(
-            case.rows, in_dtype, valid=valid
-        )
-      else:
-        rows_shard = pack.input_pack(
-            jnp.where(valid[:, None], case.rows, jnp.nan)
-        )
+      rows_shard = combine_test_lib.poison_invalid_rows(
+          clean, w_shard.reshape(-1) != 0
+      )
       out_shard = kernel.output_reduce_unpack(
           rows_shard,
           case.topk_weights,
@@ -156,27 +175,97 @@ class OutputReduceUnitTest(parameterized.TestCase):
       self.assertFalse(bool(jnp.isnan(out_shard).any()))
       shard_sum = shard_sum + out_shard
 
-    dense = helper_reference.topk_reduce(
-        case.dequantized_rows, case.topk_weights, jnp.float32
+    dense = helper_reference.reference_output_reduce_unpack(
+        clean, case.topk_weights, out_dtype=jnp.float32
     )
     np.testing.assert_allclose(shard_sum, dense, rtol=2e-2, atol=2e-2)
+
+  @parameterized.parameters(512, 1024)
+  def test_sub_row_lane_strided(self, block_col_size: int):
+    shape = helper_shapes.MoEShape("tiled", 512, 10, 2048, 1024)
+    case = combine_test_lib.ReduceCase.make_case(
+        helper_cases.Case("tiled", shape, num_tokens=256),
+        in_dtype=jnp.float8_e4m3fn,
+        seed=77,
+    )
+    rows = helper_reference.reference_input_pack(
+        case.rows,
+        out_format.ActivationFormat(
+            dtype=jnp.float8_e4m3fn,
+            quant=out_format.LaneStrided(block_col_size=block_col_size),
+        ),
+    )
+    actual = kernel.output_reduce_unpack(
+        rows, case.topk_weights, out_dtype=jnp.bfloat16
+    )
+    expected = helper_reference.reference_output_reduce_unpack(
+        rows, case.topk_weights, out_dtype=jnp.bfloat16
+    )
+    np.testing.assert_allclose(actual, expected, rtol=2e-2, atol=2e-2)
+
+  @parameterized.parameters(512, 1024)
+  def test_sub_row_lane_strided_ragged(self, block_col_size: int):
+    shape = helper_shapes.MoEShape("tiled", 512, 10, 2048, 1024)
+    case = combine_test_lib.ReduceCase.make_case(
+        helper_cases.Case(
+            "tiled",
+            shape,
+            num_tokens=256,
+            sharding=helper_cases.MoESharding(ep=8),
+        ),
+        in_dtype=jnp.float8_e4m3fn,
+        seed=77,
+    )
+    local = case.num_local_experts
+    w_local = helper_reference.local_pick_weights(
+        case.topk_weights, case.topk_indices, 0, local
+    )
+    clean_rows = helper_reference.reference_input_pack(
+        case.rows,
+        out_format.ActivationFormat(
+            dtype=jnp.float8_e4m3fn,
+            quant=out_format.LaneStrided(block_col_size=block_col_size),
+        ),
+    )
+    rows = combine_test_lib.poison_invalid_rows(
+        clean_rows, w_local.reshape(-1) != 0
+    )
+    actual = kernel.output_reduce_unpack(
+        rows,
+        case.topk_weights,
+        case.topk_indices,
+        0,
+        local,
+        out_dtype=jnp.bfloat16,
+    )
+    expected = helper_reference.reference_output_reduce_unpack(
+        rows,
+        case.topk_weights,
+        case.topk_indices,
+        0,
+        local,
+        out_dtype=jnp.bfloat16,
+    )
+    np.testing.assert_allclose(actual, expected, rtol=2e-2, atol=2e-2)
 
   @parameterized.parameters(jnp.bfloat16, jnp.float8_e4m3fn)
   def test_all_zero_weights(self, in_dtype: jax.typing.DTypeLike):
     """Zero weights produce zeros without reading the (NaN) rows."""
     num_tokens, top_k, hidden_size = 256, 10, 2048
-    if jnp.dtype(in_dtype) == jnp.bfloat16:
-      rows_nan = pack.input_pack(
-          jnp.full(
-              (num_tokens * top_k, hidden_size), jnp.nan, dtype=jnp.bfloat16
-          )
+    in_dtype = jnp.dtype(in_dtype)
+    in_format = None
+    if in_dtype.itemsize == 1:
+      in_format = out_format.ActivationFormat(
+          dtype=in_dtype,
+          quant=out_format.LaneStrided(block_col_size=out_format.tile_size),
       )
-    else:
-      rows_nan = combine_test_lib.quantize_to_compact(
-          jnp.zeros((num_tokens * top_k, hidden_size), dtype=jnp.bfloat16),
-          in_dtype,
-          valid=jnp.zeros((num_tokens * top_k,), dtype=bool),
-      )
+    rows_clean = helper_reference.reference_input_pack(
+        jnp.zeros((num_tokens * top_k, hidden_size), dtype=jnp.bfloat16),
+        in_format,
+    )
+    rows_nan = combine_test_lib.poison_invalid_rows(
+        rows_clean, jnp.zeros((num_tokens * top_k,), dtype=bool)
+    )
     w_zero = jnp.zeros((num_tokens, top_k), dtype=jnp.float32)
     out = kernel.output_reduce_unpack(rows_nan, w_zero)
     np.testing.assert_array_equal(
@@ -185,7 +274,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
 
   def test_unsupported_rows_dtype_raises(self):
     num_tokens, top_k, hidden_size = 16, 4, 512
-    rows_i8 = pack.input_pack(
+    rows_i8 = helper_reference.reference_input_pack(
         jnp.zeros((num_tokens * top_k, hidden_size), dtype=jnp.int8)
     )
     weights = jnp.ones((num_tokens, top_k), dtype=jnp.float32)
@@ -194,13 +283,11 @@ class OutputReduceUnitTest(parameterized.TestCase):
 
   def test_non_strided_activation_quant_raises(self):
     num_tokens, top_k, hidden_size = 16, 4, 512
-    rows = pack.input_pack(
+    rows = helper_reference.reference_input_pack(
         jnp.zeros((num_tokens * top_k, hidden_size), dtype=jnp.bfloat16),
-        out_format=out_format.ResolvedActivationFormat(
-            dtype=jnp.float8_e4m3fn.dtype,
-            quant=out_format.ResolvedSubchannel(
-                block_size=out_format.tile_size
-            ),
+        out_format.ActivationFormat(
+            dtype=jnp.float8_e4m3fn,
+            quant=out_format.Subchannel(block_size=hidden_size),
         ),
     )
     weights = jnp.ones((num_tokens, top_k), dtype=jnp.float32)

@@ -212,8 +212,11 @@ def _attention_reference_impl(
     save_residuals: bool,
     attn_logits_soft_cap: float | None,
     dropout_rate: float,
+    sm_scale: float = 1.0,
 ) -> SplashCustomReturnType:
   logits = jnp.einsum("sd,td->st", q.astype(jnp.float32), k.astype(jnp.float32))
+  if sm_scale != 1.0:
+    logits = logits * sm_scale
 
   if segment_ids is not None:
     mask = jnp.logical_and(
@@ -268,10 +271,13 @@ def _attention_reference_custom_bwd(
     attn_logits_soft_cap: float | None = None,
     dropout_rate: float = 0.0,
     cast_p: bool = False,
+    sm_scale: float = 1.0,
 ) -> tuple[jax.Array, jax.Array, jax.Array, None, None, jax.Array | None]:
   uncapped_logits = jnp.einsum(
       "qc,kc->qk", q, k, preferred_element_type=jnp.float32
   )
+  if sm_scale != 1.0:
+    uncapped_logits = uncapped_logits * sm_scale
 
   if attn_logits_soft_cap is not None:
     logits = jnp.tanh(uncapped_logits / attn_logits_soft_cap)
@@ -317,15 +323,22 @@ def _attention_reference_custom_bwd(
     d = jnp.tanh(normalized)
     g = ds * (1 - d)
     ds = g + g * d
-  dk = jnp.einsum("sd,st->td", q_dk.astype(jnp.float32), ds).astype(k.dtype)
-  dq = jnp.einsum("st,td->sd", ds, k_dq.astype(jnp.float32)).astype(q.dtype)
+  dk = jnp.einsum("sd,st->td", q_dk.astype(jnp.float32), ds)
+  dq = jnp.einsum("st,td->sd", ds, k_dq.astype(jnp.float32))
+  if sm_scale != 1.0:
+    dk = dk * sm_scale
+    dq = dq * sm_scale
+  dk = dk.astype(k.dtype)
+  dq = dq.astype(q.dtype)
   dsinks = None
   if sinks is not None:
     sinks_exp = -jnp.exp(
         sinks[..., None, None].astype(jnp.float32)
         - logsumexp[..., None].astype(jnp.float32)
     )
-    dsinks = jnp.sum(sinks_exp.astype(o.dtype) * o * do_dp, axis=(-1, -2))
+    dsinks = jnp.sum(
+        sinks_exp.astype(o.dtype) * o * do_dp, axis=(-1, -2)
+    ).astype(sinks.dtype)
   return dq, dk, dv, None, None, dsinks
 
 
@@ -337,6 +350,7 @@ def _attention_reference_custom_bwd(
         "attn_logits_soft_cap",
         "is_mqa",
         "dropout_rate",
+        "sm_scale",
     ],
 )
 def attention_reference(
@@ -353,6 +367,7 @@ def attention_reference(
     save_residuals: bool = False,
     attn_logits_soft_cap: float | None = None,
     dropout_rate: float = 0.0,
+    sm_scale: float = 1.0,
 ):
   """A JIT-compiled reference implementation of attention, handles MQA and MHA.
 
@@ -367,6 +382,7 @@ def attention_reference(
       save_residuals=save_residuals,
       attn_logits_soft_cap=attn_logits_soft_cap,
       dropout_rate=dropout_rate,
+      sm_scale=sm_scale,
   )
 
   if is_mqa:
@@ -403,6 +419,7 @@ def attention_reference(
         "attn_logits_soft_cap",
         "dropout_rate",
         "cast_p",
+        "sm_scale",
     ],
 )
 def attention_reference_vjp(
@@ -425,6 +442,7 @@ def attention_reference_vjp(
     q_dk=None,
     k_dq=None,
     cast_p: bool = False,
+    sm_scale: float = 1.0,
 ):
   """Wrapper for backward reference that handles GQA/MQA broadcasting and reduction."""
   do_dp = do
@@ -441,6 +459,7 @@ def attention_reference_vjp(
       attn_logits_soft_cap=attn_logits_soft_cap,
       dropout_rate=dropout_rate,
       cast_p=cast_p,
+      sm_scale=sm_scale,
   )
 
   num_q_heads = q.shape[0]
@@ -454,9 +473,7 @@ def attention_reference_vjp(
         bwd, in_axes=(0, 0, 0, 0, None, None, None, None, None, 0, 0, 0, 0)
     )
   else:
-    bwd = jax.vmap(
-        bwd, in_axes=(0, 0, 0, 0, 0, 0, 0, None, None, 0, 0, 0, 0)
-    )
+    bwd = jax.vmap(bwd, in_axes=(0, 0, 0, 0, 0, 0, 0, None, None, 0, 0, 0, 0))
     # Interleave the KV heads to match the corresponding Q heads.
     if is_grouped:
       k = jnp.repeat(k, head_multiplier, axis=0)

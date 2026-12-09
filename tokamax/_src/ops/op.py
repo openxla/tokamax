@@ -16,7 +16,7 @@
 
 import abc
 import collections
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Iterator, Mapping
 import contextlib
 import contextvars
 import dataclasses
@@ -94,10 +94,10 @@ class Residuals[T, R]:
     args_tree, array_idxs, other = aux_data
     arrays, out, residuals = children
     arrays, other = map(lambda x: list(reversed(x)), (arrays, other))
-    args, kwargs = args_tree.unflatten((
+    args, kwargs = args_tree.unflatten(
         arrays.pop() if i in array_idxs else other.pop()
         for i in range(len(array_idxs) + len(other))
-    ))
+    )
     return cls(args, kwargs, out, residuals)
 
 
@@ -117,6 +117,36 @@ def _tokamax_metadata(json_data: str):
       yield
   finally:
     _ACTIVE_TOKAMAX_PAYLOAD.reset(reset)
+
+
+_BYPASS_DEVICE_CHECK: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_BYPASS_DEVICE_CHECK", default=False
+)
+
+
+def is_bypass_device_check_enabled() -> bool:
+  """Returns whether `bypass_device_check_context()` is active."""
+  return _BYPASS_DEVICE_CHECK.get()
+
+
+@contextlib.contextmanager
+def bypass_device_check_context() -> Iterator[None]:
+  """Propagates `bypass_device_check=True` to nested ops.
+
+  Unlike toggling `config_lib.cross_compile`, this only suppresses device
+  support checks without altering backend capability probes.
+  """
+  token = _BYPASS_DEVICE_CHECK.set(True)
+  try:
+    yield
+  finally:
+    _BYPASS_DEVICE_CHECK.reset(token)
+
+
+def _maybe_bypass_context(
+    enabled: bool,
+) -> contextlib.AbstractContextManager[None]:
+  return bypass_device_check_context() if enabled else contextlib.nullcontext()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -157,6 +187,8 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
     - Override the `_fwd` method, providing a backend-specific implementation.
     - Optionally, override `_get_heuristics_config` and
       `_get_autotuning_configs`.
+    - Optionally, override `supported_on` to specify which devices the backend
+      supports.
     - Optionally, set a default `vjp` function.
   """
 
@@ -174,6 +206,10 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
   # ('heuristics', 'autotune', or 'error'). When `None`, defers to the global
   # config (which defaults to 'heuristics').
   autotuning_cache_miss_fallback: AutotuningCacheMissFallback | None = None
+  # Optional `jax.ad_checkpoint.checkpoint_name` tag applied to array leaves of
+  # the forward output and VJP residuals. When `None`, no checkpoint name is
+  # applied and `optimize_remat=True` is used on `custom_vjp`.
+  residual_checkpoint_name: str | None = None
   # VJP function for the op. `vjp` will be passed the residuals and the output
   # of the op, the output gradients, then all arguments passed to the op.
   # The VJP function must return a tuple of gradients for each positional
@@ -220,20 +256,31 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
     bind = cast(Callable[P, Any], self.bind)  # Work around pytype bug.
     ba = bind(*args, **kwargs)
 
-    bypass = self.bypass_device_check or config_lib.cross_compile.value
+    propagate_bypass = self.bypass_device_check or _BYPASS_DEVICE_CHECK.get()
+    bypass = propagate_bypass or config_lib.cross_compile.value
     if not bypass:
       for device in infer_devices(ba) or {backend.get_default_device()}:
         if not self.supported_on(device):
           raise NotImplementedError(f"Not supported on {device.device_kind}.")
 
     if fuser_adapter.in_op_fusion_context():
+      if self.residual_checkpoint_name is not None:
+        raise NotImplementedError(
+            "`residual_checkpoint_name` is not supported inside"
+            " `@op_fusion.fuse`."
+        )
       if type(self)._fusible_fwd is Op._fusible_fwd:
         raise NotImplementedError(
             f"{type(self).__name__} does not support kernel fusion"
             " (@op_fusion.fuse)."
         )
       return fuser_adapter.call_fusible_op(
-          self, ba, return_residuals=return_residuals
+          self,
+          ba,
+          return_residuals=return_residuals,
+          extra_context=(
+              bypass_device_check_context if propagate_bypass else None
+          ),
       )
 
     args_flat, args_tree = jax.tree.flatten((ba.args, ba.kwargs))
@@ -254,7 +301,10 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
       config = ba.default_config
 
       # Serialize args into the HLO to allow for, e.g., offline autotuning.
-      with ba._tokamax_metadata(config):  # pylint: disable=protected-access
+      # pylint: disable-next=protected-access
+      with ba._tokamax_metadata(config), _maybe_bypass_context(
+          propagate_bypass
+      ):
         if fwd_res and self.vjp is None and batched_args is not None:
 
           def fwd_flat(*arrays):
@@ -287,7 +337,12 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
     def f(*arrays):
       return fwd(*arrays, fwd_res=False)[0]
 
+    checkpoint_name = self.residual_checkpoint_name
     if self.vjp is None:
+      if checkpoint_name is not None:
+        raise NotImplementedError(
+            "`residual_checkpoint_name` requires `vjp` to be set."
+        )
       if not self.supports_batched_args_capture:
         return f(*arrays)
 
@@ -299,11 +354,22 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
       @self._capture_batched_args
       def bwd(f_vjp, dout, batched_args):
         del batched_args  # Unused.
-        return f_vjp(dout[0] if return_residuals else dout)
+        with _maybe_bypass_context(propagate_bypass):
+          return f_vjp(dout[0] if return_residuals else dout)
     else:
 
       def fwd_vjp(*arrays):
         ret, (out, residuals) = fwd(*arrays, fwd_res=True)
+        if checkpoint_name is not None:
+
+          def tag(x):
+            if is_array(x):
+              return jax.ad_checkpoint.checkpoint_name(x, name=checkpoint_name)
+            return x
+
+          out = jax.tree.map(tag, out)
+          residuals = jax.tree.map(tag, residuals)
+          ret = (out, residuals) if return_residuals else out
         args, kwargs = args_tree.unflatten(merge(arrays, other))
         kwargs["return_residuals"] = True
         full_residuals = Residuals(args, kwargs, out, residuals)
@@ -319,11 +385,12 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
         dout = dout[0] if return_residuals else dout
         assert self.vjp is not None
         if self.autotuning_cache_miss_fallback is not None:
-          with config_lib.autotuning_cache_miss_fallback(
+          fallback_ctx = config_lib.autotuning_cache_miss_fallback(
               self.autotuning_cache_miss_fallback
-          ):
-            grads = self.vjp(residuals, out, dout, *args, **kwargs)
+          )
         else:
+          fallback_ctx = contextlib.nullcontext()
+        with fallback_ctx, _maybe_bypass_context(propagate_bypass):
           grads = self.vjp(residuals, out, dout, *args, **kwargs)
 
         if isinstance(grads, dict):
@@ -348,7 +415,7 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
         return list(filter(is_array, jax.tree.leaves((dargs, grads_ba.kwargs))))
 
     f = jax.custom_vjp(f)
-    f.defvjp(fwd_vjp, bwd, optimize_remat=True)
+    f.defvjp(fwd_vjp, bwd, optimize_remat=checkpoint_name is None)
     return f(*arrays)
 
   def bind(
@@ -374,7 +441,13 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
         vjp=None,
         bypass_device_check=False,
         autotuning_cache_miss_fallback=None,
+        residual_checkpoint_name=None,
     )
+
+  @property
+  def _use_on_disk_autotuning_cache(self) -> bool:
+    """Whether on-disk JSON autotuning caches apply to this op instance."""
+    return True
 
   def get_autotuning_cache(
       self, device_kind: DeviceKind | None = None
@@ -529,7 +602,9 @@ class BoundArguments[C, K: Hashable]:
   def _tokamax_metadata(
       self, config: C
   ) -> contextlib.AbstractContextManager[None]:
-    json_op = self.op.replace(config=config, vjp=None)
+    json_op = self.op.replace(
+        config=config, vjp=None, residual_checkpoint_name=None
+    )
     json_ba = BoundArguments(json_op, _abstractify(dict(self.arguments)))
     return _tokamax_metadata(
         str(BOUND_ARGS_ADAPTER.dump_json(json_ba), "utf-8")
@@ -756,6 +831,7 @@ class BoundArguments[C, K: Hashable]:
       vmap_axis_sizes = self.vmap_axis_sizes
       vmap_axes = tuple((0, s) for s in vmap_axis_sizes)
       n = len(vmap_axis_sizes)
+
       def to_batched(leaf: Any) -> Any:
         if isinstance(leaf, jax.ShapeDtypeStruct):
           return batching.BatchedShapeDtype(
@@ -826,7 +902,7 @@ BOUND_ARGS_ADAPTER = pydantic.TypeAdapter(BoundArguments)
 
 
 def infer_devices(ba: BoundArguments) -> set[jax.Device]:
-  """Infers the devices from bound array arguments."""
+  """Infers the devices from bound arguments."""
   devices = set()
   for x in jax.tree.leaves(dict(ba.arguments)):
     if isinstance(x, jax.Array):
@@ -834,14 +910,22 @@ def infer_devices(ba: BoundArguments) -> set[jax.Device]:
         devices |= x.devices()
       except jax.errors.ConcretizationTypeError:
         pass
+    elif isinstance(x, jax.sharding.Mesh):
+      devices.update(x.devices.flat)
   return devices
 
 
 def infer_device_kind(ba: BoundArguments) -> DeviceKind | None:
-  """Infers the device kind from bound array arguments."""
+  """Infers the device kind from bound arguments."""
   device_kinds = {d.device_kind for d in infer_devices(ba)}
   if not device_kinds:
-    # Fall back to active abstract mesh during export or cross-compilation.
+    device_kinds = {
+        x.abstract_device.device_kind
+        for x in jax.tree.leaves(dict(ba.arguments))
+        if isinstance(x, jax.sharding.AbstractMesh)
+        and x.abstract_device is not None
+    }
+  if not device_kinds:
     abstract_mesh = jax.sharding.get_abstract_mesh()
     if abstract_mesh.abstract_device is not None:
       return abstract_mesh.abstract_device.device_kind
@@ -851,10 +935,18 @@ def infer_device_kind(ba: BoundArguments) -> DeviceKind | None:
   raise ValueError(f"Multiple device kinds found: {device_kinds}")
 
 
-def _abstractify(pytree):
-  def abstractify_leaf(x):
-    if isinstance(x, (jax.Array, np.ndarray)):
-      return jax.ShapeDtypeStruct(x.shape, x.dtype)
-    return x
+def _abstractify_leaf(x):
+  if isinstance(x, batching.BatchedShapeDtype):
+    return batching.BatchedShapeDtype(x.shape, x.dtype, vmap_axes=x.vmap_axes)
+  if isinstance(x, (jax.Array, np.ndarray, jax.ShapeDtypeStruct)):
+    return jax.ShapeDtypeStruct(x.shape, x.dtype)
+  if isinstance(x, (jax.sharding.Mesh, jax.sharding.AbstractMesh)):
+    return jax.sharding.AbstractMesh(
+        x.axis_sizes, x.axis_names, axis_types=x.axis_types
+    )
+  return x
 
-  return jax.tree.map(abstractify_leaf, pytree)
+
+def _abstractify(pytree):
+  """Canonicalizes concrete arrays, sharded shapes, and meshes for cache keys."""
+  return jax.tree.map(_abstractify_leaf, pytree)
