@@ -14,7 +14,9 @@
 # ==============================================================================
 """Bit-exactness tests for the SparseCore Batched RPA metadata scheduler."""
 
+import dataclasses
 import os
+from unittest import mock
 
 _LIBTPU_FLAG = "--xla_tpu_use_dynamic_smem_negotiation=true"
 if _LIBTPU_FLAG not in os.environ.get("LIBTPU_INIT_ARGS", ""):
@@ -591,6 +593,122 @@ class SchedulerScTest(parameterized.TestCase):
         batch_size=1,
     )
     self.assertTrue(scheduler_sc.should_use_sparsecore(decode_bs1))
+
+  def test_decode_query_size_gt_bq_sz_falls_back(self):
+    self._require_sparsecore()
+    cfgs = _make_cfgs(
+        mode=configs.RpaCase.DECODE,
+        num_seqs=16,
+        pages_per_seq=8,
+        total_q_tokens=64,
+        page_size=128,
+        bq_sz=2,
+        bkv_sz=256,
+        batch_size=4,
+        decode_query_size=4,
+    )
+    reason = scheduler_sc.get_unsupported_reason(
+        cfgs,
+        supports_sparsecore_scheduler=True,
+        extra_scalars=(),
+        interpret=False,
+    )
+    self.assertIsNotNone(reason)
+    self.assertIn("decode_query_size", reason)
+
+    sched = scheduler_lib.BaseScheduler()
+    cu_q_lens = jnp.arange(17, dtype=jnp.int32) * 4
+    kv_lens = jnp.full((16,), 200, dtype=jnp.int32)
+    kv_c, kv_n, q_off = sched.get_kv_lens(
+        kv_lens, cu_q_lens[1:] - cu_q_lens[:-1], 128
+    )
+    dist = jnp.array([16, 16, 16], dtype=jnp.int32)
+    pages = jnp.arange(128, dtype=jnp.int32)
+    with self.assertRaises(NotImplementedError):
+      scheduler_lib.generate_rpa_metadata(
+          cu_q_lens, q_off, kv_c, kv_n, dist, pages,
+          cfgs=cfgs, scheduler=sched, use_sparsecore=True,
+      )
+    # Default auto mode falls back cleanly to scalar SMEM with bit-exact output.
+    ref = jax.jit(
+        lambda *a: scheduler_lib.generate_rpa_metadata(
+            *a, cfgs=cfgs, scheduler=sched, use_sparsecore=False
+        )
+    )(cu_q_lens, q_off, kv_c, kv_n, dist, pages)
+    auto = jax.jit(
+        lambda *a: scheduler_lib.generate_rpa_metadata(
+            *a, cfgs=cfgs, scheduler=sched, use_sparsecore=None
+        )
+    )(cu_q_lens, q_off, kv_c, kv_n, dist, pages)
+    np.testing.assert_array_equal(
+        np.asarray(auto.actual_steps), np.asarray(ref.actual_steps)
+    )
+    n_words = int(np.asarray(ref.actual_steps)[0]) * ref.words_per_step
+    np.testing.assert_array_equal(
+        np.asarray(auto.data)[:n_words], np.asarray(ref.data)[:n_words]
+    )
+
+  def test_gen8_64b_dma_granule_alignment(self):
+    self._require_sparsecore()
+    # Exercises pages_per_seq=8 (32B, unaligned to 64B) and odd words_per_step
+    # under a 64B (16-word) SparseCore DMA granule (Gen 8 TPUs).
+    cfgs = _make_cfgs(
+        mode=configs.RpaCase.DECODE,
+        num_seqs=32,
+        pages_per_seq=8,
+        total_q_tokens=32,
+        page_size=128,
+        bq_sz=1,
+        bkv_sz=256,
+        batch_size=2,
+    )
+    real_tpu = pltpu.get_tpu_info()
+    assert real_tpu.sparse_core is not None
+    gen8_sc = dataclasses.replace(
+        real_tpu.sparse_core, dma_granule_size_bytes=64
+    )
+    gen8_tpu = dataclasses.replace(real_tpu, sparse_core=gen8_sc)
+    selection = scheduler_sc._select_chunk_and_window(cfgs, gen8_tpu)
+    self.assertIsNotNone(selection)
+    chunk_steps, _, _, _ = selection
+    # 64B granule = 16 int32 words => chunk_steps must be a multiple of 16.
+    self.assertEqual(chunk_steps % 16, 0)
+
+    sched = scheduler_lib.BaseScheduler()
+    cu_q_lens = jnp.arange(33, dtype=jnp.int32)
+    kv_lens = jnp.full((32,), 700, dtype=jnp.int32)
+    kv_c, kv_n, q_off = sched.get_kv_lens(
+        kv_lens, cu_q_lens[1:] - cu_q_lens[:-1], 128
+    )
+    dist = jnp.array([32, 32, 32], dtype=jnp.int32)
+    pages = jnp.arange(32 * 8, dtype=jnp.int32)
+
+    ref = jax.jit(
+        lambda *a: scheduler_lib.generate_rpa_metadata(
+            *a, cfgs=cfgs, scheduler=sched, use_sparsecore=False
+        )
+    )(cu_q_lens, q_off, kv_c, kv_n, dist, pages)
+    with mock.patch.object(pltpu, "get_tpu_info", return_value=gen8_tpu):
+      self.assertIsNone(
+          scheduler_sc.get_unsupported_reason(
+              cfgs,
+              supports_sparsecore_scheduler=True,
+              extra_scalars=(),
+              interpret=False,
+          )
+      )
+      sc = jax.jit(
+          lambda *a: scheduler_lib.generate_rpa_metadata(
+              *a, cfgs=cfgs, scheduler=sched, use_sparsecore=True
+          )
+      )(cu_q_lens, q_off, kv_c, kv_n, dist, pages)
+    np.testing.assert_array_equal(
+        np.asarray(sc.actual_steps), np.asarray(ref.actual_steps)
+    )
+    n_words = int(np.asarray(ref.actual_steps)[0]) * ref.words_per_step
+    np.testing.assert_array_equal(
+        np.asarray(sc.data)[:n_words], np.asarray(ref.data)[:n_words]
+    )
 
 
 if __name__ == "__main__":

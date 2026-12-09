@@ -44,9 +44,11 @@ from tokamax._src.ops.batched_rpa.kernel import configs
 from tokamax._src.ops.batched_rpa.kernel import schedule
 from tokamax._src.ops.batched_rpa.kernel import utils
 
-# TPU SparseCore int32 SIMD width and contiguous DMA alignment (32B = 8 words).
+# TPU SparseCore int32 SIMD width.
 SC_LANES = 16
-SC_DMA_ALIGN = 8
+# Minimum contiguous HBM DMA alignment in int32 words (32B on TPU v7x; derived
+# dynamically from `sc_info.dma_granule_size_bytes` for Gen 8 64B granules).
+_MIN_DMA_ALIGN_WORDS = 8
 
 # Default chunk sizes (in schedule steps) per worker iteration.
 _DEFAULT_CHUNK_STEPS_DECODE = 8
@@ -66,9 +68,15 @@ def _next_pow2(n: int) -> int:
   return 1 << (max(1, n) - 1).bit_length()
 
 
-def _min_chunk_steps(batch_size: int) -> int:
+def _sc_dma_align_words(sc_info: Any) -> int:
+  """Returns SparseCore HBM DMA alignment in `int32` words."""
+  granule_bytes = getattr(sc_info, "dma_granule_size_bytes", 32)
+  return max(_MIN_DMA_ALIGN_WORDS, granule_bytes // 4)
+
+
+def _min_chunk_steps(batch_size: int, dma_align: int) -> int:
   """Minimum valid `chunk_steps` satisfying DMA and 16-lane task alignment."""
-  steps = SC_DMA_ALIGN
+  steps = dma_align
   while (steps * batch_size) % SC_LANES != 0:
     steps *= 2
   return steps
@@ -84,13 +92,14 @@ def _select_chunk_and_window(
   subcore VMEM budget.
   """
   sc_info = tpu_info.sparse_core
+  dma_align = _sc_dma_align_words(sc_info)
   vmem_limit = int(sc_info.vmem_capacity_bytes * _VMEM_BUDGET_FRACTION)
 
   is_decode = cfgs.mode == configs.RpaCase.DECODE
   num_seqs = cfgs.serve.num_seqs
   num_seqs_aligned = utils.align_to(num_seqs, SC_LANES)
   pages_per_seq = cfgs.serve.pages_per_seq
-  pages_aligned = (pages_per_seq % SC_DMA_ALIGN) == 0
+  pages_aligned = (pages_per_seq % dma_align) == 0
   words_per_step = schedule.RpaSchedule.bytes_per_step(cfgs) // 4
   effective_max_steps = (
       schedule.RpaSchedule.max_steps_ub(cfgs) * cfgs.max_schedule_size_multiplier
@@ -105,7 +114,7 @@ def _select_chunk_and_window(
     )
     max_units_sq = max_units
 
-  min_steps = _min_chunk_steps(cfgs.batch_size)
+  min_steps = _min_chunk_steps(cfgs.batch_size, dma_align)
   if effective_max_steps % min_steps != 0:
     return None
 
@@ -151,7 +160,7 @@ def _select_chunk_and_window(
           win_seqs * pages_per_seq
           if pages_aligned
           else utils.align_to(
-              win_seqs * pages_per_seq + SC_DMA_ALIGN - 1, SC_DMA_ALIGN
+              win_seqs * pages_per_seq + dma_align - 1, dma_align
           )
       )
       page_words = utils.align_to(t3_len, SC_LANES)
@@ -193,6 +202,14 @@ def get_unsupported_reason(
     return "Scheduler class does not support SparseCore planning."
   if cfgs.mode not in (configs.RpaCase.DECODE, configs.RpaCase.MIXED):
     return f"Unsupported RPA mode {cfgs.mode}."
+  if (
+      cfgs.mode == configs.RpaCase.DECODE
+      and cfgs.serve.decode_query_size > cfgs.bq_sz
+  ):
+    return (
+        f"DECODE mode requires decode_query_size"
+        f" ({cfgs.serve.decode_query_size}) <= bq_sz ({cfgs.bq_sz})."
+    )
   if cfgs.serve.page_size & (cfgs.serve.page_size - 1) != 0:
     return f"page_size ({cfgs.serve.page_size}) must be a power of two."
   if cfgs.serve.num_seqs <= 0 or cfgs.serve.pages_per_seq <= 0:
@@ -216,6 +233,15 @@ def get_unsupported_reason(
     return "SparseCore is not available on this TPU."
   if sc_info.num_lanes != SC_LANES:
     return f"Expected {SC_LANES} SparseCore lanes, got {sc_info.num_lanes}."
+  granule_bytes = getattr(sc_info, "dma_granule_size_bytes", 32)
+  if granule_bytes <= 0 or granule_bytes % 4 != 0:
+    return f"Unsupported SparseCore dma_granule_size_bytes={granule_bytes}."
+  dma_align = _sc_dma_align_words(sc_info)
+  if dma_align & (dma_align - 1) != 0 or dma_align > SC_LANES:
+    return (
+        f"SparseCore DMA word alignment ({dma_align}) must be a power of two"
+        f" <= {SC_LANES}."
+    )
   if _select_chunk_and_window(cfgs, tpu_info) is None:
     return "Schedule chunk and page window exceed SparseCore subcore VMEM."
   return None
@@ -283,6 +309,7 @@ def _rpa_metadata_schedule_sc_kernel(
     chunk_steps: int,
     max_units: int,
     win_seqs: int,
+    dma_align: int,
     total_workers: int,
     num_subcores: int,
     is_striped: bool,
@@ -297,7 +324,7 @@ def _rpa_metadata_schedule_sc_kernel(
   n_full = (num_seqs // SC_LANES) * SC_LANES
   seqs_aligned = (num_seqs % SC_LANES) == 0
   pages_per_seq = cfgs.serve.pages_per_seq
-  pages_aligned = (pages_per_seq % SC_DMA_ALIGN) == 0
+  pages_aligned = (pages_per_seq % dma_align) == 0
   page_size = cfgs.serve.page_size
   page_size_log2 = cfgs.serve.page_size_log2
   page_size_mask = cfgs.serve.page_size_mask
@@ -357,20 +384,20 @@ def _rpa_metadata_schedule_sc_kernel(
   t1_dma_len = (
       pages_per_seq
       if pages_aligned
-      else utils.align_to(pages_per_seq + SC_DMA_ALIGN - 1, SC_DMA_ALIGN)
+      else utils.align_to(pages_per_seq + dma_align - 1, dma_align)
   )
   t2_dma_len = (
       tier2_seqs * pages_per_seq
       if pages_aligned
       else utils.align_to(
-          tier2_seqs * pages_per_seq + SC_DMA_ALIGN - 1, SC_DMA_ALIGN
+          tier2_seqs * pages_per_seq + dma_align - 1, dma_align
       )
   )
   t3_dma_len = (
       win_seqs * pages_per_seq
       if pages_aligned
       else utils.align_to(
-          win_seqs * pages_per_seq + SC_DMA_ALIGN - 1, SC_DMA_ALIGN
+          win_seqs * pages_per_seq + dma_align - 1, dma_align
       )
   )
 
@@ -393,29 +420,29 @@ def _rpa_metadata_schedule_sc_kernel(
   if n_full > 0:
     meta_copies.append(
         pltpu.async_copy(
-            cu_q_lens_hbm.at[pl.ds(0, n_full)],
-            cu_q_vmem.at[pl.ds(0, n_full)],
+            cu_q_lens_hbm.at[:n_full],
+            cu_q_vmem.at[:n_full],
             sem_meta,
         )
     )
     meta_copies.append(
         pltpu.async_copy(
-            q_offsets_hbm.at[pl.ds(0, n_full)],
-            q_off_vmem.at[pl.ds(0, n_full)],
+            q_offsets_hbm.at[:n_full],
+            q_off_vmem.at[:n_full],
             sem_meta,
         )
     )
     meta_copies.append(
         pltpu.async_copy(
-            kv_cache_lens_hbm.at[pl.ds(0, n_full)],
-            kv_cache_vmem.at[pl.ds(0, n_full)],
+            kv_cache_lens_hbm.at[:n_full],
+            kv_cache_vmem.at[:n_full],
             sem_meta,
         )
     )
     meta_copies.append(
         pltpu.async_copy(
-            kv_new_lens_hbm.at[pl.ds(0, n_full)],
-            kv_new_vmem.at[pl.ds(0, n_full)],
+            kv_new_lens_hbm.at[:n_full],
+            kv_new_vmem.at[:n_full],
             sem_meta,
         )
     )
@@ -635,8 +662,8 @@ def _rpa_metadata_schedule_sc_kernel(
       def _page_dma_params(lo_seq: jax.Array) -> tuple[jax.Array, jax.Array]:
         raw = lo_seq * pages_per_seq
         if pages_aligned:
-          return pl.multiple_of(raw, SC_DMA_ALIGN), jnp.int32(0)
-        off = pl.multiple_of((raw // SC_DMA_ALIGN) * SC_DMA_ALIGN, SC_DMA_ALIGN)
+          return pl.multiple_of(raw, dma_align), jnp.int32(0)
+        off = pl.multiple_of((raw // dma_align) * dma_align, dma_align)
         return off, raw - off
 
       step_stride = total_workers * chunk_steps
@@ -689,7 +716,7 @@ def _rpa_metadata_schedule_sc_kernel(
         def _start_t1():
           pltpu.make_async_copy(
               page_indices_hbm.at[pl.ds(off_t1, t1_dma_len)],
-              page_buf_vmem.at[pl.ds(0, t1_dma_len)],
+              page_buf_vmem.at[:t1_dma_len],
               sem_page,
           ).start()
 
@@ -697,7 +724,7 @@ def _rpa_metadata_schedule_sc_kernel(
         def _start_t2():
           pltpu.make_async_copy(
               page_indices_hbm.at[pl.ds(off_t2, t2_dma_len)],
-              page_buf_vmem.at[pl.ds(0, t2_dma_len)],
+              page_buf_vmem.at[:t2_dma_len],
               sem_page,
           ).start()
 
@@ -705,7 +732,7 @@ def _rpa_metadata_schedule_sc_kernel(
         def _start_t3():
           pltpu.make_async_copy(
               page_indices_hbm.at[pl.ds(off_t3, t3_dma_len)],
-              page_buf_vmem.at[pl.ds(0, t3_dma_len)],
+              page_buf_vmem.at[:t3_dma_len],
               sem_page,
           ).start()
 
@@ -883,7 +910,7 @@ def _rpa_metadata_schedule_sc_kernel(
         def _wait_t1():
           pltpu.make_async_copy(
               page_indices_hbm.at[pl.ds(off_t1, t1_dma_len)],
-              page_buf_vmem.at[pl.ds(0, t1_dma_len)],
+              page_buf_vmem.at[:t1_dma_len],
               sem_page,
           ).wait()
 
@@ -891,7 +918,7 @@ def _rpa_metadata_schedule_sc_kernel(
         def _wait_t2():
           pltpu.make_async_copy(
               page_indices_hbm.at[pl.ds(off_t2, t2_dma_len)],
-              page_buf_vmem.at[pl.ds(0, t2_dma_len)],
+              page_buf_vmem.at[:t2_dma_len],
               sem_page,
           ).wait()
 
@@ -899,7 +926,7 @@ def _rpa_metadata_schedule_sc_kernel(
         def _wait_t3():
           pltpu.make_async_copy(
               page_indices_hbm.at[pl.ds(off_t3, t3_dma_len)],
-              page_buf_vmem.at[pl.ds(0, t3_dma_len)],
+              page_buf_vmem.at[:t3_dma_len],
               sem_page,
           ).wait()
 
@@ -927,7 +954,7 @@ def _rpa_metadata_schedule_sc_kernel(
             sl_off, sl_lead = _page_dma_params(sl_lo)
             pltpu.sync_copy(
                 page_indices_hbm.at[pl.ds(sl_off, t3_dma_len)],
-                page_buf_vmem.at[pl.ds(0, t3_dma_len)],
+                page_buf_vmem.at[:t3_dma_len],
             )
             return (sl_lo, sl_lo + win_seqs - 1, sl_lead)
 
@@ -1214,9 +1241,9 @@ def _rpa_metadata_schedule_sc_kernel(
 
         # Single contiguous VMEM -> HBM DMA for all `chunk_steps` steps.
         step0_a = pl.multiple_of(step0, chunk_steps)
-        hbm_off = pl.multiple_of(step0_a * words_per_step, SC_DMA_ALIGN)
+        hbm_off = pl.multiple_of(step0_a * words_per_step, dma_align)
         pltpu.async_copy(
-            tape_vmem.at[pl.ds(0, chunk_tape_words)],
+            tape_vmem.at[:chunk_tape_words],
             schedule_data_hbm.at[pl.ds(hbm_off, chunk_tape_words)],
             sem=None,
         ).wait()
@@ -1250,6 +1277,7 @@ def generate_rpa_metadata_sc(
   tpu_info = pltpu.get_tpu_info()
   sc_info = tpu_info.sparse_core
   assert sc_info is not None
+  dma_align = _sc_dma_align_words(sc_info)
   selection = _select_chunk_and_window(cfgs, tpu_info)
   assert selection is not None
   chunk_steps, win_seqs, max_units, max_units_sq = selection
@@ -1264,16 +1292,16 @@ def generate_rpa_metadata_sc(
   num_seqs = cfgs.serve.num_seqs
   num_seqs_aligned = utils.align_to(num_seqs, SC_LANES)
   pages_per_seq = cfgs.serve.pages_per_seq
-  pages_aligned = (pages_per_seq % SC_DMA_ALIGN) == 0
+  pages_aligned = (pages_per_seq % dma_align) == 0
   tier2_seqs = min(4, win_seqs)
 
   if not pages_aligned:
-    t1_len = utils.align_to(pages_per_seq + SC_DMA_ALIGN - 1, SC_DMA_ALIGN)
+    t1_len = utils.align_to(pages_per_seq + dma_align - 1, dma_align)
     t2_len = utils.align_to(
-        tier2_seqs * pages_per_seq + SC_DMA_ALIGN - 1, SC_DMA_ALIGN
+        tier2_seqs * pages_per_seq + dma_align - 1, dma_align
     )
     t3_len = utils.align_to(
-        win_seqs * pages_per_seq + SC_DMA_ALIGN - 1, SC_DMA_ALIGN
+        win_seqs * pages_per_seq + dma_align - 1, dma_align
     )
     req_len = max(
         (num_seqs - 1) * pages_per_seq + t1_len,
@@ -1346,6 +1374,7 @@ def generate_rpa_metadata_sc(
       chunk_steps=chunk_steps,
       max_units=max_units,
       win_seqs=win_seqs,
+      dma_align=dma_align,
       total_workers=total_workers,
       num_subcores=num_subcores,
       is_striped=is_striped,
