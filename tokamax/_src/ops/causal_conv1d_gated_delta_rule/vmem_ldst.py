@@ -13,6 +13,20 @@
 # limitations under the License.
 # ==============================================================================
 
+"""VMEM load and store helpers for GDN and KDA kernels."""
+
+# Dimensions.
+# B: sequence tile size.
+# C: chunk size (tokens per tile).
+# D: combined QKV feature dimension.
+# D_k: key/query head dimension.
+# D_v: value head dimension.
+# H_kq: number of key/query heads.
+# H_v: number of value heads.
+# K_prev: convolution state history rows.
+
+from collections.abc import Callable
+
 import jax
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
@@ -73,19 +87,23 @@ def load_compact_heads(
 
 
 def load_as_qkv_large(
-    qkv_vmem_ref: jax.Ref, cfgs: config.GDNConfig
+    qkv_vmem_ref: jax.Ref,
+    cfgs: config.GDNConfig,
+    strip_fn: Callable[[int, int, jax.Array], jax.Array] | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
   """Split qkv and transpose by performing 1 load per chunk for large layout.
 
   Args:
     qkv_vmem_ref: qkv reference in VMEM containing concatenated values of q, k,
-      and v of shape [seq_tile_size, chunk_size, 1, num_kq_heads * kq_head_dim *
-      2 + num_v_heads * v_head_dim].
+      and v of shape [chunk_size, 1, num_kq_heads * kq_head_dim * 2 +
+      num_v_heads * v_head_dim].
     cfgs: GDN configuration object.
+    strip_fn: Optional transform applied to each [chunk_size, num_lanes] strip
+      along `(col_start, col_end, strip_vreg)` before head stacking.
 
   Returns:
-    q, k: [seq_tile_size, num_kq_heads, chunk_size, kq_head_dim]
-    v: [seq_tile_size, num_v_heads, chunk_size, v_head_dim]
+    q, k: [num_kq_heads, chunk_size, kq_head_dim]
+    v: [num_v_heads, chunk_size, v_head_dim]
   """
 
   num_lanes = pltpu.get_tpu_info().num_lanes
@@ -98,6 +116,15 @@ def load_as_qkv_large(
   v_large_list = []
 
   qkv_slot_flat_ref = qkv_vmem_ref.reshape(-1, num_lanes)  # pyrefly: ignore[missing-attribute]
+
+  def _load_strip(lane_idx: int) -> jax.Array:
+    strip = qkv_slot_flat_ref[lane_idx::lanes_per_col]
+    if strip_fn is None:
+      return strip
+    col_start = lane_idx * num_lanes
+    col_end = col_start + num_lanes
+    return strip_fn(col_start, col_end, strip.astype(jnp.float32))
+
   for kq_head in range(cfgs.num_kq_heads):
     q_head_list = []
     k_head_list = []
@@ -105,8 +132,8 @@ def load_as_qkv_large(
       q_lane = kq_head * kq_lanes_per_head + lane
       k_lane = k_offset + q_lane
 
-      q_head_list.append(qkv_slot_flat_ref[q_lane::lanes_per_col])
-      k_head_list.append(qkv_slot_flat_ref[k_lane::lanes_per_col])
+      q_head_list.append(_load_strip(q_lane))
+      k_head_list.append(_load_strip(k_lane))
     q_large_list.append(jnp.concat(q_head_list, axis=-1))
     k_large_list.append(jnp.concat(k_head_list, axis=-1))
   v_offset = kq_lanes_per_head * cfgs.num_kq_heads * 2
@@ -115,7 +142,7 @@ def load_as_qkv_large(
     v_head_list = []
     for lane in range(v_lanes_per_head):
       v_lane = v_offset + v_head * v_lanes_per_head + lane
-      v_head_list.append(qkv_slot_flat_ref[v_lane::lanes_per_col])
+      v_head_list.append(_load_strip(v_lane))
     v_large_list.append(jnp.concat(v_head_list, axis=-1))
 
   q_large = jnp.stack(q_large_list, axis=0)
@@ -170,7 +197,6 @@ def load_as_qkv_compact(
 def load_compact_to_large(vmem_ref: jax.Ref) -> jax.Array:
   """Use strided load to convert compact to large layout without transpose."""
 
-  # NOTE: Only support 32-bits for now.
   assert vmem_ref.dtype.itemsize == 4
   assert vmem_ref.shape[-2] == 1
   col_size = vmem_ref.shape[-1]
@@ -187,6 +213,98 @@ def load_compact_to_large(vmem_ref: jax.Ref) -> jax.Array:
   return jnp.concat(vreg_list, axis=-1).reshape(new_shape)
 
 
+def load_ba_as_large(
+    b_vmem_ref: jax.Ref,
+    a_vmem_ref: jax.Ref,
+    cfgs: config.GDNConfig,
+) -> tuple[jax.Array, jax.Array]:
+  """Loads b and a from VMEM into large layout without spilling/reloading qkv."""
+  b_large = jnp.expand_dims(load_compact_to_large(b_vmem_ref), axis=1)
+  if cfgs.is_kda:
+    a_large_list = [
+        load_strided_heads(
+            a_vmem_ref.at[seq_idx], cfgs.num_v_heads, cfgs.kq_head_dim
+        )
+        for seq_idx in range(cfgs.seq_tile_size)
+    ]
+    a_large = jnp.stack(a_large_list, axis=0)
+  else:
+    a_large = jnp.expand_dims(load_compact_to_large(a_vmem_ref), axis=1)
+  return b_large, a_large
+
+
+def load_recurrent_states(
+    metadata_ref: memory_ref.MetadataRef,
+    p_id: jax.Array,
+    recurrent_in_slot_ref: jax.Ref,
+    carry_recurrent_scratch_ref: jax.Ref | None,
+    cfg: config.GDNConfig,
+    head_slice: slice = slice(None),
+) -> jax.Array:
+  """Loads `[seq_tile_size, head_slice, D_k, D_v]` fp32 recurrent state.
+
+  Args:
+    metadata_ref: SMEM tile metadata reference.
+    p_id: Current pipeline tile index.
+    recurrent_in_slot_ref: VMEM reference to incoming HBM recurrent states.
+    carry_recurrent_scratch_ref: Optional VMEM carry scratch across tiles of one
+      sequence; when `None`, always reads from `recurrent_in_slot_ref`.
+    cfg: GDN kernel configuration.
+    head_slice: Slice along the value-head axis (`slice(None)` loads all
+      heads).
+
+  Returns:
+    Float32 recurrent state of shape `[seq_tile_size, head_slice, D_k, D_v]`.
+  """
+  full_heads = head_slice == slice(None)
+  if cfg.seq_tile_size == 1:
+    record = metadata_ref.get_record(p_id, 0)
+    is_first_tile = record.is_first_tile
+    has_initial_state = metadata_ref.s_idx_has_initial_state[record.s_idx]
+    hbm_index = (0, 0) if full_heads else (0, 0, head_slice)
+    carry_index = 0 if full_heads else (0, head_slice)
+
+    def _load_first_tile() -> jax.Array:
+      hbm_rec = pltpu.bitcast(
+          recurrent_in_slot_ref[hbm_index],
+          cfg.dtypes.recurrent_state,
+      ).astype(jnp.float32)
+      return jnp.where(has_initial_state, hbm_rec, 0)
+
+    if carry_recurrent_scratch_ref is None:
+      prev_recurrent_tile = _load_first_tile()
+    else:
+      prev_recurrent_tile = jax.lax.cond(
+          is_first_tile,
+          _load_first_tile,
+          lambda: carry_recurrent_scratch_ref[carry_index],
+      )
+    return prev_recurrent_tile[None, ...]
+
+  prev_recurrent_state_list = []
+  for idx in range(cfg.seq_tile_size):
+    record = metadata_ref.get_record(p_id, idx)
+    hbm_index = (idx, 0) if full_heads else (idx, 0, head_slice)
+    carry_index = idx if full_heads else (idx, head_slice)
+    hbm_recurrent_state = pltpu.bitcast(
+        recurrent_in_slot_ref[hbm_index], cfg.dtypes.recurrent_state
+    ).astype(jnp.float32)
+    prev_recurrent_state = jnp.where(
+        metadata_ref.s_idx_has_initial_state[record.s_idx],
+        hbm_recurrent_state,
+        0,
+    )
+    if carry_recurrent_scratch_ref is not None:
+      prev_tile_recurrent_scratch = carry_recurrent_scratch_ref[carry_index]
+      prev_recurrent_state = jnp.where(
+          record.is_first_tile,
+          prev_recurrent_state,
+          prev_tile_recurrent_scratch,
+      )
+    prev_recurrent_state_list.append(prev_recurrent_state)
+  return jnp.stack(prev_recurrent_state_list, axis=0)
+
+
 def load_and_select_states(
     metadata_ref: memory_ref.MetadataRef,
     p_id: jax.Array,
@@ -195,38 +313,44 @@ def load_and_select_states(
     carry_conv_scratch_ref: jax.Ref | None,
     carry_recurrent_scratch_ref: jax.Ref | None,
     cfg: config.GDNConfig,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-  """Load correct states from HBM or prior tile, and masks invalid states.
+    load_recurrent: bool = True,
+) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+  """Load correct states from HBM or prior tile, and masks invalid states."""
+  if cfg.seq_tile_size == 1:
+    record = metadata_ref.get_record(p_id, 0)
+    s_idx = record.s_idx
+    real_size = record.r_size
+    is_first_tile = record.is_first_tile
+    has_initial_state = metadata_ref.s_idx_has_initial_state[s_idx]
 
-  Reference metadata to select the appropriate prior states. If `is_first_tile`
-  is True, it selects states read from HBM. If it is False, it selects
-  carry states from previous tile. If `has_initial_state` is False, states are
-  zero initialized.
+    def _load_first_conv() -> jax.Array:
+      hbm_conv = conv_state_in_slot_ref[0, 0].astype(jnp.float32)
+      return jnp.where(has_initial_state, hbm_conv, 0)
 
-  Args:
-    metadata_ref: Metadata reference containing grid and sequence mappings.
-    p_id: Current Pallas program ID.
-    conv_state_in_slot_ref: Convolution state read from HBM of shape
-      [seq_tile_size, 1, prev_kernel_size, 1, dim_size].
-    recurrent_in_slot_ref: Recurrent state read from HBM of shape
-      [seq_tile_size, 1, num_v_heads, kq_head_dim, v_head_dim].
-    carry_conv_scratch_ref: Optional inter-tile convolution carry of shape
-      [seq_tile_size, prev_kernel_size, 1, dim_size].
-    carry_recurrent_scratch_ref: Optional inter-tile recurrent state carry of
-      shape [seq_tile_size, num_v_heads, kq_head_dim, v_head_dim].
-    cfg: GDN configuration object.
+    if carry_conv_scratch_ref is not None:
+      prev_conv_tile = jax.lax.cond(
+          is_first_tile,
+          _load_first_conv,
+          lambda: carry_conv_scratch_ref[0],
+      )
+    else:
+      prev_conv_tile = _load_first_conv()
+    prev_conv_state = prev_conv_tile[None, ...]
 
-  Returns:
-    real_sizes: Valid token count per sequence tile of shape [seq_tile_size].
-    prev_conv_state: Selected convolution state of shape [seq_tile_size,
-      prev_kernel_size, 1, dim_size] in float32.
-    prev_recurrent_state: Selected recurrent state of shape [seq_tile_size,
-      num_v_heads, kq_head_dim, v_head_dim].
-  """
+    prev_recurrent_state = None
+    if load_recurrent:
+      prev_recurrent_state = load_recurrent_states(
+          metadata_ref=metadata_ref,
+          p_id=p_id,
+          recurrent_in_slot_ref=recurrent_in_slot_ref,
+          carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
+          cfg=cfg,
+      )
+
+    return real_size[None], prev_conv_state, prev_recurrent_state
 
   real_sizes_list = []
   prev_conv_state_list = []
-  prev_recurrent_state_list = []
 
   for idx in range(cfg.seq_tile_size):
     record = metadata_ref.get_record(p_id, idx)
@@ -235,9 +359,7 @@ def load_and_select_states(
     is_first_tile = record.is_first_tile
     has_initial_state = metadata_ref.s_idx_has_initial_state[s_idx]
 
-    # NOTE: The input VMEM window holds one initial state per sequence at
-    # position 0.
-    # NOTE: Conv1D mandates fp32 due to its usage of compact layout.
+    # The input VMEM window holds one initial state per sequence at position 0.
     hbm_conv_state = conv_state_in_slot_ref[idx, 0].astype(jnp.float32)
     prev_conv_state = jnp.where(has_initial_state, hbm_conv_state, 0)
 
@@ -247,24 +369,21 @@ def load_and_select_states(
           is_first_tile, prev_conv_state, prev_tile_conv
       )
 
-    hbm_recurrent_state = pltpu.bitcast(
-        recurrent_in_slot_ref[idx, 0], cfg.dtypes.recurrent_state
-    ).astype(jnp.float32)
-    prev_recurrent_state = jnp.where(has_initial_state, hbm_recurrent_state, 0)
-
-    if carry_recurrent_scratch_ref is not None:
-      prev_tile_recurrent_scratch = carry_recurrent_scratch_ref[idx]
-      prev_recurrent_state = jnp.where(
-          is_first_tile, prev_recurrent_state, prev_tile_recurrent_scratch
-      )
-
     real_sizes_list.append(real_sizes)
     prev_conv_state_list.append(prev_conv_state)
-    prev_recurrent_state_list.append(prev_recurrent_state)
 
   real_sizes = jnp.stack(real_sizes_list, axis=0)
   prev_conv_state = jnp.stack(prev_conv_state_list, axis=0)
-  prev_recurrent_state = jnp.stack(prev_recurrent_state_list, axis=0)
+  if load_recurrent:
+    prev_recurrent_state = load_recurrent_states(
+        metadata_ref=metadata_ref,
+        p_id=p_id,
+        recurrent_in_slot_ref=recurrent_in_slot_ref,
+        carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
+        cfg=cfg,
+    )
+  else:
+    prev_recurrent_state = None
 
   return real_sizes, prev_conv_state, prev_recurrent_state
 
@@ -306,28 +425,15 @@ def load_activation_as_large(
   q_large_list = []
   k_large_list = []
   v_large_list = []
-  a_large_list = []
   for idx in range(cfgs.seq_tile_size):
     q_large, k_large, v_large = load_as_qkv_large(qkv_vmem_ref.at[idx], cfgs)
     q_large_list.append(q_large)
     k_large_list.append(k_large)
     v_large_list.append(v_large)
-    if cfgs.is_kda:
-      # Per-channel gate: split into heads and transpose like q/k/v.
-      a_large_list.append(
-          load_strided_heads(
-              a_vmem_ref.at[idx], cfgs.num_v_heads, cfgs.kq_head_dim
-          )
-      )
 
   q_large = jnp.stack(q_large_list, axis=0)
   k_large = jnp.stack(k_large_list, axis=0)
   v_large = jnp.stack(v_large_list, axis=0)
-  b_large = load_compact_to_large(b_vmem_ref)
-  b_large = jnp.expand_dims(b_large, axis=1)
-  if cfgs.is_kda:
-    a_large = jnp.stack(a_large_list, axis=0)
-  else:
-    a_large = jnp.expand_dims(load_compact_to_large(a_vmem_ref), axis=1)
+  b_large, a_large = load_ba_as_large(b_vmem_ref, a_vmem_ref, cfgs)
 
   return q_large, k_large, v_large, b_large, a_large

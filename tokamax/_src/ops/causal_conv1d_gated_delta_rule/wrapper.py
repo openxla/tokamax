@@ -29,6 +29,181 @@ from tokamax._src.ops.causal_conv1d_gated_delta_rule import tiling
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import vmem_ldst
 
 
+# Value heads per group in tiled 2D GDN prefill to bound VMEM.
+_HEAD_TILE_SIZE = 32
+
+
+def _store_conv_state(
+    conv_state: jax.Array,
+    conv_state_out_slot_ref: jax.Ref,
+    carry_conv_scratch_ref: jax.Ref | None,
+    is_per_seq: bool,
+    is_last_tile: jax.Array | None,
+) -> None:
+  """Stores updated convolution state to HBM window or inter-tile carry."""
+  if is_per_seq:
+    assert is_last_tile is not None
+
+    @pl.when(is_last_tile)
+    def _():
+      conv_state_out_slot_ref[...] = conv_state.astype(
+          conv_state_out_slot_ref.dtype
+      )
+
+    if carry_conv_scratch_ref is not None:
+
+      @pl.when(~is_last_tile)
+      def _():
+        carry_conv_scratch_ref[...] = conv_state[:, -1]
+
+    return
+
+  conv_state_out_slot_ref[...] = conv_state.astype(
+      conv_state_out_slot_ref.dtype
+  )
+  if carry_conv_scratch_ref is not None:
+    carry_conv_scratch_ref[...] = conv_state[:, -1]
+
+
+def _update_per_seq_conv_state(
+    real_size: jax.Array,
+    is_first_tile: jax.Array,
+    is_last_tile: jax.Array,
+    has_initial_state: jax.Array,
+    qkv_slot_ref: jax.Ref,
+    conv_state_in_slot_ref: jax.Ref,
+    conv_state_out_slot_ref: jax.Ref,
+    carry_conv_scratch_ref: jax.Ref | None,
+    cfg: config.GDNConfig,
+) -> None:
+  """Updates PER_SEQ conv state without materializing [C+K, D]."""
+  prev_k = cfg.prev_kernel_size
+  if prev_k == 0:
+    return
+
+  def _read_qkv_row(qkv_idx: jax.Array) -> jax.Array:
+    return qkv_slot_ref[0, qkv_idx].astype(jnp.float32)
+
+  def _read_prev_row(prev_idx: jax.Array) -> jax.Array:
+    def _from_hbm() -> jax.Array:
+      row = conv_state_in_slot_ref[0, 0, prev_idx].astype(jnp.float32)
+      return jnp.where(has_initial_state, row, 0)
+
+    if carry_conv_scratch_ref is None:
+      return _from_hbm()
+    return jax.lax.cond(
+        is_first_tile,
+        _from_hbm,
+        lambda: carry_conv_scratch_ref[0, prev_idx],
+    )
+
+  def _partial_chunk() -> jax.Array:
+    rows = []
+    for k_idx in range(prev_k):
+      src = real_size + k_idx
+      from_prev = src < prev_k
+      prev_idx = jnp.minimum(src, prev_k - 1)
+      qkv_idx = jnp.maximum(src - prev_k, 0)
+      rows.append(
+          jax.lax.cond(
+              from_prev,
+              functools.partial(_read_prev_row, prev_idx),
+              functools.partial(_read_qkv_row, qkv_idx),
+          )
+      )
+    return jnp.stack(rows, axis=0)[None, None, ...]
+
+  def _full_chunk() -> jax.Array:
+    return qkv_slot_ref[:, cfg.chunk_size - prev_k : cfg.chunk_size].astype(
+        jnp.float32
+    )[:, None, ...]
+
+  if cfg.chunk_size >= prev_k:
+    new_conv_state = jax.lax.cond(
+        real_size == cfg.chunk_size,
+        _full_chunk,
+        _partial_chunk,
+    )
+  else:
+    new_conv_state = _partial_chunk()
+
+  _store_conv_state(
+      new_conv_state,
+      conv_state_out_slot_ref,
+      carry_conv_scratch_ref,
+      is_per_seq=True,
+      is_last_tile=is_last_tile,
+  )
+
+
+def _store_recurrent_state(
+    new_recurrent_state: jax.Array,
+    recurrent_out_slot_ref: jax.Ref,
+    carry_recurrent_scratch_ref: jax.Ref | None,
+    is_per_seq: bool,
+    is_last_tile: jax.Array | None,
+    cfg: config.GDNConfig,
+    head_slice: slice | None = None,
+) -> None:
+  """Stores updated recurrent state to HBM window or inter-tile carry.
+
+  Args:
+    new_recurrent_state: Updated recurrent state array.
+    recurrent_out_slot_ref: HBM output slot reference.
+    carry_recurrent_scratch_ref: Optional inter-tile VMEM carry scratch; when
+      `None`, intermediate tiles skip carry writes.
+    is_per_seq: Whether the kernel is running in `PER_SEQ` mode.
+    is_last_tile: Boolean scalar array for `PER_SEQ` tiles; `None` in `BATCHED`
+      mode.
+    cfg: GDN kernel configuration.
+    head_slice: Optional value-head slice for head-grouped `PER_SEQ` stores.
+      When `None`, writes the full `[seq, window, num_v_heads, ...]` slot.
+  """
+  out_index = ... if head_slice is None else (0, 0, head_slice)
+  carry_index = ... if head_slice is None else (0, head_slice)
+
+  if is_per_seq:
+    assert is_last_tile is not None
+
+    @pl.when(is_last_tile)
+    def _():
+      out_val = (
+          new_recurrent_state
+          if head_slice is None
+          else new_recurrent_state[0, 0]
+      )
+      recurrent_out_slot_ref[out_index] = pltpu.bitcast(
+          out_val.astype(cfg.dtypes.recurrent_state), jnp.uint32
+      )
+
+    if carry_recurrent_scratch_ref is not None:
+
+      @pl.when(~is_last_tile)
+      def _():
+        carry_val = (
+            new_recurrent_state[:, -1]
+            if head_slice is None
+            else new_recurrent_state[0, -1]
+        )
+        carry_recurrent_scratch_ref[carry_index] = carry_val
+
+    return
+
+  out_val = (
+      new_recurrent_state if head_slice is None else new_recurrent_state[0, 0]
+  )
+  recurrent_out_slot_ref[out_index] = pltpu.bitcast(
+      out_val.astype(cfg.dtypes.recurrent_state), jnp.uint32
+  )
+  if carry_recurrent_scratch_ref is not None:
+    carry_val = (
+        new_recurrent_state[:, -1]
+        if head_slice is None
+        else new_recurrent_state[0, -1]
+    )
+    carry_recurrent_scratch_ref[carry_index] = carry_val
+
+
 def inner_kernel(
     step: pltpu.PipelineStep,
     # Inputs.
@@ -50,39 +225,49 @@ def inner_kernel(
     cfg: config.GDNConfig,
     p_id: jax.Array | None = None,
 ) -> None:
-  """Orchestrates computation of Conv1D and GDN for a single tile.
-
-  This kernel acts as a facade adhering to strict separation of concerns. It
-  operates VMEM reference without knowledge on DMA logic. Furthermore, the
-  kernel invokes vmem_ldst to pre-processes data needed for compute and
-  invokes compute_conv1d and compute_gdn for actual compute.
-
-  Args:
-    step: Current pipeline step.
-    qkv_slot_ref: qkv VMEM ref that stores data loaded from HBM.
-    b_slot_ref: b VMEM ref that stores data loaded from HBM.
-    a_slot_ref: a VMEM ref that stores data loaded from HBM.
-    conv_state_in_slot_ref: Convolution state VMEM ref loaded from HBM.
-    recurrent_in_slot_ref: Recurrent state VMEM ref loaded from HBM.
-    out_slot_ref: Output VMEM ref that will be used for VMEM to HBM write.
-    conv_state_out_slot_ref: Convolution state VMEM ref written to HBM.
-    recurrent_out_slot_ref: Recurrent state VMEM ref written to HBM.
-    metadata_ref: Metadata reference containing grid and sequence mappings.
-    weights_ref: Weight references for Conv1D and GDN in VMEM.
-    carry_conv_scratch_ref: Optional VMEM scratch reference for inter-tile
-      convolution carry.
-    carry_recurrent_scratch_ref: Optional VMEM scratch reference for inter-tile
-      recurrent state carry.
-    cfg: GDN configuration object.
-    p_id: Optional explicit tile index. Communication-fused outer kernels pass
-      their global compute-tile index because their surrounding pipeline owns
-      the Pallas program id.
-  """
+  """Orchestrates computation of Conv1D and GDN for a single tile."""
 
   if p_id is None:
     p_id = step.index[0]
 
-  # Prepare states.
+  tpu_info = pltpu.get_tpu_info()
+  num_lanes = tpu_info.num_lanes
+  num_sublanes = tpu_info.num_sublanes
+  is_per_seq = cfg.mode == config.GDNMode.PER_SEQ
+  use_2d_prefill_conv = (
+      is_per_seq
+      and not cfg.use_recurrent
+      and cfg.chunk_size >= num_sublanes
+      and cfg.window_size == 1
+      and cfg.kq_head_dim % num_lanes == 0
+      and cfg.v_head_dim % num_lanes == 0
+      and qkv_slot_ref.dtype.itemsize == 4
+  )
+  use_2d_gdn = use_2d_prefill_conv and not cfg.is_kda
+
+  is_first_tile = None
+  is_last_tile = None
+  has_initial_state = None
+  if is_per_seq:
+    record = metadata_ref.get_record(p_id, 0)
+    is_first_tile = record.is_first_tile
+    is_last_tile = record.is_last_tile
+    has_initial_state = metadata_ref.s_idx_has_initial_state[record.s_idx]
+
+  conv_weight = weights_ref.conv.weight[...].astype(jnp.float32)
+  conv_bias = (
+      weights_ref.conv.bias[...].astype(jnp.float32)
+      if weights_ref.conv.bias is not None
+      else None
+  )
+  if cfg.is_kda:
+    a_log = weights_ref.gdn.a_log[...]
+    dt_bias = weights_ref.gdn.dt_bias[...]
+  else:
+    padding_size = cfg.aligned_num_v_heads - cfg.num_v_heads
+    a_log = jnp.pad(weights_ref.gdn.a_log[...], ((0, padding_size)))
+    dt_bias = jnp.pad(weights_ref.gdn.dt_bias[...], ((0, padding_size)))
+
   real_sizes, prev_conv, prev_recurrent = vmem_ldst.load_and_select_states(
       metadata_ref=metadata_ref,
       p_id=p_id,
@@ -91,67 +276,248 @@ def inner_kernel(
       carry_conv_scratch_ref=carry_conv_scratch_ref,
       carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
       cfg=cfg,
+      load_recurrent=not use_2d_gdn,
   )
+  assert prev_conv is not None
 
-  # Step 1: Conv1D.
-  # NOTE: Conv1D requires performing sliding window where inputs are slided
-  # across rows. If typical 2D layout was used, multiple rows are stored in a
-  # single register which necessitate costly shuffling for every sliding.
-  # Therefore, it is extremely important to leverage compact layout that
-  # ensures 1 register only stores data from 1 row.
-  qkv_in_compact = qkv_slot_ref[...].astype(jnp.float32)
-  qkv_in_compact = jnp.concat([prev_conv, qkv_in_compact], axis=1)
+  def _conv_silu_strip(
+      col_start: int, col_end: int, qkv_strip_2d: jax.Array
+  ) -> jax.Array:
+    bias_strip = conv_bias[col_start:col_end] if conv_bias is not None else None
+    return compute_conv1d.causal_conv1d_2d_silu_strip(
+        qkv_strip_2d=qkv_strip_2d,
+        prev_conv_strip=prev_conv[0, :, :, col_start:col_end],
+        weight_strip=conv_weight[:, :, col_start:col_end],
+        bias_strip=bias_strip,
+        cfg=cfg,
+        roll_fn=pltpu.roll,
+    ).astype(jnp.float32 if cfg.is_kda else cfg.dtypes.compute)
 
-  # Prepare conv1d weights.
-  conv_weight = weights_ref.conv.weight[...].astype(jnp.float32)
-  conv_bias = None
-  if weights_ref.conv.bias is not None:
-    conv_bias = weights_ref.conv.bias[...].astype(jnp.float32)
-
-  qkv_out_compact, new_conv_state = compute_conv1d.causal_conv1d(
-      real_sizes=real_sizes,
-      lhs=qkv_in_compact,
-      conv_weight=conv_weight,
-      conv_bias=conv_bias,
-      cfg=cfg,
-  )
-
-  conv_state_out_slot_ref[...] = new_conv_state.astype(
-      conv_state_out_slot_ref.dtype
-  )
-  if carry_conv_scratch_ref is not None:
-    # The next tile resumes from the state after this tile's last token,
-    # which is the final checkpoint.
-    carry_conv_scratch_ref[...] = new_conv_state[:, -1]
-
-  # Apply activation function.
-  qkv_out_compact = jax.nn.silu(qkv_out_compact)
-  if cfg.is_kda and cfg.window_size > 1:
-    # The one-token decode kernel stores the post-SiLU activation in the model
-    # activation dtype before promoting it for the recurrent math. Preserve that
-    # numerical contract for a fused verify window; otherwise its target logits
-    # can drift solely because the KDA window keeps this intermediate in fp32.
-    qkv_out_compact = qkv_out_compact.astype(cfg.dtypes.act_out).astype(
-        jnp.float32
+  if use_2d_gdn:
+    assert is_first_tile is not None
+    assert is_last_tile is not None
+    assert has_initial_state is not None
+    out_packing = 4 // jnp.dtype(out_slot_ref.dtype).itemsize
+    out_head_align = num_sublanes * out_packing
+    can_head_tile = (
+        cfg.num_v_heads > _HEAD_TILE_SIZE
+        and cfg.num_v_heads % _HEAD_TILE_SIZE == 0
+        and _HEAD_TILE_SIZE % out_head_align == 0
+        and _HEAD_TILE_SIZE % cfg.v_per_kq_head == 0
+    )
+    head_tile = _HEAD_TILE_SIZE if can_head_tile else cfg.num_v_heads
+    b_large, a_large = vmem_ldst.load_ba_as_large(b_slot_ref, a_slot_ref, cfg)
+    mask_3d, g_cum_sum_log2, beta_seq = compute_gdn.prepare_chunked_gdn_gates(
+        real_sizes=real_sizes,
+        b_large=b_large,
+        a_large=a_large,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        cfg=cfg,
+        roll_fn=pltpu.roll,
+        num_sublanes=num_sublanes,
+    )
+    chunk_masks = compute_gdn.make_chunk_masks(
+        cfg.chunk_size, cfg.dtypes.compute
     )
 
-  # Step 2: GDN.
+    qkv_flat_ref = qkv_slot_ref.at[0].reshape(  # pyrefly: ignore[missing-attribute]
+        -1, num_lanes
+    )
+    lanes_per_col = cfg.dim_size // num_lanes
+    kq_lanes_per_head = cfg.kq_head_dim // num_lanes
+    v_lanes_per_head = cfg.v_head_dim // num_lanes
+    k_lane_offset = cfg.num_kq_heads * kq_lanes_per_head
+    v_lane_offset = k_lane_offset * 2
+    q_scale = cfg.kq_head_dim**-0.5
 
-  # Prepare gdn weights.
-  if cfg.is_kda:
-    # KDA reshapes these per (head, channel) rather than padding out to
-    # a lane multiple over heads.
-    a_log = weights_ref.gdn.a_log[...]
-    dt_bias = weights_ref.gdn.dt_bias[...]
+    def _load_conv_silu_strip(lane_idx: int) -> jax.Array:
+      col_start = lane_idx * num_lanes
+      col_end = col_start + num_lanes
+      strip = qkv_flat_ref[lane_idx::lanes_per_col].astype(jnp.float32)
+      return _conv_silu_strip(col_start, col_end, strip)
+
+    def _load_head(base_lane: int, lanes_per_head: int) -> jax.Array:
+      if lanes_per_head == 1:
+        return _load_conv_silu_strip(base_lane)
+      return jnp.concat(
+          [
+              _load_conv_silu_strip(base_lane + idx)
+              for idx in range(lanes_per_head)
+          ],
+          axis=-1,
+      )
+
+    num_head_groups = cfg.num_v_heads // head_tile
+
+    def _run_groups(use_carry_only: bool) -> None:
+      for group_idx in range(num_head_groups):
+        v_start = group_idx * head_tile
+        v_end = v_start + head_tile
+        kq_start = v_start // cfg.v_per_kq_head
+        kq_end = v_end // cfg.v_per_kq_head
+        head_slice = (
+            slice(None) if num_head_groups == 1 else slice(v_start, v_end)
+        )
+
+        q_raw = jnp.stack(
+            [
+                _load_head(kq_idx * kq_lanes_per_head, kq_lanes_per_head)
+                for kq_idx in range(kq_start, kq_end)
+            ],
+            axis=0,
+        )
+        k_raw = jnp.stack(
+            [
+                _load_head(
+                    k_lane_offset + kq_idx * kq_lanes_per_head,
+                    kq_lanes_per_head,
+                )
+                for kq_idx in range(kq_start, kq_end)
+            ],
+            axis=0,
+        )
+        q_group = compute_gdn.l2_norm(jnp.where(mask_3d, q_raw, 0)) * q_scale
+        k_group = compute_gdn.l2_norm(jnp.where(mask_3d, k_raw, 0))
+        v_raw = jnp.stack(
+            [
+                _load_head(
+                    v_lane_offset + v_head * v_lanes_per_head, v_lanes_per_head
+                )
+                for v_head in range(v_start, v_end)
+            ],
+            axis=0,
+        )
+        v_group = jnp.where(mask_3d, v_raw, 0)
+
+        if use_carry_only:
+          assert carry_recurrent_scratch_ref is not None
+          carry_index = 0 if num_head_groups == 1 else (0, head_slice)
+          state_prev_group = carry_recurrent_scratch_ref[carry_index]
+        else:
+          state_prev_group = vmem_ldst.load_recurrent_states(
+              metadata_ref=metadata_ref,
+              p_id=p_id,
+              recurrent_in_slot_ref=recurrent_in_slot_ref,
+              carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
+              cfg=cfg,
+              head_slice=head_slice,
+          )[0]
+
+        out_group, state_new_group = compute_gdn.chunked_gdn_head_group_compute(
+            q_group=q_group,
+            k_group=k_group,
+            v_group=v_group,
+            g_cum_sum_log2_all=g_cum_sum_log2,
+            beta_all=beta_seq,
+            state_prev_group=state_prev_group,
+            head_start=v_start,
+            head_end=v_end,
+            cfg=cfg,
+            chunk_masks=chunk_masks,
+            num_sublanes=num_sublanes,
+        )
+        if num_head_groups == 1:
+          out_slot_ref[0] = out_group.swapaxes(0, 1).astype(out_slot_ref.dtype)
+        else:
+          out_slot_ref[0, :, v_start:v_end, :] = out_group.swapaxes(
+              0, 1
+          ).astype(out_slot_ref.dtype)
+
+        if use_carry_only:
+          assert carry_recurrent_scratch_ref is not None
+          carry_index = 0 if num_head_groups == 1 else (0, head_slice)
+          carry_recurrent_scratch_ref[carry_index] = state_new_group
+        else:
+          _store_recurrent_state(
+              state_new_group[None, None, ...],
+              recurrent_out_slot_ref,
+              carry_recurrent_scratch_ref,
+              is_per_seq=True,
+              is_last_tile=is_last_tile,
+              cfg=cfg,
+              head_slice=None if num_head_groups == 1 else head_slice,
+          )
+
+    if carry_recurrent_scratch_ref is not None:
+      is_middle_tile = jnp.logical_and(~is_first_tile, ~is_last_tile)
+      jax.lax.cond(
+          is_middle_tile,
+          lambda: _run_groups(use_carry_only=True),
+          lambda: _run_groups(use_carry_only=False),
+      )
+    else:
+      _run_groups(use_carry_only=False)
+
+    _update_per_seq_conv_state(
+        real_size=real_sizes[0],
+        is_first_tile=is_first_tile,
+        is_last_tile=is_last_tile,
+        has_initial_state=has_initial_state,
+        qkv_slot_ref=qkv_slot_ref,
+        conv_state_in_slot_ref=conv_state_in_slot_ref,
+        conv_state_out_slot_ref=conv_state_out_slot_ref,
+        carry_conv_scratch_ref=carry_conv_scratch_ref,
+        cfg=cfg,
+    )
+    return
+
+  # Step 1: Conv1D + SiLU.
+  q_large = None
+  k_large = None
+  v_large = None
+  qkv_out_compact = None
+  if use_2d_prefill_conv:
+    assert is_first_tile is not None
+    assert is_last_tile is not None
+    assert has_initial_state is not None
+
+    q_seq, k_seq, v_seq = vmem_ldst.load_as_qkv_large(
+        qkv_slot_ref.at[0], cfg, strip_fn=_conv_silu_strip
+    )
+    q_large = q_seq[None, ...]
+    k_large = k_seq[None, ...]
+    v_large = v_seq[None, ...]
+    _update_per_seq_conv_state(
+        real_size=real_sizes[0],
+        is_first_tile=is_first_tile,
+        is_last_tile=is_last_tile,
+        has_initial_state=has_initial_state,
+        qkv_slot_ref=qkv_slot_ref,
+        conv_state_in_slot_ref=conv_state_in_slot_ref,
+        conv_state_out_slot_ref=conv_state_out_slot_ref,
+        carry_conv_scratch_ref=carry_conv_scratch_ref,
+        cfg=cfg,
+    )
+
   else:
-    padding_size = cfg.aligned_num_v_heads - cfg.num_v_heads
-    a_log = jnp.pad(weights_ref.gdn.a_log[...], ((0, padding_size)))
-    dt_bias = jnp.pad(weights_ref.gdn.dt_bias[...], ((0, padding_size)))
+    qkv_in_compact = qkv_slot_ref[...].astype(jnp.float32)
+    qkv_in_compact = jnp.concat([prev_conv, qkv_in_compact], axis=1)
+    qkv_out_compact, new_conv_state = compute_conv1d.causal_conv1d(
+        real_sizes=real_sizes,
+        lhs=qkv_in_compact,
+        conv_weight=conv_weight,
+        conv_bias=conv_bias,
+        cfg=cfg,
+    )
+    _store_conv_state(
+        new_conv_state,
+        conv_state_out_slot_ref,
+        carry_conv_scratch_ref,
+        is_per_seq=is_per_seq,
+        is_last_tile=is_last_tile,
+    )
+    qkv_out_compact = jax.nn.silu(qkv_out_compact)
+    if cfg.is_kda and cfg.window_size > 1:
+      # Preserve the decode kernel's post-SiLU rounding contract for KDA verify.
+      qkv_out_compact = qkv_out_compact.astype(cfg.dtypes.act_out).astype(
+          jnp.float32
+      )
 
-  # NOTE: Ideally, we want to move this branching logic into gdn.py. However,
-  # load_activation_as_compact and load_activation_as_large leverages vmem ldst.
-  # Passing refs into gdn.py breaks strict separation of concerns.
+  # Step 2: GDN / KDA.
   if cfg.use_recurrent:
+    assert prev_recurrent is not None
+    assert qkv_out_compact is not None
     recurrent_fn = (
         compute_kda.recurrent_kda if cfg.is_kda else compute_gdn.recurrent_gdn
     )
@@ -177,16 +543,33 @@ def inner_kernel(
         cfg=cfg,
         real_sizes=real_sizes,
     )
+    out_slot_ref[...] = out.astype(out_slot_ref.dtype)
+    _store_recurrent_state(
+        new_recurrent_state,
+        recurrent_out_slot_ref,
+        carry_recurrent_scratch_ref,
+        is_per_seq=is_per_seq,
+        is_last_tile=is_last_tile,
+        cfg=cfg,
+    )
+    return
 
+  assert prev_recurrent is not None
+  if cfg.is_kda:
+    chunked_fn = compute_kda.chunked_kda
   else:
-    if cfg.is_kda:
-      chunked_fn = compute_kda.chunked_kda
-    else:
-      chunked_fn = functools.partial(
-          compute_gdn.chunked_gdn,
-          roll_fn=pltpu.roll,
-          num_sublanes=pltpu.get_tpu_info().num_sublanes,
-      )
+    chunked_fn = functools.partial(
+        compute_gdn.chunked_gdn,
+        roll_fn=pltpu.roll,
+        num_sublanes=num_sublanes,
+    )
+  if use_2d_prefill_conv:
+    assert q_large is not None
+    assert k_large is not None
+    assert v_large is not None
+    b_large, a_large = vmem_ldst.load_ba_as_large(b_slot_ref, a_slot_ref, cfg)
+  else:
+    assert qkv_out_compact is not None
     q_large, k_large, v_large, b_large, a_large = (
         vmem_ldst.load_activation_as_large(
             qkv_vreg=qkv_out_compact,
@@ -197,28 +580,27 @@ def inner_kernel(
         )
     )
 
-    out, new_recurrent_state = chunked_fn(
-        q_large=q_large,
-        k_large=k_large,
-        v_large=v_large,
-        b_large=b_large,
-        a_large=a_large,
-        state_prev=prev_recurrent,
-        a_log=a_log,
-        dt_bias=dt_bias,
-        cfg=cfg,
-        real_sizes=real_sizes,
-    )
-
-  # Store output and recurrent to vmem.
-  out_slot_ref[...] = out.astype(out_slot_ref.dtype)
-  # Round to the state dtype, then pack into the uint32 window.
-  recurrent_out_slot_ref[...] = pltpu.bitcast(
-      new_recurrent_state.astype(cfg.dtypes.recurrent_state), jnp.uint32
+  out, new_recurrent_state = chunked_fn(
+      q_large=q_large,
+      k_large=k_large,
+      v_large=v_large,
+      b_large=b_large,
+      a_large=a_large,
+      state_prev=prev_recurrent,
+      a_log=a_log,
+      dt_bias=dt_bias,
+      cfg=cfg,
+      real_sizes=real_sizes,
   )
-
-  if carry_recurrent_scratch_ref is not None:
-    carry_recurrent_scratch_ref[...] = new_recurrent_state[:, -1]
+  out_slot_ref[...] = out.astype(out_slot_ref.dtype)
+  _store_recurrent_state(
+      new_recurrent_state,
+      recurrent_out_slot_ref,
+      carry_recurrent_scratch_ref,
+      is_per_seq=is_per_seq,
+      is_last_tile=is_last_tile,
+      cfg=cfg,
+  )
 
 
 def outer_kernel(

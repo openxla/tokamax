@@ -3584,5 +3584,167 @@ class ChunkedGDNComputeTest(parameterized.TestCase):
     )
 
 
+class HeadTiledGDNPrefillTest(parameterized.TestCase):
+  """Tests for head-tiled 2D GDN prefill."""
+
+  def setUp(self):
+    super().setUp()
+    test_base.skip_if_unsupported(self)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="single_seq_256", lengths=(256,)),
+      dict(testcase_name="middle_tiles_384", lengths=(384,)),
+      dict(testcase_name="partial_last_chunk_195", lengths=(195,)),
+      dict(testcase_name="short_tail_130", lengths=(130,)),
+      dict(
+          testcase_name="multi_seq_partial_and_short_tail", lengths=(195, 2)
+      ),
+  )
+  def test_head_tiled_gdn_prefill_parity(self, lengths):
+    n_kq, n_v, d_k, d_v, kernel_size = 16, 64, 128, 128, 4
+    num_tokens = sum(lengths)
+    num_seqs = len(lengths)
+    dim = 2 * n_kq * d_k + n_v * d_v
+    rng = jax.random.key(654 + num_tokens + num_seqs)
+    k1, k2, k3, k4, k5, k6, k7, k8, k9 = jax.random.split(rng, 9)
+    qkv = jax.random.normal(k1, (num_tokens, dim), dtype=jnp.bfloat16)
+    b = jax.random.normal(k2, (num_tokens, n_v), dtype=jnp.bfloat16)
+    a = jax.random.normal(k3, (num_tokens, n_v), dtype=jnp.bfloat16)
+    conv_weight = jax.random.normal(
+        k4, (dim, 1, kernel_size), dtype=jnp.bfloat16
+    )
+    conv_bias = jax.random.normal(k5, (dim,), dtype=jnp.bfloat16)
+    a_log = jax.random.normal(k6, (n_v,), dtype=jnp.float32)
+    dt_bias = jax.random.normal(k7, (n_v,), dtype=jnp.float32)
+    init_conv = jax.random.normal(
+        k8, (num_seqs + 1, kernel_size - 1, dim), dtype=jnp.float32
+    )
+    init_rec = jax.random.normal(
+        k9, (num_seqs + 1, n_v, d_k, d_v), dtype=jnp.bfloat16
+    )
+    q_loc = jnp.array(
+        np.concatenate([[0], np.cumsum(lengths)]), dtype=jnp.int32
+    )
+    state_indices = jnp.arange(1, num_seqs + 1, dtype=jnp.int32)
+    dist = jnp.array([0, num_seqs, num_seqs], dtype=jnp.int32)
+
+    for has_init, extra_ctx in ((False, 0), (True, 128)):
+      with self.subTest(has_initial_state=has_init):
+        seq_lens = jnp.array(
+            [length + extra_ctx for length in lengths], dtype=jnp.int32
+        )
+        (conv_ref, rec_ref), out_ref = gdn_attention_ref(
+            qkv=qkv,
+            b=b,
+            a=a,
+            conv_state=init_conv,
+            recurrent_state=init_rec,
+            conv_weight=conv_weight,
+            conv_bias=conv_bias,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            query_start_loc=q_loc,
+            state_indices=state_indices,
+            distribution=dist,
+            seq_lens=seq_lens,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+        )
+        (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
+            qkv=qkv,
+            b=b,
+            a=a,
+            states=(init_conv.copy(), init_rec.copy()),
+            conv_weight=conv_weight,
+            conv_bias=conv_bias,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            query_start_loc=q_loc,
+            state_indices=state_indices,
+            distribution=dist,
+            seq_lens=seq_lens,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+        )
+        np.testing.assert_allclose(out, out_ref, rtol=2e-2, atol=2e-2)
+        for seq_idx in range(num_seqs):
+          slot = seq_idx + 1
+          np.testing.assert_allclose(
+              conv_out[slot], conv_ref[slot], rtol=2e-2, atol=2e-2
+          )
+          np.testing.assert_allclose(
+              rec_out[slot], rec_ref[slot], rtol=3e-2, atol=3e-2
+          )
+
+  def test_head_tiled_gdn_prefill_dispatches_two_groups(self):
+    d_k, d_v, kernel_size, num_tokens = 128, 128, 4, 256
+    for n_kq, n_v, expected_groups in (
+        (16, 64, [(0, 32), (32, 64)]),
+        (8, 32, [(0, 32)]),
+    ):
+      with self.subTest(n_kq=n_kq, n_v=n_v):
+        dim = 2 * n_kq * d_k + n_v * d_v
+        qkv = jax.ShapeDtypeStruct((num_tokens, dim), jnp.bfloat16)
+        b = jax.ShapeDtypeStruct((num_tokens, n_v), jnp.bfloat16)
+        a = jax.ShapeDtypeStruct((num_tokens, n_v), jnp.bfloat16)
+        conv_state = jax.ShapeDtypeStruct(
+            (2, kernel_size - 1, dim), jnp.float32
+        )
+        rec_state = jax.ShapeDtypeStruct((2, n_v, d_k, d_v), jnp.bfloat16)
+        conv_weight = jax.ShapeDtypeStruct(
+            (dim, 1, kernel_size), jnp.bfloat16
+        )
+        conv_bias = jax.ShapeDtypeStruct((dim,), jnp.bfloat16)
+        a_log = jax.ShapeDtypeStruct((n_v,), jnp.float32)
+        dt_bias = jax.ShapeDtypeStruct((n_v,), jnp.float32)
+        q_loc = jax.ShapeDtypeStruct((2,), jnp.int32)
+        state_indices = jax.ShapeDtypeStruct((1,), jnp.int32)
+        dist = jax.ShapeDtypeStruct((3,), jnp.int32)
+        seq_lens = jax.ShapeDtypeStruct((1,), jnp.int32)
+
+        jax.clear_caches()
+        with mock.patch.object(
+            compute_gdn,
+            "chunked_gdn_head_group_compute",
+            wraps=compute_gdn.chunked_gdn_head_group_compute,
+        ) as spy:
+          wrapper.fused_conv1d_gdn.lower(
+              qkv=qkv,
+              b=b,
+              a=a,
+              states=(conv_state, rec_state),
+              conv_weight=conv_weight,
+              conv_bias=conv_bias,
+              a_log=a_log,
+              dt_bias=dt_bias,
+              query_start_loc=q_loc,
+              state_indices=state_indices,
+              distribution=dist,
+              seq_lens=seq_lens,
+              zero_initialize_out=False,
+              n_kq=n_kq,
+              n_v=n_v,
+              d_k=d_k,
+              d_v=d_v,
+              kernel_size=kernel_size,
+          )
+        observed_groups = [
+            (call.kwargs["head_start"], call.kwargs["head_end"])
+            for call in spy.call_args_list
+        ]
+        # JAX tracing may trace the inner kernel body multiple times across
+        # conditional branches, repeating the head-group sequence.
+        self.assertNotEmpty(observed_groups)
+        self.assertEqual(len(observed_groups) % len(expected_groups), 0)
+        self.assertEqual(
+            observed_groups,
+            expected_groups * (len(observed_groups) // len(expected_groups)),
+        )
 if __name__ == "__main__":
   absltest.main()
