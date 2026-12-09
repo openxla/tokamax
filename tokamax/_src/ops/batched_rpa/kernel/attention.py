@@ -218,7 +218,8 @@ def build_qk_mask(
 
   Causal attention combines the causal, sliding-window, and `[k_min, k_max)`
   masks. With `has_page_bitmask`, the causal mask is also intersected with
-  per-query page bitmasks. Non-causal attention bounds keys by `k_max` only.
+  per-query page bitmasks. Non-causal attention bounds keys by `k_max` and,
+  with a sliding window, covers keys with `|q - k| < sliding_window`.
 
   Args:
     shape: `(batch, k_heads, tq, s)` attention tile shape.
@@ -261,16 +262,19 @@ def build_qk_mask(
   # Keep iotas as rank-3 tensors with singleton dims to avoid allocating a
   # (k_heads, tq, s) integer tensor for q_iota - kv_iota.
   kv_iota = lax.broadcasted_iota(jnp.int32, (1, 1, s), 2)
+  sliding_window = cfgs.model.sliding_window
 
   if not cfgs.model.causal:
-    # Every query sees its sequence's whole KV range: the scheduler sets `k_max`
-    # to the sequence's KV length minus this tile's start. Sliding window and
-    # attention scopes are rejected for non-causal in `validate_inputs`.
+    # The scheduler sets `k_max` to the sequence's KV length minus this tile's
+    # start, which also keeps queries off the stale tail of a partial last
+    # tile. Attention scopes are rejected for non-causal in `validate_inputs`.
     assert k_max is not None
-    return [
-        jnp.broadcast_to(kv_iota < k_max[b_idx], (1, tq, s))
-        for b_idx in range(b)
-    ]
+    if sliding_window is None:
+      # Every query sees its sequence's whole KV range.
+      return [
+          jnp.broadcast_to(kv_iota < k_max[b_idx], (1, tq, s))
+          for b_idx in range(b)
+      ]
 
   q_iota = lax.broadcasted_iota(jnp.int32, (1, tq, 1), 1)
   q_iota //= cfgs.aligned_num_q_heads_per_kv_head
@@ -278,9 +282,16 @@ def build_qk_mask(
   masks = []
   for b_idx in range(b):
     offset = causal_offset[b_idx] - bq_start
+    # `q_iota - kv_bound` is the query position minus the key position.
     kv_bound = kv_iota + offset
-    mask_b = q_iota >= kv_bound
-    if (sliding_window := cfgs.model.sliding_window) is not None:
+    if cfgs.model.causal:
+      mask_b = q_iota >= kv_bound
+    else:
+      # Keys up to `sliding_window - 1` positions after the query; `k_max`
+      # below bounds them by the sequence's KV length.
+      assert sliding_window is not None
+      mask_b = q_iota > kv_bound - sliding_window
+    if sliding_window is not None:
       mask_b = jnp.logical_and(mask_b, q_iota < kv_bound + sliding_window)
     if k_min is not None:
       mask_b = jnp.logical_and(mask_b, kv_iota >= k_min[b_idx])

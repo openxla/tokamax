@@ -68,7 +68,9 @@ class ModelConfigs:
     soft_cap: Soft-capping threshold for attention logits.
     sliding_window: Size of the sliding attention window.
     causal: If False, every query attends to all of its sequence's KV positions,
-      including later ones in the same step (e.g. DFlash draft blocks).
+      including later ones in the same step (e.g. DFlash draft blocks). A
+      sliding window is then symmetric: query q sees keys k in [0, kv_len) with
+      |q - k| < sliding_window.
   """
 
   num_q_heads: int
@@ -909,12 +911,13 @@ class RpaConfigs:
             "Context Parallel does not support sliding window right now"
         )
 
+    if self.model.sliding_window is not None and self.model.sliding_window <= 0:
+      raise ValueError(
+          f"Expected sliding_window > 0, got {self.model.sliding_window}."
+      )
+
     # Non-causal attention: these features have no defined non-causal meaning.
     if not self.model.causal:
-      if self.model.sliding_window is not None:
-        raise NotImplementedError(
-            "Non-causal attention does not support sliding window."
-        )
       if self.serve.cp_group_size is not None:
         raise NotImplementedError(
             "Non-causal attention does not support Context Parallel."
