@@ -200,6 +200,7 @@ class ServingConfigs:
   return_lse: bool = False
   skip_kv_update: bool = False
   quantize_p: bool = False
+  has_page_bitmask: bool = False
 
   @property
   def matmuls_are_8bit(self) -> bool:
@@ -644,6 +645,15 @@ class RpaConfigs:
     return pl.cdiv(self.block.bkv_sz, self.serve.page_size)
 
   @property
+  def page_bitmask_vmem_shape(self) -> tuple[int, int, int]:
+    """VMEM slot shape `[batch, num_sublanes, num_lanes]` for page bitmasks.
+
+    Row 0 of each batch lane's sublane tile holds the `bkv_p <= num_lanes` page
+    words of the lane's current KV tile.
+    """
+    return (self.batch_size, self.layout.num_sublanes, self.layout.num_lanes)
+
+  @property
   def bkv_p_cache(self) -> int:
     if self.mode == RpaCase.PREFILL:
       return 0
@@ -791,6 +801,7 @@ class RpaConfigs:
       cu_q_lens: jax.Array,
       distribution: jax.Array,
       attention_sink: jax.Array | None = None,
+      page_bitmask: jax.Array | None = None,
   ):
     """Validate inputs to the RPA kernel statically."""
     layout = self.layout
@@ -915,7 +926,40 @@ class RpaConfigs:
 
     bkv_sz = self.block.bkv_sz
     page_size = self.serve.page_size
+    # Tokens map to pages and page offsets by shifting and masking with
+    # page_size_log2, which is exact only for power-of-2 page sizes.
+    if page_size & (page_size - 1):
+      raise NotImplementedError(
+          f"BatchedRPA expects a power-of-2 page size, got {page_size=}."
+      )
     if bkv_sz % page_size != 0:
       raise NotImplementedError(
           f"BatchedRPA expects {bkv_sz=} to be aligned to {page_size=}."
       )
+
+    if page_bitmask is not None:
+      if not self.serve.has_page_bitmask:
+        raise ValueError("page_bitmask requires has_page_bitmask=True.")
+      if not self.model.causal:
+        raise ValueError("page_bitmask requires use_causal_mask=True.")
+      if (
+          self.model.sliding_window is not None
+          or self.serve.attention_scope != AttentionScope.FULL
+      ):
+        raise NotImplementedError(
+            "page_bitmask only supports AttentionScope.FULL without a sliding"
+            " window."
+        )
+      if page_bitmask.dtype != jnp.int32:
+        raise ValueError(f"Expected {page_bitmask.dtype=} to be int32.")
+      if page_bitmask.shape != page_indices.shape:
+        raise ValueError(
+            f"Expected {page_bitmask.shape=} to equal {page_indices.shape=}."
+        )
+      if self.bkv_p > self.layout.num_lanes:
+        raise NotImplementedError(
+            f"page_bitmask supports at most {self.layout.num_lanes} pages per"
+            f" KV tile, got {self.bkv_p=}."
+        )
+    elif self.serve.has_page_bitmask:
+      raise ValueError("has_page_bitmask=True requires page_bitmask.")

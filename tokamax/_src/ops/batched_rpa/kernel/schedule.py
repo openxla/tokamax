@@ -114,6 +114,30 @@ class SeqAlongLaneTileMeta(TileMeta):
   stitch_len = FieldOffset(8)  # valid new-KV token count to stitch
 
 
+class PageBitmaskTileMeta(TileMeta):
+  """`TileMeta` extended with logical KV tile index `k_idx`."""
+
+  NUM_WORDS = 7
+  k_idx = FieldOffset(6)  # logical KV tile index within the sequence
+
+
+class SeqAlongLanePageBitmaskTileMeta(SeqAlongLaneTileMeta):
+  """`SeqAlongLaneTileMeta` extended with `k_idx` (10 words)."""
+
+  NUM_WORDS = 10
+  k_idx = FieldOffset(9)  # logical KV tile index within the sequence
+
+
+def _tile_meta_cls(cfgs: configs.RpaConfigs) -> type[TileMeta]:
+  if cfgs.is_seq_along_lane and cfgs.serve.has_page_bitmask:
+    return SeqAlongLanePageBitmaskTileMeta
+  if cfgs.serve.has_page_bitmask:
+    return PageBitmaskTileMeta
+  if cfgs.is_seq_along_lane:
+    return SeqAlongLaneTileMeta
+  return TileMeta
+
+
 class QFetchDma(StructView):
   """Per-`(step, lane)` query fetch descriptor (2 `int32` words)."""
 
@@ -227,9 +251,7 @@ class RpaSchedule:
   data: Any  # int32[steps * words_per_step]
   actual_steps: Any  # int32[1]
   cfgs: configs.RpaConfigs
-  tile_meta: (
-      SmemStructArray  # [steps, batch] -> TileMeta | SeqAlongLaneTileMeta
-  )
+  tile_meta: SmemStructArray  # [steps, batch] -> _tile_meta_cls(cfgs)
   dma_q: SmemStructArray  # [steps, batch] -> QFetchDma
   dma_kv_cache: SmemStructArray  # [steps, batch, bkv_p_cache] -> CacheFetchDma
   dma_kv_new: SmemStructArray  # [steps, batch, bkv_p_new] -> NewKvDma
@@ -268,7 +290,7 @@ class RpaSchedule:
   ) -> Self:
     """Builds `RpaSchedule` and its step-strided views over `data`."""
     batch = cfgs.batch_size
-    meta_cls = SeqAlongLaneTileMeta if cfgs.is_seq_along_lane else TileMeta
+    meta_cls = _tile_meta_cls(cfgs)
     words_per_step = cls.bytes_per_step(cfgs) // 4
     offset = 0
 
@@ -301,7 +323,7 @@ class RpaSchedule:
   @classmethod
   def bytes_per_step(cls, cfgs: configs.RpaConfigs) -> int:
     """Returns exact SMEM bytes per step summed from struct `NUM_WORDS`."""
-    meta_cls = SeqAlongLaneTileMeta if cfgs.is_seq_along_lane else TileMeta
+    meta_cls = _tile_meta_cls(cfgs)
     lane_words = (
         meta_cls.NUM_WORDS
         + QFetchDma.NUM_WORDS

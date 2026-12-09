@@ -270,6 +270,12 @@ def _build_schedule(
         # queries off the stale tail of a partial last tile.
         kv_end = kv_cache_len if cfgs.model.causal else kv_len
         meta.k_max = kv_end - k_seq_pos
+        if cfgs.serve.has_page_bitmask:
+          typing.cast(
+              schedule.PageBitmaskTileMeta
+              | schedule.SeqAlongLanePageBitmaskTileMeta,
+              meta,
+          ).k_idx = k_idx
 
         q_dma = schedule_ref.dma_q[step, lane]
         q_dma.src_hbm = q_hbm_src
