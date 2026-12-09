@@ -15,13 +15,17 @@
 
 """Autotuning argument spec."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import dataclasses
+import inspect
+import math
 from typing import Any, Literal
 
+import immutabledict
 import jax
 import numpy as np
 from tokamax._src import numerics
+from tokamax._src import utils
 
 # Tags are used to quickly identify different workloads for the same op.
 # forward_only models are models that only require forward passes - meaning no
@@ -31,6 +35,47 @@ from tokamax._src import numerics
 # 'ci_tests' arg specs are used for tests that run as part of the CI flow.
 # 'primary' arg specs are a superset of 'ci_tests' arg specs.
 type Tag = Literal['primary', 'forward_only', 'ci_tests', 'json']
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ShardMapSpec:
+  """Execution wrapper for `shard_map`-native multi-device arg specs.
+
+  `ArgSpec.args` keeps per-shard argument shapes so `op.bind(**spec.args)` and
+  autotuning cache keys match what the op sees inside a caller's `shard_map`.
+  `ShardMapSpec` describes how to lift those per-shard args onto `mesh` and wrap
+  the op call in `jax.shard_map` for benchmarking and autotuning.
+
+  Attributes:
+    mesh: Abstract mesh over which the op executes.
+    in_specs: Per-argument `PartitionSpec` mapping. Array-like arguments not
+      listed default to replicated (`PartitionSpec()`).
+    out_specs: Output `PartitionSpec` (or pytree of specs) passed to
+      `jax.shard_map`.
+    check_vma: Passed through to `jax.shard_map`.
+  """
+
+  mesh: jax.sharding.AbstractMesh
+  in_specs: Mapping[str, jax.sharding.PartitionSpec] = (
+      immutabledict.immutabledict()
+  )
+  out_specs: Any = jax.sharding.PartitionSpec()
+  check_vma: bool = False
+
+  def __post_init__(self):
+    if not isinstance(self.in_specs, immutabledict.immutabledict):
+      object.__setattr__(
+          self, 'in_specs', immutabledict.immutabledict(self.in_specs)
+      )
+
+  @property
+  def manual_mesh(self) -> jax.sharding.AbstractMesh:
+    """Returns `mesh` with all axes set to `Manual`, matching `shard_map`."""
+    return jax.sharding.AbstractMesh(
+        self.mesh.axis_sizes,
+        self.mesh.axis_names,
+        axis_types=(jax.sharding.AxisType.Manual,) * len(self.mesh.axis_names),
+    )
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -44,8 +89,10 @@ class ArgSpec:
     tags: Tags for the argument specification.
     excluded_platforms: Platforms to exclude from tuning for this argument
       specification. Each entry is either a platform (e.g. 'gpu', 'tpu'),
-      excluding all devices of that platform, or an exact device kind (e.g.
-      'TPU v5 lite'), excluding only that device kind.
+      excluding all devices of that platform, or an exact device kind (e.g. 'TPU
+      v5 lite'), excluding only that device kind.
+    shard_map: Optional `shard_map` execution wrapper for ops that run inside a
+      caller's `jax.shard_map` rather than taking an explicit `mesh` argument.
   """
 
   args: dict[str, Any]
@@ -53,6 +100,7 @@ class ArgSpec:
   name: str = ''
   tags: tuple[Tag, ...] = ()
   excluded_platforms: tuple[str, ...] = ()
+  shard_map: ShardMapSpec | None = None
 
   @property
   def full_name(self) -> str:
@@ -70,10 +118,13 @@ class ArgSpec:
   def num_devices(self) -> int:
     """The number of devices required, i.e. the size of the largest mesh.
 
-    Meshes are found in `args`, either directly or in `jax.NamedSharding`s of
-    array-like arguments. Arg specs without a mesh require a single device.
+    Meshes are found in `shard_map` and `args`, either directly or in
+    `jax.NamedSharding`s of array-like arguments. Arg specs without a mesh
+    require a single device.
     """
     sizes = [1]
+    if self.shard_map is not None:
+      sizes.append(self.shard_map.mesh.size)
     for x in jax.tree.leaves(self.args):
       sharding = getattr(x, 'sharding', None)
       if isinstance(x, (jax.sharding.Mesh, jax.sharding.AbstractMesh)):
@@ -174,3 +225,131 @@ def concretize_meshes(
       dict(args),
       is_leaf=is_leaf,
   )
+
+
+def _axis_size(
+    axis: str | tuple[str, ...] | None, mesh: jax.sharding.Mesh
+) -> int:
+  if axis is None:
+    return 1
+  if isinstance(axis, str):
+    return mesh.shape[axis]
+  return math.prod(mesh.shape[a] for a in axis)
+
+
+def _global_shape(
+    local_shape: tuple[int, ...],
+    pspec: jax.sharding.PartitionSpec,
+    mesh: jax.sharding.Mesh,
+) -> tuple[int, ...]:
+  if any(ax is not None for ax in pspec[len(local_shape) :]):
+    raise ValueError(
+        f'PartitionSpec {pspec} shards axes beyond local shape {local_shape}.'
+    )
+  return tuple(
+      dim * _axis_size(pspec[i] if i < len(pspec) else None, mesh)
+      for i, dim in enumerate(local_shape)
+  )
+
+
+def _lift_leaf(
+    leaf: Any,
+    pspec: jax.sharding.PartitionSpec,
+    mesh: jax.sharding.Mesh,
+) -> Any:
+  if not isinstance(leaf, (jax.ShapeDtypeStruct, numerics.ArrayInitializer)):
+    return leaf
+  global_shape = _global_shape(leaf.shape, pspec, mesh)
+  sharding = jax.NamedSharding(mesh, pspec)
+  if isinstance(leaf, numerics.ArrayInitializer):
+    return leaf.with_shape_and_sharding(global_shape, sharding)
+  return leaf.update(shape=global_shape, sharding=sharding)
+
+
+def bind_arg_spec(op: Any, spec: ArgSpec) -> Any:
+  """Binds `spec.args` to `op`, entering `shard_map.manual_mesh` if present."""
+  if spec.shard_map is None:
+    return op.bind(**spec.args)
+  with jax.sharding.use_abstract_mesh(spec.shard_map.manual_mesh):
+    return op.bind(**spec.args)
+
+
+def lift_shard_map_args(
+    args: Mapping[str, Any],
+    shard_map: ShardMapSpec,
+    devices: Sequence[jax.Device] | None = None,
+) -> dict[str, Any]:
+  """Lifts per-shard abstract args to global sharded args on `shard_map.mesh`."""
+  mesh = concretize_mesh(shard_map.mesh, devices)
+  is_leaf = lambda x: isinstance(
+      x, (jax.ShapeDtypeStruct, numerics.ArrayInitializer)
+  )
+  lifted = {}
+  for name, val in args.items():
+    leaf_pspec = shard_map.in_specs.get(name, jax.sharding.PartitionSpec())
+    lifted[name] = jax.tree.map(
+        lambda x, p=leaf_pspec: _lift_leaf(x, p, mesh),
+        val,
+        is_leaf=is_leaf,
+    )
+  return lifted
+
+
+_ARRAY_TYPES = (
+    jax.Array,
+    np.ndarray,
+    jax.ShapeDtypeStruct,
+    numerics.ArrayInitializer,
+)
+
+
+def wrap_shard_map(
+    fn: Callable[..., Any],
+    shard_map: ShardMapSpec,
+    devices: Sequence[jax.Device] | None = None,
+) -> Callable[..., Any]:
+  """Wraps `fn` in `jax.shard_map` while preserving its call signature."""
+  mesh = concretize_mesh(shard_map.mesh, devices)
+  sig = fn.signature if hasattr(fn, 'signature') else inspect.signature(fn)
+  is_init = lambda x: isinstance(x, numerics.ArrayInitializer)
+  is_array = lambda x: isinstance(x, _ARRAY_TYPES)
+
+  def wrapped(*args, **kwargs):
+    ba = sig.bind(*args, **kwargs)
+    ba.apply_defaults()
+    arg_treedefs = []
+    flat_values = []
+    flat_pspecs = []
+    for name, val in ba.arguments.items():
+      leaves, treedef = jax.tree.flatten(val, is_leaf=is_init)
+      pspec = shard_map.in_specs.get(name, jax.sharding.PartitionSpec())
+      arg_treedefs.append((name, treedef, len(leaves)))
+      flat_values.extend(leaves)
+      flat_pspecs.extend([pspec] * len(leaves))
+
+    arrays, other, merge = utils.split_merge(is_array, flat_values)
+    in_specs = tuple(
+        p for x, p in zip(flat_values, flat_pspecs, strict=True) if is_array(x)
+    )
+
+    def inner(*local_arrays):
+      merged = merge(local_arrays, other)
+      local_args = {}
+      offset = 0
+      for name, treedef, count in arg_treedefs:
+        local_args[name] = treedef.unflatten(merged[offset : offset + count])
+        offset += count
+      local_ba = inspect.BoundArguments(sig, local_args)
+      return fn(*local_ba.args, **local_ba.kwargs)
+
+    return jax.shard_map(
+        inner,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=shard_map.out_specs,
+        check_vma=shard_map.check_vma,
+    )(*arrays)
+
+  # Function objects support `__signature__` at runtime (`inspect.signature`).
+  wrapped.__signature__ = sig  # pyrefly: ignore[missing-attribute]
+  return wrapped
