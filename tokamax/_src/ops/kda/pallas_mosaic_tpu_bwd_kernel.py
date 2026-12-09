@@ -1416,476 +1416,491 @@ def _fused_dhu_wy_intra_cumsum_kernel(
     is_valid = jnp.bool_(True)
     is_last_chunk = rev_c == 0
     is_first_chunk = rev_c == NT - 1
-  if q_ref.dtype != jnp.bfloat16:
-    precision = jax.lax.Precision.HIGHEST
-  elif two_pass_bf16:
-    precision = jax.lax.Precision.HIGH
-  else:
-    precision = jax.lax.Precision.DEFAULT
+  def clear_inactive(_):
+    for ref in (dq_ref, dk_ref, dv_ref, db_ref, dg_ref, dh_scratch):
+      ref[...] = jnp.zeros(ref.shape, ref.dtype)
 
-  @pl.when(~is_valid)
-  def _():
-    dh_scratch[:] = jnp.zeros_like(dh_scratch)
+  def run_active(_):
+    if q_ref.dtype != jnp.bfloat16:
+      precision = jax.lax.Precision.HIGHEST
+    elif two_pass_bf16:
+      precision = jax.lax.Precision.HIGH
+    else:
+      precision = jax.lax.Precision.DEFAULT
 
-  seg_tok = act_tok = valid_int = None
-  valid_f32 = m_in_f32 = m_out_f32 = None
-  same_doc = None
-  if meta_ref is not None:
-    meta_tile = meta_ref[0, 0]  # [8, BT] int32
-    seg_tok = meta_tile[0]
-    act_tok = meta_tile[1]
-    m_in_f32 = meta_tile[2].astype(jnp.float32)
-    m_out_f32 = meta_tile[3].astype(jnp.float32)
-    valid_int = meta_tile[4]
-    valid_f32 = valid_int.astype(jnp.float32)
-    seg_r = jnp.broadcast_to(seg_tok[:, None], (BT, BT))
-    seg_c = jnp.broadcast_to(seg_tok[None, :], (BT, BT))
-    same_doc = (seg_r == seg_c) & (seg_r > 0)
-  @pl.when(is_last_chunk)
-  def _():
-    if dht_ref is None:
+    @pl.when(~is_valid)
+    def _():
       dh_scratch[:] = jnp.zeros_like(dh_scratch)
+
+    seg_tok = act_tok = valid_int = None
+    valid_f32 = m_in_f32 = m_out_f32 = None
+    same_doc = None
+    if meta_ref is not None:
+      meta_tile = meta_ref[0, 0]  # [8, BT] int32
+      seg_tok = meta_tile[0]
+      act_tok = meta_tile[1]
+      m_in_f32 = meta_tile[2].astype(jnp.float32)
+      m_out_f32 = meta_tile[3].astype(jnp.float32)
+      valid_int = meta_tile[4]
+      valid_f32 = valid_int.astype(jnp.float32)
+      seg_r = jnp.broadcast_to(seg_tok[:, None], (BT, BT))
+      seg_c = jnp.broadcast_to(seg_tok[None, :], (BT, BT))
+      same_doc = (seg_r == seg_c) & (seg_r > 0)
+    @pl.when(is_last_chunk)
+    def _():
+      if dht_ref is None:
+        dh_scratch[:] = jnp.zeros_like(dh_scratch)
+      else:
+        dh_scratch[:] = dht_ref[:, 0, 0, :].astype(dh_scratch.dtype)
+
+    dh = dh_scratch[:].astype(jnp.float32)
+    # Native GQA: q and k arrive at the key head count (MB // gqa_repeats heads
+    # per tile) and are broadcast to the MB value heads in VMEM, so no repeated
+    # copy of q and k is needed in HBM.
+    MB_QK = MB // gqa_repeats
+    if native_qkv_do_layout:
+      # Unpack lane-aligned [BT, D] head slices from [1, BT, M * D] windows
+      # directly into [M, BT, D] without any VMEM transpose.
+      bq_raw = jnp.stack(
+          [q_ref[0, :, h * K : (h + 1) * K] for h in range(MB_QK)], axis=0
+      ).astype(jnp.float32)
+      bk_raw = jnp.stack(
+          [k_ref[0, :, h * K : (h + 1) * K] for h in range(MB_QK)], axis=0
+      ).astype(jnp.float32)
+      bv = jnp.stack(
+          [v_ref[0, :, h * V : (h + 1) * V] for h in range(MB)], axis=0
+      ).astype(jnp.float32)
+      bdo = jnp.stack(
+          [do_ref[0, :, h * V : (h + 1) * V] for h in range(MB)], axis=0
+      ).astype(jnp.float32)
     else:
-      dh_scratch[:] = dht_ref[:, 0, 0, :].astype(dh_scratch.dtype)
+      bq_raw = q_ref[:, 0, 0].astype(jnp.float32)
+      bk_raw = k_ref[:, 0, 0].astype(jnp.float32)
+      bv = v_ref[:, 0, 0].astype(jnp.float32)
+      bdo = do_ref[:, 0, 0].astype(jnp.float32)
 
-  dh = dh_scratch[:].astype(jnp.float32)
-  # Native GQA: q and k arrive at the key head count (MB // gqa_repeats heads
-  # per tile) and are broadcast to the MB value heads in VMEM, so no repeated
-  # copy of q and k is needed in HBM.
-  MB_QK = MB // gqa_repeats
-  if native_qkv_do_layout:
-    # Unpack lane-aligned [BT, D] head slices from [1, BT, M * D] windows
-    # directly into [M, BT, D] without any VMEM transpose.
-    bq_raw = jnp.stack(
-        [q_ref[0, :, h * K : (h + 1) * K] for h in range(MB_QK)], axis=0
-    ).astype(jnp.float32)
-    bk_raw = jnp.stack(
-        [k_ref[0, :, h * K : (h + 1) * K] for h in range(MB_QK)], axis=0
-    ).astype(jnp.float32)
-    bv = jnp.stack(
-        [v_ref[0, :, h * V : (h + 1) * V] for h in range(MB)], axis=0
-    ).astype(jnp.float32)
-    bdo = jnp.stack(
-        [do_ref[0, :, h * V : (h + 1) * V] for h in range(MB)], axis=0
-    ).astype(jnp.float32)
-  else:
-    bq_raw = q_ref[:, 0, 0].astype(jnp.float32)
-    bk_raw = k_ref[:, 0, 0].astype(jnp.float32)
-    bv = v_ref[:, 0, 0].astype(jnp.float32)
-    bdo = do_ref[:, 0, 0].astype(jnp.float32)
-
-  if valid_f32 is not None:
-    valid_3d = valid_f32[None, :, None]
-    bq_raw = bq_raw * valid_3d
-    bk_raw = bk_raw * valid_3d
-    bv = bv * valid_3d
-    bdo = bdo * valid_3d
-
-  brstd_q = brstd_k = None
-  bq_unit = bk_unit = None
-  if use_qk_l2norm_in_kernel:
-    q_sq = jnp.sum(bq_raw * bq_raw, axis=-1, keepdims=True)
-    k_sq = jnp.sum(bk_raw * bk_raw, axis=-1, keepdims=True)
-    brstd_q = jnp.where(
-        q_sq == 0.0,
-        0.0,
-        jax.lax.rsqrt(jnp.where(q_sq == 0.0, 1.0, q_sq) + 1e-6),
-    )
-    brstd_k = jnp.where(
-        k_sq == 0.0,
-        0.0,
-        jax.lax.rsqrt(jnp.where(k_sq == 0.0, 1.0, k_sq) + 1e-6),
-    )
-    bq_unit = bq_raw * brstd_q
-    bk_unit = bk_raw * brstd_k
-    bq_k = bq_unit.astype(q_ref.dtype).astype(jnp.float32)
-    bk_k = bk_unit.astype(k_ref.dtype).astype(jnp.float32)
-  else:
-    bq_k = bq_raw
-    bk_k = bk_raw
-
-  if gqa_repeats > 1:
-    bq = jnp.repeat(bq_k, gqa_repeats, axis=0)
-    bk = jnp.repeat(bk_k, gqa_repeats, axis=0)
-  else:
-    bq = bq_k
-    bk = bk_k
-
-  # Transpose scalar gate from [.., 1, BT] back to [MB, BT, 1].
-  if g_ref.shape[-2] == 1:
-    bg = g_ref[:, 0, 0, 0].astype(jnp.float32)[..., None]
-  else:
-    bg = g_ref[:, 0, 0].astype(jnp.float32)
-  if v_new_ref is None and not g_is_cumsummed:
     if valid_f32 is not None:
-      bg = bg * valid_f32[None, :, None]
-    if bg.shape[-1] == 1:
-      row_g = jax.lax.broadcasted_iota(jnp.int32, (BT, BT), dimension=0)
-      col_g = jax.lax.broadcasted_iota(jnp.int32, (BT, BT), dimension=1)
-      _fwd_b = row_g <= col_g
-      if act_tok is not None:
-        act_r = jnp.broadcast_to(act_tok[:, None], (BT, BT))
-        act_c = jnp.broadcast_to(act_tok[None, :], (BT, BT))
-        _fwd_b = _fwd_b & (act_r == act_c)
-      _fwd_mask = _fwd_b.astype(jnp.float32)
-      bg = jnp.matmul(
-          bg[..., 0],
-          _fwd_mask,
-          precision=jax.lax.Precision.HIGHEST,
-          preferred_element_type=jnp.float32,
-      )[..., None]
-    else:
-      bg = compute_forward_cumsum_g(bg, act_tok=act_tok)
-  bg_scalar = bg
-  _gate_narrow = bg.shape[-1] != K
-  if m_in_f32 is not None:
-    m_in_3d = m_in_f32[None, :, None]
-    g_exp = m_in_3d * jnp.exp2(m_in_3d * bg)
-  else:
-    g_exp = jnp.exp2(bg)
-  if keep_smem_ref is not None:
-    keep_f32 = keep_smem_ref[batch_idx, chunk_id].astype(jnp.float32)
-    g_exp_last = keep_f32 * jnp.exp2(keep_f32 * bg[:, BT - 1, :])
-  else:
-    g_exp_last = g_exp[:, BT - 1, :]
-  if m_out_f32 is not None:
-    m_out_3d = m_out_f32[None, :, None]
-    g_exp_decay = m_out_3d * jnp.exp2(
-        m_out_3d * (bg[:, BT - 1 : BT, :] - bg)
-    )
-  else:
-    g_exp_decay = None
-  bb = beta_ref[:, 0, 0, 0].astype(jnp.float32)
-  if valid_f32 is not None:
-    bb = bb * valid_f32[None, :]
-  if native_state_layout:
-    bh = h_ref[0, 0].astype(jnp.float32)
-  else:
-    bh = h_ref[:, 0, 0].astype(jnp.float32)
+      valid_3d = valid_f32[None, :, None]
+      bq_raw = bq_raw * valid_3d
+      bk_raw = bk_raw * valid_3d
+      bv = bv * valid_3d
+      bdo = bdo * valid_3d
 
-  decay_mat = None
-  m_causal = None
-  m_strict = None
-  qk_dot_cached = None
-  if v_new_ref is None or A_ref is None:
-    row_bt = jax.lax.broadcasted_iota(jnp.int32, (BT, BT), dimension=0)
-    col_bt = jax.lax.broadcasted_iota(jnp.int32, (BT, BT), dimension=1)
-    m_causal = row_bt >= col_bt
-    m_strict = row_bt > col_bt
-    if same_doc is not None:
-      m_causal = m_causal & same_doc
-      m_strict = m_strict & same_doc
-    diff_g = bg_scalar - jnp.swapaxes(bg_scalar, 1, 2)
-    safe_diff = jnp.where(m_causal[None, :, :], diff_g, 0.0)
-    decay_mat = jnp.where(m_causal[None, :, :], jnp.exp2(safe_diff), 0.0)
-
-  if A_ref is None:
-    if v_new_ref is None:
-      qk_kk_dot = jax.lax.dot_general(
-          jnp.concatenate([bq_k, bk_k], axis=1),
-          bk_k,
-          (((2,), (2,)), ((0,), (0,))),
-          precision=precision,
-          preferred_element_type=jnp.float32,
+    brstd_q = brstd_k = None
+    bq_unit = bk_unit = None
+    if use_qk_l2norm_in_kernel:
+      q_sq = jnp.sum(bq_raw * bq_raw, axis=-1, keepdims=True)
+      k_sq = jnp.sum(bk_raw * bk_raw, axis=-1, keepdims=True)
+      brstd_q = jnp.where(
+          q_sq == 0.0,
+          0.0,
+          jax.lax.rsqrt(jnp.where(q_sq == 0.0, 1.0, q_sq) + 1e-6),
       )
-      qk_dot_cached = qk_kk_dot[:, :BT]
-      kk_dot = qk_kk_dot[:, BT:]
+      brstd_k = jnp.where(
+          k_sq == 0.0,
+          0.0,
+          jax.lax.rsqrt(jnp.where(k_sq == 0.0, 1.0, k_sq) + 1e-6),
+      )
+      bq_unit = bq_raw * brstd_q
+      bk_unit = bk_raw * brstd_k
+      bq_k = bq_unit.astype(q_ref.dtype).astype(jnp.float32)
+      bk_k = bk_unit.astype(k_ref.dtype).astype(jnp.float32)
     else:
-      kk_dot = jax.lax.dot_general(
-          bk_k,
-          bk_k,
-          (((2,), (2,)), ((0,), (0,))),
-          precision=precision,
-          preferred_element_type=jnp.float32,
-      )
+      bq_k = bq_raw
+      bk_k = bk_raw
+
     if gqa_repeats > 1:
-      kk_dot = jnp.repeat(kk_dot, gqa_repeats, axis=0)
-    assert decay_mat is not None and m_strict is not None
-    L_bwd = jnp.where(
-        m_strict[None, :, :],
-        kk_dot * decay_mat * bb[:, :, None],
-        0.0,
-    )
-    bA = tri_inv_xor_dnc(
-        L_bwd,
-        use_fp32=(q_ref.dtype == jnp.float32),
-        two_pass_bf16=two_pass_bf16,
-    )
-  elif native_state_layout:
-    # A and h blocks are [1, 1, MB, ...] in the forward's [B, NC, H, ...] layout.
-    bA = A_ref[0, 0].astype(jnp.float32)
-  else:
-    bA = A_ref[:, 0, 0].astype(jnp.float32)
+      bq = jnp.repeat(bq_k, gqa_repeats, axis=0)
+      bk = jnp.repeat(bk_k, gqa_repeats, axis=0)
+    else:
+      bq = bq_k
+      bk = bk_k
 
-  bkbg = None
-  if qg_ref is not None and kg_ref is not None and w_ref is not None:
-    bqg = qg_ref[:, 0, 0].astype(jnp.float32)
-    bkg = kg_ref[:, 0, 0].astype(jnp.float32)
-    bw = w_ref[:, 0, 0].astype(jnp.float32)
-  else:
-    if g_exp_decay is None:
-      g_exp_decay = jnp.exp2(bg[:, BT - 1 : BT, :] - bg)
-    if two_pass_bf16:
-      bqg = bq * g_exp
-      bkg = bk * g_exp_decay
+    # Transpose scalar gate from [.., 1, BT] back to [MB, BT, 1].
+    if g_ref.shape[-2] == 1:
+      bg = g_ref[:, 0, 0, 0].astype(jnp.float32)[..., None]
     else:
-      bqg = (bq * g_exp).astype(q_ref.dtype).astype(jnp.float32)
-      bkg = (bk * g_exp_decay).astype(k_ref.dtype).astype(jnp.float32)
-    bkbg = bk * (bb[:, :, None] * g_exp)  # k * beta * g, f32
-    if v_new_ref is None:
-      # w-free path: w = A @ k_beta_g is never formed.
-      bw = None
+      bg = g_ref[:, 0, 0].astype(jnp.float32)
+    if v_new_ref is None and not g_is_cumsummed:
+      if valid_f32 is not None:
+        bg = bg * valid_f32[None, :, None]
+      if bg.shape[-1] == 1:
+        row_g = jax.lax.broadcasted_iota(jnp.int32, (BT, BT), dimension=0)
+        col_g = jax.lax.broadcasted_iota(jnp.int32, (BT, BT), dimension=1)
+        _fwd_b = row_g <= col_g
+        if act_tok is not None:
+          act_r = jnp.broadcast_to(act_tok[:, None], (BT, BT))
+          act_c = jnp.broadcast_to(act_tok[None, :], (BT, BT))
+          _fwd_b = _fwd_b & (act_r == act_c)
+        _fwd_mask = _fwd_b.astype(jnp.float32)
+        bg = jnp.matmul(
+            bg[..., 0],
+            _fwd_mask,
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )[..., None]
+      else:
+        bg = compute_forward_cumsum_g(bg, act_tok=act_tok)
+    bg_scalar = bg
+    _gate_narrow = bg.shape[-1] != K
+    if m_in_f32 is not None:
+      m_in_3d = m_in_f32[None, :, None]
+      g_exp = m_in_3d * jnp.exp2(m_in_3d * bg)
     else:
-      bw = jnp.matmul(
+      g_exp = jnp.exp2(bg)
+    if keep_smem_ref is not None:
+      keep_f32 = keep_smem_ref[batch_idx, chunk_id].astype(jnp.float32)
+      g_exp_last = keep_f32 * jnp.exp2(keep_f32 * bg[:, BT - 1, :])
+    else:
+      g_exp_last = g_exp[:, BT - 1, :]
+    if m_out_f32 is not None:
+      m_out_3d = m_out_f32[None, :, None]
+      g_exp_decay = m_out_3d * jnp.exp2(
+          m_out_3d * (bg[:, BT - 1 : BT, :] - bg)
+      )
+    else:
+      g_exp_decay = None
+    bb = beta_ref[:, 0, 0, 0].astype(jnp.float32)
+    if valid_f32 is not None:
+      bb = bb * valid_f32[None, :]
+    if native_state_layout:
+      bh = h_ref[0, 0].astype(jnp.float32)
+    else:
+      bh = h_ref[:, 0, 0].astype(jnp.float32)
+
+    decay_mat = None
+    m_causal = None
+    m_strict = None
+    qk_dot_cached = None
+    if v_new_ref is None or A_ref is None:
+      row_bt = jax.lax.broadcasted_iota(jnp.int32, (BT, BT), dimension=0)
+      col_bt = jax.lax.broadcasted_iota(jnp.int32, (BT, BT), dimension=1)
+      m_causal = row_bt >= col_bt
+      m_strict = row_bt > col_bt
+      if same_doc is not None:
+        m_causal = m_causal & same_doc
+        m_strict = m_strict & same_doc
+      diff_g = bg_scalar - jnp.swapaxes(bg_scalar, 1, 2)
+      safe_diff = jnp.where(m_causal[None, :, :], diff_g, 0.0)
+      decay_mat = jnp.where(m_causal[None, :, :], jnp.exp2(safe_diff), 0.0)
+
+    if A_ref is None:
+      if v_new_ref is None:
+        qk_kk_dot = jax.lax.dot_general(
+            jnp.concatenate([bq_k, bk_k], axis=1),
+            bk_k,
+            (((2,), (2,)), ((0,), (0,))),
+            precision=precision,
+            preferred_element_type=jnp.float32,
+        )
+        qk_dot_cached = qk_kk_dot[:, :BT]
+        kk_dot = qk_kk_dot[:, BT:]
+      else:
+        kk_dot = jax.lax.dot_general(
+            bk_k,
+            bk_k,
+            (((2,), (2,)), ((0,), (0,))),
+            precision=precision,
+            preferred_element_type=jnp.float32,
+        )
+      if gqa_repeats > 1:
+        kk_dot = jnp.repeat(kk_dot, gqa_repeats, axis=0)
+      assert decay_mat is not None and m_strict is not None
+      L_bwd = jnp.where(
+          m_strict[None, :, :],
+          kk_dot * decay_mat * bb[:, :, None],
+          0.0,
+      )
+      bA = tri_inv_xor_dnc(
+          L_bwd,
+          use_fp32=(q_ref.dtype == jnp.float32),
+          two_pass_bf16=two_pass_bf16,
+      )
+    elif native_state_layout:
+      # A and h blocks are [1, 1, MB, ...] in the forward's [B, NC, H, ...] layout.
+      bA = A_ref[0, 0].astype(jnp.float32)
+    else:
+      bA = A_ref[:, 0, 0].astype(jnp.float32)
+
+    bkbg = None
+    if qg_ref is not None and kg_ref is not None and w_ref is not None:
+      bqg = qg_ref[:, 0, 0].astype(jnp.float32)
+      bkg = kg_ref[:, 0, 0].astype(jnp.float32)
+      bw = w_ref[:, 0, 0].astype(jnp.float32)
+    else:
+      if g_exp_decay is None:
+        g_exp_decay = jnp.exp2(bg[:, BT - 1 : BT, :] - bg)
+      if two_pass_bf16:
+        bqg = bq * g_exp
+        bkg = bk * g_exp_decay
+      else:
+        bqg = (bq * g_exp).astype(q_ref.dtype).astype(jnp.float32)
+        bkg = (bk * g_exp_decay).astype(k_ref.dtype).astype(jnp.float32)
+      bkbg = bk * (bb[:, :, None] * g_exp)  # k * beta * g, f32
+      if v_new_ref is None:
+        # w-free path: w = A @ k_beta_g is never formed.
+        bw = None
+      else:
+        bw = jnp.matmul(
+            bA,
+            bkbg,
+            precision=precision,
+            preferred_element_type=jnp.float32,
+        )
+        if valid_f32 is not None:
+          bw = bw * valid_f32[None, :, None]
+        if not two_pass_bf16:
+          bw = bw.astype(k_ref.dtype).astype(jnp.float32)
+
+    bdv0 = None
+    bdAqk = None
+    if v_new_ref is not None:
+      bvn = v_new_ref[:, 0, 0].astype(jnp.float32)
+      bdv0 = dv0_ref[:, 0, 0].astype(jnp.float32)
+      bdAqk = dAqk_ref[:, 0, 0].astype(jnp.float32)
+      if valid_f32 is not None:
+        valid_3d = valid_f32[None, :, None]
+        bvn = bvn * valid_3d
+        bdv0 = bdv0 * valid_3d
+    elif bw is None:
+      # Two-matmul v_new = A @ (v * beta - k_beta_g @ h); no u, no w.
+      assert bkbg is not None
+      bvn = jnp.matmul(
           bA,
-          bkbg,
+          bv * bb[:, :, None]
+          - jnp.matmul(
+              bkbg,
+              bh,
+              precision=precision,
+              preferred_element_type=jnp.float32,
+          ),
           precision=precision,
           preferred_element_type=jnp.float32,
       )
       if valid_f32 is not None:
-        bw = bw * valid_f32[None, :, None]
+        bvn = bvn * valid_f32[None, :, None]
+    else:
+      bu = jnp.matmul(
+          bA,
+          (bv * bb[:, :, None]).astype(jnp.float32),
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
+      if valid_f32 is not None:
+        bu = bu * valid_f32[None, :, None]
       if not two_pass_bf16:
-        bw = bw.astype(k_ref.dtype).astype(jnp.float32)
-
-  bdv0 = None
-  bdAqk = None
-  if v_new_ref is not None:
-    bvn = v_new_ref[:, 0, 0].astype(jnp.float32)
-    bdv0 = dv0_ref[:, 0, 0].astype(jnp.float32)
-    bdAqk = dAqk_ref[:, 0, 0].astype(jnp.float32)
-    if valid_f32 is not None:
-      valid_3d = valid_f32[None, :, None]
-      bvn = bvn * valid_3d
-      bdv0 = bdv0 * valid_3d
-  elif bw is None:
-    # Two-matmul v_new = A @ (v * beta - k_beta_g @ h); no u, no w.
-    assert bkbg is not None
-    bvn = jnp.matmul(
-        bA,
-        bv * bb[:, :, None]
-        - jnp.matmul(
-            bkbg,
-            bh,
+        bu = bu.astype(v_ref.dtype).astype(jnp.float32)
+      bvn = bu - jnp.matmul(
+          bw,
+          bh,
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
+      if valid_f32 is not None:
+        bvn = bvn * valid_f32[None, :, None]
+    if v_new_ref is None:
+      assert m_causal is not None and decay_mat is not None
+      # Compute q @ k^T on the MB_QK key heads before repeating across GQA groups.
+      if qk_dot_cached is not None:
+        qk_dot = qk_dot_cached
+      else:
+        qk_dot = jax.lax.dot_general(
+            bq_k,
+            bk_k,
+            (((2,), (2,)), ((0,), (0,))),
             precision=precision,
             preferred_element_type=jnp.float32,
-        ),
-        precision=precision,
-        preferred_element_type=jnp.float32,
-    )
-    if valid_f32 is not None:
-      bvn = bvn * valid_f32[None, :, None]
-  else:
-    bu = jnp.matmul(
-        bA,
-        (bv * bb[:, :, None]).astype(jnp.float32),
-        precision=precision,
-        preferred_element_type=jnp.float32,
-    )
-    if valid_f32 is not None:
-      bu = bu * valid_f32[None, :, None]
-    if not two_pass_bf16:
-      bu = bu.astype(v_ref.dtype).astype(jnp.float32)
-    bvn = bu - jnp.matmul(
-        bw,
-        bh,
-        precision=precision,
-        preferred_element_type=jnp.float32,
-    )
-    if valid_f32 is not None:
-      bvn = bvn * valid_f32[None, :, None]
-  if v_new_ref is None:
-    assert m_causal is not None and decay_mat is not None
-    # Compute q @ k^T on the MB_QK key heads before repeating across GQA groups.
-    if qk_dot_cached is not None:
-      qk_dot = qk_dot_cached
-    else:
-      qk_dot = jax.lax.dot_general(
-          bq_k,
-          bk_k,
+        )
+      if gqa_repeats > 1:
+        qk_dot = jnp.repeat(qk_dot, gqa_repeats, axis=0)
+      bAqk = qk_dot * decay_mat * scale
+      do_vn_dot = jax.lax.dot_general(
+          bdo,
+          bvn,
           (((2,), (2,)), ((0,), (0,))),
           precision=precision,
           preferred_element_type=jnp.float32,
       )
-    if gqa_repeats > 1:
-      qk_dot = jnp.repeat(qk_dot, gqa_repeats, axis=0)
-    bAqk = qk_dot * decay_mat * scale
-    do_vn_dot = jax.lax.dot_general(
+      bdAqk = jnp.where(m_causal[None, :, :], do_vn_dot * scale, 0.0)
+      bdv0 = jax.lax.dot_general(
+          bAqk,
+          bdo,
+          (((1,), (1,)), ((0,), (0,))),
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
+
+    # --- dhu reverse recurrence ---
+    assert bdv0 is not None and bdAqk is not None
+    if bw is None:
+      # w-free chain: w^T dv = k_beta_g^T (A^T dv) = k_beta_g^T b_dvb.
+      assert bkbg is not None
+      bdv, b_dvb, dh_new = compute_dhu_recurrence_wfree(
+          bkg,
+          dh,
+          bdv0,
+          dh_scratch[:],
+          g_exp_last,
+          bqg,
+          bkbg,
+          bA,
+          bdo,
+          scale,
+          precision,
+      )
+    else:
+      bdv, dh_new = compute_dhu_recurrence(
+          bkg,
+          dh,
+          bdv0,
+          dh_scratch[:],
+          g_exp_last,
+          bqg,
+          bw,
+          bdo,
+          scale,
+          precision,
+      )
+      b_dvb = None
+    dh_scratch[:] = dh_new
+
+    # --- WY backward ---
+    dq_acc, dk_acc, b_dvb, db_acc, dg_acc, dAkk_local = compute_wy_backward(
         bdo,
+        bdv,
         bvn,
-        (((2,), (2,)), ((0,), (0,))),
-        precision=precision,
-        preferred_element_type=jnp.float32,
-    )
-    bdAqk = jnp.where(m_causal[None, :, :], do_vn_dot * scale, 0.0)
-    bdv0 = jax.lax.dot_general(
-        bAqk,
-        bdo,
-        (((1,), (1,)), ((0,), (0,))),
-        precision=precision,
-        preferred_element_type=jnp.float32,
-    )
-
-  # --- dhu reverse recurrence ---
-  assert bdv0 is not None and bdAqk is not None
-  if bw is None:
-    # w-free chain: w^T dv = k_beta_g^T (A^T dv) = k_beta_g^T b_dvb.
-    assert bkbg is not None
-    bdv, b_dvb, dh_new = compute_dhu_recurrence_wfree(
-        bkg,
+        bv,
+        bh,
         dh,
-        bdv0,
-        dh_scratch[:],
-        g_exp_last,
-        bqg,
-        bkbg,
+        bq,
+        bk,
+        bg,
+        bb,
         bA,
-        bdo,
         scale,
         precision,
+        b_dvb=b_dvb,
+        g_exp=g_exp,
+        g_exp_last=g_exp_last,
+        g_exp_decay=g_exp_decay,
+        same_doc=same_doc,
     )
-  else:
-    bdv, dh_new = compute_dhu_recurrence(
-        bkg,
-        dh,
-        bdv0,
-        dh_scratch[:],
-        g_exp_last,
-        bqg,
-        bw,
-        bdo,
-        scale,
-        precision,
-    )
-    b_dvb = None
-  dh_scratch[:] = dh_new
 
-  # --- WY backward ---
-  dq_acc, dk_acc, b_dvb, db_acc, dg_acc, dAkk_local = compute_wy_backward(
-      bdo,
-      bdv,
-      bvn,
-      bv,
-      bh,
-      dh,
-      bq,
-      bk,
-      bg,
-      bb,
-      bA,
-      scale,
-      precision,
-      b_dvb=b_dvb,
-      g_exp=g_exp,
-      g_exp_last=g_exp_last,
-      g_exp_decay=g_exp_decay,
-      same_doc=same_doc,
-  )
-
-  # --- Intra backward + reverse cumsum ---
-  dq_total, dk_total, db_total, dg_total = compute_intra_backward(
-      bq,
-      bk,
-      bg,
-      bb,
-      bdAqk,
-      dAkk_local,
-      dq_acc,
-      dk_acc,
-      db_acc,
-      dg_acc,
-      precision=precision,
-      per_channel_gate=per_channel_gate,
-      decay=decay_mat,
-      same_doc=same_doc,
-      seg_tok=seg_tok,
-      act_tok=act_tok,
-      valid_int=valid_int,
-  )
-  if _gate_narrow:
-    # Scalar gate: all K channels share one gate, so sum the gate gradient over
-    # K first (exact by linearity) and run the reverse cumsum on [MB, BT]
-    # instead of [MB, BT, K].
-    dg_scalar = jnp.sum(dg_total, axis=-1)  # [MB, BT]
-    row_rev = jax.lax.broadcasted_iota(jnp.int32, (BT, BT), dimension=0)
-    col_rev = jax.lax.broadcasted_iota(jnp.int32, (BT, BT), dimension=1)
-    # _rev_mask[s, t] = 1 where s >= t, so dg_scalar @ _rev_mask is the
-    # reverse cumsum. The trailing axis restores the [MB, BT, 1] gate shape.
-    rev_b = row_rev >= col_rev
-    if act_tok is not None:
-      act_r = jnp.broadcast_to(act_tok[:, None], (BT, BT))
-      act_c = jnp.broadcast_to(act_tok[None, :], (BT, BT))
-      rev_b = rev_b & (act_r == act_c)
-    _rev_mask = rev_b.astype(jnp.float32)
-    dg_reverse_cumsum = jnp.matmul(
-        dg_scalar,
-        _rev_mask,
-        precision=jax.lax.Precision.HIGHEST,
-        preferred_element_type=jnp.float32,
-    )[..., None]
-  else:
-    dg_reverse_cumsum = compute_reverse_cumsum_dg(dg_total, act_tok=act_tok)
-
-  # Sum value heads back to key heads in VMEM before writing dq and dk.
-  if gqa_repeats > 1:
-    _red = lambda x: x.reshape(MB_QK, gqa_repeats, *x.shape[1:]).sum(axis=1)
-    dq_total = _red(dq_total)
-    dk_total = _red(dk_total)
-  if use_qk_l2norm_in_kernel:
-    assert brstd_q is not None and brstd_k is not None
-    assert bq_unit is not None and bk_unit is not None
-    dq_total = brstd_q * (
-        dq_total - bq_unit * jnp.sum(bq_unit * dq_total, axis=-1, keepdims=True)
+    # --- Intra backward + reverse cumsum ---
+    dq_total, dk_total, db_total, dg_total = compute_intra_backward(
+        bq,
+        bk,
+        bg,
+        bb,
+        bdAqk,
+        dAkk_local,
+        dq_acc,
+        dk_acc,
+        db_acc,
+        dg_acc,
+        precision=precision,
+        per_channel_gate=per_channel_gate,
+        decay=decay_mat,
+        same_doc=same_doc,
+        seg_tok=seg_tok,
+        act_tok=act_tok,
+        valid_int=valid_int,
     )
-    dk_total = brstd_k * (
-        dk_total - bk_unit * jnp.sum(bk_unit * dk_total, axis=-1, keepdims=True)
-    )
-  elif rstd_q_ref is not None and rstd_k_ref is not None:
-    bq_norm = bq_k
-    bk_norm = bk_k
-    brstd_q = rstd_q_ref[:, 0, 0, 0].astype(jnp.float32)[..., None]
-    brstd_k = rstd_k_ref[:, 0, 0, 0].astype(jnp.float32)[..., None]
-    dq_total = brstd_q * (
-        dq_total - bq_norm * jnp.sum(bq_norm * dq_total, axis=-1, keepdims=True)
-    )
-    dk_total = brstd_k * (
-        dk_total - bk_norm * jnp.sum(bk_norm * dk_total, axis=-1, keepdims=True)
-    )
-  dv_total = b_dvb * bb[:, :, None]
-  if valid_f32 is not None:
-    valid_3d = valid_f32[None, :, None]
-    dq_total = dq_total * valid_3d
-    dk_total = dk_total * valid_3d
-    dv_total = dv_total * valid_3d
-    db_total = db_total * valid_f32[None, :]
-    dg_reverse_cumsum = dg_reverse_cumsum * valid_3d
-  if native_qkv_do_layout:
-    dq_cast = dq_total.astype(dq_ref.dtype)
-    dk_cast = dk_total.astype(dk_ref.dtype)
-    dv_cast = dv_total.astype(dv_ref.dtype)
-    dq_ref[...] = jnp.concatenate([dq_cast[h] for h in range(MB_QK)], axis=-1)[
-        None, ...
-    ]
-    dk_ref[...] = jnp.concatenate([dk_cast[h] for h in range(MB_QK)], axis=-1)[
-        None, ...
-    ]
-    dv_ref[...] = jnp.concatenate([dv_cast[h] for h in range(MB)], axis=-1)[
-        None, ...
-    ]
-  else:
-    dq_ref[:, 0, 0] = dq_total.astype(dq_ref.dtype)
-    dk_ref[:, 0, 0] = dk_total.astype(dk_ref.dtype)
-    dv_ref[:, 0, 0] = dv_total.astype(dv_ref.dtype)
-  db_ref[:, 0, 0, 0] = db_total.astype(db_ref.dtype)
-  if dg_ref.shape[-2] == 1:
-    dg_ref[:, 0, 0, 0] = dg_reverse_cumsum[..., 0].astype(dg_ref.dtype)
-  else:
-    dg_ref[:, 0, 0] = dg_reverse_cumsum.astype(dg_ref.dtype)
+    if _gate_narrow:
+      # Scalar gate: all K channels share one gate, so sum the gate gradient over
+      # K first (exact by linearity) and run the reverse cumsum on [MB, BT]
+      # instead of [MB, BT, K].
+      dg_scalar = jnp.sum(dg_total, axis=-1)  # [MB, BT]
+      row_rev = jax.lax.broadcasted_iota(jnp.int32, (BT, BT), dimension=0)
+      col_rev = jax.lax.broadcasted_iota(jnp.int32, (BT, BT), dimension=1)
+      # _rev_mask[s, t] = 1 where s >= t, so dg_scalar @ _rev_mask is the
+      # reverse cumsum. The trailing axis restores the [MB, BT, 1] gate shape.
+      rev_b = row_rev >= col_rev
+      if act_tok is not None:
+        act_r = jnp.broadcast_to(act_tok[:, None], (BT, BT))
+        act_c = jnp.broadcast_to(act_tok[None, :], (BT, BT))
+        rev_b = rev_b & (act_r == act_c)
+      _rev_mask = rev_b.astype(jnp.float32)
+      dg_reverse_cumsum = jnp.matmul(
+          dg_scalar,
+          _rev_mask,
+          precision=jax.lax.Precision.HIGHEST,
+          preferred_element_type=jnp.float32,
+      )[..., None]
+    else:
+      dg_reverse_cumsum = compute_reverse_cumsum_dg(dg_total, act_tok=act_tok)
 
-  if dh0_ref is not None:
+    # Sum value heads back to key heads in VMEM before writing dq and dk.
+    if gqa_repeats > 1:
+      _red = lambda x: x.reshape(MB_QK, gqa_repeats, *x.shape[1:]).sum(axis=1)
+      dq_total = _red(dq_total)
+      dk_total = _red(dk_total)
+    if use_qk_l2norm_in_kernel:
+      assert brstd_q is not None and brstd_k is not None
+      assert bq_unit is not None and bk_unit is not None
+      dq_total = brstd_q * (
+          dq_total - bq_unit * jnp.sum(bq_unit * dq_total, axis=-1, keepdims=True)
+      )
+      dk_total = brstd_k * (
+          dk_total - bk_unit * jnp.sum(bk_unit * dk_total, axis=-1, keepdims=True)
+      )
+    elif rstd_q_ref is not None and rstd_k_ref is not None:
+      bq_norm = bq_k
+      bk_norm = bk_k
+      brstd_q = rstd_q_ref[:, 0, 0, 0].astype(jnp.float32)[..., None]
+      brstd_k = rstd_k_ref[:, 0, 0, 0].astype(jnp.float32)[..., None]
+      dq_total = brstd_q * (
+          dq_total - bq_norm * jnp.sum(bq_norm * dq_total, axis=-1, keepdims=True)
+      )
+      dk_total = brstd_k * (
+          dk_total - bk_norm * jnp.sum(bk_norm * dk_total, axis=-1, keepdims=True)
+      )
+    dv_total = b_dvb * bb[:, :, None]
+    if valid_f32 is not None:
+      valid_3d = valid_f32[None, :, None]
+      dq_total = dq_total * valid_3d
+      dk_total = dk_total * valid_3d
+      dv_total = dv_total * valid_3d
+      db_total = db_total * valid_f32[None, :]
+      dg_reverse_cumsum = dg_reverse_cumsum * valid_3d
+    if native_qkv_do_layout:
+      dq_cast = dq_total.astype(dq_ref.dtype)
+      dk_cast = dk_total.astype(dk_ref.dtype)
+      dv_cast = dv_total.astype(dv_ref.dtype)
+      dq_ref[...] = jnp.concatenate([dq_cast[h] for h in range(MB_QK)], axis=-1)[
+          None, ...
+      ]
+      dk_ref[...] = jnp.concatenate([dk_cast[h] for h in range(MB_QK)], axis=-1)[
+          None, ...
+      ]
+      dv_ref[...] = jnp.concatenate([dv_cast[h] for h in range(MB)], axis=-1)[
+          None, ...
+      ]
+    else:
+      dq_ref[:, 0, 0] = dq_total.astype(dq_ref.dtype)
+      dk_ref[:, 0, 0] = dk_total.astype(dk_ref.dtype)
+      dv_ref[:, 0, 0] = dv_total.astype(dv_ref.dtype)
+    db_ref[:, 0, 0, 0] = db_total.astype(db_ref.dtype)
+    if dg_ref.shape[-2] == 1:
+      dg_ref[:, 0, 0, 0] = dg_reverse_cumsum[..., 0].astype(dg_ref.dtype)
+    else:
+      dg_ref[:, 0, 0] = dg_reverse_cumsum.astype(dg_ref.dtype)
 
-    @pl.when(is_first_chunk)
-    def _():
-      dh0_ref[:, 0, 0, :] = dh_scratch[:].astype(dh0_ref.dtype)
+    if is_varlen:
+      # Padding chunks can carry unwritten (NaN) activations. Clear the
+      # public gradient tiles and recurrent carry after the arithmetic.
+      @pl.when(~is_valid)
+      def _():
+        for ref in (dq_ref, dk_ref, dv_ref, db_ref, dg_ref, dh_scratch):
+          ref[...] = jnp.zeros(ref.shape, ref.dtype)
+
+    if dh0_ref is not None:
+
+      @pl.when(is_first_chunk)
+      def _():
+        dh0_ref[:, 0, 0, :] = dh_scratch[:].astype(dh0_ref.dtype)
+
+  jax.lax.cond(is_valid, run_active, clear_inactive, None)
 
 
 @partial(
@@ -3711,6 +3726,11 @@ def compute_gdn_local_cp_bwd_summary(
         "per_channel_gate",
         "mini_batch",
         "two_pass_bf16",
+        "fuse_backward",
+        "fuse_rematerialization",
+        "packed_gradients",
+        "fuse_cp_backward",
+        "cp_megakernel",
     ],
 )
 @jaxtyping.jaxtyped
@@ -3733,6 +3753,12 @@ def chunk_kda_bwd_custom(
     per_channel_gate: bool = True,
     mini_batch: int | None = None,
     two_pass_bf16: bool = False,
+    fuse_backward: bool = False,
+    fuse_rematerialization: bool = False,
+    packed_gradients: bool = False,
+    fuse_cp_backward: bool = False,
+    cp_megakernel: bool = False,
+    packed_inputs: tuple[jax.Array | None, ...] | None = None,
 ) -> tuple[
     Float[Array, "H B T_ORIG K"],
     Float[Array, "H B T_ORIG K"],
@@ -3751,6 +3777,43 @@ def chunk_kda_bwd_custom(
     Float[Array, "H V"] | None,
 ]:
   """Runs the full KDA backward pipeline from forward residuals."""
+  if (
+      not two_pass_bf16
+      and per_channel_gate
+      and chunk_size == 64
+      and residuals.q_raw is None
+      and mini_batch is None
+      and (
+          fuse_backward
+          or fuse_rematerialization
+          or packed_gradients
+          or fuse_cp_backward
+          or cp_megakernel
+          or packed_inputs is not None
+      )
+  ):
+    from tokamax._src.ops.kda import pallas_mosaic_tpu_bwd_optimized as optimized
+
+    result = optimized.chunk_kda_bwd_custom(
+        scale,
+        use_qk_l2norm,
+        use_gate_in_kernel,
+        lower_bound,
+        disable_recompute,
+        context_parallel_metadata,
+        chunk_size,
+        max_num_segments,
+        has_initial_state,
+        residuals,
+        grad_outputs,
+        fuse_backward=fuse_backward,
+        fuse_rematerialization=fuse_rematerialization,
+        packed_gradients=packed_gradients,
+        fuse_cp_backward=fuse_cp_backward,
+        cp_megakernel=cp_megakernel,
+        packed_inputs=packed_inputs,
+    )
+    return (*result, None, None, None, None, None, None)
   do, dht = grad_outputs
   # `do` stays in its input dtype (normally bf16) and is cast to f32 inside each
   # kernel after it is loaded into VMEM. Accumulation is f32 through
@@ -3788,6 +3851,7 @@ def chunk_kda_bwd_custom(
         cu_seqlens,
         align=chunk_size,
         aligned_cu_seqlens=aligned_cu,
+        token_order=residuals.token_order,
     )
     cu_seqlens_bwd = aligned_cu
   elif do.shape[2] < q.shape[2]:
@@ -4294,6 +4358,25 @@ def chunk_kda_bwd_custom(
       packed_chunk_keep=packed_chunk_keep,
   )
 
+  # Padding chunks need not write their backward output buffers. Clear those
+  # lanes before gate-parameter reductions, rather than reducing uninitialized
+  # values or multiplying a raw-gate -inf sentinel by a zero cotangent.
+  if segment_ids is not None:
+    valid = segment_ids[None, :, :] != 0
+    if residuals.q_raw is not None:
+      dq = jnp.where(valid[..., None], dq, 0)
+      dk = jnp.where(valid[..., None], dk, 0)
+      dv = jnp.where(valid[..., None], dv, 0)
+    dg = jnp.where(valid[..., None], dg, 0)
+    if g_org is not None:
+      g_org = jnp.where(valid[..., None], g_org, 0)
+
+  # Empty sequences preserve their initial state, so their initial-state
+  # gradient is exactly the final-state cotangent (zero when not requested).
+  if dh0 is not None and cu_seqlens is not None:
+    empty = (jnp.diff(cu_seqlens, axis=-1) == 0)[..., None, None, None]
+    dh0 = jnp.where(empty, 0 if dht_m4 is None else dht_m4, dh0)
+
   dA, dbias = None, None
   if use_gate_in_kernel:
     assert g_org is not None and a_log is not None
@@ -4398,11 +4481,11 @@ def chunk_kda_bwd_custom(
       )
 
   if cu_seqlens is not None:
-    dq = _unalign_output(dq, cu_seqlens, aligned_cu, T_orig)
-    dk = _unalign_output(dk, cu_seqlens, aligned_cu, T_orig)
-    dv = _unalign_output(dv, cu_seqlens, aligned_cu, T_orig)
-    dg = _unalign_output(dg, cu_seqlens, aligned_cu, T_orig)
-    db = _unalign_output(db, cu_seqlens, aligned_cu, T_orig)
+    dq = _unalign_output(dq, cu_seqlens, aligned_cu, T_orig, token_order=residuals.token_unpermute)
+    dk = _unalign_output(dk, cu_seqlens, aligned_cu, T_orig, token_order=residuals.token_unpermute)
+    dv = _unalign_output(dv, cu_seqlens, aligned_cu, T_orig, token_order=residuals.token_unpermute)
+    dg = _unalign_output(dg, cu_seqlens, aligned_cu, T_orig, token_order=residuals.token_unpermute)
+    db = _unalign_output(db, cu_seqlens, aligned_cu, T_orig, token_order=residuals.token_unpermute)
   elif T_orig is not None:
     dq = dq[:, :, :T_orig, :]
     dk = dk[:, :, :T_orig, :]
