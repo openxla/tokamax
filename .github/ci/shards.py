@@ -468,7 +468,10 @@ SHARDS: ShardMap = {
         compat_minutes=2,
     ),
     'experimental-batched-rpa-pallas': Spec(
-        paths=('tokamax/_src/ops/batched_rpa/pallas_mosaic_tpu_test.py',),
+        paths=(
+            'tokamax/_src/ops/batched_rpa/pallas_mosaic_tpu_test.py',
+            'tokamax/_src/ops/batched_rpa/scheduler_sc_test.py',
+        ),
         minutes=5,
         compat_minutes=2,
     ),
