@@ -15,11 +15,14 @@
 """Tests for Pallas TPU Splash Attention operator wrapper."""
 
 import functools
+import types
 import typing
+from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
 import jax
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src import numerics
 from tokamax._src.ops.splash_attention import base
@@ -525,6 +528,23 @@ class PallasMosaicTpuSplashAttentionTest(parameterized.TestCase):
         atol=1e-3,
     )
 
+    # Verify default heuristic compiles within 16 MiB scoped VMEM for d=256.
+    q_256 = jax.ShapeDtypeStruct((2, 8192, 256), jnp.bfloat16)
+    default_impl = PallasTpuSplash()
+    jax.jit(
+        lambda q_x, k_x, v_x, do_x: jax.vjp(
+            functools.partial(
+                default_impl,
+                mask=base.CAUSAL_MASK,
+                dropout_rate=dropout_rate,
+                prng_key=prng_key,
+            ),
+            q_x,
+            k_x,
+            v_x,
+        )[1](do_x)
+    ).lower(q_256, q_256, q_256, q_256).compile()
+
   @parameterized.parameters(
       (("x", None, None), False),
       ((None, "x", None), False),
@@ -639,6 +659,112 @@ class PallasMosaicTpuSplashAttentionTest(parameterized.TestCase):
     chex.assert_trees_all_close(
         (out, grads), (ref_out, ref_grads), atol=0.1, rtol=0.05
     )
+
+  def test_autotuning_configs_tile_bounds(self):
+    q = jax.ShapeDtypeStruct((4, 64, 4096, 512), jnp.bfloat16)
+    kv = jax.ShapeDtypeStruct((4, 1, 4608, 512), jnp.bfloat16)
+    out = jax.ShapeDtypeStruct((4, 64, 4096, 512), jnp.bfloat16)
+    lse = jax.ShapeDtypeStruct((4, 64, 4096), jnp.float32)
+    mask = base.Mask(bool_mask=jax.ShapeDtypeStruct((4096, 4608), jnp.bool_))
+
+    fwd_op = PallasTpuSplash()
+    vjp_op = sp_vjp.PallasMosaicTpuSplashAttentionVjp()
+    fwd_cfgs = fwd_op._get_autotuning_configs(
+        fwd_op.bind(q=q, k=kv, v=kv, mask=mask, is_mqa=True)
+    )
+    vjp_cfgs = vjp_op._get_autotuning_configs(
+        vjp_op.bind(
+            residuals=(lse, lse),
+            out=out,
+            dout=out,
+            q=q,
+            k=kv,
+            v=kv,
+            mask=mask,
+            is_mqa=True,
+        )
+    )
+    self.assertEqual({c.block_q for c in fwd_cfgs}, {512, 1024})
+    self.assertEqual({c.block_kv for c in fwd_cfgs}, {512})
+    self.assertEqual({c.block_q_dkv for c in vjp_cfgs}, {512, 1024})
+    self.assertEqual({c.block_kv_dkv for c in vjp_cfgs}, {512})
+
+    q_short = jax.ShapeDtypeStruct((4, 1024, 128), jnp.bfloat16)
+    lse_short = jax.ShapeDtypeStruct((4, 1024), jnp.float32)
+    short_bool_cfgs = vjp_op._get_autotuning_configs(
+        vjp_op.bind(
+            residuals=(lse_short, lse_short),
+            out=q_short,
+            dout=q_short,
+            q=q_short,
+            k=q_short,
+            v=q_short,
+            mask=base.Mask(
+                bool_mask=jax.ShapeDtypeStruct((1024, 1024), jnp.bool_)
+            ),
+        )
+    )
+    self.assertEqual({c.dq_reduction_steps for c in short_bool_cfgs}, {3})
+
+    q_mla = jax.ShapeDtypeStruct((4, 128, 4096, 192), jnp.bfloat16)
+    v_mla = jax.ShapeDtypeStruct((4, 128, 4096, 128), jnp.bfloat16)
+    mla_cfgs = fwd_op._get_autotuning_configs(
+        fwd_op.bind(q=q_mla, k=q_mla, v=v_mla, mask=base.CAUSAL_MASK)
+    )
+    self.assertEqual({c.block_q for c in mla_cfgs}, {512, 1024, 2048})
+
+    local_mask = mask_lib.LocalMask(
+        (4096, 4096), window_size=(512, 0), offset=0
+    )
+    local_cfgs = fwd_op._get_autotuning_configs(
+        fwd_op.bind(q=q_mla, k=q_mla, v=v_mla, mask=local_mask)
+    )
+    self.assertEqual({c.block_q for c in local_cfgs}, {512, 1024})
+
+  @parameterized.named_parameters(
+      dict(testcase_name="gen5", generation=5),
+      dict(testcase_name="gen6", generation=6),
+  )
+  def test_gen5_dropout_autotuning_compute_cap(self, generation: int):
+    q = jax.ShapeDtypeStruct((4, 4096, 256), jnp.bfloat16)
+    lse = jax.ShapeDtypeStruct((4, 4096), jnp.float32)
+    prng_key = jax.ShapeDtypeStruct((2,), jnp.uint32)
+    fwd_op = PallasTpuSplash()
+    vjp_op = sp_vjp.PallasMosaicTpuSplashAttentionVjp()
+    with mock.patch.object(
+        pltpu,
+        "get_tpu_info",
+        return_value=types.SimpleNamespace(generation=generation),
+    ):
+      fwd_cfgs = fwd_op._get_autotuning_configs(
+          fwd_op.bind(
+              q=q,
+              k=q,
+              v=q,
+              mask=base.CAUSAL_MASK,
+              dropout_rate=0.1,
+              prng_key=prng_key,
+          )
+      )
+      vjp_cfgs = vjp_op._get_autotuning_configs(
+          vjp_op.bind(
+              residuals=(lse, lse),
+              out=q,
+              dout=q,
+              q=q,
+              k=q,
+              v=q,
+              mask=base.CAUSAL_MASK,
+              dropout_rate=0.1,
+              prng_key=prng_key,
+          )
+      )
+    if generation < 6:
+      self.assertLessEqual(max(c.block_kv_compute for c in fwd_cfgs), 256)
+      self.assertLessEqual(max(c.block_kv_dkv_compute for c in vjp_cfgs), 256)
+    else:
+      self.assertGreater(max(c.block_kv_compute for c in fwd_cfgs), 256)
+      self.assertGreater(max(c.block_kv_dkv_compute for c in vjp_cfgs), 256)
 
 
 if __name__ == "__main__":

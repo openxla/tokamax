@@ -33,6 +33,7 @@ from tokamax._src.ops.splash_attention import splash_attention_mask as mask_lib
 
 _Config = TypeVar("_Config")
 
+AbstractArray = jax.ShapeDtypeStruct | jax.core.ShapedArray
 DEFAULT_MASK_VALUE = reference.DEFAULT_MASK_VALUE
 QuantizationStrategy = reference.QuantizationStrategy
 SegmentIds = reference.SegmentIds
@@ -106,20 +107,35 @@ class Mask:
       default=None, metadata=dict(static=True)
   )
 
-  def __post_init__(self):
-    if self.offset != 0 and not self.is_causal and self.window_size is None:
+  def __init__(
+      self,
+      bool_mask: Bool[Array | AbstractArray, "*#B T t"] | None = None,
+      *,
+      is_causal: bool = False,
+      offset: int = 0,
+      q_seq_axis: str | tuple[str, ...] | None = None,
+      window_size: tuple[int | None, int | None] | None = None,
+      chunk_size: int | None = None,
+  ):
+    if offset != 0 and not is_causal and window_size is None:
       raise ValueError(
           "`offset` can only be non-zero when `is_causal=True` or"
           " `window_size` is set."
       )
-    if self.chunk_size is not None:
-      if self.chunk_size <= 0:
+    if chunk_size is not None:
+      if chunk_size <= 0:
         raise ValueError("`chunk_size` must be positive.")
-      if self.is_causal or self.window_size is not None or self.offset != 0:
+      if is_causal or window_size is not None or offset != 0:
         raise ValueError(
             "`chunk_size` cannot be combined with `is_causal`, `window_size`,"
             " or non-zero `offset`."
         )
+    object.__setattr__(self, "bool_mask", bool_mask)
+    object.__setattr__(self, "is_causal", is_causal)
+    object.__setattr__(self, "offset", offset)
+    object.__setattr__(self, "q_seq_axis", q_seq_axis)
+    object.__setattr__(self, "window_size", window_size)
+    object.__setattr__(self, "chunk_size", chunk_size)
 
   def get_q_seq_shard_info(self) -> tuple[int, int | jax.Array]:
     """Returns (q_seq_shards, q_shard_idx) when inside a jax shard_map."""
@@ -235,12 +251,12 @@ FULL_MASK: Final[Mask] = Mask()
 
 
 def _canonicalize_mask(
-    mask: Bool[Array, "*#B T t"] | Mask | mask_lib.Mask | None,
+    mask: Bool[Array | AbstractArray, "*#B T t"] | Mask | mask_lib.Mask | None,
 ) -> Mask:
   """Canonicalizes a mask argument."""
   if mask is None:
     return Mask()
-  if isinstance(mask, (jax.Array, np.ndarray)):
+  if isinstance(mask, (jax.Array, np.ndarray, AbstractArray)):
     return Mask(bool_mask=mask)
   if isinstance(mask, mask_lib.CausalMask) and _has_default_q_sequence(mask):
     return Mask(is_causal=True, offset=mask.offset)
@@ -518,17 +534,25 @@ class SplashAttention[_Config](
 
   def bind(
       self,
-      q: Float[Array, "*B H T D"],
-      k: Float[Array, "*B h t D"] | Float[Array, "*B t D"],
-      v: Float[Array, "*B h t d"] | Float[Array, "*B t d"],
-      mask: Bool[Array, "*#B T t"] | Mask | mask_lib.Mask | None = None,
+      q: Float[Array | AbstractArray, "*B H T D"],
+      k: (
+          Float[Array | AbstractArray, "*B h t D"]
+          | Float[Array | AbstractArray, "*B t D"]
+      ),
+      v: (
+          Float[Array | AbstractArray, "*B h t d"]
+          | Float[Array | AbstractArray, "*B t d"]
+      ),
+      mask: (
+          Bool[Array | AbstractArray, "*#B T t"] | Mask | mask_lib.Mask | None
+      ) = None,
       segment_ids: (
           SegmentIds
           | tuple[Int[Array, "*#B T"], Int[Array, "*#B t"]]
           | Int[Array, "*#B T"]
           | None
       ) = None,
-      sinks: Float[Array, "*#B H"] | None = None,
+      sinks: Float[Array | AbstractArray, "*#B H"] | None = None,
       *,
       is_mqa: bool = False,
       mask_value: float = DEFAULT_MASK_VALUE,
@@ -536,7 +560,7 @@ class SplashAttention[_Config](
       attn_logits_soft_cap: float | None = None,
       sm_scale: float = 1.0,
       dropout_rate: float = 0.0,
-      prng_key: jax.Array | None = None,
+      prng_key: jax.Array | AbstractArray | None = None,
       q_sharding: jax.sharding.NamedSharding | None = None,
       k_sharding: jax.sharding.NamedSharding | None = None,
       return_residuals: bool = False,
@@ -696,20 +720,31 @@ class SplashAttentionVjp[_Config](
 
   def bind(
       self,
-      residuals: Residuals,
-      out: Float[Array, "*B H T d"],
-      dout: Float[Array, "*B H T d"],
-      q: Float[Array, "*B H T D"],
-      k: Float[Array, "*B h t D"] | Float[Array, "*B t D"],
-      v: Float[Array, "*B h t d"] | Float[Array, "*B t d"],
-      mask: Bool[Array, "*#B T t"] | Mask | mask_lib.Mask | None = None,
+      residuals: tuple[
+          Float[Array | AbstractArray, "*B H T"],
+          Float[Array | AbstractArray, "*B H T"],
+      ],
+      out: Float[Array | AbstractArray, "*B H T d"],
+      dout: Float[Array | AbstractArray, "*B H T d"],
+      q: Float[Array | AbstractArray, "*B H T D"],
+      k: (
+          Float[Array | AbstractArray, "*B h t D"]
+          | Float[Array | AbstractArray, "*B t D"]
+      ),
+      v: (
+          Float[Array | AbstractArray, "*B h t d"]
+          | Float[Array | AbstractArray, "*B t d"]
+      ),
+      mask: (
+          Bool[Array | AbstractArray, "*#B T t"] | Mask | mask_lib.Mask | None
+      ) = None,
       segment_ids: (
           SegmentIds
           | tuple[Int[Array, "*#B T"], Int[Array, "*#B t"]]
           | Int[Array, "*#B T"]
           | None
       ) = None,
-      sinks: Float[Array, "*#B H"] | None = None,
+      sinks: Float[Array | AbstractArray, "*#B H"] | None = None,
       *,
       is_mqa: bool = False,
       mask_value: float = DEFAULT_MASK_VALUE,
@@ -717,7 +752,7 @@ class SplashAttentionVjp[_Config](
       attn_logits_soft_cap: float | None = None,
       sm_scale: float = 1.0,
       dropout_rate: float = 0.0,
-      prng_key: jax.Array | None = None,
+      prng_key: jax.Array | AbstractArray | None = None,
       return_residuals: bool = False,
   ) -> op.BoundArguments:
     """Binds and validates arguments for Splash Attention VJP."""

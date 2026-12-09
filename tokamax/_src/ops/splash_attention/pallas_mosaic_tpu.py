@@ -312,15 +312,19 @@ class PallasMosaicTpuSplashAttention(base.SplashAttention[Config]):
   def _get_autotuning_configs(self, ba: op.BoundArguments) -> set[Config]:
     q = ba.arguments["q"]
     k = ba.arguments["k"]
-    is_mqa = ba.arguments.get("is_mqa", False)
+    v = ba.arguments["v"]
     mask = ba.arguments.get("mask")
     dropout_rate = ba.arguments.get("dropout_rate", 0.0)
     q_seq_len = q.shape[-2]
     kv_seq_len = k.shape[-2]
-
+    min_q_tile, min_kv_tile, max_tile = common.autotuning_tile_bounds(
+        q, k, v, mask
+    )
     is_causal = common.is_causal_zero_offset(mask)
+    gen5_dropout = common.is_gen5_dropout(v, dropout_rate)
 
-    tiles = [128, 256, 512, 1024, 2048, 4096]
+    # Tiles >= 4096 exceed TPU VMEM.
+    tiles = [128, 256, 512, 1024, 2048]
     # TODO: Unify forward and VJP autotuning so that they use the
     # same dropout block shapes.
     dropout_tiles = tiles if dropout_rate > 0.0 else [None]
@@ -363,16 +367,22 @@ class PallasMosaicTpuSplashAttention(base.SplashAttention[Config]):
       if bkv_c > 1024:
         continue
 
-      if q_seq_len >= 1024 and bq < 1024:
+      if q_seq_len >= 1024 and bq < min_q_tile:
         continue
-      if kv_seq_len >= 1024 and bkv < 1024:
+      if kv_seq_len >= 1024 and bkv < min_kv_tile:
         continue
-      if q_seq_len >= 1024 and dbq is not None and dbq < 1024:
+      if q_seq_len >= 1024 and dbq is not None and dbq < min_q_tile:
         continue
-      if kv_seq_len >= 1024 and dbkv is not None and dbkv < min(1024, bkv_c):
+      if (
+          kv_seq_len >= 1024
+          and dbkv is not None
+          and dbkv < min(min_kv_tile, bkv_c)
+      ):
         continue
 
-      if bq >= 4096 or bkv >= 4096:
+      if bq > max_tile or bkv > max_tile:
+        continue
+      if gen5_dropout and bkv_c > 256:
         continue
 
       configs.add(
