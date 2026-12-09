@@ -14,12 +14,16 @@
 # ==============================================================================
 """Tests for Batched RPA base operator."""
 
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
+import immutabledict
 import jax
 import jax.numpy as jnp
 from tokamax._src.ops.batched_rpa import api
 from tokamax._src.ops.batched_rpa import base
+from tokamax._src.ops.batched_rpa import pallas_mosaic_tpu
 from tokamax._src.ops.batched_rpa import reference
 from tokamax._src.ops.batched_rpa.kernel import configs
 
@@ -707,6 +711,264 @@ class BatchedRpaBaseTest(parameterized.TestCase):
         )
     )
     self.assertTrue(jnp.all(jnp.isfinite(out_skip)))
+
+  def _make_minimal_api_kwargs(self):
+    k1, k2, k3 = jax.random.split(jax.random.key(42), 3)
+    return dict(
+        queries=jax.random.normal(k1, (4, 4, 64), dtype=jnp.bfloat16),
+        keys=jax.random.normal(k2, (4, 2, 64), dtype=jnp.bfloat16),
+        values=jax.random.normal(k3, (4, 2, 64), dtype=jnp.bfloat16),
+        kv_cache=jnp.zeros((8, 8, 2, 2, 128), dtype=jnp.bfloat16),
+        kv_lens=jnp.array([8, 8], dtype=jnp.int32),
+        page_indices=jnp.array([0, 1, 2, 3], dtype=jnp.int32),
+        cu_q_lens=jnp.array([0, 2, 4], dtype=jnp.int32),
+        distribution=jnp.array([0, 0, 2], dtype=jnp.int32),
+    )
+
+  def test_api_default_falls_back_on_not_implemented(self):
+    kwargs = self._make_minimal_api_kwargs()
+    expected_out = api.batched_ragged_paged_attention(
+        **kwargs, implementation="reference"
+    )[0]
+
+    unsupported = mock.Mock(
+        side_effect=NotImplementedError("unsupported device")
+    )
+
+    with (
+        mock.patch.object(
+            api,
+            "IMPLEMENTATIONS",
+            immutabledict.immutabledict(
+                mosaic_tpu=unsupported,
+                reference=api.IMPLEMENTATIONS["reference"],
+            ),
+        ),
+        mock.patch.object(
+            api, "_DEFAULT_IMPLEMENTATIONS", ("mosaic_tpu", "reference")
+        ),
+    ):
+      out = api.batched_ragged_paged_attention(**kwargs, implementation=None)[0]
+      with self.assertRaisesRegex(
+          ExceptionGroup, "all implementations failed"
+      ) as cm:
+        api.batched_ragged_paged_attention(
+            **kwargs, cp_group_size=2, implementation=None
+        )
+
+    self.assertEqual(unsupported.call_count, 2)
+    self.assertLen(cm.exception.exceptions, 2)
+    self.assertTrue(jnp.array_equal(out, expected_out))
+
+  def test_api_default_unmocked(self):
+    kwargs = self._make_minimal_api_kwargs()
+    mosaic_impl = api.IMPLEMENTATIONS["mosaic_tpu"]
+    self.assertIsInstance(mosaic_impl, pallas_mosaic_tpu.PallasTpuBatchedRpa)
+    expected_out = api.batched_ragged_paged_attention(
+        **kwargs, implementation="reference"
+    )[0]
+    out = api.batched_ragged_paged_attention(**kwargs, implementation=None)[0]
+    if mosaic_impl.supported_on(jax.devices()[0]):
+      self.assertTrue(jnp.allclose(out, expected_out, atol=0.15, rtol=0.15))
+    else:
+      with self.assertRaises(NotImplementedError):
+        api.batched_ragged_paged_attention(
+            **kwargs, implementation="mosaic_tpu"
+        )
+      self.assertTrue(jnp.array_equal(out, expected_out))
+
+  def test_api_sequence_callable_and_errors(self):
+    kwargs = self._make_minimal_api_kwargs()
+    expected_out = api.batched_ragged_paged_attention(
+        **kwargs, implementation=base.BatchedRpa()
+    )[0]
+
+    def _fail(**_):
+      raise NotImplementedError("nope")
+
+    out = api.batched_ragged_paged_attention(
+        **kwargs, implementation=(_fail, "reference")
+    )[0]
+    self.assertTrue(jnp.array_equal(out, expected_out))
+
+    with self.assertRaisesRegex(ValueError, "Unknown implementation: unknown"):
+      api.batched_ragged_paged_attention(
+          **kwargs,
+          # pyrefly: ignore[bad-argument-type] - intentionally invalid name.
+          implementation="unknown",
+      )
+    with self.assertRaisesRegex(ValueError, "Unknown implementation: unknown"):
+      api.batched_ragged_paged_attention(
+          **kwargs,
+          # pyrefly: ignore[bad-argument-type] - intentionally invalid name.
+          implementation=("unknown", "reference"),
+      )
+    with self.assertRaisesRegex(ValueError, "must not be an empty sequence"):
+      api.batched_ragged_paged_attention(**kwargs, implementation=())
+    with self.assertRaisesRegex(NotImplementedError, "nope"):
+      api.batched_ragged_paged_attention(**kwargs, implementation=_fail)
+    with self.assertRaisesRegex(NotImplementedError, "nope"):
+      api.batched_ragged_paged_attention(**kwargs, implementation=(_fail,))
+    with self.assertRaisesRegex(
+        ExceptionGroup, "all implementations failed"
+    ) as cm:
+      api.batched_ragged_paged_attention(
+          **kwargs, implementation=(_fail, _fail)
+      )
+    self.assertLen(cm.exception.exceptions, 2)
+
+  def test_reference_rejects_unsupported_options_and_honors_mask_value(self):
+    kwargs = self._make_minimal_api_kwargs()
+    with self.assertRaisesRegex(
+        NotImplementedError, "Non-causal attention does not support sliding"
+    ):
+      api.batched_ragged_paged_attention(
+          **kwargs,
+          use_causal_mask=False,
+          sliding_window=4,
+          implementation="reference",
+      )
+    with self.assertRaisesRegex(NotImplementedError, "Context Parallel"):
+      api.batched_ragged_paged_attention(
+          **kwargs, cp_group_size=2, implementation="reference"
+      )
+    with self.assertRaisesRegex(NotImplementedError, "Context Parallel"):
+      jax.jit(
+          lambda rank: api.batched_ragged_paged_attention(
+              **kwargs, cp_rank=rank, implementation="reference"
+          )
+      )(jnp.int32(0))
+    with self.assertRaisesRegex(NotImplementedError, "Context Parallel"):
+      api.batched_ragged_paged_attention(
+          **kwargs,
+          attention_scope=configs.AttentionScope.CACHE_ONLY,
+          implementation="reference",
+      )
+    with self.assertRaisesRegex(NotImplementedError, "kv_layout"):
+      api.batched_ragged_paged_attention(
+          **kwargs,
+          kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+          implementation="reference",
+      )
+    uint8_kwargs = self._make_minimal_api_kwargs()
+    uint8_kwargs["keys"] = jnp.zeros((4, 2, 32), dtype=jnp.uint8)
+    uint8_kwargs["values"] = jnp.zeros((4, 2, 32), dtype=jnp.uint8)
+    uint8_kwargs["kv_cache"] = jnp.zeros((8, 8, 2, 2, 128), dtype=jnp.uint8)
+    with self.assertRaisesRegex(NotImplementedError, "Packed uint8 KV"):
+      api.batched_ragged_paged_attention(
+          **uint8_kwargs, implementation="reference"
+      )
+
+    out_default = api.batched_ragged_paged_attention(
+        **kwargs, implementation="reference"
+    )[0]
+    out_full_str = api.batched_ragged_paged_attention(
+        **kwargs, attention_scope="full", implementation="reference"
+    )[0]
+    self.assertTrue(jnp.array_equal(out_default, out_full_str))
+
+    # With a finite mask_value (0.0), masked positions contribute to softmax
+    # unlike the default -1e30 mask.
+    out_zero_mask = api.batched_ragged_paged_attention(
+        **kwargs, mask_value=0.0, implementation="reference"
+    )[0]
+    self.assertTrue(jnp.all(jnp.isfinite(out_zero_mask)))
+    self.assertFalse(jnp.allclose(out_default, out_zero_mask, atol=1e-3))
+
+  def test_reference_static_scales_match_multiplicative_dequantization(self):
+    seq_len = 4
+    num_seqs = 2
+    total_q_tokens = seq_len * num_seqs
+    page_size = 8
+    num_q_heads = 4
+    num_kv_heads = 2
+    head_dim = 64
+    head_dim_aligned = 128
+    kv_dtype = jnp.float8_e4m3fn
+    q_scale, k_scale, v_scale = 0.5, 2.0, 0.25
+    sm_scale = 0.125
+
+    k1, k2, k3 = jax.random.split(jax.random.key(99), 3)
+    queries = jax.random.normal(
+        k1, (total_q_tokens, num_q_heads, head_dim), dtype=jnp.float32
+    )
+    queries = queries.at[0, 0, 0].set(jnp.float32(500.0))
+    keys = (
+        jax.random.normal(
+            k2, (total_q_tokens, num_kv_heads, head_dim), dtype=jnp.float32
+        )
+        * 0.5
+    ).astype(kv_dtype)
+    values = (
+        jax.random.normal(
+            k3, (total_q_tokens, num_kv_heads, head_dim), dtype=jnp.float32
+        )
+        * 0.5
+    ).astype(kv_dtype)
+    kwargs = dict(
+        queries=queries,
+        keys=keys,
+        values=values,
+        kv_cache=jnp.zeros(
+            (num_seqs, page_size, num_kv_heads, 2, head_dim_aligned),
+            dtype=kv_dtype,
+        ),
+        kv_lens=jnp.full((num_seqs,), seq_len, dtype=jnp.int32),
+        page_indices=jnp.arange(num_seqs, dtype=jnp.int32),
+        cu_q_lens=jnp.arange(0, total_q_tokens + 1, seq_len, dtype=jnp.int32),
+        distribution=jnp.array([0, 0, num_seqs], dtype=jnp.int32),
+        sm_scale=sm_scale,
+    )
+
+    with jax.default_matmul_precision("float32"):
+      out, _ = (  # pyrefly: ignore[bad-unpacking]
+          api.batched_ragged_paged_attention(
+              **kwargs,
+              q_scale=q_scale,
+              k_scale=k_scale,
+              v_scale=v_scale,
+              implementation="reference",
+          )
+      )
+      out_unscaled_v, _ = (  # pyrefly: ignore[bad-unpacking]
+          api.batched_ragged_paged_attention(
+              **kwargs,
+              q_scale=q_scale,
+              k_scale=k_scale,
+              implementation="reference",
+          )
+      )
+
+      finfo = jnp.finfo(kv_dtype)
+      q_quant = (
+          jnp.clip(
+              queries / q_scale, min=float(finfo.min), max=float(finfo.max)
+          )
+          .astype(kv_dtype)
+          .astype(jnp.float32)
+      )
+      group = num_q_heads // num_kv_heads
+      causal = jnp.tril(jnp.ones((seq_len, seq_len), dtype=jnp.bool_))
+      for s in range(num_seqs):
+        tokens = slice(s * seq_len, (s + 1) * seq_len)
+        k = jnp.repeat(keys[tokens].astype(jnp.float32), group, axis=1)
+        v = jnp.repeat(values[tokens].astype(jnp.float32), group, axis=1)
+        scores = (
+            jnp.einsum("qhd,khd->hqk", q_quant[tokens], k)
+            * sm_scale
+            * q_scale
+            * k_scale
+        )
+        scores = jnp.where(causal[None, :, :], scores, -1e30)
+        probs = jax.nn.softmax(scores, axis=-1)
+        expected = jnp.einsum("hqk,khd->qhd", probs, v) * v_scale
+        self.assertTrue(
+            jnp.allclose(out[tokens], expected, atol=1e-4, rtol=1e-4),
+            msg=f"max abs error {jnp.max(jnp.abs(out[tokens] - expected))}",
+        )
+      self.assertTrue(
+          jnp.allclose(out, out_unscaled_v * v_scale, atol=1e-5, rtol=1e-5)
+      )
 
 
 if __name__ == "__main__":
