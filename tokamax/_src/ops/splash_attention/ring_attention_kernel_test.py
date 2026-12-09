@@ -209,6 +209,60 @@ class RingAttentionTest(test_utils.SplashAttentionTestCase):
         self._assert_allclose(dk_1, dk_ref, rtol=1e-2, atol=1e-2)
         self._assert_allclose(dv_1, dv_ref, rtol=1e-2, atol=1e-2)
 
+  @parameterized.parameters(False, True)
+  def test_ring_attention_overrides_dkv_has_unvisited_kv_rows(self, is_mqa):
+    ring_size, ring_axis, seq_len = 2, "ring", 2048
+    devs = np.asarray(jax.devices()[:ring_size]).reshape(1, ring_size)
+    mesh = jax.sharding.Mesh(devs, ("heads", ring_axis))
+    num_heads, head_dim = (2 if is_mqa else 1), 128
+    k1, k2, k3, k4 = random.split(random.key(11), 4)
+    s = head_dim**-0.5
+    q = random.normal(k1, (num_heads, seq_len, head_dim), jnp.bfloat16) * s
+    kv_sh = (seq_len, head_dim) if is_mqa else (num_heads, seq_len, head_dim)
+    k = random.normal(k2, kv_sh, jnp.bfloat16) * s
+    v = random.normal(k3, kv_sh, jnp.bfloat16) * s
+    do = random.normal(k4, q.shape, jnp.bfloat16) * s
+    # Leave the second half of each KV shard completely masked out.
+    mask_np = np.zeros((seq_len, seq_len), dtype=bool)
+    mask_np[:, :512] = mask_np[:, 1024:1536] = True
+    stale_cfg = dataclasses.replace(
+        splash.SplashConfig.get_default(),
+        block_q_dkv=256,
+        block_kv_dkv=256,
+        use_base2_exp=False,
+        dq_reduction_steps=1,
+        dkv_has_unvisited_kv_rows=False,
+    )
+    mk = partial(
+        ring_attention_kernel.make_ring_attention,
+        is_mqa=is_mqa,
+        ring_axis=ring_axis,
+        q_seq_shards=ring_size,
+        kv_seq_shards=ring_size,
+    )
+    full_cfg = dataclasses.replace(stale_cfg, dkv_has_unvisited_kv_rows=True)
+    full_k = mk(mask_lib.FullMask((seq_len, seq_len)), config=full_cfg)
+    self.assertFalse(full_k.kwargs["config"].dkv_has_unvisited_kv_rows)
+    ring_kernel = mk(mask_np, config=stale_cfg)
+    self.assertTrue(ring_kernel.kwargs["config"].dkv_has_unvisited_kv_rows)
+    q_spec = P(None, ring_axis, None)
+    kv_spec = P(ring_axis, None) if is_mqa else q_spec
+    ring_attn = jax.shard_map(
+        lambda rk, q_, k_, v_: rk(q_, k_, v_, None),
+        mesh=mesh,
+        in_specs=(ring_kernel.manual_sharding_spec(), q_spec, kv_spec, kv_spec),
+        out_specs=q_spec,
+        check_vma=False,
+    )
+    _, dq, dk, dv = jax.vjp(ring_attn, ring_kernel, q, k, v)[1](do)
+    for sl in (slice(512, 1024), slice(1536, 2048)):
+      np.testing.assert_array_equal(np.asarray(dk[..., sl, :]), 0.0)
+      np.testing.assert_array_equal(np.asarray(dv[..., sl, :]), 0.0)
+    ref_fn = partial(base.attention_reference, is_mqa=is_mqa)
+    _, ref_vjp = jax.vjp(ref_fn, q, k, v, jnp.asarray(mask_np), None)
+    for g, g_ref in zip((dq, dk, dv), ref_vjp(do.astype(jnp.float32))[:3]):
+      self._assert_allclose(g, g_ref, rtol=1e-2, atol=1e-2)
+
 
 if __name__ == "__main__":
   absltest.main()
