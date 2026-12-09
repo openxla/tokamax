@@ -288,10 +288,15 @@ class PallasMosaicTpuFusedMoeTest(parameterized.TestCase):
     # bit-identical, not merely close.
     torch.testing.assert_close(out_sc, out_scatter, atol=0, rtol=0)
 
-  @parameterized.parameters((None, -1), ("scatter", 0), ("sc", 1))
+  @parameterized.product(
+      slab_scatter_case=((None, -1), ("scatter", 0), ("sc", 1)),
+      combine_gather_case=((None, -1), (False, 0), (True, 1)),
+  )
   def test_config_round_trips_through_int_tuple(
-      self, slab_scatter, expected_code
+      self, slab_scatter_case, combine_gather_case
   ):
+    slab_scatter, expected_scatter_code = slab_scatter_case
+    sc_combine_gather, expected_combine_code = combine_gather_case
     op_pallas = torch_pallas_mosaic_tpu.PallasMosaicTpuFusedMoe
     config = torch_pallas_mosaic_tpu.Config(
         capacity=256,
@@ -300,19 +305,20 @@ class PallasMosaicTpuFusedMoeTest(parameterized.TestCase):
         rhs_qb=None,
         sharded_plan=True,
         slab_scatter=slab_scatter,
+        sc_combine_gather=sc_combine_gather,
     )
     parts = op_pallas.deconstruct_config(config)
     assert parts is not None
-    self.assertLen(parts, 6)
+    self.assertLen(parts, 7)
     self.assertTrue(all(isinstance(p, int) for p in parts))
-    self.assertEqual(parts[-1], expected_code)
+    self.assertEqual(parts[5], expected_scatter_code)
+    self.assertEqual(parts[6], expected_combine_code)
     self.assertEqual(op_pallas.reconstruct_config(parts), config)
 
-  def test_five_field_tuple_compatibility(self):
+  def test_five_and_six_field_tuple_compatibility(self):
     op_pallas = torch_pallas_mosaic_tpu.PallasMosaicTpuFusedMoe
-    parts = op_pallas.deconstruct_config((128, None, None, None, False))
-    self.assertEqual(parts, (128, -1, -1, -1, 0, -1))
-    self.assertIsNone(op_pallas.reconstruct_config(parts).slab_scatter)
+    parts5 = op_pallas.deconstruct_config((128, None, None, None, False))
+    self.assertEqual(parts5, (128, -1, -1, -1, 0, -1, -1))
     self.assertEqual(
         op_pallas.reconstruct_config((128, -1, -1, -1, 0)),
         torch_pallas_mosaic_tpu.Config(
@@ -322,6 +328,21 @@ class PallasMosaicTpuFusedMoeTest(parameterized.TestCase):
             rhs_qb=None,
             sharded_plan=False,
             slab_scatter=None,
+            sc_combine_gather=None,
+        ),
+    )
+    parts6 = op_pallas.deconstruct_config((128, None, None, None, False, "sc"))
+    self.assertEqual(parts6, (128, -1, -1, -1, 0, 1, -1))
+    self.assertEqual(
+        op_pallas.reconstruct_config((128, -1, -1, -1, 0, 1)),
+        torch_pallas_mosaic_tpu.Config(
+            capacity=128,
+            block=None,
+            ragged_stride=None,
+            rhs_qb=None,
+            sharded_plan=False,
+            slab_scatter="sc",
+            sc_combine_gather=None,
         ),
     )
 

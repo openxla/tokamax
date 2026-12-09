@@ -18,12 +18,14 @@ fused_ep_moe_v2 wraps the kernel builder in a shard_map over the
 expert-parallel mesh axis: quantize, dispatch, kernel, combine.
 """
 
+import os
 import threading
 
 import jax
 import jax.numpy as jnp
 from jax import lax
 
+from . import sc_combine
 from . import sc_routing
 from .host import (
     HIDDEN_LANE_BLOCK,
@@ -90,6 +92,7 @@ def _combine_arrivals(
     topk_weights,
     out_dtype,
     use_sc=False,
+    use_sc_row_gather=False,
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
 
@@ -144,7 +147,11 @@ def _combine_arrivals(
             out_dtype=out_dtype,
         )
         return combine(arrivals, coef, rows)
-    rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
+    if use_sc_row_gather:
+        # SparseCore row gather (XLA keeps 8-bit gathers on the TensorCore).
+        rows_fp8 = sc_combine.sc_gather_rows(arrivals, rows.T.reshape(-1))
+    else:
+        rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]
     terms = []
     for k in range(topk):
@@ -252,6 +259,24 @@ _LAYER_SM_CACHE = {}
 _LAYER_SM_CACHE_LOCK = threading.Lock()
 
 
+SC_COMBINE_GATHER_ENV_VAR = "FUSED_EP_MOE_V2_SC_COMBINE_GATHER"
+
+
+def sc_combine_gather_enabled(sc_combine_gather: bool | None = None) -> bool:
+    """Resolve whether the small-t_local XLA combine gathers rows on SparseCore.
+
+    Args:
+      sc_combine_gather: Explicit override, or None to read
+        FUSED_EP_MOE_V2_SC_COMBINE_GATHER (default False).
+
+    Returns:
+      True if SparseCore row gather should be used when supported.
+    """
+    if sc_combine_gather is not None:
+        return bool(sc_combine_gather)
+    return os.environ.get(SC_COMBINE_GATHER_ENV_VAR, "0") == "1"
+
+
 def fused_ep_moe_v2(
     x,
     w1,
@@ -279,6 +304,7 @@ def fused_ep_moe_v2(
     routed_scaling_factor=1.0,
     token_replica_groups=None,
     slab_scatter=None,
+    sc_combine_gather=None,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -338,7 +364,9 @@ def fused_ep_moe_v2(
     """
     form = weight_form(weight_format)
     slab_mode = slab_scatter_mode(slab_scatter)
-    use_sc = slab_mode == "sc" and sc_routing.supports_hbm4b_sc()
+    has_sc = sc_routing.supports_hbm4b_sc()
+    use_sc = slab_mode == "sc" and has_sc
+    use_sc_row_gather = sc_combine_gather_enabled(sc_combine_gather) and has_sc
     rhs_qb = QB4 if rhs_qb is None else int(rhs_qb)
     # The weights themselves, against the format they were named as. This
     # validated only that the SCALES matched, which was largely
@@ -744,6 +772,7 @@ def fused_ep_moe_v2(
             topk_weights,
             x_l.dtype,
             use_sc=use_sc,
+            use_sc_row_gather=use_sc_row_gather,
         )
         return token_layout.restore(combined, ax)
 
@@ -816,6 +845,7 @@ def fused_ep_moe_v2(
         has_score_bias and score_bias.dtype,
         float(routed_scaling_factor),
         use_sc,
+        use_sc_row_gather,
     )
     sm = _LAYER_SM_CACHE.get(key)
     if sm is None:
