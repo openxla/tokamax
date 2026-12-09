@@ -808,6 +808,17 @@ OPS: tuple[Op, ...] = (
         ),
     ),
     Op(
+        name="ple",
+        apis=(),
+        impls=(
+            Impl(
+                name="mosaic_tpu",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/ple/ple_gate_conv.py",
+            ),
+        ),
+    ),
+    Op(
         name="ssd_scan",
         apis=(),
         impls=(
