@@ -679,6 +679,15 @@ SHARDS: ShardMap = {
         minutes=7,
         compat_minutes=4,
     ),
+    'experimental-sparse-mla-inference': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/sparse_mla_inference/dsa_gather_test.py',
+            'tokamax/_src/ops/experimental/sparse_mla_inference/kernel_test.py',
+            'tokamax/_src/ops/experimental/sparse_mla_inference/native_sc_gather_test.py',
+        ),
+        minutes=5,
+        compat_minutes=3,
+    ),
     'experimental-fused-moe': Spec(
         paths=(
             'tokamax/_src/ops/experimental/fused_moe/api_test.py',
