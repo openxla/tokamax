@@ -13,6 +13,19 @@
 # limitations under the License.
 # ==============================================================================
 
+"""Pallas Mosaic TPU wrapper and kernels for fused Conv1D + GDN/KDA."""
+
+# Dimensions.
+# B: sequence tile size.
+# C: chunk size (tokens per tile).
+# D: combined QKV feature dimension.
+# D_k: key/query head dimension.
+# D_v: value head dimension.
+# H_kq: number of key/query heads.
+# H_v: number of value heads.
+# K_prev: convolution state history rows.
+# W: speculative checkpoint window size.
+
 import functools
 
 import jax
@@ -35,8 +48,8 @@ _HEAD_TILE_SIZE = 32
 
 def _store_conv_state(
     conv_state: jax.Array,
-    conv_state_out_slot_ref: jax.Ref,
-    carry_conv_scratch_ref: jax.Ref | None,
+    conv_state_out_slot_ref,
+    carry_conv_scratch_ref,
     is_per_seq: bool,
     is_last_tile: jax.Array | None,
 ) -> None:
@@ -65,23 +78,37 @@ def _store_conv_state(
     carry_conv_scratch_ref[...] = conv_state[:, -1]
 
 
+def _read_2d_bf16_row(qkv_slot_ref, row_idx: jax.Array) -> jax.Array:
+  """Reads one `[1, D]` fp32 row from `[1, vmem_rows, D]` bf16 VMEM ref."""
+  sub_align = pltpu.get_tpu_info().num_sublanes * 2
+  block_start = (row_idx // sub_align) * sub_align
+  in_block = row_idx - block_start
+  tile = qkv_slot_ref[0, pl.ds(block_start, sub_align), :].astype(jnp.float32)
+  return vmem_ldst.shift_rows_up(tile, in_block)[:1]
+
+
 def _update_per_seq_conv_state(
     real_size: jax.Array,
     is_first_tile: jax.Array,
     is_last_tile: jax.Array,
     has_initial_state: jax.Array,
-    qkv_slot_ref: jax.Ref,
-    conv_state_in_slot_ref: jax.Ref,
-    conv_state_out_slot_ref: jax.Ref,
-    carry_conv_scratch_ref: jax.Ref | None,
+    qkv_slot_ref,
+    conv_state_in_slot_ref,
+    conv_state_out_slot_ref,
+    carry_conv_scratch_ref,
     cfg: config.GDNConfig,
+    head_pad: jax.Array | None = None,
 ) -> None:
   """Updates PER_SEQ conv state without materializing [C+K, D]."""
   prev_k = cfg.prev_kernel_size
   if prev_k == 0:
     return
+  is_2d_bf16 = qkv_slot_ref.ndim == 3 and qkv_slot_ref.dtype == jnp.bfloat16
 
   def _read_qkv_row(qkv_idx: jax.Array) -> jax.Array:
+    if is_2d_bf16:
+      assert head_pad is not None
+      return _read_2d_bf16_row(qkv_slot_ref, head_pad + qkv_idx)
     return qkv_slot_ref[0, qkv_idx].astype(jnp.float32)
 
   def _read_prev_row(prev_idx: jax.Array) -> jax.Array:
@@ -114,6 +141,15 @@ def _update_per_seq_conv_state(
     return jnp.stack(rows, axis=0)[None, None, ...]
 
   def _full_chunk() -> jax.Array:
+    if is_2d_bf16:
+      assert head_pad is not None
+      rows = [
+          _read_2d_bf16_row(
+              qkv_slot_ref, head_pad + (cfg.chunk_size - prev_k + k_idx)
+          )
+          for k_idx in range(prev_k)
+      ]
+      return jnp.stack(rows, axis=0)[None, None, ...]
     return qkv_slot_ref[:, cfg.chunk_size - prev_k : cfg.chunk_size].astype(
         jnp.float32
     )[:, None, ...]
@@ -136,10 +172,26 @@ def _update_per_seq_conv_state(
   )
 
 
+def _write_out_slot(
+    out: jax.Array, out_slot_ref, cfg: config.GDNConfig
+) -> None:
+  """Writes tile output to either 2D bf16 or 4D VMEM output slot."""
+  if out_slot_ref.ndim == 3:
+    out_2d = out.reshape(cfg.seq_tile_size, cfg.chunk_size, -1).astype(
+        out_slot_ref.dtype
+    )
+    pad_rows = out_slot_ref.shape[1] - cfg.chunk_size
+    if pad_rows > 0:
+      out_2d = jnp.pad(out_2d, ((0, 0), (0, pad_rows), (0, 0)))
+    out_slot_ref[...] = out_2d
+  else:
+    out_slot_ref[...] = out.astype(out_slot_ref.dtype)
+
+
 def _store_recurrent_state(
     new_recurrent_state: jax.Array,
-    recurrent_out_slot_ref: jax.Ref,
-    carry_recurrent_scratch_ref: jax.Ref | None,
+    recurrent_out_slot_ref,
+    carry_recurrent_scratch_ref,
     is_per_seq: bool,
     is_last_tile: jax.Array | None,
     cfg: config.GDNConfig,
@@ -207,20 +259,20 @@ def _store_recurrent_state(
 def inner_kernel(
     step: pltpu.PipelineStep,
     # Inputs.
-    qkv_slot_ref: jax.Ref,  # [seq, chunk, 1, dim_size]
-    b_slot_ref: jax.Ref,  # [seq, chunk, 1, num_v_heads]
-    a_slot_ref: jax.Ref,  # [seq, chunk, 1, num_v_heads]
-    conv_state_in_slot_ref: jax.Ref,  # [seq, 1, prev_kernel_size, 1, dim_size]
-    recurrent_in_slot_ref: jax.Ref,  # [seq, 1, num_v_heads, kq_head, v_head]
+    qkv_slot_ref,  # [B, C, 1, D] f32
+    b_slot_ref,  # [B, C, 1, aligned_H_v] f32
+    a_slot_ref,  # [B, C, 1, aligned_gate_dim] f32
+    conv_state_in_slot_ref,  # [B, 1, K_prev, 1, D] f32
+    recurrent_in_slot_ref,  # [B, 1, H_v, D_k // packing, D_v] u32
     # Outputs.
-    out_slot_ref: jax.Array,  # [seq, chunk, num_v_heads, v_head]
-    conv_state_out_slot_ref: jax.Ref,  # [seq, window, prev_kernel_size, 1, dim]
-    recurrent_out_slot_ref: jax.Ref,  # [seq, window, num_v_heads, kq, v]
-    # Scratches.
+    out_slot_ref,  # [B, C, H_v, D_v] act_out
+    conv_state_out_slot_ref,  # [B, W, K_prev, 1, D] f32
+    recurrent_out_slot_ref,  # [B, W, H_v, D_k // packing, D_v] u32
+    # Scratch.
     metadata_ref: memory_ref.MetadataRef,
     weights_ref: memory_ref.WeightRefs,
-    carry_conv_scratch_ref: jax.Ref | None,
-    carry_recurrent_scratch_ref: jax.Ref | None,
+    carry_conv_scratch_ref,  # [B, K_prev, 1, D] f32 | None
+    carry_recurrent_scratch_ref,  # [B, H_v, D_k, D_v] f32 | None
     *,
     cfg: config.GDNConfig,
     p_id: jax.Array | None = None,
@@ -233,26 +285,32 @@ def inner_kernel(
   tpu_info = pltpu.get_tpu_info()
   num_lanes = tpu_info.num_lanes
   num_sublanes = tpu_info.num_sublanes
+  sub_align = num_sublanes * 2
   is_per_seq = cfg.mode == config.GDNMode.PER_SEQ
+  is_2d_bf16_ref = qkv_slot_ref.ndim == 3 and qkv_slot_ref.dtype == jnp.bfloat16
+  min_2d_conv_chunk = sub_align if is_2d_bf16_ref else num_sublanes
   use_2d_prefill_conv = (
       is_per_seq
       and not cfg.use_recurrent
-      and cfg.chunk_size >= num_sublanes
+      and cfg.chunk_size >= min_2d_conv_chunk
       and cfg.window_size == 1
       and cfg.kq_head_dim % num_lanes == 0
       and cfg.v_head_dim % num_lanes == 0
-      and qkv_slot_ref.dtype.itemsize == 4
+      and (qkv_slot_ref.dtype.itemsize == 4 or is_2d_bf16_ref)
   )
   use_2d_gdn = use_2d_prefill_conv and not cfg.is_kda
 
   is_first_tile = None
   is_last_tile = None
   has_initial_state = None
+  head_pad = None
   if is_per_seq:
     record = metadata_ref.get_record(p_id, 0)
     is_first_tile = record.is_first_tile
     is_last_tile = record.is_last_tile
     has_initial_state = metadata_ref.s_idx_has_initial_state[record.s_idx]
+    if is_2d_bf16_ref:
+      head_pad = record.r_base % sub_align
 
   conv_weight = weights_ref.conv.weight[...].astype(jnp.float32)
   conv_bias = (
@@ -306,7 +364,9 @@ def inner_kernel(
         and _HEAD_TILE_SIZE % cfg.v_per_kq_head == 0
     )
     head_tile = _HEAD_TILE_SIZE if can_head_tile else cfg.num_v_heads
-    b_large, a_large = vmem_ldst.load_ba_as_large(b_slot_ref, a_slot_ref, cfg)
+    b_large, a_large = vmem_ldst.load_ba_as_large(
+        b_slot_ref, a_slot_ref, cfg, head_pad=head_pad
+    )
     mask_3d, g_cum_sum_log2, beta_seq = compute_gdn.prepare_chunked_gdn_gates(
         real_sizes=real_sizes,
         b_large=b_large,
@@ -321,9 +381,12 @@ def inner_kernel(
         cfg.chunk_size, cfg.dtypes.compute
     )
 
-    qkv_flat_ref = qkv_slot_ref.at[0].reshape(  # pyrefly: ignore[missing-attribute]
-        -1, num_lanes
-    )
+    if is_2d_bf16_ref:
+      qkv_flat_ref = None
+    else:
+      qkv_flat_ref = qkv_slot_ref.at[0].reshape(  # pyrefly: ignore[missing-attribute]
+          -1, num_lanes
+      )
     lanes_per_col = cfg.dim_size // num_lanes
     kq_lanes_per_head = cfg.kq_head_dim // num_lanes
     v_lanes_per_head = cfg.v_head_dim // num_lanes
@@ -331,26 +394,47 @@ def inner_kernel(
     v_lane_offset = k_lane_offset * 2
     q_scale = cfg.kq_head_dim**-0.5
 
-    def _load_conv_silu_strip(lane_idx: int) -> jax.Array:
+    def _load_conv_silu_strip(
+        lane_idx: int, aligned: bool | None = None
+    ) -> jax.Array:
       col_start = lane_idx * num_lanes
       col_end = col_start + num_lanes
-      strip = qkv_flat_ref[lane_idx::lanes_per_col].astype(jnp.float32)
+      if is_2d_bf16_ref:
+        assert head_pad is not None
+        strip = vmem_ldst.load_2d_bf16_strip(
+            qkv_slot_ref.at[0],
+            head_pad,
+            cfg.chunk_size,
+            col_start,
+            col_end,
+            aligned=aligned,
+        )
+      else:
+        assert qkv_flat_ref is not None
+        strip = qkv_flat_ref[lane_idx::lanes_per_col].astype(jnp.float32)
       return _conv_silu_strip(col_start, col_end, strip)
 
-    def _load_head(base_lane: int, lanes_per_head: int) -> jax.Array:
+    def _load_head(
+        base_lane: int, lanes_per_head: int, aligned: bool | None = None
+    ) -> jax.Array:
       if lanes_per_head == 1:
-        return _load_conv_silu_strip(base_lane)
+        return _load_conv_silu_strip(base_lane, aligned=aligned)
       return jnp.concat(
           [
-              _load_conv_silu_strip(base_lane + idx)
+              _load_conv_silu_strip(base_lane + idx, aligned=aligned)
               for idx in range(lanes_per_head)
           ],
           axis=-1,
       )
 
     num_head_groups = cfg.num_v_heads // head_tile
+    is_2d_bf16_out_ref = (
+        out_slot_ref.ndim == 3 and out_slot_ref.dtype == jnp.bfloat16
+    )
 
-    def _run_groups(use_carry_only: bool) -> None:
+    def _run_groups(
+        use_carry_only: bool, aligned: bool | None = None
+    ) -> None:
       for group_idx in range(num_head_groups):
         v_start = group_idx * head_tile
         v_end = v_start + head_tile
@@ -362,7 +446,11 @@ def inner_kernel(
 
         q_raw = jnp.stack(
             [
-                _load_head(kq_idx * kq_lanes_per_head, kq_lanes_per_head)
+                _load_head(
+                    kq_idx * kq_lanes_per_head,
+                    kq_lanes_per_head,
+                    aligned=aligned,
+                )
                 for kq_idx in range(kq_start, kq_end)
             ],
             axis=0,
@@ -372,6 +460,7 @@ def inner_kernel(
                 _load_head(
                     k_lane_offset + kq_idx * kq_lanes_per_head,
                     kq_lanes_per_head,
+                    aligned=aligned,
                 )
                 for kq_idx in range(kq_start, kq_end)
             ],
@@ -382,7 +471,9 @@ def inner_kernel(
         v_raw = jnp.stack(
             [
                 _load_head(
-                    v_lane_offset + v_head * v_lanes_per_head, v_lanes_per_head
+                    v_lane_offset + v_head * v_lanes_per_head,
+                    v_lanes_per_head,
+                    aligned=aligned,
                 )
                 for v_head in range(v_start, v_end)
             ],
@@ -417,7 +508,13 @@ def inner_kernel(
             chunk_masks=chunk_masks,
             num_sublanes=num_sublanes,
         )
-        if num_head_groups == 1:
+        if is_2d_bf16_out_ref:
+          for h_local in range(head_tile):
+            col = (v_start + h_local) * cfg.v_head_dim
+            out_slot_ref[0, :, col : col + cfg.v_head_dim] = out_group[
+                h_local
+            ].astype(out_slot_ref.dtype)
+        elif num_head_groups == 1:
           out_slot_ref[0] = out_group.swapaxes(0, 1).astype(out_slot_ref.dtype)
         else:
           out_slot_ref[0, :, v_start:v_end, :] = out_group.swapaxes(
@@ -441,13 +538,34 @@ def inner_kernel(
 
     if carry_recurrent_scratch_ref is not None:
       is_middle_tile = jnp.logical_and(~is_first_tile, ~is_last_tile)
-      jax.lax.cond(
-          is_middle_tile,
-          lambda: _run_groups(use_carry_only=True),
-          lambda: _run_groups(use_carry_only=False),
-      )
+      if is_2d_bf16_ref:
+        assert head_pad is not None
+        is_aligned_middle = jnp.logical_and(is_middle_tile, head_pad == 0)
+        jax.lax.cond(
+            is_aligned_middle,
+            lambda: _run_groups(use_carry_only=True, aligned=True),
+            lambda: jax.lax.cond(
+                head_pad == 0,
+                lambda: _run_groups(use_carry_only=False, aligned=True),
+                lambda: _run_groups(use_carry_only=False, aligned=False),
+            ),
+        )
+      else:
+        jax.lax.cond(
+            is_middle_tile,
+            lambda: _run_groups(use_carry_only=True),
+            lambda: _run_groups(use_carry_only=False),
+        )
     else:
-      _run_groups(use_carry_only=False)
+      if is_2d_bf16_ref:
+        assert head_pad is not None
+        jax.lax.cond(
+            head_pad == 0,
+            lambda: _run_groups(use_carry_only=False, aligned=True),
+            lambda: _run_groups(use_carry_only=False, aligned=False),
+        )
+      else:
+        _run_groups(use_carry_only=False)
 
     _update_per_seq_conv_state(
         real_size=real_sizes[0],
@@ -459,6 +577,7 @@ def inner_kernel(
         conv_state_out_slot_ref=conv_state_out_slot_ref,
         carry_conv_scratch_ref=carry_conv_scratch_ref,
         cfg=cfg,
+        head_pad=head_pad,
     )
     return
 
@@ -473,7 +592,7 @@ def inner_kernel(
     assert has_initial_state is not None
 
     q_seq, k_seq, v_seq = vmem_ldst.load_as_qkv_large(
-        qkv_slot_ref.at[0], cfg, strip_fn=_conv_silu_strip
+        qkv_slot_ref.at[0], cfg, strip_fn=_conv_silu_strip, head_pad=head_pad
     )
     q_large = q_seq[None, ...]
     k_large = k_seq[None, ...]
@@ -488,10 +607,16 @@ def inner_kernel(
         conv_state_out_slot_ref=conv_state_out_slot_ref,
         carry_conv_scratch_ref=carry_conv_scratch_ref,
         cfg=cfg,
+        head_pad=head_pad,
     )
 
   else:
-    qkv_in_compact = qkv_slot_ref[...].astype(jnp.float32)
+    if is_2d_bf16_ref:
+      qkv_in_compact = vmem_ldst.load_2d_bf16_as_compact(
+          qkv_slot_ref, metadata_ref, p_id, cfg
+      )
+    else:
+      qkv_in_compact = qkv_slot_ref[...].astype(jnp.float32)
     qkv_in_compact = jnp.concat([prev_conv, qkv_in_compact], axis=1)
     qkv_out_compact, new_conv_state = compute_conv1d.causal_conv1d(
         real_sizes=real_sizes,
@@ -528,9 +653,10 @@ def inner_kernel(
             b_vmem_ref=b_slot_ref,
             a_vmem_ref=a_slot_ref,
             cfgs=cfg,
+            metadata_ref=metadata_ref,
+            p_id=p_id,
         )
     )
-
     out, new_recurrent_state = recurrent_fn(
         q_compact=q_compact,
         k_compact=k_compact,
@@ -543,7 +669,7 @@ def inner_kernel(
         cfg=cfg,
         real_sizes=real_sizes,
     )
-    out_slot_ref[...] = out.astype(out_slot_ref.dtype)
+    _write_out_slot(out, out_slot_ref, cfg)
     _store_recurrent_state(
         new_recurrent_state,
         recurrent_out_slot_ref,
@@ -567,7 +693,9 @@ def inner_kernel(
     assert q_large is not None
     assert k_large is not None
     assert v_large is not None
-    b_large, a_large = vmem_ldst.load_ba_as_large(b_slot_ref, a_slot_ref, cfg)
+    b_large, a_large = vmem_ldst.load_ba_as_large(
+        b_slot_ref, a_slot_ref, cfg, head_pad=head_pad
+    )
   else:
     assert qkv_out_compact is not None
     q_large, k_large, v_large, b_large, a_large = (
@@ -577,6 +705,8 @@ def inner_kernel(
             b_vmem_ref=b_slot_ref,
             a_vmem_ref=a_slot_ref,
             cfgs=cfg,
+            metadata_ref=metadata_ref,
+            p_id=p_id,
         )
     )
 
@@ -592,7 +722,7 @@ def inner_kernel(
       cfg=cfg,
       real_sizes=real_sizes,
   )
-  out_slot_ref[...] = out.astype(out_slot_ref.dtype)
+  _write_out_slot(out, out_slot_ref, cfg)
   _store_recurrent_state(
       new_recurrent_state,
       recurrent_out_slot_ref,
@@ -606,18 +736,18 @@ def inner_kernel(
 def outer_kernel(
     # Inputs.
     metadata_ref: memory_ref.MetadataRef,
-    qkv_ref: jax.Array,
-    b_ref: jax.Array,
-    a_ref: jax.Array,
-    states_ref: jax.Array | tuple[jax.Array, jax.Array],
-    _: jax.Array,
+    qkv_ref,  # [batch, 1, D] f32   full array, HBM
+    b_ref,  # [batch, 1, aligned_H_v] f32   full array, HBM
+    a_ref,  # [batch, 1, aligned_gate_dim] f32   full array, HBM
+    states_ref,  # pool or (conv, rec)   full array, HBM
+    _,  # unused aliased out placeholder
     weights_ref: memory_ref.WeightRefs,
     # Outputs.
-    out_ref: jax.Array,
-    states_out_ref: jax.Array | tuple[jax.Array, jax.Array],
-    # Scratches.
-    carry_conv_scratch_ref: jax.Array | None,
-    carry_recurrent_scratch_ref: jax.Array | None,
+    out_ref,  # [batch, H_v, D_v] act_out   full array, HBM
+    states_out_ref,  # pool or (conv, rec)   full array, HBM
+    # Scratch.
+    carry_conv_scratch_ref,  # [B, K_prev, 1, D] f32 | None
+    carry_recurrent_scratch_ref,  # [B, H_v, D_k, D_v] f32 | None
     *,
     cfg: config.GDNConfig,
 ) -> None:
@@ -864,10 +994,6 @@ def fused_conv1d_gdn(
         f"{jnp.dtype(kernel_act_dtype).name}."
     )
 
-  qkv = qkv.astype(kernel_act_dtype)
-  b = b.astype(kernel_act_dtype)
-  a = a.astype(kernel_act_dtype)
-
   # Step 1: Validate inputs.
   is_kda = attention_mode == config.AttentionMode.KDA
   if gate_lower_bound is not None:
@@ -911,9 +1037,21 @@ def fused_conv1d_gdn(
     ckpt_indices = ckpt_indices.astype(jnp.int32)
 
   # Step 2: Compute tile sizes and pad/reshape activations.
-  num_lanes = pltpu.get_tpu_info().num_lanes
+  tpu_info = pltpu.get_tpu_info()
+  num_lanes = tpu_info.num_lanes
+  num_sublanes = tpu_info.num_sublanes
   packing = 4 // act_in_dtype.itemsize
-  padded_batch_size = pl.cdiv(batch_size, packing) * packing
+  use_2d_bf16 = tiling.can_use_2d_bf16(
+      act_in_dtype,
+      batch_size,
+      dim,
+      d_k,
+      d_v,
+      num_sublanes=num_sublanes,
+      num_lanes=num_lanes,
+  )
+  batch_align = num_sublanes * packing if use_2d_bf16 else packing
+  padded_batch_size = pl.cdiv(batch_size, batch_align) * batch_align
   conv_state_dim_size = dim
   window_size = num_spec_tokens + 1
   decode_vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(window_size)
@@ -938,6 +1076,15 @@ def fused_conv1d_gdn(
       mixed_tile_size=mixed_tile_size,
       attention_mode=attention_mode,
       max_mixed_tile_size=max_mixed_tile_size,
+      is_2d_bf16=use_2d_bf16,
+      num_sublanes=num_sublanes,
+  )
+  use_2d_bf16_out = (
+      use_2d_bf16
+      and act_out_dtype == jnp.bfloat16
+      and num_seqs == 1
+      and num_spec_tokens == 0
+      and mixed_tile_size % (num_sublanes * packing) == 0
   )
 
   aligned_num_v_heads = tiling.align_to(n_v, num_lanes)
@@ -948,13 +1095,23 @@ def fused_conv1d_gdn(
   # lane multiple of n_v * d_k rather than of n_v.
   gate_dim = n_v * d_k if is_kda else n_v
   gate_padding_size = tiling.align_to(gate_dim, num_lanes) - gate_dim
-  qkv = jnp.pad(qkv, ((0, batch_padding_size), (0, 0)))
-  b = jnp.pad(b, ((0, batch_padding_size), (0, num_v_padding_size)))
-  a = jnp.pad(a, ((0, batch_padding_size), (0, gate_padding_size)))
-
-  qkv = qkv.reshape(padded_batch_size, 1, -1)
-  b = b.reshape(padded_batch_size, 1, -1)
-  a = a.reshape(padded_batch_size, 1, -1)
+  if use_2d_bf16:
+    if batch_padding_size > 0:
+      qkv = jnp.pad(qkv, ((0, batch_padding_size), (0, 0)))
+    if batch_padding_size > 0 or num_v_padding_size > 0:
+      b = jnp.pad(b, ((0, batch_padding_size), (0, num_v_padding_size)))
+    if batch_padding_size > 0 or gate_padding_size > 0:
+      a = jnp.pad(a, ((0, batch_padding_size), (0, gate_padding_size)))
+  else:
+    qkv = qkv.astype(kernel_act_dtype)
+    b = b.astype(kernel_act_dtype)
+    a = a.astype(kernel_act_dtype)
+    qkv = jnp.pad(qkv, ((0, batch_padding_size), (0, 0)))
+    b = jnp.pad(b, ((0, batch_padding_size), (0, num_v_padding_size)))
+    a = jnp.pad(a, ((0, batch_padding_size), (0, gate_padding_size)))
+    qkv = qkv.reshape(padded_batch_size, 1, -1)
+    b = b.reshape(padded_batch_size, 1, -1)
+    a = a.reshape(padded_batch_size, 1, -1)
 
   # Step 3: States and weights pre-processing.
   # To eliminate runtime cost, this logic can be moved into model loading
@@ -989,6 +1146,8 @@ def fused_conv1d_gdn(
       in_states: jax.Array | tuple[jax.Array, jax.Array],
       in_act: jax.Array | None,
       mode: config.GDNMode,
+      *,
+      use_2d_out: bool = False,
   ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
     if mode == config.GDNMode.PER_SEQ:
       tile_size = mixed_tile_size
@@ -1054,7 +1213,11 @@ def fused_conv1d_gdn(
 
     # Step 7: Handle case where write needs to be done in existing out.
     in_out_spec = None
-    out_shape = cfg.get_out_shape()
+    out_shape = (
+        jax.ShapeDtypeStruct((padded_batch_size, n_v * d_v), act_out_dtype)
+        if use_2d_out
+        else cfg.get_out_shape()
+    )
     if is_shared:
       input_output_aliases = {len(metadata_obj) + 3: 1}
       in_act_idx = len(metadata_obj) + 4
@@ -1092,7 +1255,7 @@ def fused_conv1d_gdn(
             vmem_limit_bytes=vmem_limit_bytes,
         ),
         name=cfg.get_kernel_name(),
-        metadata=cfg.get_metadata(),  # pyrefly: ignore[bad-argument-type]
+        metadata=(cfg.get_metadata()),  # pyrefly: ignore[bad-argument-type]
     )(
         metadata_obj,
         qkv,
@@ -1103,20 +1266,47 @@ def fused_conv1d_gdn(
         weights,
     )
 
-  # Phase 1: The first segment holds verify windows of up to
-  # `num_spec_tokens + 1` tokens, or plain 1-token decodes without
-  # speculative decoding.
-  out_act, out_states = call_kernel(states, None, config.GDNMode.BATCHED)
+  if use_2d_bf16_out:
+    sub_align = num_sublanes * packing
+    use_2d_per_seq = (distribution[2] > distribution[0]) & (
+        (query_start_loc[0] % sub_align) == 0
+    )
 
-  # Phase 2: Prefill/mixed pass over sequences
-  # [distribution[0], distribution[-1])
-  out_act, out_states = call_kernel(
-      out_states,
-      out_act,
-      config.GDNMode.PER_SEQ,
-  )
+    def _run_per_seq_2d(
+        in_states: jax.Array | tuple[jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+      return call_kernel(
+          in_states, None, config.GDNMode.PER_SEQ, use_2d_out=True
+      )
 
-  out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
+    def _run_3d_as_2d(
+        in_states: jax.Array | tuple[jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+      act, mid_states = call_kernel(
+          in_states, None, config.GDNMode.BATCHED, use_2d_out=False
+      )
+      act, final_states = call_kernel(
+          mid_states, act, config.GDNMode.PER_SEQ, use_2d_out=False
+      )
+      return act.reshape(padded_batch_size, n_v * d_v), final_states
+
+    out_act, out_states = jax.lax.cond(
+        use_2d_per_seq, _run_per_seq_2d, _run_3d_as_2d, states
+    )
+    out_act = out_act[:batch_size]
+  else:
+    # Phase 1: The first segment holds verify windows of up to
+    # `num_spec_tokens + 1` tokens, or plain 1-token decodes without
+    # speculative decoding.
+    out_act, out_states = call_kernel(states, None, config.GDNMode.BATCHED)
+    # Phase 2: Prefill/mixed pass over sequences
+    # [distribution[0], distribution[-1])
+    out_act, out_states = call_kernel(
+        out_states,
+        out_act,
+        config.GDNMode.PER_SEQ,
+    )
+    out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
   if not is_shared:
     assert isinstance(out_states, tuple)
     out_conv_state, out_recurrent_state = out_states
