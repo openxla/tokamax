@@ -134,7 +134,7 @@ def _make_spec(
     if with_scatter:
       scatter = spec.RoutingSpec(
           num_indices=routed_rows,
-          remote_axis="ep" if remote_scatter else None,
+          remote_axis=("ep",) if remote_scatter else None,
       )
   return gmm_spec_lib.RoutingGmmSpec(
       x=x,

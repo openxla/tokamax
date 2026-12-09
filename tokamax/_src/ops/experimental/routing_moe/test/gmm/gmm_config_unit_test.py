@@ -93,7 +93,7 @@ def _make_config(
     gather = spec.RoutingSpec(num_indices=routed_rows, remote_axis=None)
     scatter = spec.RoutingSpec(
         num_indices=routed_rows,
-        remote_axis=None if size_ep == 1 else "ep",
+        remote_axis=None if size_ep == 1 else ("ep",),
     )
   resolved_out_format = out_format_lib.ResolvedActivationFormat.create(
       out_format,

@@ -27,6 +27,7 @@ import jax.numpy as jnp
 from tokamax._src import config as config_lib
 from tokamax._src.ops.experimental.routing_moe.adaptor import pallas_mosaic_tpu
 from tokamax._src.ops.experimental.routing_moe.combine import plan as combine_plan_lib
+from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import modular
 from tokamax._src.ops.experimental.routing_moe.layer import monolithic
@@ -564,6 +565,175 @@ class MoEAotUnitTest(parameterized.TestCase):
               ),
           )
       )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="tuple_ep_local_modular",
+          mode="modular",
+          mesh_shape=(2, 2, 2),
+          axis_names=("ep0", "ep1", "dp"),
+          ep_axis=("ep0", "ep1"),
+          tp_axis=None,
+          remote_scatter=False,
+      ),
+      dict(
+          testcase_name="tuple_ep_remote_modular",
+          mode="modular",
+          mesh_shape=(2, 2, 2),
+          axis_names=("ep0", "ep1", "dp"),
+          ep_axis=("ep0", "ep1"),
+          tp_axis=None,
+          remote_scatter=True,
+      ),
+      dict(
+          testcase_name="tuple_ep_remote_monolithic",
+          mode="monolithic",
+          mesh_shape=(2, 2, 2),
+          axis_names=("ep0", "ep1", "dp"),
+          ep_axis=("ep0", "ep1"),
+          tp_axis=None,
+          remote_scatter=True,
+      ),
+      dict(
+          testcase_name="hybrid_interleaved_tuples_modular",
+          mode="modular",
+          mesh_shape=(2, 2, 2, 1),
+          axis_names=("tp0", "ep0", "ep1", "tp1"),
+          ep_axis=("ep0", "ep1"),
+          tp_axis=("tp0", "tp1"),
+          remote_scatter=False,
+      ),
+      dict(
+          testcase_name="hybrid_tp_before_ep_monolithic",
+          mode="monolithic",
+          mesh_shape=(2, 2, 2),
+          axis_names=("tp", "ep0", "ep1"),
+          ep_axis=("ep0", "ep1"),
+          tp_axis="tp",
+          remote_scatter=False,
+      ),
+      dict(
+          testcase_name="empty_tuple_axes_modular",
+          mode="modular",
+          mesh_shape=(2, 2, 2),
+          axis_names=("a", "b", "c"),
+          ep_axis=(),
+          tp_axis=(),
+          remote_scatter=False,
+      ),
+  )
+  def test_multi_axis_routing_moe_aot(
+      self,
+      *,
+      mode: str,
+      mesh_shape: tuple[int, ...],
+      axis_names: tuple[str, ...],
+      ep_axis: spec.AxisSpec,
+      tp_axis: spec.AxisSpec,
+      remote_scatter: bool,
+  ):
+    """Verifies modular and monolithic MoE lower cleanly with tuple axes."""
+    topology = topologies.get_topology_desc("tpu7x=2x2x1")
+    devices = mesh_utils.create_device_mesh(
+        mesh_shape, devices=topology.devices
+    )
+    mesh = sharding.Mesh(devices, axis_names=axis_names)
+    ep = spec.normalize_axis(ep_axis)
+    tp = spec.normalize_axis(tp_axis)
+    red = (*ep, *tp)
+
+    num_tokens = 256
+    hidden = 512
+    intermediate = 512
+    num_experts = 8
+    topk = 2
+
+    act_sharding = sharding.NamedSharding(mesh, sharding.PartitionSpec(red))
+    w1_sharding = sharding.NamedSharding(
+        mesh, sharding.PartitionSpec(ep, None, tp)
+    )
+    w2_sharding = sharding.NamedSharding(
+        mesh, sharding.PartitionSpec(ep, tp, None)
+    )
+    w1_scale_sharding = sharding.NamedSharding(
+        mesh, sharding.PartitionSpec(ep, None, None, tp)
+    )
+    w2_scale_sharding = sharding.NamedSharding(
+        mesh, sharding.PartitionSpec(ep, None, None, None)
+    )
+
+    hidden_states = jax.ShapeDtypeStruct(
+        (num_tokens, hidden), jnp.bfloat16, sharding=act_sharding
+    )
+    topk_weights = jax.ShapeDtypeStruct(
+        (num_tokens, topk), jnp.float32, sharding=act_sharding
+    )
+    topk_indices = jax.ShapeDtypeStruct(
+        (num_tokens, topk), jnp.int32, sharding=act_sharding
+    )
+    gating_output = jax.ShapeDtypeStruct(
+        (num_tokens, num_experts), jnp.bfloat16, sharding=act_sharding
+    )
+    w1 = jax.ShapeDtypeStruct(
+        (num_experts, hidden, intermediate * 2),
+        jnp.float8_e4m3fn,
+        sharding=w1_sharding,
+    )
+    w2 = jax.ShapeDtypeStruct(
+        (num_experts, intermediate, hidden),
+        jnp.float8_e4m3fn,
+        sharding=w2_sharding,
+    )
+    w1_scale = jax.ShapeDtypeStruct(
+        (num_experts, 1, 1, intermediate * 2),
+        jnp.float32,
+        sharding=w1_scale_sharding,
+    )
+    w2_scale = jax.ShapeDtypeStruct(
+        (num_experts, 1, 1, hidden),
+        jnp.float32,
+        sharding=w2_scale_sharding,
+    )
+    plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter)
+    if mode == "modular":
+      lowered = modular.routing_moe.lower(
+          hidden_states,
+          topk_weights,
+          topk_indices,
+          w1,
+          w2,
+          w1_scale,
+          w2_scale,
+          None,
+          None,
+          mesh=mesh,
+          activation="silu",
+          tp_axis=tp_axis,
+          ep_axis=ep_axis,
+          use_sp=True,
+          plan=plan,
+      )
+    else:
+      lowered = monolithic.gated_routing_moe.lower(
+          hidden_states,
+          gating_output,
+          w1,
+          w2,
+          w1_scale,
+          w2_scale,
+          None,
+          None,
+          topk=topk,
+          renormalize=True,
+          mesh=mesh,
+          activation="silu",
+          scoring_fn="softmax",
+          tp_axis=tp_axis,
+          ep_axis=ep_axis,
+          use_sp=True,
+          plan=plan,
+      )
+    self.assertIn("tpu_custom_call", lowered.as_text("hlo"))
 
 
 if __name__ == "__main__":

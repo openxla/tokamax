@@ -24,10 +24,10 @@ import jax
 from jax import sharding
 import jax.numpy as jnp
 from tokamax._src import test_utils
-from tokamax._src.ops.experimental.routing_moe.layer import config as layer_config
 from tokamax._src.ops.experimental.routing_moe.layer import modular
 from tokamax._src.ops.experimental.routing_moe.layer import monolithic
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
+from tokamax._src.ops.experimental.routing_moe.layer import spec as layer_spec
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -175,13 +175,13 @@ def _place_inputs(
       w2=_maybe_place(moe_in.w2, P(ep, tp, None)),
       w1_scale=_maybe_place(
           moe_in.w1_scale,
-          layer_config.w1_scale_pspec(
+          layer_spec.w1_scale_pspec(
               _scale_shape(moe_in.w1_scale), ep_axis=ep, tp_axis=tp
           ),
       ),
       w2_scale=_maybe_place(
           moe_in.w2_scale,
-          layer_config.w2_scale_pspec(
+          layer_spec.w2_scale_pspec(
               _scale_shape(moe_in.w2_scale), ep_axis=ep, tp_axis=tp
           ),
       ),
@@ -191,13 +191,13 @@ def _place_inputs(
       w2_shared=_maybe_place(moe_in.w2_shared, P(None, shared, None)),
       w1_shared_scale=_maybe_place(
           moe_in.w1_shared_scale,
-          layer_config.w1_scale_pspec(
+          layer_spec.w1_scale_pspec(
               _scale_shape(moe_in.w1_shared_scale), ep_axis=None, tp_axis=shared
           ),
       ),
       w2_shared_scale=_maybe_place(
           moe_in.w2_shared_scale,
-          layer_config.w2_scale_pspec(
+          layer_spec.w2_scale_pspec(
               _scale_shape(moe_in.w2_shared_scale), ep_axis=None, tp_axis=shared
           ),
       ),
@@ -322,12 +322,12 @@ def _shared_expert(
 
   w1_scale_spec = None
   if moe.w1_shared_scale is not None:
-    w1_scale_spec = layer_config.w1_scale_pspec(
+    w1_scale_spec = layer_spec.w1_scale_pspec(
         moe.w1_shared_scale.shape, ep_axis=None, tp_axis=w_axis
     )
   w2_scale_spec = None
   if moe.w2_shared_scale is not None:
-    w2_scale_spec = layer_config.w2_scale_pspec(
+    w2_scale_spec = layer_spec.w2_scale_pspec(
         moe.w2_shared_scale.shape, ep_axis=None, tp_axis=w_axis
     )
 

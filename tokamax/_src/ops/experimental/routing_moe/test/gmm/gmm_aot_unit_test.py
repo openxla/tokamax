@@ -220,7 +220,7 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
   ) -> None:
     """AOT-compiles one `routing_gmm` kernel and validates its VMEM estimate."""
     ep = case.sharding.ep
-    remote_axis = helper_cases.EP_AXIS if remote_scatter else None
+    remote_axis = (helper_cases.EP_AXIS,) if remote_scatter else None
     gather_spec = None
     if gather:
       gather_spec = tensor_spec.RoutingSpec(

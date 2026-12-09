@@ -172,10 +172,20 @@ class RoutingWrapper[T]:
       cls,
       indices: jax.Array,  # [num_indices]
       *,
-      remote_axis: str | None = None,
+      remote_axis: spec_lib.AxisSpec = None,
   ) -> Self:
-    """Builds a routing wrapper whose spec is derived from indices."""
+    """Builds a routing wrapper whose spec is derived from indices.
+
+    Args:
+      indices: 1D int32 routing index array.
+      remote_axis: Mesh axis name(s) for remote collective DMA, or `None` / `()`
+        for device-local routing.
+
+    Returns:
+      A `RoutingWrapper` pairing `indices` with its derived `RoutingSpec`.
+    """
     routing_spec = spec_lib.RoutingSpec(
-        num_indices=indices.shape[0], remote_axis=remote_axis
+        num_indices=indices.shape[0],
+        remote_axis=spec_lib.normalize_axis(remote_axis) or None,
     )
     return cls(indices=indices, spec=routing_spec)

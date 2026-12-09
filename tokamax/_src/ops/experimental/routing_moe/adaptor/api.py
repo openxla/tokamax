@@ -23,6 +23,7 @@ from jaxtyping import Array
 from jaxtyping import Float
 from jaxtyping import Int
 from tokamax._src.ops.experimental.routing_moe.adaptor import base
+from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 
 type Implementation = Literal["xla", "mosaic_tpu"]
 
@@ -70,8 +71,8 @@ def routing_moe(
     w2_bias: Array | None = None,
     mesh: jax.sharding.Mesh | None = None,
     activation: str = "silu",
-    tp_axis: str | None = None,
-    ep_axis: str | None = None,
+    tp_axis: tensor_spec.AxisSpec = None,
+    ep_axis: tensor_spec.AxisSpec = None,
     use_sp: bool = False,
     reduce_output: bool = True,
     *,
@@ -98,8 +99,8 @@ def routing_moe(
     w2_bias: Optional bias for w2.
     mesh: Device mesh for expert-parallel execution.
     activation: Activation function between projections (e.g. "silu").
-    tp_axis: Tensor parallelism axis name.
-    ep_axis: Expert parallelism axis name.
+    tp_axis: Tensor parallelism mesh axis name(s), or `None` if unsharded.
+    ep_axis: Expert parallelism mesh axis name(s), or `None` if unsharded.
     use_sp: Whether tokens are sharded over the reduction axis.
     reduce_output: Whether to reduce output across devices.
     implementation: Backend implementation name or sequence of fallbacks.

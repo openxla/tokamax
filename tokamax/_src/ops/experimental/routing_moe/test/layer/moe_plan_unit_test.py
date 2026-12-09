@@ -17,6 +17,7 @@
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax import sharding
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.combine import plan as combine_plan
@@ -25,6 +26,7 @@ from tokamax._src.ops.experimental.routing_moe.common import out_format as out_f
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan
+from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
 
 _DEFAULT_SUBCHANNEL = tensor_spec.SubchannelQuantSpec(
@@ -36,6 +38,54 @@ def _tpu_info(
     chip: pltpu.ChipVersion = pltpu.ChipVersion.TPU_8I,
 ) -> extended_tpu_info.ExtendedTpuInfo:
   return extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+
+
+def _make_spec(
+    *,
+    x_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    hidden_size: int = 4096,
+    local_num_tokens: int = 512,
+    num_gather_shards: int = 1,
+    w1_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    w1_quant: tensor_spec.WeightQuantSpec | None = None,
+    w2_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    w2_quant: tensor_spec.WeightQuantSpec | None = None,
+) -> moe_spec_lib.RoutingMoESpec:
+  ep_axis = "ep" if num_gather_shards > 1 else None
+  mesh = sharding.AbstractMesh((num_gather_shards,), ("ep",))
+  return moe_spec_lib.RoutingMoESpec.create(
+      x=tensor_spec.ActivationSpec(
+          row_size=local_num_tokens * num_gather_shards,
+          col_size=hidden_size,
+          dtype=jnp.dtype(x_dtype),
+          quant=None,
+      ),
+      topk=2,
+      w1=tensor_spec.WeightSpec(
+          group_size=64,
+          in_size=hidden_size,
+          out_size=2048,
+          dtype=jnp.dtype(w1_dtype),
+          quant=w1_quant,
+          has_bias=False,
+          fused_gate_up=True,
+      ),
+      w2=tensor_spec.WeightSpec(
+          group_size=64,
+          in_size=1024,
+          out_size=hidden_size,
+          dtype=jnp.dtype(w2_dtype),
+          quant=w2_quant,
+          has_bias=False,
+          fused_gate_up=False,
+      ),
+      activation="silu",
+      mesh=mesh,
+      ep_axis=ep_axis,
+      tp_axis=None,
+      use_sp=num_gather_shards > 1,
+      reduce_output=True,
+  )
 
 
 _FP8_GATHER = out_format_lib.ResolvedActivationFormat(
@@ -64,6 +114,7 @@ _FP8_UNQUANTIZED_SCATTER = out_format_lib.ResolvedActivationFormat(
 class MoEPlanTest(parameterized.TestCase):
 
   def test_resolved_moe_plan_populates_formats(self):
+    spec = _make_spec(x_dtype=jnp.bfloat16)
     resolved = moe_plan.ResolvedMoEPlan.create(
         moe_plan.RoutingMoEPlan(
             gather_format=out_format_lib.ActivationFormat(),
@@ -71,7 +122,7 @@ class MoEPlanTest(parameterized.TestCase):
                 dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
             ),
         ),
-        x_dtype=jnp.bfloat16,
+        spec=spec,
     )
     self.assertEqual(
         resolved.gather_format,
@@ -94,7 +145,7 @@ class MoEPlanTest(parameterized.TestCase):
                 dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
             )
         ),
-        x_dtype=jnp.bfloat16,
+        spec=spec,
     )
     self.assertEqual(
         resolved_quant_gather.gather_format,
@@ -109,7 +160,7 @@ class MoEPlanTest(parameterized.TestCase):
                 ),
             )
         ),
-        x_dtype=jnp.bfloat16,
+        spec=spec,
     )
     self.assertEqual(
         resolved_per_row_gather.gather_format,
@@ -274,16 +325,6 @@ class MoEPlanTest(parameterized.TestCase):
           expected_fp8=False,
       ),
       dict(
-          testcase_name="missing_w1_spec",
-          w1_dtype=None,
-          expected_fp8=False,
-      ),
-      dict(
-          testcase_name="unknown_local_num_tokens",
-          local_num_tokens=None,
-          expected_fp8=False,
-      ),
-      dict(
           testcase_name="explicit_bf16_override",
           gather_format=out_format_lib.ActivationFormat(dtype=jnp.bfloat16),
           expected_fp8=False,
@@ -302,8 +343,8 @@ class MoEPlanTest(parameterized.TestCase):
       *,
       x_dtype: jax.typing.DTypeLike = jnp.bfloat16,
       hidden_size: int = 4096,
-      local_num_tokens: int | None = 512,
-      w1_dtype: jax.typing.DTypeLike | None = jnp.float8_e4m3fn,
+      local_num_tokens: int = 512,
+      w1_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
       w1_quant: tensor_spec.WeightQuantSpec | None = _DEFAULT_SUBCHANNEL,
       num_gather_shards: int = 8,
       matmul_dtype: jax.typing.DTypeLike | None = None,
@@ -333,24 +374,17 @@ class MoEPlanTest(parameterized.TestCase):
           gmm_plan=user_gmm_plan,
           quant_gather_min_local_tokens=quant_gather_min_local_tokens,
       )
-    if w1_dtype is None:
-      w1_spec = None
-    else:
-      w1_spec = tensor_spec.WeightSpec(
-          group_size=64,
-          in_size=hidden_size,
-          out_size=1024,
-          dtype=jnp.dtype(w1_dtype),
-          quant=w1_quant,
-          has_bias=False,
-          fused_gate_up=True,
-      )
+    spec = _make_spec(
+        x_dtype=x_dtype,
+        hidden_size=hidden_size,
+        local_num_tokens=local_num_tokens,
+        num_gather_shards=num_gather_shards,
+        w1_dtype=w1_dtype,
+        w1_quant=w1_quant,
+    )
     resolved = moe_plan.ResolvedMoEPlan.create(
         plan,
-        x_dtype=x_dtype,
-        local_num_tokens=local_num_tokens,
-        w1_spec=w1_spec,
-        num_gather_shards=num_gather_shards,
+        spec=spec,
         tpu_info=None if chip is None else _tpu_info(chip),
     )
     if expected_fp8:
@@ -460,11 +494,6 @@ class MoEPlanTest(parameterized.TestCase):
           expected=_BF16_SCATTER,
       ),
       dict(
-          testcase_name="missing_w2_spec",
-          w2_dtype=None,
-          expected=_BF16_SCATTER,
-      ),
-      dict(
           testcase_name="explicit_bf16_override",
           scatter_format=out_format_lib.ActivationFormat(dtype=jnp.bfloat16),
           expected=_BF16_SCATTER,
@@ -483,7 +512,7 @@ class MoEPlanTest(parameterized.TestCase):
       remote_scatter: bool = True,
       x_dtype: jax.typing.DTypeLike = jnp.bfloat16,
       hidden_size: int = 4096,
-      w2_dtype: jax.typing.DTypeLike | None = jnp.float8_e4m3fn,
+      w2_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
       w2_quant: tensor_spec.WeightQuantSpec | None = _DEFAULT_SUBCHANNEL,
       chip: pltpu.ChipVersion | None = pltpu.ChipVersion.TPU_8I,
       gmm_tile_n: int | None = None,
@@ -500,30 +529,22 @@ class MoEPlanTest(parameterized.TestCase):
         scatter_format=scatter_format,
         gmm_plan=user_gmm_plan,
     )
-    if w2_dtype is None:
-      w2_spec = None
-    else:
-      w2_spec = tensor_spec.WeightSpec(
-          group_size=64,
-          in_size=1024,
-          out_size=hidden_size,
-          dtype=jnp.dtype(w2_dtype),
-          quant=w2_quant,
-          has_bias=False,
-          fused_gate_up=False,
-      )
+    spec = _make_spec(
+        x_dtype=x_dtype,
+        hidden_size=hidden_size,
+        w2_dtype=w2_dtype,
+        w2_quant=w2_quant,
+    )
     resolved = moe_plan.ResolvedMoEPlan.create(
         plan,
-        x_dtype=x_dtype,
-        w2_spec=w2_spec,
+        spec=spec,
         tpu_info=None if chip is None else _tpu_info(chip),
     )
     self.assertEqual(resolved.scatter_format, expected)
 
   def test_resolved_moe_plan_preserves_unresolved_kernel_plans(self):
-    default_resolved = moe_plan.ResolvedMoEPlan.create(
-        None, x_dtype=jnp.bfloat16
-    )
+    spec = _make_spec(x_dtype=jnp.bfloat16)
+    default_resolved = moe_plan.ResolvedMoEPlan.create(None, spec=spec)
     self.assertIsNone(default_resolved.gmm_plan)
     self.assertIsNone(default_resolved.pack_plan)
     self.assertIsNone(default_resolved.combine_plan)
@@ -537,7 +558,7 @@ class MoEPlanTest(parameterized.TestCase):
             pack_plan=user_pack_plan,
             combine_plan=user_combine_plan,
         ),
-        x_dtype=jnp.bfloat16,
+        spec=spec,
     )
     self.assertIs(resolved.gmm_plan, user_gmm_plan)
     self.assertIs(resolved.pack_plan, user_pack_plan)
