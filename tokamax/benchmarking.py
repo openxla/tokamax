@@ -17,6 +17,7 @@
 # pylint: disable=g-multiple-import,useless-import-alias, g-importing-member, unused-import
 from tokamax._src.benchmarking import (
     BenchmarkData as BenchmarkData,
+    BenchmarkMode as BenchmarkMode,
     compile_benchmark as compile_benchmark,
     get_benchmark_registrar as get_benchmark_registrar,
     register_benchmark as register_benchmark,
