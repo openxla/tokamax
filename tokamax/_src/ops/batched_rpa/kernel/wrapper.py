@@ -275,13 +275,6 @@ def ragged_paged_attention(
         attention_sink=attention_sink,
     )
 
-  default_decode, default_prefill = tuning.calculate_block_sizes(
-      model_cfgs,
-      serve_cfgs,
-      vmem_limit_bytes,
-      decode_query_size=decode_query_size,
-  )
-
   lse_hbm_init: jax.Array | None = None
   if return_lse:
     lse_hbm_init = jnp.full(
@@ -301,10 +294,21 @@ def ragged_paged_attention(
       kv_cache: jax.Array,
       lse_hbm_in: jax.Array | None,
   ):
-    if mode == configs.RpaCase.DECODE:
-      effective_blocks = decode_block_sizes or default_decode
-    else:
-      effective_blocks = prefill_block_sizes or default_prefill
+    # Tune only passes that run without explicit block sizes, so an unused
+    # pass's search cannot fail the call.
+    effective_blocks = (
+        decode_block_sizes
+        if mode == configs.RpaCase.DECODE
+        else prefill_block_sizes
+    )
+    if effective_blocks is None:
+      effective_blocks = tuning.select_block_sizes(
+          model_cfgs,
+          serve_cfgs,
+          vmem_limit_bytes,
+          mode=mode,
+          decode_query_size=decode_query_size,
+      )
 
     cfgs = configs.RpaConfigs(
         block=effective_blocks,

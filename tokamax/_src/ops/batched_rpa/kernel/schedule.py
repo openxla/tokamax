@@ -241,12 +241,29 @@ class RpaSchedule:
   `waits`) are packed row-major by step into one flat `int32` buffer `data`, so
   each chunk transfer is one contiguous DMA and empty tables (`bkv_p_cache == 0`
   or `bkv_p_new == 0`) add zero words without creating zero-size buffers.
+
+  Attributes:
+    DMA_STEP_ALIGN: Step-offset alignment of HBM <-> SMEM chunk DMAs.
+    READ_WORD_ALIGN: `int32` word padding of SMEM chunk reads.
+    SMEM_RESERVED_BYTES: Per-core SMEM held back from the schedule budget for
+      compiler-managed scalars.
+    data: Flat `int32[steps * words_per_step]` buffer of all per-step tables.
+    actual_steps: `int32[1]` number of populated steps.
+    cfgs: Static kernel configuration that sizes every table.
+    tile_meta: `[steps, batch]` view of `TileMeta` (`SeqAlongLaneTileMeta` for
+      `SEQ_ALONG_LANE`).
+    dma_q: `[steps, batch]` view of `QFetchDma`.
+    dma_kv_cache: `[steps, batch, bkv_p_cache]` view of `CacheFetchDma`.
+    dma_kv_new: `[steps, batch, bkv_p_new]` view of `NewKvDma`.
+    waits: `[steps]` view of `StepWaits`.
+    words_per_step: `int32` words per step summed over all tables.
   """
 
   # HBM <-> SMEM schedule chunk DMAs align step offsets to 128 and pad SMEM
   # chunk reads to 1024 int32 words.
   DMA_STEP_ALIGN: ClassVar[int] = 128
   READ_WORD_ALIGN: ClassVar[int] = 1024
+  SMEM_RESERVED_BYTES: ClassVar[int] = 32 * 1024
 
   data: Any  # int32[steps * words_per_step]
   actual_steps: Any  # int32[1]
@@ -333,8 +350,8 @@ class RpaSchedule:
     return 4 * (lane_words * cfgs.batch_size + StepWaits.NUM_WORDS)
 
   @classmethod
-  def max_steps_ub(cls, cfgs: configs.RpaConfigs) -> int:
-    """Returns maximum SMEM schedule steps per chunk under the SMEM budget."""
+  def fixed_smem_bytes(cls, cfgs: configs.RpaConfigs) -> int:
+    """Returns SMEM bytes of the step-independent schedule planner operands."""
     fixed_words = (
         cfgs.serve.num_seqs  # kv_lens
         + (cfgs.serve.num_seqs + 1)  # cu_q_lens
@@ -343,14 +360,39 @@ class RpaSchedule:
         + cfgs.batch_size  # lane_lengths
         + 1  # actual_steps
     )
-    fixed_bytes = fixed_words * 4
+    return fixed_words * 4
+
+  @classmethod
+  def smem_budget_bytes(cls) -> int:
+    """Returns per-core SMEM bytes available to the schedule."""
+    return pltpu.get_tpu_info().smem_capacity_bytes - cls.SMEM_RESERVED_BYTES
+
+  @classmethod
+  def max_steps_ub(cls, cfgs: configs.RpaConfigs) -> int:
+    """Returns maximum SMEM schedule steps per chunk under the SMEM budget."""
     smem_limit_bytes = (
-        pltpu.get_tpu_info().smem_capacity_bytes - 32 * 1024
-    ) * cfgs.serve.smem_fraction_limit_for_schedule_generation
-    available_bytes = smem_limit_bytes - fixed_bytes
+        cls.smem_budget_bytes()
+        * cfgs.serve.smem_fraction_limit_for_schedule_generation
+    )
+    available_bytes = smem_limit_bytes - cls.fixed_smem_bytes(cfgs)
     max_steps = available_bytes // cls.bytes_per_step(cfgs)
     num_lanes = cfgs.layout.num_lanes
     return int(max(1, max_steps // num_lanes) * num_lanes)
+
+  @classmethod
+  def smem_bytes(cls, cfgs: configs.RpaConfigs) -> int:
+    """Returns peak SMEM bytes of one schedule chunk plus fixed operands."""
+    # XLA holds the chunk twice: as the planner's scoped SMEM scratch and as the
+    # `smem_prefetch_start` SMEM output that the RPA kernel reads in place.
+    # `max_steps_ub` floors at `num_lanes` steps, so large `bytes_per_step` can
+    # exceed the budget even though `max_steps_ub` targets a fraction of it.
+    chunk_bytes = cls.max_steps_ub(cfgs) * cls.bytes_per_step(cfgs)
+    return 2 * chunk_bytes + cls.fixed_smem_bytes(cfgs)
+
+  @classmethod
+  def fits_in_smem(cls, cfgs: configs.RpaConfigs) -> bool:
+    """Returns whether `smem_bytes(cfgs)` fits within `smem_budget_bytes()`."""
+    return cls.smem_bytes(cfgs) <= cls.smem_budget_bytes()
 
   @classmethod
   def create_shape_dtype(

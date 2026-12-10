@@ -162,7 +162,7 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
     self.assertEqual(pallas_out.shape, ref_out.shape)
     chex.assert_trees_all_close(pallas_out, ref_out, atol=0.15, rtol=0.15)
 
-  def test_uncached_run_uses_tuning_calculate_block_sizes(self):
+  def test_uncached_run_uses_tuning_select_block_sizes(self):
     seq_lens = [256, 256, 256]
     q_lens = [1, 1, 128]
     page_size = 128
@@ -189,14 +189,14 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
     )
 
     op_pallas = pallas_mosaic_tpu.PallasTpuBatchedRpa()
-    calculated: list[
-        tuple[wrapper.configs.BlockSizes, wrapper.configs.BlockSizes]
+    selected: list[
+        tuple[wrapper.configs.RpaCase, wrapper.configs.BlockSizes]
     ] = []
-    orig_calc = wrapper.tuning.calculate_block_sizes
+    orig_select = wrapper.tuning.select_block_sizes
 
-    def spy_calc(*args, **kwargs):
-      block_sizes = orig_calc(*args, **kwargs)
-      calculated.append(block_sizes)
+    def spy_select(*args, **kwargs):
+      block_sizes = orig_select(*args, **kwargs)
+      selected.append((kwargs["mode"], block_sizes))
       return block_sizes
 
     with (
@@ -207,7 +207,7 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
             wraps=wrapper.ragged_paged_attention,
         ) as mock_rpa,
         mock.patch.object(
-            wrapper.tuning, "calculate_block_sizes", side_effect=spy_calc
+            wrapper.tuning, "select_block_sizes", side_effect=spy_select
         ),
         mock.patch.object(
             wrapper.configs, "RpaConfigs", wraps=wrapper.configs.RpaConfigs
@@ -228,11 +228,14 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
     mock_rpa.assert_called_once()
     self.assertIsNone(mock_rpa.call_args.kwargs["decode_block_sizes"])
     self.assertIsNone(mock_rpa.call_args.kwargs["prefill_block_sizes"])
-    self.assertLen(calculated, 1)
-    expected_decode, expected_prefill = calculated[0]
+    selected_modes = [mode for mode, _ in selected]
+    self.assertEqual(
+        selected_modes,
+        [wrapper.configs.RpaCase.DECODE, wrapper.configs.RpaCase.MIXED],
+    )
     used_blocks = [call.kwargs["block"] for call in mock_rpa_cfgs.call_args_list]
-    self.assertIn(expected_decode, used_blocks)
-    self.assertIn(expected_prefill, used_blocks)
+    for _, block_sizes in selected:
+      self.assertIn(block_sizes, used_blocks)
 
   def test_pallas_attention_sink_and_decode_query_size(self):
     seq_lens = [128, 128]

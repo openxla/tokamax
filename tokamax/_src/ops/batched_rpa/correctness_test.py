@@ -243,6 +243,9 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
       attention_sink: jax.Array | None = None,  # f32[num_q_heads]
       use_causal_mask: bool = True,
       skip_kv_update: bool = False,
+      auto_decode_block_sizes: bool = False,
+      auto_prefill_block_sizes: bool = False,
+      decode_only: bool = False,
   ):
     if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
       # Tokens live on the lane dim, so page_size must be a multiple of 128.
@@ -437,6 +440,11 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         bkv_sz=rpa_bkv_sz,
         batch_size=rpa_batch_size,
     )
+    # Let `tuning.calculate_block_sizes` pick the selected passes' tiles.
+    if auto_decode_block_sizes:
+      decode_block_sizes = None
+    if auto_prefill_block_sizes:
+      prefill_block_sizes = None
 
     output, updated_kv_cache = wrapper.ragged_paged_attention(
         *jax.tree.map(lambda x: x.copy(), rpa_args),
@@ -447,6 +455,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         kv_layout=kv_layout,
         decode_query_size=decode_query_size,
         skip_kv_update=skip_kv_update,
+        decode_only=decode_only,
     )
     output = output[: cu_q_lens[distribution[-1]]]
 
@@ -1188,6 +1197,70 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         max_num_seq=192,
         kv_layout=kv_layout,
         distribution=jnp.array([num_seqs] * 3, dtype=jnp.int32),
+    )
+
+  @parameterized.product(kv_dtype=[jnp.bfloat16, jnp.float8_e4m3fn])
+  def test_ragged_paged_attention_page_size_4_auto_block_sizes(self, kv_dtype):
+    # Heuristic tiles at page_size=4 must cap KV pages per tile and keep the
+    # SMEM schedule chunk (held twice by XLA) within SMEM.
+    if not jtu.is_device_tpu_at_least(version=5):
+      self.skipTest("Expect TPUv5+")
+    seq_lens = [(1, 2051), (1, 777), (300, 1800), (64, 2304)]
+    page_size = 4
+    num_pages = sum(cdiv(kv_len, page_size) for _, kv_len in seq_lens) + 8
+    kv_scale = 0.5 if kv_dtype == jnp.float8_e4m3fn else None
+
+    self._test_ragged_paged_attention(
+        seq_lens,
+        (12, 1),
+        256,
+        page_size,
+        jnp.bfloat16,
+        kv_dtype,
+        num_pages,
+        k_scale=kv_scale,
+        v_scale=kv_scale,
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        distribution=jnp.array([2, 2, 4], dtype=jnp.int32),
+        auto_decode_block_sizes=True,
+        auto_prefill_block_sizes=True,
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="decode_only", decode_only=True),
+      dict(testcase_name="explicit_prefill_block_sizes", decode_only=False),
+  )
+  def test_ragged_paged_attention_page_size_2_skips_unused_prefill_tuning(
+      self, decode_only
+  ):
+    # At page_size=2 no MIXED tile fits SMEM on 256-wide-MXU chips, so the
+    # prefill search must be skipped when MIXED doesn't run (`decode_only`) or
+    # its block sizes are explicit; decode block sizes are still auto-tuned.
+    if not jtu.is_device_tpu_at_least(version=5):
+      self.skipTest("Expect TPUv5+")
+    if decode_only:
+      seq_lens = [(1, 1500), (1, 700), (1, 2100)]
+      distribution = jnp.array([3, 3, 3], dtype=jnp.int32)
+    else:
+      seq_lens = [(1, 1500), (1, 700), (100, 2100), (64, 900)]
+      distribution = jnp.array([2, 2, 4], dtype=jnp.int32)
+    page_size = 2
+    num_pages = sum(cdiv(kv_len, page_size) for _, kv_len in seq_lens) + 8
+
+    self._test_ragged_paged_attention(
+        seq_lens,
+        (12, 1),
+        256,
+        page_size,
+        jnp.bfloat16,
+        jnp.bfloat16,
+        num_pages,
+        bkv_sz=64,
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        distribution=distribution,
+        auto_decode_block_sizes=True,
+        auto_prefill_block_sizes=decode_only,
+        decode_only=decode_only,
     )
 
   @parameterized.product(sliding_window=[None, 1024])

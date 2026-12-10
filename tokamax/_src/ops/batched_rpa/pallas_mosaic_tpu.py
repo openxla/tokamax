@@ -74,7 +74,7 @@ class Config:
   """Autotuning parameters for Batched RPA Mosaic TPU kernel.
 
   The 6 block-size fields must be either all `None` (delegating to the kernel's
-  `tuning.calculate_block_sizes()`) or all set.
+  `tuning.select_block_sizes()`) or all set.
 
   Attributes:
     prefill_bq_sz: Query block size for prefill/mixed sequences, or `None` to
@@ -330,7 +330,7 @@ class PallasTpuBatchedRpa(base.BatchedRpa[Config]):
 
   @override
   def _get_heuristics_config(self, ba: op.BoundArguments) -> Config:
-    """Delegates tile selection to the kernel's `calculate_block_sizes`."""
+    """Delegates tile selection to the kernel's `select_block_sizes`."""
     del ba
     return Config()
 
