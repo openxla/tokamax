@@ -168,16 +168,6 @@ benchmarks {
   }
 
   environment_configs {
-    id: "gpu-b200"
-    runner_label: "linux-x86-a4-224-b200-1gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:1ebee34f8e809dcd23afe30edc2893afd56af7ffe6fd46f15ea77021c1532a43"
-    workload_action_inputs { key: "extras_hw" value: "cuda" }
-    # Disable 'xla' as this OOM on GPU.
-    # TODO: enable 'mosaic' and None once the bug is fixed.
-    workload_action_inputs { key: "runtime_flags_hw" value: "--skip_implementations=xla,None,mosaic" }
-  }
-
-  environment_configs {
     id: "tpu-v6e"
     runner_label: "linux-x86-ct6e-44-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
