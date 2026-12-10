@@ -868,4 +868,27 @@ OPS: tuple[Op, ...] = (
             ),
         ),
     ),
+    Op(
+        name="sorting",
+        apis=(),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module="_src/ops/experimental/sorting/base.py",
+            ),
+            Impl(
+                name="mosaic_tpu_vmem",
+                backend=MOSAIC_TPU,
+                module=(
+                    "_src/ops/experimental/sorting/transpose_planar_sort.py"
+                ),
+            ),
+            Impl(
+                name="mosaic_tpu_hbm",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/sorting/hbm_sample_sort.py",
+            ),
+        ),
+    ),
 )

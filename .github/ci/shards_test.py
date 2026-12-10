@@ -803,10 +803,10 @@ class SelectionTest(unittest.TestCase):
     ran = set()
     for name in only:
       ran |= shards.collected_by(resolved[name]['paths'], files)
-    # Exclude non-collected helper files that match IGNORED_GLOBS.
-    self.assertEqual(
-        affected - ran - matches(affected, shards.IGNORED_GLOBS), set()
-    )
+    # Exclude non-collected helper files matching IGNORED_GLOBS and tests
+    # excluded by design in EXCLUDED_TESTS.
+    deliberate = shards.IGNORED_GLOBS + shards.EXCLUDED_TESTS
+    self.assertEqual(affected - ran - matches(affected, deliberate), set())
 
   def test_an_unclaimed_affected_file_forces_a_full_run(self) -> None:
     files = shards.all_test_files()

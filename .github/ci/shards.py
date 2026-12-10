@@ -92,7 +92,9 @@ THEMES = (
 )
 
 # Test files intentionally run by no shard.
-EXCLUDED_TESTS = ()
+EXCLUDED_TESTS = (
+    'tokamax/_src/ops/experimental/sorting/hbm_sample_sort_large_test.py',
+)
 
 # JAX versions tested in CI: `latest_jax()` for the shard jobs, `older_jaxs()`
 # for compat-tests. The oldest must match the floor in pyproject.toml.
@@ -741,6 +743,27 @@ SHARDS: ShardMap = {
         paths=('tokamax/_src/ops/experimental/ssd_scan/ssd_scan_test.py',),
         minutes=1,
         compat_minutes=1,
+    ),
+    'experimental-sorting-vmem': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/sorting/all_pairs_sort_test.py',
+            'tokamax/_src/ops/experimental/sorting/base_test.py',
+            'tokamax/_src/ops/experimental/sorting/bitonic_sort_test.py',
+            'tokamax/_src/ops/experimental/sorting/radix_sort_test.py',
+            'tokamax/_src/ops/experimental/sorting/transpose_planar_sort_test.py',
+            'tokamax/_src/ops/experimental/sorting/vmem_utils_test.py',
+        ),
+        minutes=4,
+        compat_minutes=2,
+    ),
+    'experimental-sorting-hbm': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/sorting/api_test.py',
+            'tokamax/_src/ops/experimental/sorting/hbm_pivots_test.py',
+            'tokamax/_src/ops/experimental/sorting/hbm_sample_sort_test.py',
+        ),
+        minutes=8,
+        compat_minutes=2,
     ),
     # Separated from experimental-topk-kernel to isolate TPU-only tests.
     'experimental-topk': Spec(

@@ -336,5 +336,12 @@ table.ops-table code {
       <td align="center" style="text-align: center;">✅</td>
       <td>Performs FP8 matrix multiplication with fused dynamic activation quantization and weight scaling.</td>
     </tr>
+    <tr>
+      <td><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/sorting"><code>sorting</code></a> (experimental)</td>
+      <td>TPU</td>
+      <td align="center" style="text-align: center;"></td>
+      <td align="center" style="text-align: center;">✅</td>
+      <td>Sorts arrays on TPU (forward pass uses in-VMEM transpose-planar and out-of-core HBM sample-sort Pallas kernels up to 10B+ elements; backward pass runs via XLA).</td>
+    </tr>
   </tbody>
 </table>
