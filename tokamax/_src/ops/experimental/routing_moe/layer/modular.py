@@ -19,6 +19,7 @@ import functools
 import jax
 from jax import numpy as jnp
 from jax import sharding
+from jax.experimental import layout
 from tokamax._src.ops.experimental.routing_moe.collective import packed_gather
 from tokamax._src.ops.experimental.routing_moe.combine import kernel as combine
 from tokamax._src.ops.experimental.routing_moe.common import arg
@@ -130,9 +131,14 @@ def _routing_moe_local(
       jnp.arange(topk_indices_flat.size, dtype=jnp.int32),
       is_stable=True,
   )
-  group_sizes = jax.nn.one_hot(
+  # One-hot as [N, E] with an explicit layout: N is the minor (lane) dim.
+  group_sizes_one_hot = jax.nn.one_hot(
       topk_indices_flat, global_num_experts, dtype=jnp.int32
-  ).sum(axis=0)
+  )
+  group_sizes_one_hot = layout.with_layout_constraint(
+      group_sizes_one_hot, layout.Layout(major_to_minor=(1, 0))
+  )
+  group_sizes = group_sizes_one_hot.sum(axis=0)
 
   # Step 5: Invoke GMM Gate and Up.
   gmm_res = gmm.routing_gmm(
