@@ -499,52 +499,52 @@ def _route_metadata(
     `TOKEN_SUBCHUNK` int32 copies of the number of routes the kernel processes
     in each block.
   """
-  token_padding = padded_num_tokens - num_tokens
-  indices_2d = indices.reshape(num_tokens, reduce_group_size)
-  weights_2d = topk_weights.reshape(num_tokens, reduce_group_size)
-  valid_2d = valid_rows_mask.reshape(num_tokens, reduce_group_size)
-  if token_padding:
-    indices_2d = jnp.pad(indices_2d, ((0, token_padding), (0, 0)))
-    weights_2d = jnp.pad(weights_2d, ((0, token_padding), (0, 0)))
-    valid_2d = jnp.pad(valid_2d, ((0, token_padding), (0, 0)))
-
   num_blocks = padded_num_tokens // TOKEN_BLOCK
   metadata_block_size = TOKEN_BLOCK * reduce_group_size
-  indices_blocks = indices_2d.reshape(num_blocks, metadata_block_size)
-  valid_blocks = valid_2d.reshape(num_blocks, metadata_block_size)
-  weights_blocks = weights_2d.reshape(num_blocks, metadata_block_size)
+  # Only sort blocks with real tokens; all-padding tail blocks are zero-padded
+  # afterward so small `num_tokens` avoids sorting full partition padding.
+  active_blocks = pl.cdiv(num_tokens, TOKEN_BLOCK)
+  active_padding = active_blocks * TOKEN_BLOCK - num_tokens
+
+  indices_2d = indices.astype(jnp.int32).reshape(num_tokens, reduce_group_size)
+  weights_2d = topk_weights.astype(jnp.float32).reshape(
+      num_tokens, reduce_group_size
+  )
+  valid_2d = valid_rows_mask.reshape(num_tokens, reduce_group_size)
+  if active_padding:
+    indices_2d = jnp.pad(indices_2d, ((0, active_padding), (0, 0)))
+    weights_2d = jnp.pad(weights_2d, ((0, active_padding), (0, 0)))
+    valid_2d = jnp.pad(valid_2d, ((0, active_padding), (0, 0)))
+
+  indices_blocks = indices_2d.reshape(active_blocks, metadata_block_size)
+  valid_blocks = valid_2d.reshape(active_blocks, metadata_block_size)
+  weights_blocks = weights_2d.reshape(active_blocks, metadata_block_size)
   destination_template = jnp.repeat(
       jnp.arange(TOKEN_BLOCK, dtype=jnp.int32), reduce_group_size
   )
-  destination_blocks = jnp.broadcast_to(
-      destination_template, indices_blocks.shape
+  combined_meta = jnp.bitwise_or(
+      indices_blocks,
+      jnp.left_shift(destination_template[None, :], ROUTE_INDEX_BITS),
   )
+  # Zero invalid entries before sorting so compacted tails are already zero.
+  combined_meta = jnp.where(valid_blocks, combined_meta, 0)
+  weights_blocks = jnp.where(valid_blocks, weights_blocks, 0.0)
 
-  # A stable boolean partition keeps routes for each destination adjacent
-  # while placing the exact valid prefix first in every destination block.
-  route_order = jnp.argsort(~valid_blocks, axis=1, stable=True)
-  compact_valid = jnp.take_along_axis(valid_blocks, route_order, axis=1)
-  route_indices = jnp.take_along_axis(indices_blocks, route_order, axis=1)
-  route_destinations = jnp.take_along_axis(
-      destination_blocks, route_order, axis=1
+  # A single stable co-sort keeps routes for each destination adjacent while
+  # placing the exact valid prefix first in every active block.
+  _, route_metadata_2d, route_weights_2d = jax.lax.sort(
+      (~valid_blocks, combined_meta, weights_blocks),
+      dimension=1,
+      is_stable=True,
+      num_keys=1,
   )
-  route_weights = jnp.take_along_axis(weights_blocks, route_order, axis=1)
-  route_indices = jnp.where(compact_valid, route_indices, 0).astype(jnp.int32)
-  route_destinations = jnp.where(compact_valid, route_destinations, 0).astype(
-      jnp.int32
-  )
-  route_metadata = jnp.bitwise_or(
-      route_indices, jnp.left_shift(route_destinations, ROUTE_INDEX_BITS)
-  ).reshape(-1)
-  route_weights = jnp.where(compact_valid, route_weights, 0).reshape(-1)
-  route_weights = route_weights.astype(jnp.float32)
 
   route_counts = jnp.sum(valid_blocks, axis=1, dtype=jnp.int32)
-  full_two_route_blocks = route_counts == 2 * TOKEN_BLOCK
-  if metadata_block_size >= 2 * TOKEN_BLOCK:
-    paired_destinations = route_destinations[:, : 2 * TOKEN_BLOCK].reshape(
-        num_blocks, TOKEN_BLOCK, 2
-    )
+  if metadata_block_size > 2 * TOKEN_BLOCK:
+    full_two_route_blocks = route_counts == 2 * TOKEN_BLOCK
+    paired_destinations = jnp.bitwise_right_shift(
+        route_metadata_2d[:, : 2 * TOKEN_BLOCK], ROUTE_INDEX_BITS
+    ).reshape(active_blocks, TOKEN_BLOCK, 2)
     adjacent_pairs = jnp.all(
         paired_destinations[:, :, 0] == paired_destinations[:, :, 1], axis=1
     )
@@ -556,6 +556,15 @@ def _route_metadata(
         full_two_route_blocks, jnp.logical_not(adjacent_pairs)
     )
     route_counts += needs_zero_weight_sentinel.astype(jnp.int32)
+
+  if active_blocks < num_blocks:
+    block_padding = num_blocks - active_blocks
+    route_metadata_2d = jnp.pad(route_metadata_2d, ((0, block_padding), (0, 0)))
+    route_weights_2d = jnp.pad(route_weights_2d, ((0, block_padding), (0, 0)))
+    route_counts = jnp.pad(route_counts, (0, block_padding))
+
+  route_metadata = route_metadata_2d.reshape(-1)
+  route_weights = route_weights_2d.reshape(-1)
   route_counts = jnp.broadcast_to(
       route_counts[:, None], (num_blocks, TOKEN_SUBCHUNK)
   ).reshape(-1)

@@ -281,6 +281,68 @@ class PallasTpuRaggedGatherReduceTest(test_base.RaggedGatherReduceTestBase):
           x, routes, routes.astype(x.dtype), routes > 0, reduce_group_size=8
       )
 
+  @parameterized.parameters(
+      (70, 2, 1024, "random"),
+      # A full G=2 block (128 routes) skips the `> 128` adjacent-pair check.
+      (64, 2, 64, "all"),
+      (128, 4, 512, "two_per_token"),
+      (128, 4, 512, "uneven_pairs"),
+  )
+  def test_route_metadata_compacts_and_sanitizes(
+      self, num_tokens, reduce_group_size, padded_num_tokens, valid_mode
+  ):
+    """Checks `_route_metadata` compaction, sanitization, tail padding, and counts.
+
+    Poisons invalid slots with `-1` indices and `NaN` weights, then verifies
+    that valid routes stay in token order at the front of each block, invalid
+    slots and trailing padding blocks are zeroed, and route counts detect
+    adjacent-pair vs. uneven-pair blocks.
+    """
+    _, indices, weights, mask = test_base.make_inputs(
+        num_tokens, reduce_group_size, 128, valid_mode=valid_mode, num_rows=64
+    )
+    bad_indices = jnp.where(mask, indices, -1)
+    bad_weights = jnp.where(mask, weights, jnp.bfloat16(float("nan")))
+    meta, out_weights, counts = pallas_mosaic_tpu_kernel._route_metadata(
+        bad_indices,
+        bad_weights,
+        mask,
+        num_tokens=num_tokens,
+        padded_num_tokens=padded_num_tokens,
+        reduce_group_size=reduce_group_size,
+    )
+    block_size = pallas_mosaic_tpu_kernel.TOKEN_BLOCK * reduce_group_size
+    num_blocks = padded_num_tokens // pallas_mosaic_tpu_kernel.TOKEN_BLOCK
+    meta_2d = np.asarray(meta).reshape(num_blocks, block_size)
+    weights_2d = np.asarray(out_weights).reshape(num_blocks, block_size)
+    counts_2d = np.asarray(counts).reshape(
+        num_blocks, pallas_mosaic_tpu_kernel.TOKEN_SUBCHUNK
+    )
+    # Check active blocks match compacted valid entries and padded slots are 0.
+    valid_2d = np.asarray(mask).reshape(num_tokens, reduce_group_size)
+    idx_2d = np.asarray(indices).reshape(num_tokens, reduce_group_size)
+    w_2d = np.asarray(weights, np.float32).reshape(
+        num_tokens, reduce_group_size
+    )
+    rib = pallas_mosaic_tpu_kernel.ROUTE_INDEX_BITS
+    for b in range(num_blocks):
+      t0 = b * pallas_mosaic_tpu_kernel.TOKEN_BLOCK
+      t1 = min(t0 + pallas_mosaic_tpu_kernel.TOKEN_BLOCK, num_tokens)
+      expected_meta = []
+      expected_w = []
+      for t in range(t0, t1):
+        for g in range(reduce_group_size):
+          if valid_2d[t, g]:
+            expected_meta.append(int(idx_2d[t, g]) | ((t - t0) << rib))
+            expected_w.append(float(w_2d[t, g]))
+      n = len(expected_meta)
+      np.testing.assert_array_equal(meta_2d[b, :n], expected_meta)
+      np.testing.assert_array_equal(meta_2d[b, n:], 0)
+      np.testing.assert_array_equal(weights_2d[b, :n], expected_w)
+      np.testing.assert_array_equal(weights_2d[b, n:], 0.0)
+      expected_count = 129 if (valid_mode == "uneven_pairs" and n == 128) else n
+      np.testing.assert_array_equal(counts_2d[b], expected_count)
+
 
 if __name__ == "__main__":
   absltest.main()
