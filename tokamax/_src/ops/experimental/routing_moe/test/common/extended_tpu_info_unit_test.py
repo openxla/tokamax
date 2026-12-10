@@ -14,6 +14,7 @@
 # ==============================================================================
 """Unit tests for extended_tpu_info."""
 
+from collections.abc import Callable
 import dataclasses
 from unittest import mock
 
@@ -350,6 +351,120 @@ class ExtendedTpuInfoTest(parameterized.TestCase):
     concrete_mesh = mock.Mock(spec=sharding.Mesh, abstract_mesh=mesh_7x)
     concrete_info = extended_tpu_info.get_extended_tpu_info(mesh=concrete_mesh)
     self.assertEqual(concrete_info.chip_version, pltpu.ChipVersion.TPU_7X)
+
+  @parameterized.named_parameters(
+      (
+          "tpu_8i_fp8_int4",
+          pltpu.ChipVersion.TPU_8I,
+          jnp.float8_e4m3fn,
+          jnp.int4,
+          lambda t: t.fp8_ops_per_second,
+      ),
+      (
+          "tpu_8t_fp8_int4",
+          pltpu.ChipVersion.TPU_8T,
+          jnp.float8_e4m3fn,
+          jnp.int4,
+          lambda t: t.fp8_ops_per_second,
+      ),
+      (
+          "tpu_8t_fp4_fp4",
+          pltpu.ChipVersion.TPU_8T,
+          jnp.float4_e2m1fn,
+          jnp.float4_e2m1fn,
+          lambda t: t.int4_ops_per_second,
+      ),
+      (
+          "tpu_v6e_fp4_fp4_falls_back_from_int4",
+          pltpu.ChipVersion.TPU_V6E,
+          jnp.float4_e2m1fn,
+          jnp.float4_e2m1fn,
+          lambda t: t.bf16_ops_per_second,
+      ),
+      (
+          "tpu_v5p_fp4_fp4_falls_back_to_bf16",
+          pltpu.ChipVersion.TPU_V5P,
+          jnp.float4_e2m1fn,
+          jnp.float4_e2m1fn,
+          lambda t: t.bf16_ops_per_second,
+      ),
+      (
+          "tpu_v5p_int8_int8",
+          pltpu.ChipVersion.TPU_V5P,
+          jnp.int8,
+          jnp.int8,
+          lambda t: t.int8_ops_per_second,
+      ),
+      (
+          "tpu_v5p_fp8_falls_back_to_bf16",
+          pltpu.ChipVersion.TPU_V5P,
+          jnp.float8_e4m3fn,
+          jnp.float8_e4m3fn,
+          lambda t: t.bf16_ops_per_second,
+      ),
+      (
+          "tpu_7x_bf16_fp8",
+          pltpu.ChipVersion.TPU_7X,
+          jnp.bfloat16,
+          jnp.float8_e4m3fn,
+          lambda t: t.bf16_ops_per_second,
+      ),
+      (
+          "tpu_7x_f32_falls_back_to_bf16",
+          pltpu.ChipVersion.TPU_7X,
+          jnp.float32,
+          jnp.float32,
+          lambda t: t.bf16_ops_per_second,
+      ),
+      (
+          "tpu_8t_int4_int4",
+          pltpu.ChipVersion.TPU_8T,
+          jnp.int4,
+          jnp.int4,
+          lambda t: t.int4_ops_per_second,
+      ),
+      (
+          "tpu_8i_int4_falls_back_to_bf16",
+          pltpu.ChipVersion.TPU_8I,
+          jnp.int4,
+          jnp.int4,
+          lambda t: t.bf16_ops_per_second,
+      ),
+  )
+  def test_mxu_ops_per_second(
+      self,
+      chip: pltpu.ChipVersion,
+      lhs_dtype: jax.typing.DTypeLike,
+      rhs_dtype: jax.typing.DTypeLike,
+      expected_rate: Callable[[pltpu.TpuInfo], int],
+  ):
+    info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    self.assertEqual(
+        info.mem_bw_bytes_per_second(),
+        info.tpu_info.mem_bw_bytes_per_second,
+    )
+    expected = expected_rate(info.tpu_info)
+    self.assertGreater(expected, 0)
+    self.assertEqual(
+        info.mxu_ops_per_second(lhs_dtype, rhs_dtype),
+        expected,
+    )
+
+  def test_megacore_rates_stay_per_core(self):
+    info_1c = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V5P, num_cores=1
+    )
+    info_2c = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V5P, num_cores=2
+    )
+    self.assertEqual(info_2c.num_cores, 2)
+    self.assertEqual(
+        info_2c.mem_bw_bytes_per_second(), info_1c.mem_bw_bytes_per_second()
+    )
+    self.assertEqual(
+        info_2c.mxu_ops_per_second(jnp.int8, jnp.int8),
+        info_1c.mxu_ops_per_second(jnp.int8, jnp.int8),
+    )
 
 
 if __name__ == "__main__":

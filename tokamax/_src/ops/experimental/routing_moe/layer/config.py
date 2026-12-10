@@ -33,6 +33,32 @@ class OutputCollective(enum.StrEnum):
   ALL_REDUCE = enum.auto()
 
 
+def _validate_token_chunk_size(
+    plan: plan_lib.ResolvedMoEPlan,
+    spec: moe_spec_lib.RoutingMoESpec,
+) -> None:
+  """Validates `plan.token_chunk_size` against layer sharding semantics."""
+  chunk_size = plan.token_chunk_size
+  if chunk_size is None:
+    return
+  if spec.use_sp:
+    if not spec.reduce_output:
+      raise ValueError(
+          "token_chunk_size requires reduce_output=True when use_sp=True."
+      )
+    if chunk_size % spec.num_gather_shards != 0:
+      raise ValueError(
+          f"token_chunk_size ({chunk_size}) must be divisible by SP shard"
+          f" count ({spec.num_gather_shards})."
+      )
+  elif plan.remote_scatter and spec.ep_axis:
+    if chunk_size % spec.ep_size != 0:
+      raise ValueError(
+          f"token_chunk_size ({chunk_size}) must be divisible by EP shard"
+          f" count ({spec.ep_size}) when remote_scatter=True."
+      )
+
+
 @dataclass_util.require_no_default
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class RoutingMoEConfig:
@@ -58,6 +84,7 @@ class RoutingMoEConfig:
             f"num_tokens ({self.spec.num_tokens}) must divide evenly across"
             f" ep_size ({self.spec.ep_size}) for remote_scatter."
         )
+    _validate_token_chunk_size(self.plan, self.spec)
 
   @property
   def gmm_in_format(self) -> out_format.ResolvedActivationFormat:
