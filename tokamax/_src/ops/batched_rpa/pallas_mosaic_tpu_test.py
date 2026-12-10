@@ -30,6 +30,7 @@ import jax
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
+from tokamax._src.ops import op
 from tokamax._src.ops.batched_rpa import base
 from tokamax._src.ops.batched_rpa import pallas_mosaic_tpu
 from tokamax._src.ops.batched_rpa import reference
@@ -516,31 +517,60 @@ class PallasMosaicTpuConfigTest(parameterized.TestCase):
     self.assertEqual(cfg, pallas_mosaic_tpu.Config())
     self.assertIsNone(cfg.prefill_bq_sz)
     self.assertIsNone(cfg.prefill_bq_c_sz)
-    self.assertIsNone(cfg.bkv_sz)
+    self.assertIsNone(cfg.decode_bkv_sz)
+    self.assertIsNone(cfg.prefill_bkv_sz)
     self.assertIsNone(cfg.decode_batch_size)
     self.assertIsNone(cfg.prefill_batch_size)
+    self.assertEqual(cfg.to_block_sizes(1), (None, None))
+
+  def test_to_block_sizes_supports_separate_decode_and_prefill_bkv_sz(self):
+    cfg = pallas_mosaic_tpu.Config(
+        prefill_bq_sz=128,
+        prefill_bq_c_sz=64,
+        decode_bkv_sz=2048,
+        prefill_bkv_sz=512,
+        decode_batch_size=8,
+        prefill_batch_size=2,
+    )
+    decode_bs, prefill_bs = cfg.to_block_sizes(decode_query_size=2)
+    self.assertEqual(
+        decode_bs,
+        wrapper.configs.BlockSizes(
+            bq_sz=2, bq_c_sz=2, bkv_sz=2048, batch_size=8
+        ),
+    )
+    self.assertEqual(
+        prefill_bs,
+        wrapper.configs.BlockSizes(
+            bq_sz=128, bq_c_sz=64, bkv_sz=512, batch_size=2
+        ),
+    )
 
   def test_config_rejects_prefill_bq_c_sz_gt_prefill_bq_sz(self):
     with self.assertRaises(ValueError):
       pallas_mosaic_tpu.Config(
           prefill_bq_sz=64,
           prefill_bq_c_sz=128,
-          bkv_sz=512,
+          decode_bkv_sz=512,
+          prefill_bkv_sz=512,
           decode_batch_size=8,
           prefill_batch_size=2,
       )
 
   @parameterized.parameters(
-      dict(bkv_sz=256),
+      dict(decode_bkv_sz=256),
+      dict(prefill_bkv_sz=256),
       dict(
           prefill_bq_sz=128,
           prefill_bq_c_sz=64,
-          bkv_sz=512,
+          decode_bkv_sz=512,
+          prefill_bkv_sz=512,
           decode_batch_size=8,
       ),
       dict(
           prefill_bq_sz=128,
           prefill_bq_c_sz=64,
+          decode_bkv_sz=512,
           decode_batch_size=8,
           prefill_batch_size=2,
       ),
@@ -548,6 +578,121 @@ class PallasMosaicTpuConfigTest(parameterized.TestCase):
   def test_config_rejects_mixed_none_and_int_fields(self, **kwargs):
     with self.assertRaisesRegex(ValueError, "either all None or all set"):
       pallas_mosaic_tpu.Config(**kwargs)
+
+  def test_autotuning_configs_include_separate_decode_and_prefill_bkv(self):
+    op_pallas = pallas_mosaic_tpu.PallasTpuBatchedRpa()
+    configs = op_pallas._get_autotuning_configs(
+        op.BoundArguments(op_pallas, {"distribution": np.array([2, 3, 3])})
+    )
+    self.assertLen(configs, 120)
+    self.assertTrue(
+        all(
+            c.decode_bkv_sz is not None
+            and c.prefill_bkv_sz is not None
+            and c.decode_bkv_sz >= c.prefill_bkv_sz
+            for c in configs
+        )
+    )
+    self.assertTrue(any(c.decode_bkv_sz != c.prefill_bkv_sz for c in configs))
+    self.assertEqual(
+        configs,
+        op_pallas._get_autotuning_configs(
+            op.BoundArguments(op_pallas, {"distribution": np.array([4, 4, 4])})
+        ),
+    )
+
+  def test_autotuning_configs_shape_based_caps(self):
+    op_pallas = pallas_mosaic_tpu.PallasTpuBatchedRpa()
+
+    # Decode-only shape: total_q_tokens=48 caps prefill_bq_sz to {64} -> 40.
+    decode_ba = op.BoundArguments(
+        op_pallas,
+        {
+            "queries": jax.ShapeDtypeStruct((48, 16, 256), jnp.bfloat16),
+            "kv_cache": jax.ShapeDtypeStruct(
+                (1536, 256, 1, 2, 256), jnp.float8_e4m3fn
+            ),
+            "kv_lens": jax.ShapeDtypeStruct((48,), jnp.int32),
+            "page_indices": jax.ShapeDtypeStruct((48 * 32,), jnp.int32),
+            "kv_layout": base.KVLayout.HEAD_ALONG_SUBLANE,
+        },
+    )
+    decode_configs = op_pallas._get_autotuning_configs(decode_ba)
+    self.assertLen(decode_configs, 40)
+    self.assertEqual({c.prefill_bq_sz for c in decode_configs}, {64})
+
+    # Single-seq short-context shape: max_seq_len=512 caps bkv to {256, 512}
+    # (3 pairs) and num_seqs=1 caps decode_bs=1, prefill_bs=1 -> 9 configs.
+    short_ba = op.BoundArguments(
+        op_pallas,
+        {
+            "queries": jax.ShapeDtypeStruct((512, 16, 256), jnp.bfloat16),
+            "kv_cache": jax.ShapeDtypeStruct(
+                (2, 256, 1, 2, 256), jnp.float8_e4m3fn
+            ),
+            "kv_lens": jax.ShapeDtypeStruct((1,), jnp.int32),
+            "page_indices": jax.ShapeDtypeStruct((2,), jnp.int32),
+            "kv_layout": base.KVLayout.HEAD_ALONG_SUBLANE,
+        },
+    )
+    short_configs = op_pallas._get_autotuning_configs(short_ba)
+    self.assertLen(short_configs, 9)
+    self.assertEqual({c.decode_bkv_sz for c in short_configs}, {256, 512})
+    self.assertEqual({c.decode_batch_size for c in short_configs}, {1})
+    self.assertEqual({c.prefill_batch_size for c in short_configs}, {1})
+
+    # page_size=512 excludes bkv=256 (not divisible) for both layouts.
+    for layout, cache_shape in (
+        (base.KVLayout.HEAD_ALONG_SUBLANE, (768, 512, 1, 2, 256)),
+        (base.KVLayout.SEQ_ALONG_LANE, (768, 1, 1, 256, 512)),
+    ):
+      aligned_ba = op.BoundArguments(
+          op_pallas,
+          {
+              "queries": jax.ShapeDtypeStruct((48, 16, 256), jnp.bfloat16),
+              "kv_cache": jax.ShapeDtypeStruct(cache_shape, jnp.float8_e4m3fn),
+              "kv_lens": jax.ShapeDtypeStruct((48,), jnp.int32),
+              "page_indices": jax.ShapeDtypeStruct((48 * 16,), jnp.int32),
+              "kv_layout": layout,
+          },
+      )
+      aligned_configs = op_pallas._get_autotuning_configs(aligned_ba)
+      self.assertTrue(
+          all(
+              c.decode_bkv_sz is not None
+              and c.prefill_bkv_sz is not None
+              and c.decode_bkv_sz % 512 == 0
+              and c.prefill_bkv_sz % 512 == 0
+              for c in aligned_configs
+          )
+      )
+      self.assertNotIn(256, {c.prefill_bkv_sz for c in aligned_configs})
+
+  def test_autotuning_configs_decode_only_pins_prefill_fields(self):
+    op_pallas = pallas_mosaic_tpu.PallasTpuBatchedRpa()
+    ba = op.BoundArguments(
+        op_pallas,
+        {
+            "queries": jax.ShapeDtypeStruct((48, 16, 256), jnp.bfloat16),
+            "kv_cache": jax.ShapeDtypeStruct(
+                (1536, 256, 1, 2, 256), jnp.float8_e4m3fn
+            ),
+            "kv_lens": jax.ShapeDtypeStruct((48,), jnp.int32),
+            "page_indices": jax.ShapeDtypeStruct((48 * 32,), jnp.int32),
+            "kv_layout": base.KVLayout.HEAD_ALONG_SUBLANE,
+            "decode_only": True,
+        },
+    )
+    configs = op_pallas._get_autotuning_configs(ba)
+    # 4 decode_bkv_sz * 2 decode_batch_size = 8 configs; prefill fields pinned.
+    self.assertLen(configs, 8)
+    self.assertEqual({c.prefill_bq_sz for c in configs}, {64})
+    self.assertEqual({c.prefill_bkv_sz for c in configs}, {256})
+    self.assertEqual({c.prefill_batch_size for c in configs}, {1})
+    self.assertEqual(
+        {c.decode_bkv_sz for c in configs}, {256, 512, 1024, 2048}
+    )
+    self.assertEqual({c.decode_batch_size for c in configs}, {4, 8})
 
 
 if __name__ == "__main__":
