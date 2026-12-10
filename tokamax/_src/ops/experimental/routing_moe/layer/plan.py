@@ -33,6 +33,8 @@ from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan_lib
+from tokamax._src.ops.experimental.routing_moe.route import plan as route_plan_lib
+from tokamax._src.ops.experimental.routing_moe.route import spec as route_spec_lib
 
 
 def _auto_scatter_dtype(
@@ -77,6 +79,7 @@ class RoutingMoEPlan:
   gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None
   pack_plan: pack_plan_lib.InputPackPlan | None = None
   combine_plan: combine_plan_lib.OutputReducePlan | None = None
+  route_plan: route_plan_lib.RoutePlan | None = None
   # Minimum per-shard tokens to auto-enable quantized activation all-gather.
   quant_gather_min_local_tokens: int | None = None
 
@@ -151,6 +154,7 @@ class ResolvedMoEPlan:
   gmm_plan: gmm_plan_lib.RoutingGmmPlan | None
   pack_plan: pack_plan_lib.InputPackPlan | None
   combine_plan: combine_plan_lib.OutputReducePlan | None
+  route_plan: route_plan_lib.RoutePlan
 
   @classmethod
   def create(
@@ -218,6 +222,11 @@ class ResolvedMoEPlan:
             block_col_size=out_format.tile_size
         ),
     )
+    route_plan = (
+        route_plan_lib.RoutePlan()
+        if plan.route_plan is None
+        else plan.route_plan
+    )
 
     return cls(
         remote_scatter=remote_scatter,
@@ -226,4 +235,79 @@ class ResolvedMoEPlan:
         gmm_plan=plan.gmm_plan,
         pack_plan=plan.pack_plan,
         combine_plan=plan.combine_plan,
+        route_plan=route_plan,
     )
+
+
+def _should_fallback_to_xla(
+    num_rows: int,
+    route_plan: route_plan_lib.RoutePlan,
+    gmm_plan: gmm_plan_lib.RoutingGmmPlan | None,
+) -> bool:
+  """Returns whether `routing_sort` should skip GMM planning and use XLA."""
+  if num_rows == 0 or route_plan.method == route_plan_lib.RouteMethod.XLA:
+    return True
+  if route_plan.method is not None:
+    return False
+  return num_rows > route_plan_lib.default_max_tc_smem_rows(route_plan) or bool(
+      gmm_plan is not None and gmm_plan.live_group_walk
+  )
+
+
+def resolve_route_params(
+    *,
+    x_spec: tensor_spec.ActivationSpec,
+    w1_spec: tensor_spec.WeightSpec,
+    w2_spec: tensor_spec.WeightSpec,
+    spec: moe_spec_lib.RoutingMoESpec,
+    plan: ResolvedMoEPlan,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo | None = None,
+) -> tuple[int, route_plan_lib.ResolvedRoutePlan]:
+  """Resolves `tile_m` and `ResolvedRoutePlan` for `routing_sort`."""
+  num_rows = spec.num_tokens * spec.topk
+  route_plan = plan.route_plan
+  gmm_plan = plan.gmm_plan
+  xla_plan = route_plan_lib.ResolvedRoutePlan(
+      method=route_plan_lib.RouteMethod.XLA, num_banks=1, use_bitmask=False
+  )
+  if _should_fallback_to_xla(num_rows, route_plan, gmm_plan):
+    return 1, xla_plan
+
+  if tpu_info is None:
+    tpu_info = extended_tpu_info.get_extended_tpu_info(mesh=spec.mesh)
+  remote_axis = (spec.ep_axis or None) if plan.remote_scatter else None
+  size_ep = spec.ep_size if remote_axis is not None else 1
+  gather_spec = tensor_spec.RoutingSpec(num_indices=num_rows, remote_axis=None)
+  scatter_spec = tensor_spec.RoutingSpec(
+      num_indices=num_rows, remote_axis=remote_axis
+  )
+  resolved_gmm_plan = gmm_plan_lib.resolve_plan(
+      x_spec=x_spec,
+      w_spec=w1_spec,
+      w2_spec=w2_spec,
+      gather_spec=gather_spec,
+      scatter_spec=scatter_spec,
+      num_global_groups=spec.w1.group_size,
+      fuse_act=spec.activation,
+      out_format=plan.scatter_format,
+      custom_plan=gmm_plan,
+      precomputed_metadata=True,
+      tpu_info=tpu_info,
+      size_ep=size_ep,
+  )
+  if not resolved_gmm_plan.smem_indices:
+    if route_plan.method is None:
+      return 1, xla_plan
+    raise ValueError("TC_SMEM routing requires smem_indices=True.")
+  r_spec = route_spec_lib.RouteSpec.create(
+      num_tokens=spec.num_tokens,
+      topk=spec.topk,
+      num_global_groups=spec.w1.group_size,
+      size_local_groups=w1_spec.group_size,
+      tile_m=resolved_gmm_plan.tile_m,
+      remote_axis=remote_axis,
+  )
+  resolved_route = route_plan_lib.ResolvedRoutePlan.create(
+      route_plan, spec=r_spec, tpu_info=tpu_info
+  )
+  return resolved_gmm_plan.tile_m, resolved_route
