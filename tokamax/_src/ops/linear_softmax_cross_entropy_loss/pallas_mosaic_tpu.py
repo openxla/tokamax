@@ -108,7 +108,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
       reduction: Literal["sum", "mean", "none"] = "sum",
       config: Config,
       return_residuals: bool,
-  ) -> tuple[jax.Array, base.Residuals]:
+  ) -> tuple[jax.Array, base.Residuals | None]:
     loss, lse = kernel.linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
         x,
         labels,
@@ -118,7 +118,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
         v_block_size=config.v_block_size,
         reduction=reduction,
     )
-    return loss, (lse,)
+    return loss, (lse,) if return_residuals else None
 
   @override
   def _get_heuristics_config(self, ba: op.BoundArguments) -> Config:
@@ -257,7 +257,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
         )
     )
     labels_grad = jnp.zeros_like(labels)
-    return (x_grad, labels_grad, w_grad), None
+    return (x_grad.astype(x.dtype), labels_grad, w_grad.astype(w.dtype)), None
 
   @override
   def _get_heuristics_config(self, ba: op.BoundArguments) -> Config:

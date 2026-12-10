@@ -1908,11 +1908,21 @@ class NonAlignedVocabBwdTest(parameterized.TestCase):
           self._assert_allclose(
               loss_vjp, k_loss, atol=1e-4, rtol=1e-4, name="loss_vjp_vs_direct"
           )
+          self.assertEqual(dx_vjp.dtype, x.dtype)
+          self.assertEqual(dw_vjp.dtype, w.dtype)
           self._assert_allclose(
-              dx_vjp, k_dx, atol=1e-4, rtol=1e-4, name="dx_vjp_vs_direct"
+              dx_vjp,
+              k_dx.astype(x.dtype),
+              atol=1e-4,
+              rtol=1e-4,
+              name="dx_vjp_vs_direct",
           )
           self._assert_allclose(
-              dw_vjp, k_dw, atol=1e-4, rtol=1e-4, name="dw_vjp_vs_direct"
+              dw_vjp,
+              k_dw.astype(w.dtype),
+              atol=1e-4,
+              rtol=1e-4,
+              name="dw_vjp_vs_direct",
           )
 
         if scenario == "nan_in_x":
