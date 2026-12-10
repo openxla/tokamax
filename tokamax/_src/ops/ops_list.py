@@ -684,6 +684,22 @@ OPS: tuple[Op, ...] = (
         ),
     ),
     Op(
+        name="lsint4_moe",
+        apis=(),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module="_src/ops/experimental/lsint4_moe/base.py",
+            ),
+            Impl(
+                name="mosaic_tpu",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/lsint4_moe/pallas_mosaic_tpu.py",
+            ),
+        ),
+    ),
+    Op(
         name="mhc",
         apis=(
             "tokamax.ops.mhc_pre",
