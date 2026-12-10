@@ -251,18 +251,23 @@ def _make_case_inputs(
     base = base.fold_shared_expert()
   if shape.w_dtype is None:
     return base, base
-  if not shape.w_block_scaled:
-    quantized = base.quantize(shape.w_dtype, shape.w_quant_block_size)
-    return quantized, quantized
-
-  raw = base.quantize(shape.w_dtype, block_scaled=True)
-  # Each TP shard of w2 quantizes and pads its K-dimension scale rows locally.
   w2_shards = layout.sharding.tp
   shared_shards = (
       layout.sharding.num_cores
       if base.w2_shared is not None and not layout.use_sp
       else 1
   )
+  if not shape.w_block_scaled:
+    quantized = base.quantize(
+        shape.w_dtype,
+        shape.w_quant_block_size,
+        w2_k_shards=w2_shards,
+        shared_w2_k_shards=shared_shards,
+    )
+    return quantized, quantized
+
+  raw = base.quantize(shape.w_dtype, block_scaled=True)
+  # Each TP shard of w2 quantizes and pads its K-dimension scale rows locally.
   if w2_shards == 1 and shared_shards == 1:
     return raw, raw
   for_shard = base.quantize(

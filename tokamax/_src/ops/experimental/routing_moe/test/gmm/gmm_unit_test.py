@@ -745,6 +745,62 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         atol=1.5e-1,
     )
 
+  @parameterized.product(
+      w_dtype=[jnp.float4_e2m1fn, jnp.int4],
+      case_cfg=[
+          # tp=2 pads 640->384/shard -> derives 384 (1 block).
+          (640, helper_cases.MoESharding(tp=2), 1),
+          # Unsharded 768 -> gcd(768, 512)=256 -> derives 256 (3 blocks).
+          (768, helper_cases.MoESharding(), 3),
+      ],
+  )
+  def test_w4a8_resolved_w2_block_size(
+      self,
+      w_dtype: jax.typing.DTypeLike,
+      case_cfg: tuple[int, helper_cases.MoESharding, int],
+  ):
+    """Checks `routing_gmm` when `w2` derives its quantization block size."""
+    intermediate_size, sharding, expected_w2_blocks = case_cfg
+    shape = helper_shapes.MoEShape(
+        "w4a8_resolved_w2",
+        num_experts=8,
+        top_k=2,
+        hidden_size=2048,
+        intermediate_size=intermediate_size,
+        w_dtype=jnp.dtype(w_dtype),
+        w_quant_block_size=512,
+    )
+    case = gmm_test_lib.GmmCase.make_case(
+        helper_cases.Case("w4a8_resolved_w2_256", shape, 256, sharding),
+        fused_up_and_down=True,
+    )
+    self.assertIsNotNone(case.w2.scale)
+    self.assertEqual(case.w2.scale.shape[1], expected_w2_blocks)
+    routing = case.routing
+    kwargs = dict(
+        w2=case.w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        **routing.kernel_kwargs,
+    )
+    actual = kernel.routing_gmm(
+        case.x_compact,
+        case.w1,
+        custom_plan=gmm_plan.RoutingGmmPlan(fuse_up_and_down=True),
+        **kwargs,
+    )
+    expected = helper_reference.reference_routing_gmm(
+        case.x_compact, case.w1, **kwargs
+    )
+    rows = routing.scattered_rows
+    np.testing.assert_allclose(
+        gmm_test_lib.to_large_layout(actual)[rows],
+        gmm_test_lib.to_large_layout(expected)[rows],
+        rtol=1.5e-1,
+        atol=1.5e-1,
+    )
+
   @parameterized.product(fuse_up_and_down=[None, False])
   def test_w8a8_int8(self, fuse_up_and_down: bool | None):
     # Setting matmul_dtype=int8 explicitly tests dynamic int8 activation

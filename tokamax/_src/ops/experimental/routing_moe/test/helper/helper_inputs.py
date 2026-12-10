@@ -211,6 +211,56 @@ def balanced_topk_indices(
   return (local_indices + shard_offsets).reshape(num_tokens, topk)
 
 
+def resolve_quant_block_size(
+    block_size: int | None,
+    input_size: int,
+    *,
+    k_shards: int = 1,
+    min_block_size: int = 256,
+) -> int | None:
+  """Returns a valid sub-channel block size for `input_size` across `k_shards`.
+
+  Uses `block_size` when it divides the per-shard input width. Otherwise uses
+  `gcd(per_shard, block_size)` when `block_size < min_block_size` or the GCD is
+  at least `min_block_size`, and falls back to the full per-shard width
+  otherwise so the result stays on the same side of `min_block_size` as
+  `block_size`.
+
+  Args:
+    block_size: Requested sub-channel block size, or `None` for per-channel.
+    input_size: Global contracting dimension size.
+    k_shards: Number of shards splitting `input_size`.
+    min_block_size: Boundary separating small VMEM-dequantized blocks from
+      MXU-scaled blocks.
+
+  Returns:
+    A block size dividing `input_size // k_shards`, or `None` for per-channel.
+
+  Raises:
+    ValueError: If `k_shards < 1`, `k_shards` does not divide `input_size`,
+      `block_size <= 0`, or `min_block_size <= 0`.
+  """
+  if k_shards < 1 or input_size % k_shards != 0:
+    raise ValueError(
+        f"k_shards={k_shards} must be >= 1 and divide input_size={input_size}."
+    )
+  if block_size is None:
+    return None
+  if block_size <= 0:
+    raise ValueError(f"block_size must be positive. Got {block_size}.")
+  if min_block_size <= 0:
+    raise ValueError(
+        f"min_block_size must be positive. Got {min_block_size}."
+    )
+  per_shard = input_size // k_shards
+  if per_shard % block_size == 0:
+    return block_size
+  gcd = math.gcd(per_shard, block_size)
+  if block_size < min_block_size or gcd >= min_block_size:
+    return gcd
+  return per_shard
+
+
 def sub_channel_quantize(
     x: jax.Array,
     quant_dtype: jax.typing.DTypeLike,
@@ -404,25 +454,64 @@ class MoEInputs:
       w2_k_shards: int = 1,
       shared_w2_k_shards: int = 1,
   ) -> Self:
-    """Quantizes every weight to `w_dtype` with attached scales."""
+    """Quantizes every weight to `w_dtype` with attached scales.
+
+    For sub-channel quantization, `w2` and `w2_shared` derive their block size
+    per K-shard via `resolve_quant_block_size` when `block_size` does not divide
+    the per-shard input width.
+
+    Args:
+      w_dtype: Target weight quantization dtype.
+      block_size: Sub-channel quantization block size along the input dimension,
+        or `None` for per-channel quantization.
+      block_scaled: Whether to use block-scaled quantization instead of
+        sub-channel quantization.
+      w2_k_shards: Number of K-dimension shards for `w2`.
+      shared_w2_k_shards: Number of K-dimension shards for `w2_shared`.
+
+    Returns:
+      A copy of `self` with weights quantized to `w_dtype` and scales attached.
+
+    Raises:
+      ValueError: If `block_scaled` is `True` and `block_size` is not `None`.
+    """
     if block_scaled and block_size is not None:
       raise ValueError("block_size cannot be set when block_scaled is True.")
 
-    def _quant(w: jax.Array, k_shards: int = 1) -> tuple[jax.Array, jax.Array]:
+    def _quant(
+        w: jax.Array,
+        *,
+        k_shards: int = 1,
+        derive_block_size: bool = False,
+    ) -> tuple[jax.Array, jax.Array]:
       if block_scaled:
         return block_scaled_quantize(w, w_dtype, k_shards=k_shards)
-      return sub_channel_quantize(w, w_dtype, block_size)
+      quant_block_size = block_size
+      if derive_block_size:
+        quant_block_size = resolve_quant_block_size(
+            block_size, w.shape[1], k_shards=k_shards
+        )
+      return sub_channel_quantize(w, w_dtype, quant_block_size)
 
     def _maybe_quant(
-        w: jax.Array | None, k_shards: int = 1
+        w: jax.Array | None,
+        *,
+        k_shards: int = 1,
+        derive_block_size: bool = False,
     ) -> tuple[jax.Array | None, jax.Array | None]:
-      return (None, None) if w is None else _quant(w, k_shards=k_shards)
+      if w is None:
+        return None, None
+      return _quant(w, k_shards=k_shards, derive_block_size=derive_block_size)
 
     w1, w1_scale = _quant(self.w1)
-    w2, w2_scale = _quant(self.w2, k_shards=w2_k_shards)
+    w2, w2_scale = _quant(
+        self.w2, k_shards=w2_k_shards, derive_block_size=True
+    )
     w1_shared, w1_shared_scale = _maybe_quant(self.w1_shared)
     w2_shared, w2_shared_scale = _maybe_quant(
-        self.w2_shared, k_shards=shared_w2_k_shards
+        self.w2_shared,
+        k_shards=shared_w2_k_shards,
+        derive_block_size=True,
     )
     return dataclasses.replace(
         self,

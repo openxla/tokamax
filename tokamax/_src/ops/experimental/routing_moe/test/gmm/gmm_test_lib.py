@@ -157,7 +157,9 @@ class GmmCase:
             layer_inputs.w2,
             quantize=quant_w2 or quant_shape,
             **local,
-            quant_block_size=shape.w_quant_block_size,
+            quant_block_size=helper_inputs.resolve_quant_block_size(
+                shape.w_quant_block_size, shape.intermediate_size
+            ),
             quant_dtype=shape.w_dtype,
             bias=layer_inputs.w2_bias,
         ),
