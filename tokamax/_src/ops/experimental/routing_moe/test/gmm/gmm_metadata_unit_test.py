@@ -18,10 +18,10 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
-import numpy as np
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.test.gmm import gmm_metadata_test_lib
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 
@@ -83,7 +83,7 @@ class MetadataUnitTest(parameterized.TestCase):
     actual = gmm_metadata_test_lib.fill_metadata(routing, cfg)
     expected = gmm_metadata_test_lib.expected_metadata(routing, cfg.plan.tile_m)
     self.assertLess(len(actual), cfg.max_num_gm)
-    np.testing.assert_array_equal(actual, expected)
+    helper_assert.assert_bit_exact(actual, expected)
 
   @parameterized.named_parameters(
       # 512 global groups and 10 routed rows per token; a shard gets on average
@@ -153,7 +153,7 @@ class MetadataUnitTest(parameterized.TestCase):
     )
     actual = gmm_metadata_test_lib.fill_metadata(routing, cfg)
     expected = gmm_metadata_test_lib.expected_metadata(routing, cfg.plan.tile_m)
-    np.testing.assert_array_equal(actual, expected)
+    helper_assert.assert_bit_exact(actual, expected)
 
   def test_empty_routing_falls_back_to_sorted_metadata(self):
     routing = helper_inputs.Routing.make_routing(

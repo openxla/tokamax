@@ -27,6 +27,7 @@ from tokamax._src.ops.experimental.routing_moe.collective import packed_gather
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
@@ -87,21 +88,6 @@ def _make_routing_tensor(
   return (
       values.reshape(-1).at[:n_special].set(special[:n_special]).reshape(shape)
   )
-
-
-def _assert_bit_exact(actual: jax.Array, expected: jax.Array) -> None:
-  """Asserts exact dtype, shape, and bit-pattern equality."""
-  assert actual.shape == expected.shape, f"{actual.shape} != {expected.shape}"
-  assert actual.dtype == expected.dtype, f"{actual.dtype} != {expected.dtype}"
-  bits_dtypes = {1: jnp.uint8, 2: jnp.uint16, 4: jnp.uint32}
-  if actual.dtype.itemsize in bits_dtypes:
-    bits_dtype = bits_dtypes[actual.dtype.itemsize]
-    np.testing.assert_array_equal(
-        np.asarray(jax.lax.bitcast_convert_type(actual, bits_dtype)),
-        np.asarray(jax.lax.bitcast_convert_type(expected, bits_dtype)),
-    )
-  else:
-    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
 
 
 def _run_xla_all_gather(
@@ -236,10 +222,10 @@ class PackedGatherUnitTest(parameterized.TestCase):
 
     self.assertEqual(out_act.spec, x_expected.spec)
     self.assertIsNone(out_act.scale)
-    _assert_bit_exact(out_act.data, x_expected.data)
+    helper_assert.assert_bit_exact(out_act.data, x_expected.data)
     self.assertLen(out_topk, len(topk_expected))
     for actual, expected in zip(out_topk, topk_expected, strict=True):
-      _assert_bit_exact(actual, expected)
+      helper_assert.assert_bit_exact(actual, expected)
 
   @parameterized.product(
       shape=[
@@ -282,9 +268,9 @@ class PackedGatherUnitTest(parameterized.TestCase):
     )
 
     self.assertEqual(out_act.spec, x_expected.spec)
-    _assert_bit_exact(out_act.data, x_expected.data)
+    helper_assert.assert_bit_exact(out_act.data, x_expected.data)
     for actual, expected in zip(out_topk, topk_expected, strict=True):
-      _assert_bit_exact(actual, expected)
+      helper_assert.assert_bit_exact(actual, expected)
 
   @parameterized.parameters(
       ((jnp.int32.dtype, jnp.float32.dtype),),
@@ -320,13 +306,12 @@ class PackedGatherUnitTest(parameterized.TestCase):
     )
 
     self.assertEqual(out_act.spec, x_expected.spec)
-    _assert_bit_exact(out_act.data, x_expected.data)
+    helper_assert.assert_bit_exact(out_act.data, x_expected.data)
     for actual, expected, ref in zip(
         out_topk, topk_expected, ref_topk, strict=True
     ):
-      self.assertEqual(actual.dtype, expected.dtype)
-      np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
-      _assert_bit_exact(actual, ref)
+      helper_assert.assert_close(actual, expected, rtol=0.0, atol=0.0)
+      helper_assert.assert_bit_exact(actual, ref)
 
   @parameterized.product(
       act_format=[
@@ -369,9 +354,9 @@ class PackedGatherUnitTest(parameterized.TestCase):
     )
 
     self.assertEqual(out_act.spec, x_expected.spec)
-    _assert_bit_exact(out_act.data, x_expected.data)
+    helper_assert.assert_bit_exact(out_act.data, x_expected.data)
     for actual, expected in zip(out_topk, topk_expected, strict=True):
-      _assert_bit_exact(actual, expected)
+      helper_assert.assert_bit_exact(actual, expected)
 
   @parameterized.product(
       topk_dtypes=[
@@ -405,9 +390,9 @@ class PackedGatherUnitTest(parameterized.TestCase):
         gather_axes=("ep",),
     )
 
-    _assert_bit_exact(out_act.data, x_expected.data)
+    helper_assert.assert_bit_exact(out_act.data, x_expected.data)
     for actual, expected in zip(out_topk, topk_expected, strict=True):
-      _assert_bit_exact(actual, expected)
+      helper_assert.assert_bit_exact(actual, expected)
 
   def test_submesh_gather_preserves_other_mesh_axes(self):
     """Gathering over `ep` on a `(dp, ep)` mesh isolates each `dp` replica."""
@@ -440,9 +425,9 @@ class PackedGatherUnitTest(parameterized.TestCase):
     self.assertEqual(
         out_act.spec, dataclasses.replace(local_spec, row_size=per_dp_rows)
     )
-    _assert_bit_exact(out_act.data, x_expected.data)
+    helper_assert.assert_bit_exact(out_act.data, x_expected.data)
     for actual, expected in zip(out_topk, topk_expected, strict=True):
-      _assert_bit_exact(actual, expected)
+      helper_assert.assert_bit_exact(actual, expected)
 
   def test_back_to_back_calls_leave_semaphores_clean(self):
     """Consecutive calls inside and across JITs reuse semaphores cleanly."""
@@ -508,12 +493,12 @@ class PackedGatherUnitTest(parameterized.TestCase):
       out_x1, out_t1, out_x2, out_t2 = jax.block_until_ready(
           fn(x_a_s, t_a_s, x_b_s, t_b_s)
       )
-      _assert_bit_exact(out_x1, x_a.data)
-      _assert_bit_exact(out_x2, x_b.data)
+      helper_assert.assert_bit_exact(out_x1, x_a.data)
+      helper_assert.assert_bit_exact(out_x2, x_b.data)
       for actual, expected in zip(out_t1, topk_a, strict=True):
-        _assert_bit_exact(actual, expected)
+        helper_assert.assert_bit_exact(actual, expected)
       for actual, expected in zip(out_t2, topk_b, strict=True):
-        _assert_bit_exact(actual, expected)
+        helper_assert.assert_bit_exact(actual, expected)
 
 
 if __name__ == "__main__":

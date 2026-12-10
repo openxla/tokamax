@@ -28,6 +28,7 @@ from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.test.gmm import gmm_test_lib
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -41,9 +42,12 @@ _FP8_OUT_FORMAT = out_format.ActivationFormat(
 )
 
 
-def _rel_diff(a: np.ndarray, b: np.ndarray) -> float:
-  """Returns the maximum elementwise error normalized by `max(|b|)`."""
-  return float(np.abs(a - b).max() / max(np.abs(b).max(), 1e-6))
+def _assert_close_to_max(
+    actual: np.ndarray, expected: np.ndarray, tol: float
+) -> None:
+  """Asserts elementwise error is within `tol * max(|expected|, 1e-6)`."""
+  atol = tol * max(float(np.abs(expected).max()), 1e-6)
+  helper_assert.assert_close(actual, expected, rtol=0.0, atol=atol)
 
 
 class RoutingGmmUnitTest(parameterized.TestCase):
@@ -72,7 +76,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         case.x_compact, case.w1, **kwargs
     )
     rows = routing.sorted_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(actual)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
         rtol=5e-2,
@@ -91,7 +95,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         case.x_compact, case.w1, **kwargs
     )
     rows = routing.sorted_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(actual)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
         rtol=5e-2,
@@ -116,7 +120,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         case.x_sorted_compact, case.w1, **kwargs
     )
     rows = routing.scattered_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(actual)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
         rtol=2e-2,
@@ -149,7 +153,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         case.x_sorted_compact, case.w1, **kwargs
     )
     rows = routing.scattered_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(actual)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
         rtol=2e-2,
@@ -188,7 +192,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         case.x_compact, w1, **kwargs
     )
     rows = routing.sorted_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(actual)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
         rtol=2e-2,
@@ -222,7 +226,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         case.x_compact, case.w1, **kwargs
     )
     rows = routing.scattered_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(actual)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
         rtol=2e-2,
@@ -249,7 +253,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     expected = np.asarray(
         gmm_test_lib.to_large_layout(expected)[rows], np.float32
     )
-    self.assertLessEqual(_rel_diff(deq, expected), 2**-4)
+    _assert_close_to_max(deq, expected, 2**-4)
     # Each lane's largest value lands on the fp8 max.
     payload, _ = gmm_test_lib.split_scaled_rows(actual)
     payload = np.asarray(payload, np.float32)[rows]
@@ -313,7 +317,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     expected = np.asarray(
         gmm_test_lib.to_large_layout(expected)[rows], np.float32
     )
-    self.assertLessEqual(_rel_diff(deq, expected), 2**-4)
+    _assert_close_to_max(deq, expected, 2**-4)
     # Each block's lane max lands on the fp8 max.
     payload, _ = gmm_test_lib.split_scaled_rows(out.data, num_blocks=num_blocks)
     payload = np.asarray(payload, np.float32)[rows]
@@ -366,7 +370,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     _, scales = gmm_test_lib.split_scaled_rows(actual)
     self.assertGreater(float(np.asarray(scales)[rows].min()), 1.0)
     deq = np.asarray(gmm_test_lib.dequantize_rows(actual))[rows]
-    self.assertLessEqual(_rel_diff(deq, expected), 2**-4)
+    _assert_close_to_max(deq, expected, 2**-4)
 
   def test_gmm_scatter_fp8_topk_sum(self):
     case_spec = helper_cases.PREFILL_16E
@@ -393,7 +397,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     max_rel = float(err.max() / np.abs(want).max())
     mean_rel = float(err.mean() / np.abs(want).mean())
     logging.info("fp8 topk sum: max rel %.4f, mean rel %.4f", max_rel, mean_rel)
-    self.assertLessEqual(max_rel, 2**-4)
+    _assert_close_to_max(got, want, 2**-4)
 
   @parameterized.product(
       case_spec=helper_cases.PREFILL_CASES,
@@ -430,7 +434,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         case.x_compact, case.w1, **kwargs
     )
     rows = routing.scattered_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(actual)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
         rtol=6e-2,
@@ -516,7 +520,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         case.x_compact, case.w1, **kwargs
     )
     rows = routing.sorted_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(actual)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
         rtol=5e-2,
@@ -560,7 +564,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         case.x_compact, case.w1, **kwargs
     )
     rows = routing.scattered_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(actual)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
         rtol=6e-2,
@@ -674,13 +678,13 @@ class RoutingGmmUnitTest(parameterized.TestCase):
       expected = np.asarray(
           gmm_test_lib.to_large_layout(expected)[rows], np.float32
       )
-      self.assertLessEqual(_rel_diff(deq, expected), 2**-3)
+      _assert_close_to_max(deq, expected, 2**-3)
     else:
       actual = gmm_test_lib.to_large_layout(actual)[rows]
       expected = gmm_test_lib.to_large_layout(expected)[rows]
       # The ×10 bias widens the output range, so allow a bit more rounding.
       atol = 8e-2 if has_bias else 6e-2
-      np.testing.assert_allclose(actual, expected, rtol=6e-2, atol=atol)
+      helper_assert.assert_close(actual, expected, rtol=6e-2, atol=atol)
     # Benchmark and capture an XProf trace (with Percale link) of the kernel.
     timed = helper_util.Timed.create(
         kernel.routing_gmm,
@@ -738,7 +742,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         case.x_compact, case.w1, **kwargs
     )
     rows = routing.scattered_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(actual)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
         rtol=1.5e-1,
@@ -838,7 +842,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         case.x_compact, case.w1, **kwargs
     )
     rows = routing.scattered_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(actual)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
         rtol=1e-1,
@@ -892,7 +896,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         case.x_compact, case.w1, **kwargs
     )
     rows = routing.scattered_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(actual)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
         rtol=5e-2,
@@ -935,7 +939,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     rows = np.asarray(routing.scattered_rows)
     expected_large = gmm_test_lib.to_large_layout(expected)[rows]
     if out_dtype is None:
-      np.testing.assert_allclose(
+      helper_assert.assert_close(
           gmm_test_lib.to_large_layout(actual)[rows],
           expected_large,
           rtol=6e-2,
@@ -943,9 +947,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
       )
     else:
       deq = np.asarray(gmm_test_lib.dequantize_rows(actual.data))[rows]
-      self.assertLessEqual(
-          _rel_diff(deq, np.asarray(expected_large, np.float32)), 2**-3
-      )
+      _assert_close_to_max(deq, np.asarray(expected_large, np.float32), 2**-3)
 
   @parameterized.parameters(
       gmm_plan.RoutingGmmPlan(tile_m=4),
@@ -1028,7 +1030,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
       )
       expected = kernel.routing_gmm(x, case.w1, **kwargs)
       actual = kernel.routing_gmm(x, case.w1, custom_plan=custom_plan, **kwargs)
-      np.testing.assert_array_equal(
+      helper_assert.assert_bit_exact(
           gmm_test_lib.to_large_layout(actual)[written],
           gmm_test_lib.to_large_layout(expected)[written],
       )
@@ -1062,7 +1064,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     expected = np.asarray(
         gmm_test_lib.to_large_layout(expected)[rows], np.float32
     )
-    self.assertLessEqual(_rel_diff(deq, expected), 2**-3)
+    _assert_close_to_max(deq, expected, 2**-3)
 
   @parameterized.parameters(None, 256)
   def test_decode_mixed_precision_w2_matches_reference(
@@ -1096,13 +1098,13 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         case.x_compact, case.w1, **kwargs
     )
     rows = routing.scattered_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(mixed_w2)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
         rtol=5e-2,
         atol=5e-2,
     )
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(mixed_w2)[rows],
         gmm_test_lib.to_large_layout(quant_w2)[rows],
         rtol=6e-2,
@@ -1135,11 +1137,9 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **routing.kernel_kwargs,
     )
     rows = routing.sorted_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_bit_exact(
         gmm_test_lib.to_large_layout(contiguous)[rows],
         gmm_test_lib.to_large_layout(split)[rows],
-        rtol=1e-2,
-        atol=1e-2,
     )
 
   @parameterized.product(
@@ -1181,7 +1181,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
           custom_plan=gmm_plan.RoutingGmmPlan(tile_n=tile_n, smem_indices=True),
           **kwargs,
       )
-      np.testing.assert_array_equal(
+      helper_assert.assert_bit_exact(
           gmm_test_lib.to_large_layout(actual)[written],
           gmm_test_lib.to_large_layout(expected)[written],
       )
@@ -1216,7 +1216,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         **kwargs,
     )
     rows = routing.scattered_rows
-    np.testing.assert_array_equal(
+    helper_assert.assert_bit_exact(
         gmm_test_lib.to_large_layout(actual)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
     )
@@ -1239,7 +1239,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         case.x_compact, case.w1, **kwargs
     )
     rows = routing.sorted_rows
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         gmm_test_lib.to_large_layout(actual)[rows],
         gmm_test_lib.to_large_layout(expected)[rows],
         rtol=6e-2,
@@ -1291,7 +1291,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     expected = np.asarray(gmm_test_lib.to_large_layout(streaming)[rows])
     self.assertNotEmpty(rows)
     self.assertGreater(np.count_nonzero(actual), 0)
-    np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
+    helper_assert.assert_bit_exact(actual, expected)
 
   @parameterized.product(
       num_tokens=[1, 16],
@@ -1337,7 +1337,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     expected = np.asarray(gmm_test_lib.to_large_layout(streaming)[rows])
     self.assertNotEmpty(rows)
     self.assertGreater(np.count_nonzero(actual), 0)
-    np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
+    helper_assert.assert_bit_exact(actual, expected)
 
   @parameterized.parameters(True, False)
   def test_prefetched_x_two_projection_matches_streaming(
@@ -1375,7 +1375,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     expected = np.asarray(gmm_test_lib.to_large_layout(streaming)[rows])
     self.assertNotEmpty(rows)
     self.assertGreater(np.count_nonzero(actual), 0)
-    np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
+    helper_assert.assert_bit_exact(actual, expected)
 
   @parameterized.parameters(True, False)
   def test_prefetched_x_empty_local_shard(self, live_group_walk: bool) -> None:
@@ -1446,16 +1446,16 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     empty_rows = np.asarray(empty_shard.routing.scattered_rows)
     self.assertEmpty(empty_rows)
     self.assertEqual(empty_prefetched.spec, empty_streaming.spec)
-    np.testing.assert_array_equal(
-        np.asarray(gmm_test_lib.to_large_layout(empty_prefetched)[empty_rows]),
-        np.asarray(gmm_test_lib.to_large_layout(empty_streaming)[empty_rows]),
+    helper_assert.assert_bit_exact(
+        gmm_test_lib.to_large_layout(empty_prefetched)[empty_rows],
+        gmm_test_lib.to_large_layout(empty_streaming)[empty_rows],
     )
     rows = np.asarray(active_shard.routing.scattered_rows)
     actual = np.asarray(gmm_test_lib.to_large_layout(prefetched)[rows])
     expected = np.asarray(gmm_test_lib.to_large_layout(streaming)[rows])
     self.assertNotEmpty(rows)
     self.assertGreater(np.count_nonzero(actual), 0)
-    np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
+    helper_assert.assert_bit_exact(actual, expected)
 
   @parameterized.named_parameters(
       dict(
@@ -1583,7 +1583,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     actual = np.asarray(gmm_test_lib.to_large_layout(actual_out)[rows])
     expected = np.asarray(gmm_test_lib.to_large_layout(expected_out)[rows])
     self.assertGreater(np.count_nonzero(actual), 0)
-    self.assertLess(_rel_diff(actual, expected), 5e-2)
+    helper_assert.assert_bit_exact(actual, expected)
 
   @parameterized.named_parameters(
       dict(
@@ -1765,20 +1765,23 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         if routed
         else slice(routing.row_start, routing.row_end)
     )
+    # Check if baseline and test kernel is bitexact.
     if fp8_out:
       self.assertEqual(actual_out.data.dtype, jnp.float8_e4m3fn)
+      helper_assert.assert_bit_exact(
+          np.asarray(actual_out.data)[rows],
+          np.asarray(expected_out.data)[rows],
+      )
       actual = np.asarray(gmm_test_lib.dequantize_rows(actual_out.data))[rows]
-      expected = np.asarray(gmm_test_lib.dequantize_rows(expected_out.data))[
-          rows
-      ]
     else:
       actual = np.asarray(gmm_test_lib.to_large_layout(actual_out)[rows])
       expected = np.asarray(gmm_test_lib.to_large_layout(expected_out)[rows])
+      helper_assert.assert_bit_exact(actual, expected)
+    # Check if kernel matches with XLA baseline within threshold.
     ref = np.asarray(gmm_test_lib.to_large_layout(ref_out)[rows], np.float32)
     self.assertGreater(np.count_nonzero(actual), 0)
-    self.assertLess(_rel_diff(actual, expected), 2**-3 if fp8_out else 5e-2)
     ref_tol = 1.5e-1 if eff_w_dtype == jnp.float4_e2m1fn or fp8_out else 1e-1
-    self.assertLess(_rel_diff(actual.astype(np.float32), ref), ref_tol)
+    _assert_close_to_max(actual.astype(np.float32), ref, ref_tol)
 
 
 class RemoteRoutingGmmUnitTest(parameterized.TestCase):
@@ -1829,11 +1832,8 @@ class RemoteRoutingGmmUnitTest(parameterized.TestCase):
         remote_scatter=True,
         out_dtype=out_dtype,
     )
-    self.assertEqual(actual.dtype, expected.dtype)
     # Bytes, not values: an fp8 scale chunk is f32 bits, some of them fp8 NaNs.
-    np.testing.assert_array_equal(
-        np.asarray(actual).view(np.uint8), np.asarray(expected).view(np.uint8)
-    )
+    helper_assert.assert_bit_exact(actual, expected)
 
   def test_remote_scatter_smem_vs_buffered_indices(self):
     helper_util.skip_unless_supported(self, min_devices=4)
@@ -1861,7 +1861,7 @@ class RemoteRoutingGmmUnitTest(parameterized.TestCase):
         remote_scatter=True,
         custom_plan=gmm_plan.RoutingGmmPlan(smem_indices=True),
     )
-    np.testing.assert_array_equal(np.asarray(smem), np.asarray(buffered))
+    helper_assert.assert_bit_exact(smem, buffered)
 
   def _pack_padded_inputs(
       self,
@@ -1908,9 +1908,9 @@ class RemoteRoutingGmmUnitTest(parameterized.TestCase):
         else candidate
     )
     self.assertFalse(bool(jnp.isnan(values[active_slots]).any()))
-    np.testing.assert_array_equal(
-        np.asarray(candidate)[active_slots].view(np.uint8),
-        np.asarray(expected)[active_slots].view(np.uint8),
+    helper_assert.assert_bit_exact(
+        np.asarray(candidate)[active_slots],
+        np.asarray(expected)[active_slots],
     )
 
   @parameterized.product(

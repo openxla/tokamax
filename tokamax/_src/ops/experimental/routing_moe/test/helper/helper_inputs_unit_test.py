@@ -30,6 +30,8 @@ from tokamax._src.ops.experimental.routing_moe.common import out_format as out_f
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_bitcast
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
@@ -146,8 +148,8 @@ class HelperReferenceBlockScaledTest(absltest.TestCase):
         w2=arg.SingleWeightWrapper.create(w2_f32.astype(jnp.bfloat16), bias=b2),
         fuse_act="silu",
     ).data
-    np.testing.assert_array_equal(out_compact, out_padded)
-    np.testing.assert_allclose(
+    helper_assert.assert_bit_exact(out_compact, out_padded)
+    helper_assert.assert_close(
         out_compact,
         out_unquant,
         rtol=0.0,
@@ -181,8 +183,8 @@ class HelperReferenceBlockScaledTest(absltest.TestCase):
         w_gate,
         activation="silu",
     )
-    np.testing.assert_array_equal(out_compact, out_padded)
-    np.testing.assert_allclose(
+    helper_assert.assert_bit_exact(out_compact, out_padded)
+    helper_assert.assert_close(
         out_compact,
         out_unquant,
         rtol=0.0,
@@ -731,11 +733,7 @@ class ReferenceInputPackTest(parameterized.TestCase):
         packed.spec,
         spec.ActivationSpec(shape[0], shape[1], x.dtype, quant=None),
     )
-    uint_dtype = np.dtype(f"uint{x.dtype.itemsize * 8}")
-    np.testing.assert_array_equal(
-        np.asarray(packed.data).view(uint_dtype),
-        np.asarray(x.reshape(expected_shape)).view(uint_dtype),
-    )
+    helper_assert.assert_bit_exact(packed.data, x.reshape(expected_shape))
 
   @parameterized.named_parameters(
       dict(testcase_name="rowwise", cols=1024, block_size=1024),
@@ -759,14 +757,21 @@ class ReferenceInputPackTest(parameterized.TestCase):
     )
     self.assertEqual(packed.spec.quant, expected_quant)
     data, scales = _unpack_scales(packed)
+    expected_nan_byte_scale = np.float32(3.49) / np.float32(448.0)
+    self.assertIn(
+        0xFF, np.array([scales[1, 0]], dtype=np.float32).view(np.uint8)
+    )
+    helper_assert.assert_close(
+        scales[1, 0], expected_nan_byte_scale, rtol=1e-6, atol=0.0
+    )
     num_blocks = (cols + block_size - 1) // block_size
     if expected_quant.is_replicated_scale:
-      np.testing.assert_array_equal(
+      helper_assert.assert_bit_exact(
           scales, np.broadcast_to(scales[:, :1], scales.shape)
       )
     col_scales = np.repeat(scales[:, :num_blocks], block_size, axis=1)[:, :cols]
     dequant = data.astype(np.float32) * col_scales
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         dequant, np.asarray(x, np.float32), rtol=0.07, atol=1e-4
     )
 
@@ -787,19 +792,25 @@ class ReferenceInputPackTest(parameterized.TestCase):
         spec.LaneStridedQuantSpec(block_col_size=block_col_size),
     )
     self.assertEqual(packed.spec.num_scale_chunks, num_blocks)
-    blocks = packed.data.reshape(rows, num_blocks, -1, 4, 128)
-    scale_bytes = jax.lax.bitcast_convert_type(blocks, jnp.uint8)[:, :, -1]
+    raw_u = helper_bitcast.bitcast(packed.data, jnp.uint8)
+    blocks = raw_u.reshape(rows, num_blocks, -1, 4, 128)
+    scale_bytes = blocks[:, :, -1]
     scales = np.asarray(
-        jax.lax.bitcast_convert_type(
-            jnp.swapaxes(scale_bytes, 2, 3), jnp.float32
-        )
+        helper_bitcast.bitcast(jnp.swapaxes(scale_bytes, 2, 3), jnp.float32)
     )
     self.assertEqual(scales.shape, (rows, num_blocks, 128))
-    data = np.asarray(blocks[:, :, :-1], np.float32).reshape(
-        rows, num_blocks, -1, 128
+    expected_nan_byte_scale = np.float32(3.49) / np.float32(448.0)
+    self.assertIn(
+        0xFF, np.array([scales[1, 0, 0]], dtype=np.float32).view(np.uint8)
     )
+    helper_assert.assert_close(
+        scales[1, 0, 0], expected_nan_byte_scale, rtol=1e-6, atol=0.0
+    )
+    data = np.asarray(
+        helper_bitcast.bitcast(blocks[:, :, :-1], packed.data.dtype), np.float32
+    ).reshape(rows, num_blocks, -1, 128)
     dequant = (data * scales[:, :, None, :]).reshape(rows, cols)
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         dequant, np.asarray(x, np.float32), rtol=0.07, atol=1e-4
     )
 
@@ -868,7 +879,7 @@ class ReferenceOutputReduceUnpackTest(parameterized.TestCase):
     self.assertEqual(actual.dtype, jnp.dtype(out_dtype))
     rtol = 0.07 if block_col_size is not None else 1e-2
     atol = rtol * max(float(np.abs(expected).max()), 1e-2)
-    np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+    helper_assert.assert_close(actual, expected, rtol=rtol, atol=atol)
 
 
 class ReferenceRoutingGmmTest(parameterized.TestCase):
@@ -961,7 +972,7 @@ class ReferenceRoutingGmmTest(parameterized.TestCase):
         if use_scatter
         else shard_routing.sorted_rows
     )
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         shard_large[written],
         full_large[shard_routing.sorted_rows],
         rtol=1e-3,
@@ -1012,7 +1023,7 @@ class ReferenceRoutingGmmTest(parameterized.TestCase):
     expected = np.asarray(
         out_bf16.data.reshape(out_bf16.spec.large_shape), np.float32
     )
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         deq, expected, rtol=1e-1, atol=1e-1 * float(np.abs(expected).max())
     )
 
@@ -1074,22 +1085,24 @@ class ReferenceRoutingGmmTest(parameterized.TestCase):
           out_format=out_fmt,
       ).data
 
-    actual = jax.shard_map(
-        run_shard,
-        mesh=mesh,
-        in_specs=(
-            pspec(),
-            pspec("ep"),
-            pspec("ep"),
-            pspec("ep"),
-            pspec("ep"),
-            pspec(),
-            pspec("ep"),
-            pspec(),
-            pspec(),
-        ),
-        out_specs=pspec("ep"),
-        check_vma=False,
+    actual = jax.jit(
+        jax.shard_map(
+            run_shard,
+            mesh=mesh,
+            in_specs=(
+                pspec(),
+                pspec("ep"),
+                pspec("ep"),
+                pspec("ep"),
+                pspec("ep"),
+                pspec(),
+                pspec("ep"),
+                pspec(),
+                pspec(),
+            ),
+            out_specs=pspec("ep"),
+            check_vma=False,
+        )
     )(
         x_compact,
         w1.weight,
@@ -1109,19 +1122,19 @@ class ReferenceRoutingGmmTest(parameterized.TestCase):
       )
       _, actual_scales = _unpack_scales(actual_wrapped)
       _, expected_scales = _unpack_scales(expected)
-      np.testing.assert_allclose(
+      helper_assert.assert_close(
           actual_scales, expected_scales, rtol=5e-3, atol=1e-6
       )
       # Sharded vs. unsharded f32 sums can straddle an fp8_e4m3fn midpoint,
       # differing by up to 1 fp8 ULP (12.5%).
-      np.testing.assert_allclose(
+      helper_assert.assert_close(
           _dequantize_lane_strided(actual_wrapped),
           _dequantize_lane_strided(expected),
           rtol=0.13,
           atol=1e-3,
       )
     else:
-      np.testing.assert_allclose(
+      helper_assert.assert_close(
           actual.reshape(expected.spec.large_shape),
           expected.data.reshape(expected.spec.large_shape),
           rtol=1e-2,

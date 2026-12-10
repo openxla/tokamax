@@ -21,6 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.routing_moe.common import quant_util
 from tokamax._src.ops.experimental.routing_moe.common import spec
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 
 _FP8 = jnp.dtype(jnp.float8_e4m3fn)
 
@@ -81,8 +82,8 @@ class ComputeScaleTest(parameterized.TestCase):
 
     expected = _expected_scale(np.asarray(x), _FP8, quant)
     self.assertEqual(scale.shape, (*batch_shape, stride))
-    np.testing.assert_allclose(scale, expected, rtol=1e-6)
-    np.testing.assert_allclose(inv_scale, 1 / expected, rtol=1e-6)
+    helper_assert.assert_close(scale, expected, rtol=1e-6)
+    helper_assert.assert_close(inv_scale, 1 / expected, rtol=1e-6)
 
   @parameterized.parameters(
       spec.SubchannelQuantSpec(block_size=4, is_replicated_scale=False),
@@ -110,12 +111,12 @@ class ComputeScaleTest(parameterized.TestCase):
 
     self.assertEqual(q.dtype, target_dtype)
     # Integer casts truncate, so the largest value may land one step below.
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         jnp.abs(q.astype(jnp.float32)).max(axis=-1),
         quant_util.dtype_max(dtype),
         rtol=0.01,
     )
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         q.astype(jnp.float32) * scale, x, atol=0.1 * float(jnp.abs(x).max())
     )
 

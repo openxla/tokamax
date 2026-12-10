@@ -26,6 +26,7 @@ import numpy as np
 from tokamax._src import block_scaled as block_scaled_lib
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_bitcast
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
 
@@ -190,12 +191,14 @@ def poison_inactive_rows(x: jax.Array, active: jax.Array) -> jax.Array:
     raise ValueError(
         f"active must have shape ({x.shape[0]},), got {active.shape}."
     )
-  uint_dtype = layout_util.get_uint_dtype(dtype.itemsize)
-  raw = jax.lax.bitcast_convert_type(x, uint_dtype)
-  nan_bits = jnp.asarray(jnp.iinfo(uint_dtype).max, dtype=uint_dtype)
   mask = active.reshape((x.shape[0],) + (1,) * (x.ndim - 1))
+  if dtype.itemsize > 1:
+    return jnp.where(mask, x, jnp.asarray(jnp.nan, dtype=dtype))
+  uint_dtype = layout_util.get_uint_dtype(dtype.itemsize)
+  raw = helper_bitcast.bitcast(x, uint_dtype)
+  nan_bits = jnp.asarray(jnp.iinfo(uint_dtype).max, dtype=uint_dtype)
   poisoned = jnp.where(mask, raw, nan_bits)
-  return jax.lax.bitcast_convert_type(poisoned, dtype)
+  return helper_bitcast.bitcast(poisoned, dtype)
 
 
 def balanced_topk_indices(

@@ -25,6 +25,7 @@ from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_bitcast
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -189,16 +190,15 @@ def split_scaled_rows(
     lanes]` with dtype `x.dtype` and `scales` has shape `f32[m, lanes]` when
     `num_blocks == 1` or `f32[m, num_blocks, lanes]` otherwise.
   """
-  # The scale bytes are not fp8 values: moved as fp8, a NaN-pattern byte may
-  # come back canonicalized, so they are bytes from the start.
   m, total_chunks, packing, lanes = x.shape
   block_chunks = total_chunks // num_blocks
-  blocks = x.reshape(m, num_blocks, block_chunks, packing, lanes)
-  scale_bytes = jax.lax.bitcast_convert_type(blocks, jnp.uint8)[:, :, -1]
-  scales = jax.lax.bitcast_convert_type(
-      jnp.swapaxes(scale_bytes, 2, 3), jnp.float32
+  raw_u = helper_bitcast.bitcast(x, jnp.uint8)
+  blocks = raw_u.reshape(m, num_blocks, block_chunks, packing, lanes)
+  scale_bytes = blocks[:, :, -1]
+  scales = helper_bitcast.bitcast(jnp.swapaxes(scale_bytes, 2, 3), jnp.float32)
+  payload = helper_bitcast.bitcast(
+      blocks[:, :, :-1].reshape(m, -1, packing, lanes), x.dtype
   )
-  payload = blocks[:, :, :-1].reshape(m, -1, packing, lanes)
   if num_blocks == 1:
     scales = scales[:, 0]
   return payload.reshape(layout_util.to_large_shape(payload.shape)), scales

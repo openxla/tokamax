@@ -20,10 +20,10 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
-import numpy as np
 from tokamax._src.ops.experimental.routing_moe.combine import kernel
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.test.combine import combine_test_lib
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
@@ -178,7 +178,8 @@ class OutputReduceUnitTest(parameterized.TestCase):
     dense = helper_reference.reference_output_reduce_unpack(
         clean, case.topk_weights, out_dtype=jnp.float32
     )
-    np.testing.assert_allclose(shard_sum, dense, rtol=2e-2, atol=2e-2)
+    atol = 2e-2 * max(float(jnp.abs(dense).max()), 1e-3)
+    helper_assert.assert_close(shard_sum, dense, rtol=2e-2, atol=atol)
 
   @parameterized.parameters(512, 1024)
   def test_sub_row_lane_strided(self, block_col_size: int):
@@ -201,7 +202,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
     expected = helper_reference.reference_output_reduce_unpack(
         rows, case.topk_weights, out_dtype=jnp.bfloat16
     )
-    np.testing.assert_allclose(actual, expected, rtol=2e-2, atol=2e-2)
+    helper_assert.assert_bit_exact(actual, expected)
 
   @parameterized.parameters(512, 1024)
   def test_sub_row_lane_strided_ragged(self, block_col_size: int):
@@ -246,7 +247,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
         local,
         out_dtype=jnp.bfloat16,
     )
-    np.testing.assert_allclose(actual, expected, rtol=2e-2, atol=2e-2)
+    helper_assert.assert_bit_exact(actual, expected)
 
   @parameterized.parameters(jnp.bfloat16, jnp.float8_e4m3fn)
   def test_all_zero_weights(self, in_dtype: jax.typing.DTypeLike):
@@ -268,7 +269,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
     )
     w_zero = jnp.zeros((num_tokens, top_k), dtype=jnp.float32)
     out = kernel.output_reduce_unpack(rows_nan, w_zero)
-    np.testing.assert_array_equal(
+    helper_assert.assert_bit_exact(
         out, jnp.zeros((num_tokens, hidden_size), dtype=jnp.bfloat16)
     )
 

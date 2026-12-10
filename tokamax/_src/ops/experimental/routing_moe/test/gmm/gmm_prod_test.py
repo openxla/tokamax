@@ -25,6 +25,7 @@ from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.test.gmm import gmm_test_lib
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -75,8 +76,8 @@ class RoutingGmmProdTest(parameterized.TestCase):
     actual = gmm_test_lib.to_large_layout(fused_out)[rows]
     expected = gmm_test_lib.to_large_layout(unfused_out)[rows]
     rtol = 5e-2
-    atol = max(8e-2, rtol * float(np.abs(expected).max()))
-    np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+    atol = max(8e-2, rtol * float(jnp.abs(expected).max()))
+    helper_assert.assert_close(actual, expected, rtol=rtol, atol=atol)
     logging.info("gmm_only: %.1f us", gmm_only.profile(trace=False)[1])
     logging.info("unfused: %.1f us", unfused_us)
     logging.info("fused: %.1f us", fused_us)
@@ -272,7 +273,7 @@ class RoutingGmmProdTest(parameterized.TestCase):
         )
         out, latency[live_group_walk] = timed[live_group_walk].profile()
         outs[live_group_walk] = gmm_test_lib.to_large_layout(out)[written]
-      np.testing.assert_array_equal(outs[True], outs[False])
+      helper_assert.assert_bit_exact(outs[True], outs[False])
       logging.info(
           "%s %s: all groups %.1f us, live groups %.1f us",
           case_spec.name,
@@ -349,10 +350,7 @@ class RemoteRoutingGmmProdTest(parameterized.TestCase):
     remote_out, remote_us = remote.profile()
     local_out, local_us = local.profile()
     # Bytes, not values: an fp8 scale chunk is f32 bits, some of them fp8 NaNs.
-    np.testing.assert_array_equal(
-        np.asarray(remote_out).view(np.uint8),
-        np.asarray(local_out).view(np.uint8),
-    )
+    helper_assert.assert_bit_exact(remote_out, local_out)
     kernel_us = local_kernel.profile(trace=False)[1]
     logging.info(
         "tokens=%d out=%s: local_total=%.0f us, local_kernel=%.0f us,"

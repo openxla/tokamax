@@ -32,6 +32,7 @@ from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack_kernel
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_bitcast
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
 
@@ -156,23 +157,17 @@ def _pad_last(x: jax.Array, align: int, mode: str = "constant") -> jax.Array:
   return jnp.pad(x, ((0, 0), (0, padded - x.shape[-1])), mode=mode)
 
 
-def _avoid_fp8_nan_bytes(scales: jax.Array) -> jax.Array:
-  """Rounds non-negative f32 `scales` up so no byte equals 0xFF."""
-  # XLA has a weird bug where bitcast isn't just bitcast, instead, it attempts
-  # to convert fp8 -NaN (0xFF) into fp8 +NaN (0x7F). This means, a scale value
-  # with 8-bits of 0xFF will be "bitcasted" into a wrong value. To prevent this,
-  # if a group of 8-bits has a value of 0xFF, we increment them by exactly 1
-  # and zero out right bits to minimize the diff. The trailing 1 is carried
-  # to the next group of 8-bits.
-  bits = jax.lax.bitcast_convert_type(scales.astype(jnp.float32), jnp.uint32)
-  # 32-bits / 8-bits = 4 groups of 8-bits.
-  for byte_idx in range(4):
-    shift = byte_idx * 8
-    val = bits >> shift
-    is_0xff = (val & 0xFF) == 0xFF
-    rounded_up = (val + jnp.uint32(1)) << shift
-    bits = jnp.where(is_0xff, rounded_up, bits)
-  return jax.lax.bitcast_convert_type(bits, jnp.float32)
+def _pad_scale_lanes(scales: jax.Array, lanes: int) -> jax.Array:
+  """Pads `[rows, num_blocks]` scales to a multiple of `lanes` with lane 0."""
+  num_blocks = scales.shape[-1]
+  rem = num_blocks % lanes
+  if rem == 0:
+    return scales
+  chunk_start = num_blocks - rem
+  pad = jnp.broadcast_to(
+      scales[:, chunk_start : chunk_start + 1], (scales.shape[0], lanes - rem)
+  )
+  return jnp.concatenate([scales, pad], axis=-1)
 
 
 def _quantize_and_get_scales(
@@ -185,9 +180,8 @@ def _quantize_and_get_scales(
     dtype_max = float(jnp.iinfo(dtype).max)
 
   scales = jnp.max(jnp.abs(grouped), axis=-1, keepdims=True) / dtype_max
-  if dtype == jnp.float8_e4m3fn:
-    scales = _avoid_fp8_nan_bytes(scales)
-  q = (grouped / jnp.where(scales == 0, 1.0, scales)).astype(dtype)
+  inv_scales = jnp.where(scales == 0, 0, 1 / scales)
+  q = (grouped * inv_scales).astype(dtype)
 
   return q, scales[..., 0]
 
@@ -196,37 +190,36 @@ def _quantize_activation(
     x: jax.Array,
     dtype: jnp.dtype,
     quant: spec_lib.QuantSpec,
+    *,
+    lanes: int,
 ) -> tuple[jax.Array, jax.Array]:
-  """Quantizes 2D `x` into `(q_x, f32[rows, scale_chunks, 128])`."""
+  """Quantizes 2D `x` into `(q_x, f32[rows, scale_chunks, lanes])`."""
   rows, cols = x.shape
-  lanes = 128
-  x_f32 = x.astype(jnp.float32)
   match quant:
     case spec_lib.SubchannelQuantSpec(block_size=block_size):
-      grouped = _pad_last(x_f32, block_size).reshape(rows, -1, block_size)
+      grouped = _pad_last(x, block_size).reshape(rows, -1, block_size)
       q, scales = _quantize_and_get_scales(grouped, dtype)
-      scales = _pad_last(scales, lanes, mode="edge")
+      scales = _pad_scale_lanes(scales, lanes)
     case spec_lib.LaneStridedQuantSpec(block_col_size=block_col_size):
       num_blocks = cols // block_col_size
-      grouped = x_f32.reshape(rows, num_blocks, -1, lanes).swapaxes(2, 3)
+      grouped = (
+          x.astype(jnp.float32)
+          .reshape(rows, num_blocks, -1, lanes)
+          .swapaxes(2, 3)
+      )
       q, scales = _quantize_and_get_scales(grouped, dtype)
       q = q.swapaxes(2, 3)
 
   q_x = q.reshape(rows, -1)[:, :cols]
-  scales = scales.reshape(rows, -1, lanes)
+  scales = scales.astype(jnp.float32).reshape(rows, -1, lanes)
   return q_x, scales
 
 
-@reference_of(pack_kernel.input_pack)
-@jax.jit(static_argnames=("out_format", "plan"))
-def reference_input_pack(
+def _pack_activation(
     x: jax.Array,
     out_format: out_format_lib.ActivationFormatLike | None = None,
-    *,
-    plan: pack_plan.InputPackPlan | None = None,
 ) -> arg.ActivationWrapper[jax.Array]:
-  """Relayouts 2D `x` to 4D compact layout in pure XLA."""
-  del plan
+  """Relayouts and optionally quantizes 2D `x` into 4D compact layout."""
   if x.ndim != 2:
     raise ValueError(f"Expected 2D input (batch_size, dim_size), got {x.shape}")
   rows, cols = x.shape
@@ -246,26 +239,65 @@ def reference_input_pack(
     out = x.astype(dtype).reshape(out_spec.physical_compact_shape)
     return arg.ActivationWrapper(data=out, scale=None, spec=out_spec)
 
-  q_x, scales = _quantize_activation(x, dtype, quant)
-  payload_u32 = jax.lax.bitcast_convert_type(
-      q_x.reshape(out_spec.logical_compact_shape).swapaxes(-2, -1), jnp.uint32
+  lanes = out_spec.logical_compact_shape[-1]
+  q_x, scales = _quantize_activation(x, dtype, quant, lanes=lanes)
+  uint_dtype = layout_util.get_uint_dtype(dtype.itemsize)
+  q_u = helper_bitcast.bitcast(q_x, uint_dtype)
+  payload_u32 = helper_bitcast.bitcast(
+      q_u.reshape(out_spec.logical_compact_shape).swapaxes(-2, -1), jnp.uint32
   )
-  scales_u32 = jax.lax.bitcast_convert_type(
-      scales.astype(jnp.float32), jnp.uint32
-  )
+  scales_u32 = helper_bitcast.bitcast(scales.astype(jnp.float32), jnp.uint32)
   if isinstance(quant, spec_lib.LaneStridedQuantSpec):
     num_blocks = cols // quant.block_col_size
-    payload_blocks = payload_u32.reshape(rows, num_blocks, -1, 128)
+    payload_blocks = payload_u32.reshape(rows, num_blocks, -1, lanes)
     scale_blocks = scales_u32[:, :, None, :]
     out_u32 = jnp.concatenate([payload_blocks, scale_blocks], axis=2).reshape(
-        rows, -1, 128
+        rows, -1, lanes
     )
   else:
     out_u32 = jnp.concatenate([payload_u32, scales_u32], axis=1)
-  uint_dtype = layout_util.get_uint_dtype(dtype.itemsize)
-  out_u = jax.lax.bitcast_convert_type(out_u32, uint_dtype).swapaxes(-2, -1)
-  out = jax.lax.bitcast_convert_type(out_u, dtype)
+  out_u = helper_bitcast.bitcast(out_u32, uint_dtype).swapaxes(-2, -1)
+  out = helper_bitcast.bitcast(out_u, dtype)
   return arg.ActivationWrapper(data=out, scale=None, spec=out_spec)
+
+
+@reference_of(pack_kernel.input_pack)
+@jax.jit(
+    static_argnames=("out_format", "plan"),
+    # XLA may upcast elementwise ops to FP32, which breaks bit-exact tests.
+    compiler_options={"xla_allow_excess_precision": False},
+)
+def reference_input_pack(
+    x: jax.Array,
+    out_format: out_format_lib.ActivationFormatLike | None = None,
+    *,
+    plan: pack_plan.InputPackPlan | None = None,
+) -> arg.ActivationWrapper[jax.Array]:
+  """Relayouts 2D `x` to 4D compact layout in pure XLA."""
+  del plan
+  return _pack_activation(x, out_format)
+
+
+def _unpack_lane_strided(
+    x: arg.ActivationWrapper[jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+  """Unpacks `LaneStrided` compact `x` into `(payload, scales)`."""
+  spec = x.spec
+  assert isinstance(spec.quant, spec_lib.LaneStridedQuantSpec)
+  assert x.data.dtype.itemsize < 4
+  rows, cols = spec.large_shape
+  lanes = x.data.shape[-1]
+  num_blocks = cols // spec.quant.block_col_size
+  packing = layout_util.get_packing(x.data.dtype)
+  # Reinterpret as raw bytes before slicing or transposing scale chunks.
+  uint_dtype = layout_util.get_uint_dtype(x.data.dtype.itemsize)
+  raw_u = helper_bitcast.bitcast(x.data, uint_dtype)
+  blocks_u = raw_u.reshape(rows, num_blocks, -1, packing, lanes)
+  scales = helper_bitcast.bitcast(
+      blocks_u[:, :, -1].swapaxes(-2, -1), jnp.float32
+  )
+  payload = helper_bitcast.bitcast(blocks_u[:, :, :-1], x.data.dtype)
+  return payload.reshape(rows, num_blocks, -1, lanes), scales
 
 
 def _unpack_activation(x: arg.ActivationWrapper[jax.Array]) -> jax.Array:
@@ -279,35 +311,26 @@ def _unpack_activation(x: arg.ActivationWrapper[jax.Array]) -> jax.Array:
     return x.data.reshape(spec.large_shape)
 
   assert x.data.dtype.itemsize < 4
-  lanes = 128
   rows, cols = spec.large_shape
-  # Slice and transpose scale chunks as unsigned bytes before bitcasting to f32.
-  uint_dtype = layout_util.get_uint_dtype(x.data.dtype.itemsize)
-  raw_u = jax.lax.bitcast_convert_type(x.data, uint_dtype)
 
   match spec.quant:
-    case spec_lib.LaneStridedQuantSpec(block_col_size=block_col_size):
-      num_blocks = cols // block_col_size
-      packing = layout_util.get_packing(x.data.dtype)
-      blocks_u = raw_u.reshape(rows, num_blocks, -1, packing, lanes)
-      scale_chunks = blocks_u[:, :, -1]
-      scales = jax.lax.bitcast_convert_type(
-          scale_chunks.swapaxes(-2, -1), jnp.float32
+    case spec_lib.LaneStridedQuantSpec():
+      payload, scales = _unpack_lane_strided(x)
+      return (payload.astype(jnp.float32) * scales[:, :, None, :]).reshape(
+          rows, cols
       )
-      payload_f32 = jax.lax.bitcast_convert_type(
-          blocks_u[:, :, :-1], x.data.dtype
-      ).astype(jnp.float32)
-      return (
-          payload_f32.reshape(rows, num_blocks, -1, lanes)
-          * scales[:, :, None, :]
-      ).reshape(rows, cols)
     case spec_lib.SubchannelQuantSpec(block_size=block_size):
+      # Reinterpret as raw bytes before slicing or transposing scale chunks.
+      uint_dtype = layout_util.get_uint_dtype(x.data.dtype.itemsize)
+      raw_u = helper_bitcast.bitcast(x.data, uint_dtype)
       scale_chunks = raw_u[:, spec.num_logical_chunks :]
-      scales = jax.lax.bitcast_convert_type(
+      scales = helper_bitcast.bitcast(
           scale_chunks.swapaxes(-2, -1), jnp.float32
       )
       payload_f32 = (
-          x.data[:, : spec.num_logical_chunks]
+          helper_bitcast.bitcast(
+              raw_u[:, : spec.num_logical_chunks], x.data.dtype
+          )
           .reshape(spec.large_shape)
           .astype(jnp.float32)
       )
@@ -341,8 +364,48 @@ def local_pick_weights(
   return jnp.where(local, topk_weights, 0)
 
 
+def _compute_weighted_rows(
+    rows: arg.ActivationWrapper[jax.Array],
+    weights: jax.Array,
+    num_tokens: int,
+    topk: int,
+    acc_dtype: jnp.dtype,
+) -> jax.Array:
+  """Unpacks `rows` according to its quant spec and multiplies by `weights`."""
+  cols = rows.spec.col_size
+  w = weights.astype(acc_dtype)
+  zero = jnp.zeros((), dtype=acc_dtype)
+  match rows.spec.quant:
+    case None:
+      row_acc = rows.data.reshape(num_tokens, topk, cols).astype(acc_dtype)
+      w_eff = w[:, :, None]
+      return jnp.where(w_eff != 0, row_acc * w_eff, zero)
+    case spec_lib.LaneStridedQuantSpec():
+      payload, scales = _unpack_lane_strided(rows)
+      num_blocks, block_rows, lanes = payload.shape[1:]
+      payload_acc = payload.astype(acc_dtype).reshape(
+          num_tokens, topk, num_blocks, block_rows, lanes
+      )
+      scales_acc = scales.astype(acc_dtype).reshape(
+          num_tokens, topk, num_blocks, 1, lanes
+      )
+      w_eff = w[:, :, None, None, None]
+      w_eff = jnp.where(w_eff != 0, w_eff * scales_acc, zero)
+      return jnp.where(w_eff != 0, payload_acc * w_eff, zero).reshape(
+          num_tokens, topk, cols
+      )
+    case _:
+      raise NotImplementedError(
+          f"Unsupported quant spec for output_reduce_unpack: {rows.spec.quant}"
+      )
+
+
 @reference_of(combine_kernel.output_reduce_unpack)
-@jax.jit(static_argnames=("num_local_experts", "out_dtype", "plan"))
+@jax.jit(
+    static_argnames=("num_local_experts", "out_dtype", "plan"),
+    # XLA may upcast elementwise ops to FP32, which breaks bit-exact tests.
+    compiler_options={"xla_allow_excess_precision": False},
+)
 def reference_output_reduce_unpack(
     rows: arg.ActivationWrapper[jax.Array],
     weights: jax.Array,
@@ -353,8 +416,7 @@ def reference_output_reduce_unpack(
     out_dtype: jax.typing.DTypeLike = jnp.bfloat16,
     plan: combine_plan.OutputReducePlan | None = None,
 ) -> jax.Array:
-  """Unpacks and reduces top-k routed rows in pure XLA."""
-  del plan
+  """Unpacks and reduces top-k routed rows in pure XLA matching kernel acc."""
   if weights.ndim != 2:
     raise ValueError(f"weights must be 2D [T, K], got {weights.shape}")
   num_tokens, topk = weights.shape
@@ -362,6 +424,10 @@ def reference_output_reduce_unpack(
     raise ValueError(
         f"weights must be [T, K] with T * K == {rows.spec.row_size}, got"
         f" {weights.shape}"
+    )
+  if rows.scale is not None:
+    raise NotImplementedError(
+        "Separate rows.scale is not supported; pass scales inline in rows.data."
     )
   if topk_indices is not None:
     if group_offset is None or num_local_experts is None:
@@ -372,8 +438,19 @@ def reference_output_reduce_unpack(
     weights = local_pick_weights(
         weights, topk_indices, group_offset, num_local_experts
     )
-  rows_large = _unpack_activation(rows)
-  return _topk_reduce(rows_large, weights, out_dtype)
+
+  acc_dtype = (
+      jnp.dtype(jnp.bfloat16)
+      if plan is None or plan.acc_dtype is None
+      else jnp.dtype(plan.acc_dtype)
+  )
+  weighted = _compute_weighted_rows(rows, weights, num_tokens, topk, acc_dtype)
+
+  # Accumulate sequentially in acc_dtype to match the kernel's k-loop order.
+  acc = weighted[:, 0]
+  for k in range(1, topk):
+    acc = acc + weighted[:, k]
+  return acc.astype(out_dtype)
 
 
 def _apply_act_fn(acc: jax.Array, fuse_act: str | None) -> jax.Array:
@@ -612,7 +689,7 @@ def reference_routing_gmm(
   out_large = _route_outputs(
       act, scatter, local_rows=local_group_sizes.sum(), row_start=row_start
   )
-  return reference_input_pack(out_large, resolved_out_format)
+  return _pack_activation(out_large, resolved_out_format)
 
 
 def compute_topk(
@@ -718,7 +795,7 @@ def reference_moe(
   )
   w2 = arg.SingleWeightWrapper.create(moe.w2, moe.w2_scale, moe.w2_bias)
   rows = reference_routing_gmm(
-      reference_input_pack(moe.hidden_states),
+      _pack_activation(moe.hidden_states),
       w1,
       group_sizes,
       w2=w2,
@@ -727,8 +804,8 @@ def reference_moe(
       fuse_act=shape.activation,
   )
   dtype = moe.hidden_states.dtype
-  out = reference_output_reduce_unpack(
-      rows, topk_weights.astype(dtype), out_dtype=dtype
+  out = _topk_reduce(
+      _unpack_activation(rows), topk_weights.astype(dtype), dtype
   )
   if moe.w1_shared is not None:
     assert moe.w2_shared is not None and moe.w_shared_gate is not None

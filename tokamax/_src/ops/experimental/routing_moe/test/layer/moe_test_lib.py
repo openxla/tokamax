@@ -23,11 +23,11 @@ from typing import Any, Literal, Self
 import jax
 from jax import sharding
 import jax.numpy as jnp
-from tokamax._src import test_utils
 from tokamax._src.ops.experimental.routing_moe.layer import modular
 from tokamax._src.ops.experimental.routing_moe.layer import monolithic
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import spec as layer_spec
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -634,7 +634,7 @@ class MoECase:
     else:
       rtol = 2e-2
     atol = rtol * float(jnp.abs(expected).max())
-    test_utils.assert_trees_all_close(actual, expected, atol=atol, rtol=rtol)
+    helper_assert.assert_close(actual, expected, atol=atol, rtol=rtol)
 
   @classmethod
   def make_case(

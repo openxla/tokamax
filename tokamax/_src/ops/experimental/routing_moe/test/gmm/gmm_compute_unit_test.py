@@ -25,6 +25,7 @@ from tokamax._src.ops.experimental.routing_moe.common import quant_util
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import compute
 from tokamax._src.ops.experimental.routing_moe.gmm import config
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 
 _TILE_M, _TILE_K, _TILE_N = 16, 1024, 512
 _X_Q_BLOCK_SIZE = 512
@@ -106,7 +107,7 @@ class MatmulTest(parameterized.TestCase):
 
     actual = compute.matmul(cfg, x, w, None, bias)
 
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         actual.astype(jnp.float32),
         _reference(x, w, None, bias),
         rtol=2e-2,
@@ -135,7 +136,7 @@ class MatmulTest(parameterized.TestCase):
 
     actual = compute.matmul(cfg, x, w_q, w_scale, bias)
 
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         actual.astype(jnp.float32),
         _reference(x, w_q, w_scale, bias),
         rtol=5e-2,
@@ -156,7 +157,7 @@ class MatmulTest(parameterized.TestCase):
 
     actual = compute.matmul(cfg, x, w_q, w_scale, bias)
 
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         actual.astype(jnp.float32),
         _reference(x, w_q, w_scale, bias),
         rtol=1e-1,
@@ -206,7 +207,7 @@ class MatmulTest(parameterized.TestCase):
     actual = compute.matmul(cfg, x_q, w_q, w_scale, bias, packed_scales)
 
     self.assertEqual(actual.dtype, cfg.acc_dtype)
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         actual.astype(jnp.float32),
         _reference(x, w_q, w_scale, bias),
         rtol=1e-1,
@@ -261,8 +262,8 @@ class MatmulTest(parameterized.TestCase):
     expected_dyn = compute.matmul(dyn_cfg, x, w_q, w_scale, bias)
 
     self.assertEqual(actual.dtype, cfg.acc_dtype)
-    np.testing.assert_array_equal(actual, expected_dyn)
-    np.testing.assert_allclose(
+    helper_assert.assert_bit_exact(actual, expected_dyn)
+    helper_assert.assert_close(
         actual.astype(jnp.float32),
         _reference(x, w_q, w_scale, bias),
         rtol=1e-1,
@@ -300,7 +301,7 @@ class MatmulTest(parameterized.TestCase):
 
     actual = compute.matmul(cfg, x_q, w_q, w_scale, None, packed_scales)
 
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         actual.astype(jnp.float32),
         _reference(x, w_q, w_scale, None),
         rtol=1e-1,

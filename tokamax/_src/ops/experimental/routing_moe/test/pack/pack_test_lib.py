@@ -20,11 +20,12 @@ from typing import Self
 import jax
 import jax.numpy as jnp
 import numpy as np
-from tokamax._src import test_utils
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_bitcast
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 
 QUANT_OUT_FORMAT = out_format_lib.ActivationFormat(
@@ -46,37 +47,22 @@ def random_input(
   return jax.random.normal(key, shape, jnp.float32).astype(dtype)
 
 
-def _as_uint(x: jax.Array) -> np.ndarray:
-  """Returns a same-width unsigned integer view of `x` on the host."""
-  arr = np.asarray(x)
-  uint_dtype = np.dtype(layout_util.get_uint_dtype(arr.dtype.itemsize))
-  return arr.view(uint_dtype)
-
-
-def assert_bitwise_equal(actual: jax.Array, expected: jax.Array) -> None:
-  """Asserts that `actual` and `expected` have identical shapes and bits."""
-  test_utils.assert_trees_all_close(
-      _as_uint(actual), _as_uint(expected), rtol=0.0, atol=0.0
-  )
-
-
 def split_data_and_scales(
     actual: arg.ActivationWrapper[jax.Array],
 ) -> tuple[np.ndarray, np.ndarray]:
   """Splits compact `actual` into 2D data and 2D f32 block scales."""
-  # Scales are read on the host because a device-side bitcast of the fp8 array
-  # rewrites f32 scale bytes that match the fp8 NaN bit pattern.
-  actual_np = np.asarray(actual.data)
+  uint_dtype = layout_util.get_uint_dtype(actual.data.dtype.itemsize)
+  raw_u = helper_bitcast.bitcast(actual.data, uint_dtype)
   num_logical_chunks = actual.spec.num_logical_chunks
-  payload = actual_np[:, :num_logical_chunks]
+  payload = helper_bitcast.bitcast(
+      raw_u[:, :num_logical_chunks], actual.data.dtype
+  )
   data = payload.reshape(layout_util.to_large_shape(payload.shape))
-  scale_chunks = actual_np[:, num_logical_chunks:]
+  scale_chunks = raw_u[:, num_logical_chunks:]
   # Each lane across the trailing scale chunks stores one block's f32 scale,
   # packed along the `packing` axis.
-  scales = np.ascontiguousarray(scale_chunks.transpose(0, 1, 3, 2)).view(
-      np.float32
-  )
-  return data, scales.reshape(data.shape[0], -1)
+  scales = helper_bitcast.bitcast(scale_chunks.swapaxes(-2, -1), jnp.float32)
+  return np.asarray(data), np.asarray(scales).reshape(data.shape[0], -1)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -121,24 +107,22 @@ class PackCase:
       raise AssertionError(f"Expected spec {spec}, got {actual.spec}.")
     match spec.quant:
       case None:
-        assert_bitwise_equal(actual.data, self.expected.data)
+        helper_assert.assert_bit_exact(actual.data, self.expected.data)
       case spec_lib.SubchannelQuantSpec() as quant:
+        helper_assert.assert_bit_exact(actual.data, self.expected.data)
         data, scales = split_data_and_scales(actual)
         if quant.is_replicated_scale:
-          scale_u32 = np.ascontiguousarray(scales).view(np.uint32)
-          expected_u32 = np.broadcast_to(
-              scale_u32[:, :1], (self.x.shape[0], 128)
+          expected_scales = np.broadcast_to(
+              scales[:, :1], (self.x.shape[0], 128)
           )
-          test_utils.assert_trees_all_close(
-              scale_u32, expected_u32, rtol=0.0, atol=0.0
-          )
+          helper_assert.assert_bit_exact(scales, expected_scales)
         _, cols = self.x.shape
         num_blocks = (cols + quant.block_size - 1) // quant.block_size
         col_scales = np.repeat(
             scales[:, :num_blocks], quant.block_size, axis=1
         )[:, :cols]
         dequant = data.astype(np.float32) * col_scales
-        test_utils.assert_trees_all_close(
+        helper_assert.assert_close(
             dequant, np.asarray(self.x, np.float32), rtol=0.07, atol=1e-4
         )
       case _:

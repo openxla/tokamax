@@ -19,9 +19,9 @@ from typing import Self
 
 import jax
 import jax.numpy as jnp
-from tokamax._src import test_utils
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -106,10 +106,7 @@ class ReduceCase:
   def assert_close(self, actual: jax.Array) -> None:
     """Asserts that `actual` has no NaNs and matches `expected(actual.dtype)`."""
     assert not bool(jnp.isnan(actual).any())
-    expected = self.expected(actual.dtype)
-    rtol = 2e-2
-    atol = rtol * max(float(jnp.abs(expected).max()), 1e-3)
-    test_utils.assert_trees_all_close(actual, expected, atol=atol, rtol=rtol)
+    helper_assert.assert_bit_exact(actual, self.expected(actual.dtype))
 
   @classmethod
   def make_case(
