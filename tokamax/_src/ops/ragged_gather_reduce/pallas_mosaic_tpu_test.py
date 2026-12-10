@@ -178,6 +178,15 @@ class PallasTpuRaggedGatherReduceTest(test_base.RaggedGatherReduceTestBase):
       (1, 1, 256, "all", 1, 2, 0),
       (1, 1, 256, "random", 8, 2, 5),
       (64, 1, 1024, "all", 1, 8, 0),
+      # Dense power-of-two G (2, 4, 16) and sparse G=16.
+      (128, 2, 1024, "all", 64, None, 1),
+      (128, 4, 1024, "all", 128, None, 2),
+      (128, 16, 1024, "all", 256, None, 3),
+      (70, 16, 2048, "random", 100, 2, 4),
+      # Non-divisor G (`can_be_dense == False`): must take the scatter path.
+      (128, 3, 1024, "all", 64, None, 5),
+      (128, 10, 1024, "all", 128, None, 6),
+      (70, 10, 1024, "random", 100, None, 7),
   )
   def test_kernel_matches_reference_examples(self, *args):
     num_column_partitions = args[5]
@@ -187,6 +196,89 @@ class PallasTpuRaggedGatherReduceTest(test_base.RaggedGatherReduceTestBase):
           " subcores."
       )
     self._check_kernel_matches_reference(*args)
+
+  @parameterized.parameters(
+      # Full dense block (direct stores) vs. 1 dropped route (scatter).
+      (4, 256),
+      (4, 255),
+      # 128 valid routes in tokens [0, 32): adjacent pairs with empty tail.
+      (4, 128),
+  )
+  def test_block_route_dispatch(
+      self, reduce_group_size, num_prefix_routes
+  ):
+    """Checks custom single-block masks across dense/pair/scatter paths."""
+    num_tokens, hidden_size = 64, 1024
+    x, indices, topk_weights, _ = test_base.make_inputs(
+        num_tokens, reduce_group_size, hidden_size, "all", num_rows=64
+    )
+    valid_rows_mask = (
+        jnp.arange(num_tokens * reduce_group_size) < num_prefix_routes
+    )
+    out = pallas_mosaic_tpu_kernel.ragged_gather_reduce(
+        x, indices, topk_weights, valid_rows_mask, reduce_group_size
+    )
+    expected = reference.ragged_gather_reduce(
+        x, indices, topk_weights, valid_rows_mask, reduce_group_size
+    )
+    _assert_close(out, expected)
+
+  def test_multi_block_subcore_path_transitions(self):
+    """Transitions across dense/empty/pair/sparse blocks on the same subcore."""
+    tpu_info = pltpu.get_tpu_info()
+    # Partition all subcores across columns so `num_row_partitions == 1` and
+    # every block runs sequentially on the same subcore, reusing VMEM buffers.
+    num_column_partitions = pallas_mosaic_tpu_kernel.num_sparse_cores(tpu_info)
+    hidden_size = num_column_partitions * tpu_info.num_lanes
+    reduce_group_size = 4
+    block_routes = pallas_mosaic_tpu_kernel.TOKEN_BLOCK * reduce_group_size
+    route_idx = jnp.arange(block_routes)
+    block_masks = [
+        jnp.ones((block_routes,), dtype=jnp.bool_),  # dense
+        jnp.zeros((block_routes,), dtype=jnp.bool_),  # empty
+        jnp.ones((block_routes,), dtype=jnp.bool_),  # dense after empty
+        (route_idx % reduce_group_size) < 2,  # pair-add (2 routes/token)
+        route_idx < block_routes - 1,  # sparse generic (255 routes)
+        jnp.zeros((block_routes,), dtype=jnp.bool_),  # empty after sparse
+    ]
+    num_tokens = len(block_masks) * pallas_mosaic_tpu_kernel.TOKEN_BLOCK
+    x, indices, topk_weights, _ = test_base.make_inputs(
+        num_tokens, reduce_group_size, hidden_size, "all", num_rows=64
+    )
+    valid_rows_mask = jnp.concatenate(block_masks)
+    out = pallas_mosaic_tpu_kernel.ragged_gather_reduce(
+        x,
+        indices,
+        topk_weights,
+        valid_rows_mask,
+        reduce_group_size,
+        num_column_partitions=num_column_partitions,
+    )
+    expected = reference.ragged_gather_reduce(
+        x, indices, topk_weights, valid_rows_mask, reduce_group_size
+    )
+    _assert_close(out, expected)
+
+  @parameterized.parameters("random", "none")
+  def test_masked_tail_and_empty_block_ignore_non_finite_x0(
+      self, valid_mode
+  ):
+    """Padded invalid slots (row 0, weight 0) must not read NaN/Inf row 0."""
+    num_tokens, reduce_group_size, hidden_size = 130, 8, 1024
+    x, indices, topk_weights, valid_rows_mask = test_base.make_inputs(
+        num_tokens, reduce_group_size, hidden_size, valid_mode, num_rows=64
+    )
+    # Point valid routes away from row 0, then poison row 0 with NaN/Inf.
+    indices = jnp.maximum(indices, 1)
+    x = x.at[0, : hidden_size // 2].set(jnp.nan)
+    x = x.at[0, hidden_size // 2 :].set(jnp.inf)
+    out = pallas_mosaic_tpu_kernel.ragged_gather_reduce(
+        x, indices, topk_weights, valid_rows_mask, reduce_group_size
+    )
+    expected = reference.ragged_gather_reduce(
+        x, indices, topk_weights, valid_rows_mask, reduce_group_size
+    )
+    _assert_close(out, expected)
 
   @parameterized.product(
       col_size=(128, 896, 1024, 2048, 7168, 7296), reduce_group_size=(1, 8, 64)

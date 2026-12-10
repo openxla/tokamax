@@ -229,6 +229,14 @@ def get_unsupported_reason(
   return None
 
 
+def _tree_sum(vals):
+  """Sums a list of vectors pairwise, as a balanced tree."""
+  while len(vals) > 1:
+    pairs = [a + b for a, b in zip(vals[::2], vals[1::2])]
+    vals = pairs + vals[2 * len(pairs) :]
+  return vals[0]
+
+
 def main_kernel(
     x_hbm_ref: Any,
     route_metadata_hbm_ref: Any,
@@ -288,24 +296,61 @@ def main_kernel(
     block_id = outer_step.index[0]
     global_block_id = row_partition_id * blocks_per_row_partition + block_id
     valid_route_count = route_counts_ref[...][0]
-    # The wrapper only reports exactly two routes per token when the routes of
-    # each token are adjacent; see `_route_metadata`.
+    # A block is "dense" (`dense_routes`) when all `TOKEN_BLOCK * G` routes
+    # (`G = reduce_group_size`) are valid with no masked gaps, so routes sit
+    # contiguously in token order and each token can be reduced in registers and
+    # stored directly without zeroing the accumulator or scatter-adding.
+    # `route_pipeline` loads `TOKEN_SUBCHUNK` (16) routes per chunk, so
+    # `can_be_dense` checks that `G` divides 16: each chunk then holds an exact
+    # whole number of tokens (`16 // G`) without splitting a token across chunk
+    # boundaries (e.g., for `G = 3`, routes 0..14 cover tokens 0..4 while route
+    # 15 is only the first route of token 5).
+    can_be_dense = TOKEN_SUBCHUNK % reduce_group_size == 0
+    dense_routes = valid_route_count == reduce_group_size * TOKEN_BLOCK
+    # Pair-add scatter fast path: `_route_metadata` leaves the block count at
+    # `2 * TOKEN_BLOCK` only when adjacent route pairs share a destination
+    # (else bumping it by 1). Only needed for `reduce_group_size > 2`: for `1`
+    # it's unreachable, and for `2` it means all routes are valid
+    # (`dense_routes`).
+    can_be_fixed_two = reduce_group_size > 2
     fixed_two_routes = valid_route_count == 2 * TOKEN_BLOCK
     num_route_chunks = pl.cdiv(valid_route_count, TOKEN_SUBCHUNK)
+
+    def dma_output_tiles(chunk_start, pack_fn=None):
+      # Write four complete, tile-aligned 16-row output tiles.
+      for token_subchunk_pair in range(NUM_TOKEN_SUBCHUNKS // 2):
+        copies = []
+        for output_buffer in range(2):
+          token_subchunk = token_subchunk_pair * 2 + output_buffer
+          if pack_fn is not None:
+            pack_fn(output_buffer, token_subchunk * TOKEN_SUBCHUNK)
+          output_row = pl.multiple_of(
+              global_block_id * TOKEN_BLOCK + token_subchunk * TOKEN_SUBCHUNK,
+              TOKEN_SUBCHUNK,
+          )
+          copy = pltpu.make_async_copy(
+              out_tile_vmem_ref.at[output_buffer],
+              out_hbm_ref.at[
+                  pl.ds(output_row, TOKEN_SUBCHUNK),
+                  pl.ds(chunk_start, col_chunk_size),
+              ],
+              output_sem_ref.at[output_buffer],
+          )
+          copy.start()
+          copies.append(copy)
+        for copy in copies:
+          copy.wait()
 
     def reduce_col_chunk(col_chunk_id):
       chunk_start = col_start + col_chunk_id * col_chunk_size
 
-      # Scatter-add below reads the previous accumulator value, so initialize
-      # the complete dense destination block first. This also supplies zeros
-      # for tokens with no local route.
+      # Scatter-add reads the accumulator, so zero the dense block first; this
+      # also supplies zeros for tokens with no local route.
       def zero_column(col_offset):
         col_slice = pl.ds(col_offset, TOKEN_SUBCHUNK)
         zero = jnp.zeros((TOKEN_SUBCHUNK,), jnp.float32)
         for token_row in range(TOKEN_BLOCK):
           accum_vmem_ref[token_row, col_slice] = zero
-
-      plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(zero_column)
 
       def route_indices_slice(route_chunk):
         start = route_chunk * TOKEN_SUBCHUNK
@@ -331,8 +376,8 @@ def main_kernel(
         metadata_slice = pl.ds(metadata_start, TOKEN_SUBCHUNK)
         route_metadata = route_metadata_ref[metadata_slice]
         source_indices = jnp.bitwise_and(route_metadata, ROUTE_INDEX_MASK)
-        route_destinations = jnp.bitwise_right_shift(
-            route_metadata, ROUTE_INDEX_BITS
+        route_shifts = jnp.where(
+            jnp.bitwise_and(source_indices, 1) == 0, 16, 0
         )
         route_weights = route_weights_ref[metadata_slice]
 
@@ -340,128 +385,205 @@ def main_kernel(
           # Moves the route's bf16 half of the gathered int32 word into the
           # high bits, which makes it a float32 of the same value.
           value_i32 = gather_ref[route_lane, col_slice]
-          shift = jnp.where(
-              jnp.bitwise_and(source_indices[route_lane], 1) == 0, 16, 0
-          )
           shifted = jnp.bitwise_and(
-              jnp.left_shift(value_i32, shift),
+              jnp.left_shift(value_i32, route_shifts[route_lane]),
               jnp.int32(-65536),  # 0xFFFF0000
           )
           value_f32 = jax.lax.bitcast_convert_type(shifted, jnp.float32)
           return value_f32 * route_weights[route_lane]
 
-        def fixed_two_route_column_loop(col_offset):
+        # Dense blocks have all `TOKEN_BLOCK * reduce_group_size` routes valid,
+        # and `_route_metadata`'s stable sort keeps them in token order, so
+        # route `r` belongs to token `r // reduce_group_size`. Because
+        # `can_be_dense` ensures `reduce_group_size` divides `TOKEN_SUBCHUNK`,
+        # each chunk holds `tokens_per_chunk` complete tokens and overwrites
+        # each of the `TOKEN_BLOCK` accumulator rows exactly once (no zeroing or
+        # cross-chunk accumulation needed).
+        def dense_column_loop(col_offset):
           col_slice = pl.ds(col_offset, TOKEN_SUBCHUNK)
-          feature_indices = col_offset + jnp.arange(
-              TOKEN_SUBCHUNK, dtype=jnp.int32
-          )
-          weighted_values = [
-              weighted_route(route_lane, col_slice)
-              for route_lane in range(TOKEN_SUBCHUNK)
-          ]
-          # Routes 2i and 2i + 1 share a destination: add them before the
-          # scatter.
-          for route_lane in range(0, TOKEN_SUBCHUNK, 2):
-            destination_indices = jnp.full_like(
-                feature_indices, route_destinations[route_lane]
-            )
-            plsc.addupdate_scatter(
-                accum_vmem_ref,
-                (destination_indices, feature_indices),
-                weighted_values[route_lane] + weighted_values[route_lane + 1],
-            )
+          tokens_per_chunk = TOKEN_SUBCHUNK // reduce_group_size
+          tokens_per_batch = max(1, 4 // reduce_group_size)
 
-        def generic_column_loop(col_offset):
-          col_slice = pl.ds(col_offset, TOKEN_SUBCHUNK)
-          feature_indices = col_offset + jnp.arange(
-              TOKEN_SUBCHUNK, dtype=jnp.int32
-          )
-          route_batch_size = 4
-          for route_batch_start in range(0, TOKEN_SUBCHUNK, route_batch_size):
-            route_lanes = range(
-                route_batch_start, route_batch_start + route_batch_size
-            )
-            weighted_values = [
-                weighted_route(route_lane, col_slice)
-                for route_lane in route_lanes
+          for batch_start in range(0, tokens_per_chunk, tokens_per_batch):
+            token_batch = range(batch_start, batch_start + tokens_per_batch)
+            token_sums = [
+                _tree_sum([
+                    weighted_route(lane, col_slice)
+                    for lane in range(
+                        t * reduce_group_size, (t + 1) * reduce_group_size
+                    )
+                ])
+                for t in token_batch
             ]
-            for route_lane, weighted_value in zip(route_lanes, weighted_values):
-              destination_indices = jnp.full_like(
-                  feature_indices, route_destinations[route_lane]
-              )
-              route_valid = metadata_start + route_lane < valid_route_count
-              scatter_mask = jnp.broadcast_to(route_valid, (TOKEN_SUBCHUNK,))
-              plsc.addupdate_scatter(
-                  accum_vmem_ref,
-                  (destination_indices, feature_indices),
-                  weighted_value,
-                  mask=scatter_mask,
-              )
+            for t, token_sum in zip(token_batch, token_sums):
+              token_row = route_chunk * tokens_per_chunk + t
+              accum_vmem_ref[token_row, col_slice] = token_sum
 
-        @pl.when(fixed_two_routes)
-        def _run_fixed_two_route_path():
-          plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(
-              fixed_two_route_column_loop
+        def run_non_dense_path():
+          route_destinations = jnp.bitwise_right_shift(
+              route_metadata, ROUTE_INDEX_BITS
           )
 
-        @pl.when(jnp.logical_not(fixed_two_routes))
-        def _run_generic_path():
+          def fixed_two_route_column_loop(col_offset):
+            col_slice = pl.ds(col_offset, TOKEN_SUBCHUNK)
+            feature_indices = col_offset + jnp.arange(
+                TOKEN_SUBCHUNK, dtype=jnp.int32
+            )
+            for route_batch_start in range(0, TOKEN_SUBCHUNK, 4):
+              weighted_values = [
+                  weighted_route(route_lane, col_slice)
+                  for route_lane in range(
+                      route_batch_start, route_batch_start + 4
+                  )
+              ]
+              # Routes 2i and 2i + 1 share a destination: add them before the
+              # scatter.
+              for pair in range(0, 4, 2):
+                route_lane = route_batch_start + pair
+                destination_indices = jnp.full_like(
+                    feature_indices, route_destinations[route_lane]
+                )
+                plsc.addupdate_scatter(
+                    accum_vmem_ref,
+                    (destination_indices, feature_indices),
+                    weighted_values[pair] + weighted_values[pair + 1],
+                )
+
+          def generic_column_loop(col_offset, *, masked: bool):
+            col_slice = pl.ds(col_offset, TOKEN_SUBCHUNK)
+            feature_indices = col_offset + jnp.arange(
+                TOKEN_SUBCHUNK, dtype=jnp.int32
+            )
+            route_batch_size = 4
+            for route_batch_start in range(
+                0, TOKEN_SUBCHUNK, route_batch_size
+            ):
+              route_lanes = range(
+                  route_batch_start, route_batch_start + route_batch_size
+              )
+              weighted_values = [
+                  weighted_route(route_lane, col_slice)
+                  for route_lane in route_lanes
+              ]
+              for route_lane, weighted_value in zip(
+                  route_lanes, weighted_values
+              ):
+                destination_indices = jnp.full_like(
+                    feature_indices, route_destinations[route_lane]
+                )
+                scatter_mask = None
+                if masked:
+                  route_valid = metadata_start + route_lane < valid_route_count
+                  scatter_mask = jnp.broadcast_to(
+                      route_valid, (TOKEN_SUBCHUNK,)
+                  )
+                plsc.addupdate_scatter(
+                    accum_vmem_ref,
+                    (destination_indices, feature_indices),
+                    weighted_value,
+                    mask=scatter_mask,
+                )
+
+          def run_generic_path():
+            is_full_chunk = (
+                metadata_start + TOKEN_SUBCHUNK <= valid_route_count
+            )
+
+            @pl.when(is_full_chunk)
+            def _run_unmasked_generic_path():
+              plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(
+                  functools.partial(generic_column_loop, masked=False)
+              )
+
+            @pl.when(jnp.logical_not(is_full_chunk))
+            def _run_masked_generic_path():
+              plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(
+                  functools.partial(generic_column_loop, masked=True)
+              )
+
+          if can_be_fixed_two:
+
+            @pl.when(fixed_two_routes)
+            def _run_fixed_two_route_path():
+              plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(
+                  fixed_two_route_column_loop
+              )
+
+            @pl.when(jnp.logical_not(fixed_two_routes))
+            def _run_generic():
+              run_generic_path()
+
+          else:
+            run_generic_path()
+
+        if can_be_dense:
+
+          @pl.when(dense_routes)
+          def _run_dense_path():
+            plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(
+                dense_column_loop
+            )
+
+          @pl.when(jnp.logical_not(dense_routes))
+          def _run_non_dense():
+            run_non_dense_path()
+
+        else:
+          run_non_dense_path()
+
+      if can_be_dense:
+
+        @pl.when(jnp.logical_not(dense_routes))
+        def _zero_accum():
           plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(
-              generic_column_loop
+              zero_column
           )
 
+      else:
+        plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(zero_column)
       route_pipeline(x_32b_hbm_ref)
 
-      # Cast FP32 destination rows into native bfloat16 output tiles and write
-      # four complete, tile-aligned 16-row output tiles.
-      for token_subchunk_pair in range(NUM_TOKEN_SUBCHUNKS // 2):
-        copies = []
+      def pack_tile(output_buffer, accum_row_start):
+        def cast_column(col_offset):
+          col_slice = pl.ds(col_offset, TOKEN_SUBCHUNK)
+          out_tile_vmem_ref[output_buffer, :, col_slice] = accum_vmem_ref[
+              pl.ds(accum_row_start, TOKEN_SUBCHUNK), col_slice
+          ].astype(jnp.bfloat16)
+
+        plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(cast_column)
+
+      dma_output_tiles(chunk_start, pack_fn=pack_tile)
+
+    def zero_empty_chunk(col_chunk_id):
+      dma_output_tiles(col_start + col_chunk_id * col_chunk_size)
+
+    def run_chunks(chunk_fn):
+      if num_col_chunks == 1:
+        chunk_fn(0)
+      else:
+        # Column chunks reuse the accumulator and output tiles; the output DMAs
+        # of a chunk complete before the next chunk clears the accumulator.
+        jax.lax.fori_loop(
+            0,
+            num_col_chunks,
+            lambda col_chunk_id, _: chunk_fn(col_chunk_id),
+            None,
+        )
+
+    @pl.when(valid_route_count > 0)
+    def _run_nonempty_block():
+      run_chunks(reduce_col_chunk)
+
+    @pl.when(valid_route_count == 0)
+    def _run_empty_block():
+      def zero_out_tile(col_offset):
+        col_slice = pl.ds(col_offset, TOKEN_SUBCHUNK)
+        zero = jnp.zeros((TOKEN_SUBCHUNK, TOKEN_SUBCHUNK), jnp.bfloat16)
         for output_buffer in range(2):
-          token_subchunk = token_subchunk_pair * 2 + output_buffer
-          accum_row_start = token_subchunk * TOKEN_SUBCHUNK
+          out_tile_vmem_ref[output_buffer, :, col_slice] = zero
 
-          def cast_column(
-              col_offset,
-              output_buffer=output_buffer,
-              accum_row_start=accum_row_start,
-          ):
-            col_slice = pl.ds(col_offset, TOKEN_SUBCHUNK)
-            out_tile_vmem_ref[output_buffer, :, col_slice] = accum_vmem_ref[
-                pl.ds(accum_row_start, TOKEN_SUBCHUNK), col_slice
-            ].astype(jnp.bfloat16)
-
-          plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(
-              cast_column
-          )
-
-          output_row = pl.multiple_of(
-              global_block_id * TOKEN_BLOCK + token_subchunk * TOKEN_SUBCHUNK,
-              TOKEN_SUBCHUNK,
-          )
-          copy = pltpu.make_async_copy(
-              out_tile_vmem_ref.at[output_buffer],
-              out_hbm_ref.at[
-                  pl.ds(output_row, TOKEN_SUBCHUNK),
-                  pl.ds(chunk_start, col_chunk_size),
-              ],
-              output_sem_ref.at[output_buffer],
-          )
-          copy.start()
-          copies.append(copy)
-        for copy in copies:
-          copy.wait()
-
-    if num_col_chunks == 1:
-      reduce_col_chunk(0)
-    else:
-      # Column chunks reuse the accumulator and output tiles; the output DMAs
-      # of a chunk complete before the next chunk clears the accumulator.
-      jax.lax.fori_loop(
-          0,
-          num_col_chunks,
-          lambda col_chunk_id, _: reduce_col_chunk(col_chunk_id),
-          None,
-      )
+      plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(zero_out_tile)
+      run_chunks(zero_empty_chunk)
 
   token_block_pipeline(
       route_metadata_hbm_ref,
