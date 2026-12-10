@@ -867,6 +867,12 @@ def _resolve_live_group_walk(
     plan: RoutingGmmPlan, *, spec: gmm_spec_lib.RoutingGmmSpec
 ) -> bool:
   """Resolves whether metadata walks only the groups with rows."""
+  if spec.precomputed_metadata:
+    if plan.live_group_walk:
+      raise ValueError(
+          "live_group_walk cannot be True when precomputed_metadata is used."
+      )
+    return False
   live_group_walk = plan.live_group_walk
   if live_group_walk is None:
     # The walk pays off while most of this shard's groups are empty.
@@ -1235,10 +1241,11 @@ def _estimate_smem_allocations(
 
   # NOTE: This is EXTREMELY hacky and needs to be refactored.
   allocs = {}
-  allocs["group_sizes"] = 4 * spec.num_global_groups
-  allocs["group_offset"] = 4
-  if live_group_walk and spec.size_row_group:
-    allocs["row_group"] = 4 * spec.size_row_group
+  if not spec.precomputed_metadata:
+    allocs["group_sizes"] = 4 * spec.num_global_groups
+    allocs["group_offset"] = 4
+    if live_group_walk and spec.size_row_group:
+      allocs["row_group"] = 4 * spec.size_row_group
 
   max_num_gm = spec.size_local_groups + pl.cdiv(spec.size_out_m, tile_m)
   allocs["gm_id_to_group_id"] = 4 * max_num_gm
@@ -1904,3 +1911,196 @@ def calculate_tiling(
       num_xo_buffers=num_xo_buffers,
       num_w_buffers=num_w_buffers,
   )
+
+
+def _with_default_tile_m(
+    custom_plan: RoutingGmmPlan | None, tile_m: int
+) -> RoutingGmmPlan:
+  if custom_plan is None:
+    return RoutingGmmPlan(tile_m=tile_m)
+  if custom_plan.tile_m is not None:
+    return custom_plan
+  return dataclasses.replace(custom_plan, tile_m=tile_m)
+
+
+def unfused_plans(
+    custom_plan: RoutingGmmPlan | None,
+    x_spec: tensor_spec.ActivationSpec,
+    precomputed_tile_m: int | None = None,
+) -> tuple[RoutingGmmPlan | None, RoutingGmmPlan | None]:
+  """Returns per-projection custom plans for unfused gate/up and down."""
+  if custom_plan is None:
+    w1_plan, w2_plan = None, None
+  else:
+    w1_plan = custom_plan
+    if x_spec.quant is not None:
+      # Dynamic-quant block size only applies to the down projection here.
+      w1_plan = dataclasses.replace(custom_plan, x_quant_block_size=None)
+    # The w2 call reads the gathered `gmm1_res`, so `prefetched_x` is skipped.
+    w2_plan = dataclasses.replace(custom_plan, prefetched_x=None)
+  if precomputed_tile_m is not None:
+    w1_plan = _with_default_tile_m(w1_plan, precomputed_tile_m)
+    w2_plan = _with_default_tile_m(w2_plan, precomputed_tile_m)
+  return w1_plan, w2_plan
+
+
+def resolve_plan_context(
+    *,
+    x_spec: tensor_spec.ActivationSpec,
+    w_spec: tensor_spec.WeightSpec,
+    w2_spec: tensor_spec.WeightSpec | None,
+    gather_spec: tensor_spec.RoutingSpec | None,
+    scatter_spec: tensor_spec.RoutingSpec | None,
+    num_global_groups: int,
+    fuse_act: str | None = None,
+    out_format: out_format_lib.ActivationFormatLike | None = None,
+    custom_plan: RoutingGmmPlan | None = None,
+    size_row_group: int = 0,
+    precomputed_metadata: bool = False,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo | None = None,
+    size_ep: int | None = None,
+) -> tuple[
+    gmm_spec_lib.RoutingGmmSpec,
+    out_format_lib.ResolvedActivationFormat,
+    ResolvedGmmPlan,
+    extended_tpu_info.ExtendedTpuInfo,
+]:
+  """Resolves GMM spec, output format, and execution plan before launch."""
+  if tpu_info is None:
+    tpu_info = extended_tpu_info.get_extended_tpu_info()
+  if size_ep is None:
+    size_ep = 1
+    if scatter_spec is not None and scatter_spec.remote_axis is not None:
+      size_ep = jax.lax.axis_size(scatter_spec.remote_axis)
+  gmm_spec = gmm_spec_lib.RoutingGmmSpec(
+      x=x_spec,
+      w=w_spec,
+      w2=w2_spec,
+      gather=gather_spec,
+      scatter=scatter_spec,
+      num_global_groups=num_global_groups,
+      fuse_act=fuse_act,
+      size_ep=size_ep,
+      size_row_group=size_row_group,
+      precomputed_metadata=precomputed_metadata,
+  )
+  resolved_out_format = out_format_lib.ResolvedActivationFormat.create(
+      out_format,
+      default_dtype=inter_dtype(x_spec),
+      default_quant=out_format_lib.ResolvedLaneStrided(
+          block_col_size=out_format_lib.tile_size
+      ),
+  )
+  resolved_plan = ResolvedGmmPlan.create(
+      custom_plan,
+      spec=gmm_spec,
+      out_format=resolved_out_format,
+      tpu_info=tpu_info,
+  )
+  return gmm_spec, resolved_out_format, resolved_plan, tpu_info
+
+
+def _resolve_unfused_route_plan(
+    *,
+    gmm_spec: gmm_spec_lib.RoutingGmmSpec,
+    resolved_out_format: out_format_lib.ResolvedActivationFormat,
+    resolved_plan: ResolvedGmmPlan,
+    custom_plan: RoutingGmmPlan | None,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> ResolvedGmmPlan:
+  """Resolves a shared `tile_m` and `smem_indices` across unfused w1 and w2."""
+  assert gmm_spec.w2 is not None and gmm_spec.size_k2 is not None
+  w1_plan, w2_plan = unfused_plans(custom_plan, gmm_spec.x)
+  _, _, w1_resolved, _ = resolve_plan_context(
+      x_spec=gmm_spec.x,
+      w_spec=gmm_spec.w,
+      w2_spec=None,
+      gather_spec=gmm_spec.gather,
+      scatter_spec=None,
+      num_global_groups=gmm_spec.num_global_groups,
+      fuse_act=gmm_spec.fuse_act,
+      out_format=None,
+      custom_plan=w1_plan,
+      precomputed_metadata=True,
+      tpu_info=tpu_info,
+      size_ep=1,
+  )
+  inter_spec = tensor_spec.ActivationSpec(
+      row_size=gmm_spec.size_out_m,
+      col_size=gmm_spec.size_k2,
+      dtype=inter_dtype(gmm_spec.x),
+      quant=None,
+  )
+  _, _, w2_resolved, _ = resolve_plan_context(
+      x_spec=inter_spec,
+      w_spec=gmm_spec.w2,
+      w2_spec=None,
+      gather_spec=None,
+      scatter_spec=gmm_spec.scatter,
+      num_global_groups=gmm_spec.num_global_groups,
+      fuse_act=None,
+      out_format=resolved_out_format,
+      custom_plan=w2_plan,
+      precomputed_metadata=True,
+      tpu_info=tpu_info,
+      size_ep=gmm_spec.size_ep,
+  )
+  has_gather = gmm_spec.gather is not None
+  has_scatter = gmm_spec.scatter is not None
+  smem_indices = (
+      (has_gather or has_scatter)
+      and (not has_gather or w1_resolved.smem_indices)
+      and (not has_scatter or w2_resolved.smem_indices)
+  )
+  return dataclasses.replace(
+      resolved_plan,
+      tile_m=min(w1_resolved.tile_m, w2_resolved.tile_m),
+      smem_indices=smem_indices,
+  )
+
+
+def resolve_plan(
+    *,
+    x_spec: tensor_spec.ActivationSpec,
+    w_spec: tensor_spec.WeightSpec,
+    w2_spec: tensor_spec.WeightSpec | None,
+    gather_spec: tensor_spec.RoutingSpec | None,
+    scatter_spec: tensor_spec.RoutingSpec | None,
+    num_global_groups: int,
+    fuse_act: str | None = None,
+    out_format: out_format_lib.ActivationFormatLike | None = None,
+    custom_plan: RoutingGmmPlan | None = None,
+    precomputed_metadata: bool = False,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo | None = None,
+    size_ep: int | None = None,
+) -> ResolvedGmmPlan:
+  """Resolves the concrete `ResolvedGmmPlan` for a `routing_gmm` call."""
+  gmm_spec, resolved_out_format, resolved_plan, resolved_tpu = (
+      resolve_plan_context(
+          x_spec=x_spec,
+          w_spec=w_spec,
+          w2_spec=w2_spec,
+          gather_spec=gather_spec,
+          scatter_spec=scatter_spec,
+          num_global_groups=num_global_groups,
+          fuse_act=fuse_act,
+          out_format=out_format,
+          custom_plan=custom_plan,
+          precomputed_metadata=precomputed_metadata,
+          tpu_info=tpu_info,
+          size_ep=size_ep,
+      )
+  )
+  if (
+      precomputed_metadata
+      and w2_spec is not None
+      and not resolved_plan.fuse_up_and_down
+  ):
+    return _resolve_unfused_route_plan(
+        gmm_spec=gmm_spec,
+        resolved_out_format=resolved_out_format,
+        resolved_plan=resolved_plan,
+        custom_plan=custom_plan,
+        tpu_info=resolved_tpu,
+    )
+  return resolved_plan

@@ -21,12 +21,15 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import sharding
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.routing_moe.collective import packed_gather
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
+from tokamax._src.ops.experimental.routing_moe.route import kernel as route_kernel
+from tokamax._src.ops.experimental.routing_moe.route import plan as route_plan_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
@@ -149,6 +152,7 @@ def _run_all_gather(
     gather_axes: tuple[str, ...],
     in_axis_spec: tuple[str, ...] | str | None = None,
     out_axis_spec: tuple[str, ...] | str | None = None,
+    topk_memory_spaces: tuple[pltpu.MemorySpace, ...] | None = None,
 ) -> tuple[_GatheredActivation, tuple[jax.Array, ...]]:
   """Shards inputs on `mesh`, runs `all_gather_data`, and returns outputs."""
   if in_axis_spec is None:
@@ -165,7 +169,10 @@ def _run_all_gather(
   ) -> tuple[_GatheredActivation, tuple[jax.Array, ...]]:
     x_compact = arg.ActivationWrapper(data=x_local, scale=None, spec=local_spec)
     out_act, out_topk = packed_gather.all_gather_data(
-        x_compact, topk_local, axis_name=gather_axes
+        x_compact,
+        topk_local,
+        axis_name=gather_axes,
+        topk_memory_spaces=topk_memory_spaces,
     )
     return (
         _GatheredActivation(
@@ -444,22 +451,53 @@ class PackedGatherUnitTest(parameterized.TestCase):
     for actual, expected in zip(out_topk, topk_expected, strict=True):
       _assert_bit_exact(actual, expected)
 
-  def test_back_to_back_calls_leave_semaphores_clean(self):
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="hbm",
+          shape=(16, 8),
+          specs_a=(
+              (jnp.int32.dtype, pltpu.HBM),
+              (jnp.float32.dtype, pltpu.HBM),
+          ),
+          specs_b=(
+              (jnp.int32.dtype, pltpu.HBM),
+              (jnp.bfloat16.dtype, pltpu.HBM),
+          ),
+      ),
+      dict(
+          testcase_name="smem",
+          shape=(1, 10),
+          specs_a=(
+              (jnp.int32.dtype, pltpu.SMEM),
+              (jnp.bfloat16.dtype, pltpu.HBM),
+          ),
+          specs_b=((jnp.int32.dtype, pltpu.SMEM),),
+      ),
+  )
+  def test_back_to_back_calls_leave_semaphores_clean(
+      self,
+      shape: tuple[int, int],
+      specs_a: tuple[tuple[jnp.dtype, pltpu.MemorySpace], ...],
+      specs_b: tuple[tuple[jnp.dtype, pltpu.MemorySpace], ...],
+  ):
     """Consecutive calls inside and across JITs reuse semaphores cleanly."""
     helper_util.skip_unless_supported(self, min_devices=4)
+    spaces = tuple(space for _, space in specs_a + specs_b)
+    if pltpu.SMEM in spaces and not packed_gather.supports_smem_topk():
+      self.skipTest("SMEM topk all-gather is not supported.")
     mesh = _make_mesh((4,), ("ep",))
-    local_rows, topk = 16, 8
+    local_rows, topk = shape
     global_rows = local_rows * mesh.size
     x_a = _make_compact_activation(global_rows, 512, seed=41)
     x_b = _make_compact_activation(global_rows, 512, seed=42)
     local_spec = dataclasses.replace(x_a.spec, row_size=local_rows)
-    topk_a = (
-        _make_routing_tensor((global_rows, topk), jnp.int32.dtype, seed=43),
-        _make_routing_tensor((global_rows, topk), jnp.float32.dtype, seed=44),
+    topk_a = tuple(
+        _make_routing_tensor((global_rows, topk), dtype, seed=43 + i)
+        for i, (dtype, _) in enumerate(specs_a)
     )
-    topk_b = (
-        _make_routing_tensor((global_rows, topk), jnp.int32.dtype, seed=45),
-        _make_routing_tensor((global_rows, topk), jnp.bfloat16.dtype, seed=46),
+    topk_b = tuple(
+        _make_routing_tensor((global_rows, topk), dtype, seed=45 + i)
+        for i, (dtype, _) in enumerate(specs_b)
     )
 
     in_pspec = sharding.PartitionSpec("ep")
@@ -471,11 +509,13 @@ class PackedGatherUnitTest(parameterized.TestCase):
           arg.ActivationWrapper(data=x1, scale=None, spec=local_spec),
           t1,
           axis_name=("ep",),
+          topk_memory_spaces=tuple(space for _, space in specs_a),
       )
       act2, out_t2 = packed_gather.all_gather_data(
           arg.ActivationWrapper(data=x2, scale=None, spec=local_spec),
           t2,
           axis_name=("ep",),
+          topk_memory_spaces=tuple(space for _, space in specs_b),
       )
       return act1.data, out_t1, act2.data, out_t2
 
@@ -485,15 +525,15 @@ class PackedGatherUnitTest(parameterized.TestCase):
             mesh=mesh,
             in_specs=(
                 in_pspec,
-                (in_pspec, in_pspec),
+                (in_pspec,) * len(specs_a),
                 in_pspec,
-                (in_pspec, in_pspec),
+                (in_pspec,) * len(specs_b),
             ),
             out_specs=(
                 out_pspec,
-                (out_pspec, out_pspec),
+                (out_pspec,) * len(specs_a),
                 out_pspec,
-                (out_pspec, out_pspec),
+                (out_pspec,) * len(specs_b),
             ),
             check_vma=False,
         )
@@ -514,6 +554,219 @@ class PackedGatherUnitTest(parameterized.TestCase):
         _assert_bit_exact(actual, expected)
       for actual, expected in zip(out_t2, topk_b, strict=True):
         _assert_bit_exact(actual, expected)
+
+  @parameterized.product(
+      mesh_case=[
+          ((2,), ("ep",)),
+          ((4,), ("ep",)),
+          ((2, 2), ("ep", "tp")),
+          ((4, 2), ("ep", "tp")),
+      ],
+      shape=[(1, 10), (2, 8), (3, 5), (16, 8), (16, 10), (17, 5)],
+      topk_specs=[
+          ((jnp.int32.dtype, pltpu.SMEM),),
+          ((jnp.int32.dtype, pltpu.SMEM), (jnp.bfloat16.dtype, pltpu.HBM)),
+          ((jnp.bfloat16.dtype, pltpu.HBM), (jnp.int32.dtype, pltpu.SMEM)),
+          ((jnp.int32.dtype, pltpu.SMEM), (jnp.float32.dtype, pltpu.SMEM)),
+      ],
+  )
+  def test_all_gather_data_smem_output(
+      self,
+      mesh_case: tuple[tuple[int, ...], tuple[str, ...]],
+      shape: tuple[int, int],
+      topk_specs: tuple[tuple[jnp.dtype, pltpu.MemorySpace], ...],
+  ):
+    if not packed_gather.supports_smem_topk():
+      self.skipTest("SMEM topk all-gather is not supported.")
+    mesh_shape, axis_names = mesh_case
+    num_devices = math.prod(mesh_shape)
+    helper_util.skip_unless_supported(self, min_devices=num_devices)
+    mesh = _make_mesh(mesh_shape, axis_names)
+    local_rows, topk = shape
+    global_rows = local_rows * num_devices
+    x_expected = _make_compact_activation(global_rows, 512, seed=51)
+    local_spec = dataclasses.replace(x_expected.spec, row_size=local_rows)
+    topk_expected = tuple(
+        _make_routing_tensor((global_rows, topk), dtype, seed=60 + i)
+        for i, (dtype, _) in enumerate(topk_specs)
+    )
+    topk_memory_spaces = tuple(space for _, space in topk_specs)
+
+    out_act, out_topk = _run_all_gather(
+        x_expected.data,
+        topk_expected,
+        local_spec=local_spec,
+        mesh=mesh,
+        gather_axes=axis_names,
+        topk_memory_spaces=topk_memory_spaces,
+    )
+
+    self.assertEqual(out_act.spec, x_expected.spec)
+    _assert_bit_exact(out_act.data, x_expected.data)
+    self.assertLen(out_topk, len(topk_expected))
+    for actual, expected in zip(out_topk, topk_expected, strict=True):
+      _assert_bit_exact(actual, expected)
+
+  @parameterized.product(
+      mesh_case=[
+          ((2,), ("ep",)),
+          ((2, 2), ("ep", "tp")),
+      ],
+      topk_specs=[
+          ((jnp.int32.dtype, pltpu.SMEM),),
+          ((jnp.int32.dtype, pltpu.SMEM), (jnp.float32.dtype, pltpu.SMEM)),
+          ((jnp.bfloat16.dtype, pltpu.HBM), (jnp.int32.dtype, pltpu.SMEM)),
+      ],
+  )
+  def test_single_element_smem_output(
+      self,
+      mesh_case: tuple[tuple[int, ...], tuple[str, ...]],
+      topk_specs: tuple[tuple[jnp.dtype, pltpu.MemorySpace], ...],
+  ):
+    if not packed_gather.supports_smem_topk():
+      self.skipTest("SMEM topk all-gather is not supported.")
+    mesh_shape, axis_names = mesh_case
+    num_devices = math.prod(mesh_shape)
+    helper_util.skip_unless_supported(self, min_devices=num_devices)
+    mesh = _make_mesh(mesh_shape, axis_names)
+    x_expected = _make_compact_activation(num_devices, 512, seed=55)
+    local_spec = dataclasses.replace(x_expected.spec, row_size=1)
+    topk_expected = tuple(
+        _make_routing_tensor((num_devices, 1), dtype, seed=65 + i)
+        for i, (dtype, _) in enumerate(topk_specs)
+    )
+    topk_memory_spaces = tuple(space for _, space in topk_specs)
+
+    out_act, out_topk = _run_all_gather(
+        x_expected.data,
+        topk_expected,
+        local_spec=local_spec,
+        mesh=mesh,
+        gather_axes=axis_names,
+        topk_memory_spaces=topk_memory_spaces,
+    )
+    self.assertEqual(out_act.spec, x_expected.spec)
+    _assert_bit_exact(out_act.data, x_expected.data)
+    for actual, expected in zip(out_topk, topk_expected, strict=True):
+      if jnp.issubdtype(expected.dtype, jnp.floating):
+        # XLA:TPU may canonicalize -0.0 to +0.0 on 1-element float shards.
+        self.assertEqual(actual.dtype, expected.dtype)
+        np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+      else:
+        _assert_bit_exact(actual, expected)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="aligned_2x8", shape=(2, 8)),
+      dict(testcase_name="compacted_1x10", shape=(1, 10)),
+  )
+  def test_smem_all_gather_hands_off_to_routing_sort(
+      self, shape: tuple[int, int]
+  ):
+    if not packed_gather.supports_smem_topk():
+      self.skipTest("SMEM topk all-gather is not supported.")
+    helper_util.skip_unless_supported(self, min_devices=4)
+    mesh = _make_mesh((4,), ("ep",))
+    local_rows, topk = shape
+    global_rows = local_rows * mesh.size
+    num_experts = 64
+    size_local_groups = num_experts // mesh.size
+    tile_m = 8
+
+    x_expected = _make_compact_activation(global_rows, 512, seed=70)
+    local_spec = dataclasses.replace(x_expected.spec, row_size=local_rows)
+    topk_indices = jax.random.randint(
+        jax.random.key(71),
+        (global_rows, topk),
+        0,
+        num_experts,
+        dtype=jnp.int32,
+    )
+    ep_pspec = sharding.PartitionSpec("ep")
+    in_sharding = sharding.NamedSharding(mesh, ep_pspec)
+    x_sharded = jax.device_put(x_expected.data, in_sharding)
+    idx_sharded = jax.device_put(topk_indices, in_sharding)
+
+    def _run(space: pltpu.MemorySpace):
+      def _body(x_local, idx_local):
+        x_compact = arg.ActivationWrapper(
+            data=x_local, scale=None, spec=local_spec
+        )
+        _, (gathered_idx,) = packed_gather.all_gather_data(
+            x_compact,
+            (idx_local,),
+            axis_name=("ep",),
+            topk_memory_spaces=(space,),
+        )
+        group_offset = jnp.array(
+            [jax.lax.axis_index("ep") * size_local_groups], dtype=jnp.int32
+        )
+        res = route_kernel.routing_sort(
+            gathered_idx,
+            num_global_groups=num_experts,
+            size_local_groups=size_local_groups,
+            tile_m=tile_m,
+            group_offset=group_offset,
+            plan=route_plan_lib.RoutePlan(
+                method=route_plan_lib.RouteMethod.TC_SMEM
+            ),
+        )
+        if res.tile_metadata is None:
+          self.fail("Expected tile_metadata from TC_SMEM routing_sort.")
+        return (
+            res.gather.indices[None],
+            res.scatter.indices[None],
+            res.tile_metadata.gm_id_to_group_id[None],
+            res.tile_metadata.gm_id_to_m_offset[None],
+            res.tile_metadata.gm_id_to_num_rows[None],
+            res.tile_metadata.num_gm,
+        )
+
+      fn = jax.jit(
+          jax.shard_map(
+              _body,
+              mesh=mesh,
+              in_specs=(ep_pspec, ep_pspec),
+              out_specs=(ep_pspec,) * 6,
+              check_vma=False,
+          )
+      )
+      return jax.block_until_ready(fn(x_sharded, idx_sharded))
+
+    (
+        smem_gather,
+        smem_scatter,
+        smem_group_ids,
+        smem_m_offsets,
+        smem_rows,
+        smem_num_gm,
+    ) = _run(pltpu.SMEM)
+    (
+        hbm_gather,
+        hbm_scatter,
+        hbm_group_ids,
+        hbm_m_offsets,
+        hbm_rows,
+        hbm_num_gm,
+    ) = _run(pltpu.HBM)
+    _assert_bit_exact(smem_num_gm, hbm_num_gm)
+    num_rows = global_rows * topk
+    for shard in range(mesh.size):
+      num_gm = int(smem_num_gm[shard])
+      _assert_bit_exact(
+          smem_group_ids[shard, :num_gm], hbm_group_ids[shard, :num_gm]
+      )
+      _assert_bit_exact(
+          smem_m_offsets[shard, :num_gm], hbm_m_offsets[shard, :num_gm]
+      )
+      _assert_bit_exact(smem_rows[shard, :num_gm], hbm_rows[shard, :num_gm])
+      num_local_rows = int(jnp.sum(smem_rows[shard, :num_gm]))
+      tail_end = min(num_local_rows + tile_m, num_rows)
+      _assert_bit_exact(
+          smem_gather[shard, :tail_end], hbm_gather[shard, :tail_end]
+      )
+      _assert_bit_exact(
+          smem_scatter[shard, :tail_end], hbm_scatter[shard, :tail_end]
+      )
 
 
 if __name__ == "__main__":

@@ -189,3 +189,67 @@ class RoutingWrapper[T]:
         remote_axis=spec_lib.normalize_axis(remote_axis) or None,
     )
     return cls(indices=indices, spec=routing_spec)
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class TileMetadataWrapper[T]:
+  """Pre-computed GMM tile schedule tables paired with their static spec."""
+
+  gm_id_to_group_id: T
+  gm_id_to_m_offset: T
+  gm_id_to_num_rows: T
+  num_gm: T
+  spec: spec_lib.TileMetadataSpec = dataclasses.field(
+      metadata=dict(static=True)
+  )
+
+  def __post_init__(self) -> None:
+    if not isinstance(self.gm_id_to_group_id, jax.Array):
+      return
+    expected_shape = (self.spec.max_num_gm,)
+    for name, arr in (
+        ("gm_id_to_group_id", self.gm_id_to_group_id),
+        ("gm_id_to_m_offset", self.gm_id_to_m_offset),
+        ("gm_id_to_num_rows", self.gm_id_to_num_rows),
+    ):
+      assert isinstance(arr, jax.Array)
+      if arr.shape != expected_shape or arr.dtype != jnp.int32:
+        raise ValueError(
+            f"{name} must have shape {expected_shape} and dtype int32. Got"
+            f" shape={arr.shape}, dtype={arr.dtype}."
+        )
+    assert isinstance(self.num_gm, jax.Array)
+    if self.num_gm.shape != (1,) or self.num_gm.dtype != jnp.int32:
+      raise ValueError(
+          "num_gm must have shape (1,) and dtype int32. Got"
+          f" shape={self.num_gm.shape}, dtype={self.num_gm.dtype}."
+      )
+
+  @classmethod
+  def create(
+      cls,
+      *,
+      gm_id_to_group_id: T,
+      gm_id_to_m_offset: T,
+      gm_id_to_num_rows: T,
+      num_gm: T,
+      num_rows: int,
+      num_global_groups: int,
+      size_local_groups: int,
+      tile_m: int,
+  ) -> Self:
+    """Builds a tile-metadata wrapper paired with its validated spec."""
+    metadata_spec = spec_lib.TileMetadataSpec(
+        num_rows=num_rows,
+        num_global_groups=num_global_groups,
+        size_local_groups=size_local_groups,
+        tile_m=tile_m,
+    )
+    return cls(
+        gm_id_to_group_id=gm_id_to_group_id,
+        gm_id_to_m_offset=gm_id_to_m_offset,
+        gm_id_to_num_rows=gm_id_to_num_rows,
+        num_gm=num_gm,
+        spec=metadata_spec,
+    )
