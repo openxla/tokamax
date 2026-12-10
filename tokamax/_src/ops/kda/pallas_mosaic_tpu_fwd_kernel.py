@@ -48,10 +48,12 @@ from tokamax._src.ops.kda.utils import (
     align_up,
     canonicalize_packed_segment_ids,
     causal_conv1d_silu_fwd_bt,
+    chunk_local_cumsum_vector,
     compute_packed_chunk_metadata,
     exp2,
     get_chain_precision,
     get_interpret,
+    l2norm_fwd,
     prepare_chunk_indices,
 )
 
@@ -3017,6 +3019,284 @@ def chunk_kda_fwd_custom(
   return output, residuals
 
 
+# =============================================================================
+# Single-kernel scalar-gate forward
+# =============================================================================
+
+# Each grid step `(batch, value-head group, chunk)` runs the intra-chunk solve,
+# the output and the state update for HB value heads, keeping the state in
+# VMEM across chunks. With residuals it also writes `h` and `akk` in the
+# `GdnResiduals` layouts, so the GDN backward consumes them unchanged.
+
+_SINGLE_KERNEL_BT = 64
+# fp32 temporaries per value head at K + V = 256.
+_SINGLE_KERNEL_TEMP_BYTES_PER_HEAD = 480 * 1024
+
+_NN = (((2,), (1,)), ((0,), (0,)))  # [H, M, D] x [H, D, N] -> [H, M, N]
+_TN = (((1,), (1,)), ((0,), (0,)))  # [H, D, M] x [H, D, N] -> [H, M, N]
+
+
+def _head_mm(a, b, dims, precision=jax.lax.Precision.DEFAULT):
+  """Head-batched matmul with fp32 accumulation; bf16 inputs at DEFAULT."""
+  if precision == jax.lax.Precision.DEFAULT:
+    a, b, precision = a.astype(jnp.bfloat16), b.astype(jnp.bfloat16), None
+  else:
+    a, b = a.astype(jnp.float32), b.astype(jnp.float32)
+  return jax.lax.dot_general(
+      a, b, dims, precision=precision, preferred_element_type=jnp.float32
+  )
+
+
+def _split_heads(x, num_heads):
+  """`[BT, N * D]` -> `[N, BT, D]` via lane-aligned slices."""
+  d = x.shape[-1] // num_heads
+  return jnp.stack([x[:, i * d : (i + 1) * d] for i in range(num_heads)])
+
+
+def _gdn_single_kernel(
+    q_ref,
+    k_ref,
+    v_ref,
+    gc_ref,
+    beta_ref,
+    o_ref,
+    *refs,
+    heads,
+    qk_heads,
+    scale,
+    use_qk_l2norm,
+    chain_precision,
+):
+  """One chunk of the scalar-gate GDN forward for a group of value heads."""
+  if len(refs) == 3:
+    h_ref, akk_ref, h_scr = refs
+  else:
+    (h_scr,) = refs
+    h_ref = akk_ref = None
+
+  @pl.when(pl.program_id(2) == 0)
+  def _():
+    h_scr[...] = jnp.zeros_like(h_scr)
+
+  q = _split_heads(q_ref[0], qk_heads)  # [HB_QK, BT, K]
+  k = _split_heads(k_ref[0], qk_heads)
+  if use_qk_l2norm:
+    q = l2norm_fwd(q)[0]
+    k = l2norm_fwd(k)[0]
+  v = _split_heads(v_ref[0], heads)  # [HB, BT, V]
+  gc = gc_ref[0, 0].T  # [HB, BT] log2-space chunk cumsum
+  beta = beta_ref[0, 0].T[..., None].astype(jnp.float32)  # [HB, BT, 1]
+  bt, v_dim = v.shape[1], v.shape[2]
+  repeats = heads // qk_heads
+
+  aqk, l = _scalar_gate_intra(
+      q, k, gc[..., None], beta, BT=bt, scale=scale, gqa_repeats=repeats
+  )
+  akk = tri_inv_xor_dnc(l)  # (I + L)^-1
+  if akk_ref is not None:
+    akk_ref[:, 0] = akk.astype(akk_ref.dtype)
+  if repeats > 1:
+    q = jnp.repeat(q, repeats, axis=0)
+    k = jnp.repeat(k, repeats, axis=0)
+
+  eg = jnp.exp2(gc)[..., None]
+  uw = _head_mm(akk, jnp.concatenate([v * beta, k * beta * eg], axis=2), _NN)
+  h = h_scr[...]  # state entering this chunk, [HB, K, V]
+  if h_ref is not None:
+    h_ref[:, 0, 0] = h.astype(h_ref.dtype)
+  if chain_precision == jax.lax.Precision.DEFAULT:
+    wh_qh = _head_mm(jnp.concatenate([uw[..., v_dim:], q * eg], axis=1), h, _NN)
+    w_h, q_h = wh_qh[:, :bt], wh_qh[:, bt:]
+  else:
+    w_h = _head_mm(uw[..., v_dim:], h, _NN, chain_precision)
+    q_h = _head_mm(q * eg, h, _NN)
+  v_new = uw[..., :v_dim] - w_h
+  o = q_h * scale + _head_mm(aqk, v_new, _NN)
+  o_ref[0] = jnp.concatenate(list(o), axis=-1).astype(o_ref.dtype)
+
+  g_last = gc[:, bt - 1 :]
+  h_scr[...] = jnp.exp2(g_last)[..., None] * h + _head_mm(
+      k * jnp.exp2(g_last - gc)[..., None], v_new, _TN, chain_precision
+  )
+
+
+def _single_kernel_vmem_bytes(heads, qk_heads, k_dim, v_dim, act_bytes):
+  """Conservative scoped VMEM estimate of one grid step, with residuals."""
+  bt = _SINGLE_KERNEL_BT
+  blocks = (
+      bt * (2 * qk_heads * k_dim + 2 * heads * v_dim) * act_bytes  # q, k, v, o
+      + 2 * bt * max(heads, 128) * 4  # gate cumsum, beta
+      + heads * (k_dim * v_dim + bt * max(bt, 128)) * act_bytes  # h, akk
+  )
+  temps = heads * _SINGLE_KERNEL_TEMP_BYTES_PER_HEAD * (k_dim + v_dim) // 256
+  return heads * k_dim * v_dim * 4 + 2 * blocks + temps
+
+
+def _single_kernel_heads(
+    num_qk_heads: int,
+    num_heads: int,
+    k_dim: int,
+    v_dim: int,
+    dtype: jax.typing.DTypeLike,
+    mini_batch: int | None,
+    vmem_limit_bytes: int | None = None,
+) -> int | None:
+  """Value heads per grid step of the single kernel, or None if none fits.
+
+  `mini_batch`, when given, is used as is. Otherwise picks the largest divisor
+  of `num_heads` that fits. A group must hold whole query/key heads.
+  """
+  if num_qk_heads <= 0 or num_heads % num_qk_heads:
+    return None
+  repeats = num_heads // num_qk_heads
+  candidates = (
+      [mini_batch]
+      if mini_batch is not None
+      else [d for d in range(num_heads, 0, -1) if num_heads % d == 0]
+  )
+  if vmem_limit_bytes is None:
+    vmem_limit_bytes = get_tpu_limits().vmem_limit_bytes
+  act_bytes = jnp.dtype(dtype).itemsize
+  for heads in candidates:
+    if (
+        num_heads % heads == 0
+        and heads % repeats == 0
+        and _single_kernel_vmem_bytes(
+            heads, heads // repeats, k_dim, v_dim, act_bytes
+        )
+        <= vmem_limit_bytes
+    ):
+      return heads
+  return None
+
+
+def _chunk_gdn_fwd_single_kernel(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    gate: jax.Array,
+    beta: jax.Array,
+    *,
+    scale: float,
+    use_qk_l2norm: bool,
+    use_beta_sigmoid_in_kernel: bool,
+    return_residuals: bool,
+    save_for_backward: bool,
+    heads_per_step: int,
+) -> tuple[tuple[jax.Array, None], GdnResiduals | None]:
+  """Scalar-gate GDN forward in one Pallas kernel, for `chunk_gdn_fwd_custom`.
+
+  Takes split `[B, T, H_QK, K]` queries/keys and `[B, T, H, V]` values with
+  `[B, T, H]` gate and beta, and returns what `chunk_gdn_fwd_custom` returns.
+  """
+  b, t, h_qk, k_dim = query.shape
+  _, _, h, v_dim = value.shape
+  bt = _SINGLE_KERNEL_BT
+  nt = t // bt
+  hb = heads_per_step
+  hb_qk = hb * h_qk // h
+  ng = h // hb
+  beta_act = (
+      jax.nn.sigmoid(beta.astype(jnp.float32))
+      if use_beta_sigmoid_in_kernel
+      else beta
+  )
+  g_cumsum = chunk_local_cumsum_vector(
+      gate.transpose(2, 0, 1)[..., None], bt, scale=RCP_LN2
+  )  # [H, B, T, 1], as `GdnResiduals.g_cumsum`
+  store = return_residuals and save_for_backward
+
+  def tokens_spec(width):
+    return pl.BlockSpec((1, bt, width), lambda i, j, s: (i, s, j))
+
+  # Per-group gate and beta, `[B, H // HB, T, HB]`.
+  group_spec = pl.BlockSpec((1, 1, bt, hb), lambda i, j, s: (i, j, s, 0))
+  out_shape = [jax.ShapeDtypeStruct((b, t, h * v_dim), query.dtype)]
+  out_specs = [tokens_spec(hb * v_dim)]
+  if store:
+    out_shape += [
+        jax.ShapeDtypeStruct((h, b, nt, k_dim, v_dim), query.dtype),
+        jax.ShapeDtypeStruct((h, b, t, bt), query.dtype),
+    ]
+    out_specs += [
+        pl.BlockSpec((hb, 1, 1, k_dim, v_dim), lambda i, j, s: (j, i, s, 0, 0)),
+        pl.BlockSpec((hb, 1, bt, bt), lambda i, j, s: (j, i, s, 0)),
+    ]
+  in_args = (
+      query.reshape(b, t, h_qk * k_dim),
+      key.reshape(b, t, h_qk * k_dim),
+      value.reshape(b, t, h * v_dim),
+      g_cumsum[..., 0].reshape(ng, hb, b, t).transpose(2, 0, 3, 1),
+      beta_act.reshape(b, t, ng, hb).transpose(0, 2, 1, 3),
+  )
+  tri_inv_matmuls = max(0, 2 * int(math.log2(bt)) - 3)
+  flops_per_chunk = (
+      4 * bt * bt * k_dim * h_qk // h
+      + 2 * bt * bt * (k_dim + 2 * v_dim)
+      + 2 * tri_inv_matmuls * bt * bt * bt
+      + 6 * bt * k_dim * v_dim
+  )
+  cost_estimate = pl.CostEstimate(
+      flops=h * b * nt * flops_per_chunk,
+      transcendentals=h * b * nt * (bt * bt + 2 * bt),
+      bytes_accessed=sum(x.size * x.dtype.itemsize for x in in_args)
+      + sum(s.size * jnp.dtype(s.dtype).itemsize for s in out_shape),
+  )
+  outs = pl.pallas_call(
+      functools.partial(
+          _gdn_single_kernel,
+          heads=hb,
+          qk_heads=hb_qk,
+          scale=scale,
+          use_qk_l2norm=use_qk_l2norm,
+          chain_precision=get_chain_precision(),
+      ),
+      out_shape=out_shape,
+      grid=(b, ng, nt),
+      in_specs=[
+          tokens_spec(hb_qk * k_dim),
+          tokens_spec(hb_qk * k_dim),
+          tokens_spec(hb * v_dim),
+          group_spec,
+          group_spec,
+      ],
+      out_specs=out_specs,
+      scratch_shapes=[pltpu.VMEM((hb, k_dim, v_dim), jnp.float32)],
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=("parallel", "parallel", "arbitrary"),
+          vmem_limit_bytes=get_tpu_limits().vmem_limit_bytes,
+      ),
+      cost_estimate=cost_estimate,
+      interpret=get_interpret(),
+      name="gdn_single_kernel_fwd",
+  )(*in_args)
+  output = (outs[0].reshape(b, t, h, v_dim), None)
+  if not return_residuals:
+    return output, None
+  residuals = GdnResiduals(
+      qkv_conv=None,
+      q=query if store else None,
+      k=key if store else None,
+      v=value if store else None,
+      beta=beta_act.transpose(2, 0, 1),
+      g_cumsum=g_cumsum if store else None,
+      akk=outs[2] if store else None,
+      h=outs[1] if store else None,
+      initial_state=None,
+      g_org=None,
+      a_log=None,
+      delta_time_bias=None,
+      qkv_raw=None,
+      conv_weight=None,
+      conv_bias=None,
+      segment_ids=None,
+      g_dtype_marker=jnp.zeros((), dtype=gate.dtype),
+      chunk_size=bt,
+      beta_dtype=jnp.dtype(beta.dtype).name,
+  )
+  return output, residuals
+
+
 @jaxtyping.jaxtyped
 def chunk_gdn_fwd_custom(
     query: Float[Array, "B T H_QK K"] | None,
@@ -3048,6 +3328,7 @@ def chunk_gdn_fwd_custom(
     return_residuals: bool = False,
     mini_batch: int | None = None,
     two_pass_bf16: bool = False,
+    single_kernel_fwd: bool | None = None,
     cp_checkpoint_name: str | None = None,
     precomputed_initial_state: Float[Array, "B H_V K V"] | None = None,
     precomputed_qkv_conv: Float[Array, "B T C_QKV"] | None = None,
@@ -3189,6 +3470,49 @@ def chunk_gdn_fwd_custom(
     assert query is not None and key is not None and value is not None
     B, T, _, _ = query.shape
     act_dtype = query.dtype
+
+  fused_heads = None
+  if single_kernel_fwd is not False and (
+      qkv_conv is None
+      and query is not None
+      and key is not None
+      and value is not None
+      and act_dtype == jnp.bfloat16
+      and segment_ids is None
+      and not _cp_active
+      and initial_state is None
+      and not output_final_state
+      and not use_gate_in_kernel
+      and a_log is None
+      and delta_time_bias is None
+      and not two_pass_bf16
+      and BT == _SINGLE_KERNEL_BT
+      and K % 128 == 0
+      and V % 128 == 0
+  ):
+    fused_heads = _single_kernel_heads(H_QK, H_V, K, V, act_dtype, mini_batch)
+  if single_kernel_fwd and fused_heads is None:
+    raise NotImplementedError(
+        "`single_kernel_fwd=True` needs bf16 split q/k/v at chunk size 64,"
+        " K and V multiples of 128, a head group that fits in VMEM, and no"
+        " conv1d, segment_ids, context parallelism, initial or final state,"
+        " in-kernel gate or two_pass_bf16."
+    )
+  if fused_heads is not None:
+    assert query is not None and key is not None and value is not None
+    return _chunk_gdn_fwd_single_kernel(
+        query,
+        key,
+        value,
+        gate,
+        beta,
+        scale=scale,
+        use_qk_l2norm=use_qk_l2norm,
+        use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+        return_residuals=return_residuals,
+        save_for_backward=save_for_backward,
+        heads_per_step=fused_heads,
+    )
 
   interpret = get_interpret()
   can_native_qkv = (

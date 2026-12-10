@@ -333,6 +333,28 @@ class RaggedDotTest(parameterized.TestCase):
         lowered_cfg = jax.jit(dot_fn).lower(lhs, rhs, group_sizes)
         self.assertIn("custom_call", lowered_cfg.as_text("stablehlo"))
 
+      # Backward lowering on CPU also bypasses device checks when an explicit
+      # implementation is specified.
+      lowered_grad = jax.jit(
+          jax.grad(
+              lambda lhs_, rhs_, gs: jnp.sum(dot_fn(lhs_, rhs_, gs)),
+              argnums=(0, 1),
+          )
+      ).lower(lhs, rhs, group_sizes)
+      self.assertIn("custom_call", lowered_grad.as_text("stablehlo"))
+
+    if "mosaic_tpu" in api.IMPLEMENTATIONS:
+      def dot_v1_fn(lhs, rhs, group_sizes):
+        return api.ragged_dot(lhs, rhs, group_sizes, implementation="mosaic")
+
+      lowered_v1_grad = jax.jit(
+          jax.grad(
+              lambda lhs_, rhs_, gs: jnp.sum(dot_v1_fn(lhs_, rhs_, gs)),
+              argnums=(0, 1),
+          )
+      ).lower(lhs, rhs, group_sizes)
+      self.assertIn("custom_call", lowered_v1_grad.as_text("stablehlo"))
+
 
 class RaggedDotImplementationTest(test_base.RaggedDotTestBase):
 

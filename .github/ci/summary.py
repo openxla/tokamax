@@ -31,13 +31,10 @@ COMPAT_JOB_NAME = re.compile(
     r'compat-tests \((?P<runner>[^,]+), (?P<shard>.+)\)'
 )
 
-# Worst-first, so a shard's row reports its worst runner. `success` last means
-# a shard is only green when every runner it ran on was.
+# Shard conclusions ordered worst-first.
 SEVERITY = ('failure', 'timed_out', 'cancelled', 'skipped', 'success')
 
-# What each conclusion is called in the table. `None` is a job that exists but
-# has not finished, which `if: always()` makes possible if a runner is still
-# winding down as the aggregate job starts.
+# Table text for conclusions. None represents an in-progress job.
 RESULT_TEXT = {
     'success': 'pass',
     'failure': 'FAIL',
@@ -68,8 +65,7 @@ def duration_minutes(started: object, completed: object) -> float | None:
         completed.replace('Z', '+00:00')
     ) - datetime.datetime.fromisoformat(started.replace('Z', '+00:00'))
   except ValueError:
-    # Same rule as a malformed line: a timestamp this does not understand
-    # costs that shard its number, not the report its table.
+    # Skip unparseable timestamps rather than failing the summary.
     return None
   return delta.total_seconds() / 60
 
@@ -96,9 +92,7 @@ def parse_jobs(
     try:
       job = json.loads(line)
     except json.JSONDecodeError:
-      # One malformed line must not cost the whole summary. Skipping it makes
-      # its shard read as "not run", which is visible; raising would replace
-      # the table with a stack trace.
+      # Skip malformed lines rather than failing the summary table.
       continue
     match = name_re.fullmatch(job.get('name', ''))
     if not match:
@@ -187,8 +181,7 @@ def render(jobs: dict[str, dict[str, dict[str, object]]]) -> list[str]:
       rows.append((name, result, claimed, None, None, None))
       continue
     minutes, slowest = actual
-    # Rounded the way the table records it, so the drift is the number that
-    # would change if `minutes` were updated from this run, not a fraction.
+    # Round to whole minutes matching shards.py table precision.
     rounded = max(1, round(minutes))
     drift = None if claimed is None else rounded - claimed
     rows.append((name, result, claimed, rounded, drift, slowest))
@@ -199,9 +192,7 @@ def render(jobs: dict[str, dict[str, dict[str, object]]]) -> list[str]:
       f'{n} {RESULT_TEXT.get(r, r)}' for r, n in sorted(counts.items())
   )
   headline = f'{len(rows)} shards ran: {tally}' if rows else 'No shards ran.'
-  # The shards this run did not touch are a count, not rows. They are still
-  # worth stating: it is the one number that says selection narrowed, and a
-  # reader who expected their shard to run needs to see that it did not.
+  # Report unselected shards as a summary count rather than table rows.
   if absent:
     headline += f' ({absent} not selected)'
   out += [headline, '']
@@ -268,8 +259,7 @@ def render_compat(jobs: dict[str, dict[str, dict[str, object]]]) -> list[str]:
     jobs: As `parse_jobs` returns with `COMPAT_JOB_NAME`.
 
   Returns:
-    Lines of markdown, or none if no compat bin ran. Which shards a bin held
-    is in its job log: the jobs API only has the title.
+    Lines of markdown, or empty list if no compat bin ran.
   """
   rows = [
       (name, runner, record)
@@ -309,9 +299,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     argv: Unused; present so this matches the other scripts here.
 
   Returns:
-    Zero. This reports and must never be the reason a run goes red: the
-    verdict is the `Check results` step, and a summary that failed the job
-    would turn a green run red over a table.
+    Zero. Always exits cleanly to avoid failing the CI run over summary
+    reporting.
   """
   del argv
   lines = sys.stdin.readlines()

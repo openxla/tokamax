@@ -1,0 +1,47 @@
+{
+  "{\"x\":\"bf16[512,1024]\",\"weights\":{\"norm_scale\":\"bf16[1024]\",\"w_pre\":\"bf16[1024,4]\",\"b_pre\":\"bf16[4]\",\"alpha_pre\":\"bf16[1]\",\"w_post\":\"bf16[1024,4]\",\"b_post\":\"bf16[4]\",\"alpha_post\":\"bf16[1]\",\"w_res\":\"bf16[1024,24]\",\"b_res\":\"bf16[24]\",\"alpha_res\":\"bf16[1]\"},\"permutations\":\"f32[24,4,4]\",\"rms_epsilon\":1e-6,\"pre_mapping_epsilon\":1e-6,\"return_residuals\":false}": {
+    "{\"block_size\":256,\"fwd_pipeline_blocks\":1,\"fwd_strip_tokens\":128,\"fwd_band_width\":256}": {
+      "compile_time_ms": 490.38557801395655,
+      "lower_time_ms": 753.6346879787743,
+      "evaluation_times_ms": [
+        0.016,
+        0.015,
+        0.015,
+        0.015,
+        0.016
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3.660288
+    }
+  },
+  "{\"x\":\"bf16[8192,2048]\",\"weights\":{\"norm_scale\":\"bf16[2048]\",\"w_pre\":\"bf16[2048,4]\",\"b_pre\":\"bf16[4]\",\"alpha_pre\":\"bf16[1]\",\"w_post\":\"bf16[2048,4]\",\"b_post\":\"bf16[4]\",\"alpha_post\":\"bf16[1]\",\"w_res\":\"bf16[2048,24]\",\"b_res\":\"bf16[24]\",\"alpha_res\":\"bf16[1]\"},\"permutations\":\"f32[24,4,4]\",\"rms_epsilon\":1e-6,\"pre_mapping_epsilon\":1e-6,\"return_residuals\":false}": {
+    "{\"block_size\":512,\"fwd_pipeline_blocks\":2,\"fwd_strip_tokens\":128,\"fwd_band_width\":128}": {
+      "compile_time_ms": 1250.694916001521,
+      "lower_time_ms": 1760.32392506022,
+      "evaluation_times_ms": [
+        0.205,
+        0.205,
+        0.204,
+        0.205,
+        0.205
+      ],
+      "metadata": {},
+      "peak_memory_mb": 87.589376
+    }
+  },
+  "{\"x\":\"bf16[196608,2048]\",\"weights\":{\"norm_scale\":\"bf16[2048]\",\"w_pre\":\"bf16[2048,4]\",\"b_pre\":\"bf16[4]\",\"alpha_pre\":\"bf16[1]\",\"w_post\":\"bf16[2048,4]\",\"b_post\":\"bf16[4]\",\"alpha_post\":\"bf16[1]\",\"w_res\":\"bf16[2048,24]\",\"b_res\":\"bf16[24]\",\"alpha_res\":\"bf16[1]\"},\"permutations\":\"f32[24,4,4]\",\"rms_epsilon\":1e-6,\"pre_mapping_epsilon\":1e-6,\"return_residuals\":false}": {
+    "{\"block_size\":768,\"fwd_pipeline_blocks\":2,\"fwd_strip_tokens\":1536,\"fwd_band_width\":256}": {
+      "compile_time_ms": 1904.445771011524,
+      "lower_time_ms": 1865.8240160439163,
+      "evaluation_times_ms": [
+        4.56,
+        4.559,
+        4.56,
+        4.561,
+        4.559
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2074.24768
+    }
+  }
+}

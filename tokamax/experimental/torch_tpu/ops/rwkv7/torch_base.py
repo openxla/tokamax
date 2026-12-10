@@ -198,10 +198,8 @@ class _Rwkv7Vjp[Config](torch_op.TorchOp[Config]):
     return {
         "residuals": (
             jax.ShapeDtypeStruct((b_sz, h_sz, nt, tt, tt), q_meta.dtype),
-            jax.ShapeDtypeStruct(
-                (b_sz, h_sz, nt, tt, k_dim + v_dim), jnp.float32
-            ),
-            jax.ShapeDtypeStruct((b_sz, h_sz, nt, k_dim, v_dim), jnp.float32),
+            jax.ShapeDtypeStruct((b_sz, h_sz, nt, tt, v_dim), jnp.float32),
+            jax.ShapeDtypeStruct((b_sz, h_sz, nt, v_dim, k_dim), jnp.float32),
         ),
         "out": (out_struct, None),
         "dout": (out_struct, None),
@@ -247,10 +245,22 @@ class _Rwkv7[Config](torch_op.TorchOp[Config]):
     out_struct, _ = derived["out"]
     a_ab_inv_struct, merged_out_struct, s_in_struct = derived["residuals"]
     return (
-        q.new_empty(out_struct.shape),
-        q.new_empty(a_ab_inv_struct.shape),
-        q.new_empty(merged_out_struct.shape, dtype=torch.float32),
-        q.new_empty(s_in_struct.shape, dtype=torch.float32),
+        q.new_empty(
+            out_struct.shape,
+            dtype=torch_utils.to_torch_dtype(out_struct.dtype),
+        ),
+        q.new_empty(
+            a_ab_inv_struct.shape,
+            dtype=torch_utils.to_torch_dtype(a_ab_inv_struct.dtype),
+        ),
+        q.new_empty(
+            merged_out_struct.shape,
+            dtype=torch_utils.to_torch_dtype(merged_out_struct.dtype),
+        ),
+        q.new_empty(
+            s_in_struct.shape,
+            dtype=torch_utils.to_torch_dtype(s_in_struct.dtype),
+        ),
     )
 
   @override

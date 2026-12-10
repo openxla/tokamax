@@ -12,12 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Monolithic MoE entry point that computes routing and invokes modular MoE."""
 
 import jax
 from jax import sharding
-from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
+from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.layer import modular
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 
@@ -46,8 +45,7 @@ def apply_scoring_fn(scoring_fn: str, x: jax.Array) -> jax.Array:
         "ep_axis",
         "use_sp",
         "reduce_output",
-        "moe_plan",
-        "gmm_plan",
+        "plan",
     )
 )
 def gated_routing_moe(
@@ -64,15 +62,14 @@ def gated_routing_moe(
     mesh: sharding.Mesh,
     activation: str,
     scoring_fn: str,
-    tp_axis: str | None,
-    ep_axis: str | None,
+    tp_axis: tensor_spec.AxisSpec,
+    ep_axis: tensor_spec.AxisSpec,
     use_sp: bool = False,
     reduce_output: bool = True,
-    moe_plan: moe_plan_lib.RoutingMoEPlan | None = None,
-    gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
+    plan: moe_plan_lib.RoutingMoEPlan | None = None,
     ep_shard_idx: jax.Array | None = None,
 ) -> jax.Array:
-  """Route tokens in hidden_states into each experts based on routing.
+  """Route tokens in hidden_state into each experts based on routing.
 
   Args:
     hidden_states: [num_tokens, hidden_size]
@@ -91,12 +88,11 @@ def gated_routing_moe(
     mesh: mesh to perform moe.
     activation: activation function to perform on the output of w1.
     scoring_fn: scoring function to apply on gating_output.
-    tp_axis: tensor parallelism axis name.
-    ep_axis: expert parallelism axis name.
+    tp_axis: tensor parallelism mesh axis name(s).
+    ep_axis: expert parallelism mesh axis name(s).
     use_sp: use sequence parallelism.
     reduce_output: reduce output across devices.
-    moe_plan: optional MoE layer execution plan.
-    gmm_plan: optional GMM kernel execution plan.
+    plan: optional MoE layer execution plan.
     ep_shard_idx: optional int32 [num_shards] that holds each ep_shard's index.
 
   Returns:
@@ -124,7 +120,6 @@ def gated_routing_moe(
       ep_axis=ep_axis,
       use_sp=use_sp,
       reduce_output=reduce_output,
-      moe_plan=moe_plan,
-      gmm_plan=gmm_plan,
+      plan=plan,
       ep_shard_idx=ep_shard_idx,
   )

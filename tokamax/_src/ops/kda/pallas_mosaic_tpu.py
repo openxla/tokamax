@@ -14,6 +14,7 @@
 # ==============================================================================
 """Experimental Pallas/Mosaic TPU implementation of Kimi Delta Attention."""
 
+import contextlib
 import dataclasses
 from typing import Annotated, Any, ClassVar
 
@@ -81,6 +82,9 @@ class Config:
   per-chunk `h` (plus KDA `v_new`) in `float32` (doubling saved `h` residual
   memory unless `rematerialize_for_backward=True`), while returning outputs in
   the input activation dtype.
+  `single_kernel_fwd` selects the GDN forward: `None` uses the single-kernel
+  forward when the call supports it, `False` keeps the two-kernel forward and
+  `True` requires the single-kernel forward.
   """
 
   chunk_size: Annotated[int, pydantic.Field(gt=0)] = 64
@@ -89,6 +93,7 @@ class Config:
   rematerialize_for_backward: bool = False
   residual_checkpoint_name: str | None = None
   two_pass_bf16: bool = False
+  single_kernel_fwd: bool | None = None
 
 
 def _resolve_safe_gate(
@@ -218,7 +223,15 @@ def _call_with_selective_checkpoint_vjp(
   ):
     raise NotImplementedError("This op does not support symbolic shapes.")
   ba = op_self.bind(*args, return_residuals=False, **kwargs)
-  if not (op_self.bypass_device_check or op.config_lib.cross_compile.value):
+  propagate_bypass = (
+      op_self.bypass_device_check or op.is_bypass_device_check_enabled()
+  )
+  bypass_ctx = (
+      op.bypass_device_check_context
+      if propagate_bypass
+      else contextlib.nullcontext
+  )
+  if not (propagate_bypass or op.config_lib.cross_compile.value):
     devices = op.infer_devices(ba) or {op.backend.get_default_device()}
     for device in devices:
       if not op_self.supported_on(device):
@@ -251,13 +264,17 @@ def _call_with_selective_checkpoint_vjp(
   def f(*arrs: jax.Array) -> base.Output:
     call_args, call_kwargs = unflatten_inputs(arrs)
     call_kwargs["return_residuals"] = False
-    with op._tokamax_metadata(_metadata_json(call_args, call_kwargs)):  # pylint: disable=protected-access
+    # pylint: disable-next=protected-access
+    meta_ctx = op._tokamax_metadata(_metadata_json(call_args, call_kwargs))
+    with meta_ctx, bypass_ctx():
       return op_self._fwd(*call_args, config=config, **call_kwargs)[0]  # pylint: disable=protected-access
 
   def fwd(*arrs: jax.Array):
     call_args, call_kwargs = unflatten_inputs(arrs)
     call_kwargs["return_residuals"] = True
-    with op._tokamax_metadata(_metadata_json(call_args, call_kwargs)):  # pylint: disable=protected-access
+    # pylint: disable-next=protected-access
+    meta_ctx = op._tokamax_metadata(_metadata_json(call_args, call_kwargs))
+    with meta_ctx, bypass_ctx():
       out, res = op_self._fwd(*call_args, config=config, **call_kwargs)  # pylint: disable=protected-access
     return out, op.Residuals(call_args, call_kwargs, out, res)
 
@@ -265,9 +282,16 @@ def _call_with_selective_checkpoint_vjp(
     call_args = full_res.args
     call_kwargs = dict(full_res.kwargs)
     call_kwargs.pop("return_residuals", None)
-    grads = op_self.vjp(
-        full_res.residuals, full_res.out, dout, *call_args, **call_kwargs
-    )
+    if op_self.autotuning_cache_miss_fallback is not None:
+      fallback_ctx = op.config_lib.autotuning_cache_miss_fallback(
+          op_self.autotuning_cache_miss_fallback
+      )
+    else:
+      fallback_ctx = contextlib.nullcontext()
+    with fallback_ctx, bypass_ctx():
+      grads = op_self.vjp(
+          full_res.residuals, full_res.out, dout, *call_args, **call_kwargs
+      )
     grads_ba = ba.signature.bind_partial(**grads)
     in_args = ba.signature.bind_partial(*call_args, **call_kwargs).arguments
     for k_name, v_val in in_args.items():
@@ -1442,6 +1466,18 @@ class PallasMosaicTpuGatedDeltaNet(base.GatedDeltaNet[Config, Any]):
         for mb in (8, 16, 32)
         if mb <= heads and heads % mb == 0 and mb % gqa_repeats == 0
     ) or (None,)
+    # Also tries the two-kernel forward where the single-kernel one applies.
+    single_kernel_candidate = (
+        args.get("qkv") is None
+        and act_dtype == jnp.bfloat16
+        and segment_ids is None
+        and not cp_enabled
+        and args.get("initial_state") is None
+        and not args.get("output_final_state")
+        and not args.get("use_gate_in_kernel")
+        and key_dim % 128 == 0
+        and val_dim % 128 == 0
+    )
     configs = set()
     for cs in chunk_sizes:
       cs_mbs = _valid_autotune_mini_batches(
@@ -1455,6 +1491,10 @@ class PallasMosaicTpuGatedDeltaNet(base.GatedDeltaNet[Config, Any]):
       )
       for mb in cs_mbs:
         configs.add(Config(chunk_size=cs, mini_batch=mb))
+        if cs == 64 and single_kernel_candidate:
+          configs.add(
+              Config(chunk_size=cs, mini_batch=mb, single_kernel_fwd=False)
+          )
     return configs
 
   @override
@@ -1581,6 +1621,7 @@ class PallasMosaicTpuGatedDeltaNet(base.GatedDeltaNet[Config, Any]):
         return_residuals=return_residuals,
         mini_batch=config.mini_batch,
         two_pass_bf16=config.two_pass_bf16,
+        single_kernel_fwd=config.single_kernel_fwd,
         cp_checkpoint_name=cp_ckpt_name,
     )
     if ckpt_name is not None:
@@ -1725,6 +1766,7 @@ class PallasMosaicTpuGatedDeltaNetVjp(
           return_residuals=True,
           mini_batch=config.mini_batch,
           two_pass_bf16=effective_two_pass,
+          single_kernel_fwd=config.single_kernel_fwd,
           precomputed_initial_state=residuals.initial_state,
           precomputed_qkv_conv=residuals.qkv_conv,
           precomputed_qkv_raw=residuals.qkv_raw,

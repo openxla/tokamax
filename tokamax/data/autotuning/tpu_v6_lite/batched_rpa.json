@@ -1,5 +1,5 @@
 {
-  "{\"queries\":\"bf16[16,32,128]\",\"keys\":\"f8_e4m3fn[16,8,128]\",\"values\":\"f8_e4m3fn[16,8,128]\",\"kv_cache\":\"f8_e4m3fn[512,256,16,128]\",\"kv_lens\":\"i32[16]\",\"page_indices\":\"i32[256]\",\"cu_q_lens\":\"i32[17]\",\"distribution\":\"i32[3]\",\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"return_residuals\":false}": {
+  "{\"queries\":\"bf16[16,32,128]\",\"keys\":\"f8_e4m3fn[16,8,128]\",\"values\":\"f8_e4m3fn[16,8,128]\",\"kv_cache\":\"f8_e4m3fn[512,256,16,128]\",\"kv_lens\":\"i32[16]\",\"page_indices\":\"i32[256]\",\"cu_q_lens\":\"i32[17]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
     "{}": {
       "compile_time_ms": 661.4628760144114,
       "lower_time_ms": 66.69769203290343,
@@ -14,7 +14,7 @@
       "peak_memory_mb": 1208.273952
     }
   },
-  "{\"queries\":\"bf16[16,32,128]\",\"keys\":\"f8_e4m3fn[16,8,128]\",\"values\":\"f8_e4m3fn[16,8,128]\",\"kv_cache\":\"f8_e4m3fn[512,256,16,128]\",\"kv_lens\":\"i32[16]\",\"page_indices\":\"i32[256]\",\"cu_q_lens\":\"i32[17]\",\"distribution\":\"i32[3]\",\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"return_residuals\":true}": {
+  "{\"queries\":\"bf16[16,32,128]\",\"keys\":\"f8_e4m3fn[16,8,128]\",\"values\":\"f8_e4m3fn[16,8,128]\",\"kv_cache\":\"f8_e4m3fn[512,256,16,128]\",\"kv_lens\":\"i32[16]\",\"page_indices\":\"i32[256]\",\"cu_q_lens\":\"i32[17]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":true}": {
     "{}": {
       "compile_time_ms": 786.850828999377,
       "lower_time_ms": 69.73290700079815,
@@ -29,7 +29,7 @@
       "peak_memory_mb": 1208.273952
     }
   },
-  "{\"queries\":\"bf16[64,32,128]\",\"keys\":\"f8_e4m3fn[64,8,128]\",\"values\":\"f8_e4m3fn[64,8,128]\",\"kv_cache\":\"f8_e4m3fn[2048,256,16,128]\",\"kv_lens\":\"i32[64]\",\"page_indices\":\"i32[1024]\",\"cu_q_lens\":\"i32[65]\",\"distribution\":\"i32[3]\",\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"return_residuals\":false}": {
+  "{\"queries\":\"bf16[64,32,128]\",\"keys\":\"f8_e4m3fn[64,8,128]\",\"values\":\"f8_e4m3fn[64,8,128]\",\"kv_cache\":\"f8_e4m3fn[2048,256,16,128]\",\"kv_lens\":\"i32[64]\",\"page_indices\":\"i32[1024]\",\"cu_q_lens\":\"i32[65]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
     "{}": {
       "compile_time_ms": 774.3845218792558,
       "lower_time_ms": 67.40719312801957,
@@ -44,7 +44,7 @@
       "peak_memory_mb": 4833.047072
     }
   },
-  "{\"queries\":\"bf16[64,32,128]\",\"keys\":\"f8_e4m3fn[64,8,128]\",\"values\":\"f8_e4m3fn[64,8,128]\",\"kv_cache\":\"f8_e4m3fn[2048,256,16,128]\",\"kv_lens\":\"i32[64]\",\"page_indices\":\"i32[1024]\",\"cu_q_lens\":\"i32[65]\",\"distribution\":\"i32[3]\",\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"return_residuals\":true}": {
+  "{\"queries\":\"bf16[64,32,128]\",\"keys\":\"f8_e4m3fn[64,8,128]\",\"values\":\"f8_e4m3fn[64,8,128]\",\"kv_cache\":\"f8_e4m3fn[2048,256,16,128]\",\"kv_lens\":\"i32[64]\",\"page_indices\":\"i32[1024]\",\"cu_q_lens\":\"i32[65]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":true}": {
     "{}": {
       "compile_time_ms": 803.2585168257356,
       "lower_time_ms": 77.03802501782775,
@@ -59,7 +59,7 @@
       "peak_memory_mb": 4833.047072
     }
   },
-  "{\"queries\":\"bf16[256,32,128]\",\"keys\":\"f8_e4m3fn[256,8,128]\",\"values\":\"f8_e4m3fn[256,8,128]\",\"kv_cache\":\"f8_e4m3fn[8192,256,16,128]\",\"kv_lens\":\"i32[256]\",\"page_indices\":\"i32[4096]\",\"cu_q_lens\":\"i32[257]\",\"distribution\":\"i32[3]\",\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"return_residuals\":false}": {
+  "{\"queries\":\"bf16[256,32,128]\",\"keys\":\"f8_e4m3fn[256,8,128]\",\"values\":\"f8_e4m3fn[256,8,128]\",\"kv_cache\":\"f8_e4m3fn[8192,256,16,128]\",\"kv_lens\":\"i32[256]\",\"page_indices\":\"i32[4096]\",\"cu_q_lens\":\"i32[257]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
     "{}": {
       "compile_time_ms": 798.7525629578158,
       "lower_time_ms": 64.83258598018438,
@@ -74,7 +74,7 @@
       "peak_memory_mb": 19332.118048
     }
   },
-  "{\"queries\":\"bf16[256,32,128]\",\"keys\":\"f8_e4m3fn[256,8,128]\",\"values\":\"f8_e4m3fn[256,8,128]\",\"kv_cache\":\"f8_e4m3fn[8192,256,16,128]\",\"kv_lens\":\"i32[256]\",\"page_indices\":\"i32[4096]\",\"cu_q_lens\":\"i32[257]\",\"distribution\":\"i32[3]\",\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"return_residuals\":true}": {
+  "{\"queries\":\"bf16[256,32,128]\",\"keys\":\"f8_e4m3fn[256,8,128]\",\"values\":\"f8_e4m3fn[256,8,128]\",\"kv_cache\":\"f8_e4m3fn[8192,256,16,128]\",\"kv_lens\":\"i32[256]\",\"page_indices\":\"i32[4096]\",\"cu_q_lens\":\"i32[257]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":true}": {
     "{}": {
       "compile_time_ms": 772.8595389053226,
       "lower_time_ms": 62.61459505185485,
@@ -89,7 +89,7 @@
       "peak_memory_mb": 19332.118048
     }
   },
-  "{\"queries\":\"bf16[4096,32,128]\",\"keys\":\"f8_e4m3fn[4096,8,128]\",\"values\":\"f8_e4m3fn[4096,8,128]\",\"kv_cache\":\"f8_e4m3fn[256,256,16,128]\",\"kv_lens\":\"i32[1]\",\"page_indices\":\"i32[16]\",\"cu_q_lens\":\"i32[2]\",\"distribution\":\"i32[3]\",\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"return_residuals\":false}": {
+  "{\"queries\":\"bf16[4096,32,128]\",\"keys\":\"f8_e4m3fn[4096,8,128]\",\"values\":\"f8_e4m3fn[4096,8,128]\",\"kv_cache\":\"f8_e4m3fn[256,256,16,128]\",\"kv_lens\":\"i32[1]\",\"page_indices\":\"i32[16]\",\"cu_q_lens\":\"i32[2]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
     "{}": {
       "compile_time_ms": 1733.8244429556653,
       "lower_time_ms": 64.55348909366876,
@@ -104,7 +104,7 @@
       "peak_memory_mb": 11089.78384
     }
   },
-  "{\"queries\":\"bf16[4096,32,128]\",\"keys\":\"f8_e4m3fn[4096,8,128]\",\"values\":\"f8_e4m3fn[4096,8,128]\",\"kv_cache\":\"f8_e4m3fn[256,256,16,128]\",\"kv_lens\":\"i32[1]\",\"page_indices\":\"i32[16]\",\"cu_q_lens\":\"i32[2]\",\"distribution\":\"i32[3]\",\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"return_residuals\":true}": {
+  "{\"queries\":\"bf16[4096,32,128]\",\"keys\":\"f8_e4m3fn[4096,8,128]\",\"values\":\"f8_e4m3fn[4096,8,128]\",\"kv_cache\":\"f8_e4m3fn[256,256,16,128]\",\"kv_lens\":\"i32[1]\",\"page_indices\":\"i32[16]\",\"cu_q_lens\":\"i32[2]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":true}": {
     "{}": {
       "compile_time_ms": 1608.269971999107,
       "lower_time_ms": 64.0009290073067,
@@ -119,6 +119,381 @@
       "peak_memory_mb": 11089.78384
     }
   },
-  "{\"queries\":\"bf16[2056,32,128]\",\"keys\":\"f8_e4m3fn[2056,8,128]\",\"values\":\"f8_e4m3fn[2056,8,128]\",\"kv_cache\":\"f8_e4m3fn[1024,256,16,128]\",\"kv_lens\":\"i32[9]\",\"page_indices\":\"i32[144]\",\"cu_q_lens\":\"i32[10]\",\"distribution\":\"i32[3]\",\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"return_residuals\":false}": {},
-  "{\"queries\":\"bf16[2056,32,128]\",\"keys\":\"f8_e4m3fn[2056,8,128]\",\"values\":\"f8_e4m3fn[2056,8,128]\",\"kv_cache\":\"f8_e4m3fn[1024,256,16,128]\",\"kv_lens\":\"i32[9]\",\"page_indices\":\"i32[144]\",\"cu_q_lens\":\"i32[10]\",\"distribution\":\"i32[3]\",\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"return_residuals\":true}": {}
+  "{\"queries\":\"bf16[2056,32,128]\",\"keys\":\"f8_e4m3fn[2056,8,128]\",\"values\":\"f8_e4m3fn[2056,8,128]\",\"kv_cache\":\"f8_e4m3fn[1024,256,16,128]\",\"kv_lens\":\"i32[9]\",\"page_indices\":\"i32[144]\",\"cu_q_lens\":\"i32[10]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {},
+  "{\"queries\":\"bf16[2056,32,128]\",\"keys\":\"f8_e4m3fn[2056,8,128]\",\"values\":\"f8_e4m3fn[2056,8,128]\",\"kv_cache\":\"f8_e4m3fn[1024,256,16,128]\",\"kv_lens\":\"i32[9]\",\"page_indices\":\"i32[144]\",\"cu_q_lens\":\"i32[10]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":true}": {},
+  "{\"queries\":\"bf16[16,32,256]\",\"keys\":\"f8_e4m3fn[16,2,256]\",\"values\":\"f8_e4m3fn[16,2,256]\",\"kv_cache\":\"f8_e4m3fn[256,256,2,4,128]\",\"kv_lens\":\"i32[16]\",\"page_indices\":\"i32[256]\",\"cu_q_lens\":\"i32[17]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 884.3858698382974,
+      "lower_time_ms": 66.5881298482418,
+      "evaluation_times_ms": [
+        20.642,
+        20.642,
+        20.647,
+        20.677,
+        20.655
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4631.074336
+    }
+  },
+  "{\"queries\":\"bf16[16,8,256]\",\"keys\":\"f8_e4m3fn[16,1,256]\",\"values\":\"f8_e4m3fn[16,1,256]\",\"kv_cache\":\"f8_e4m3fn[256,256,1,4,128]\",\"kv_lens\":\"i32[16]\",\"page_indices\":\"i32[256]\",\"cu_q_lens\":\"i32[17]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 825.8947776630521,
+      "lower_time_ms": 73.80251120775938,
+      "evaluation_times_ms": [
+        7.937,
+        7.935,
+        7.93,
+        7.933,
+        7.932
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1279.422496
+    }
+  },
+  "{\"queries\":\"bf16[16,4,256]\",\"keys\":\"f8_e4m3fn[16,1,256]\",\"values\":\"f8_e4m3fn[16,1,256]\",\"kv_cache\":\"f8_e4m3fn[256,256,1,4,128]\",\"kv_lens\":\"i32[16]\",\"page_indices\":\"i32[256]\",\"cu_q_lens\":\"i32[17]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 735.1938895881176,
+      "lower_time_ms": 69.87609062343836,
+      "evaluation_times_ms": [
+        5.837,
+        5.836,
+        5.837,
+        5.836,
+        5.838
+      ],
+      "metadata": {},
+      "peak_memory_mb": 742.48144
+    }
+  },
+  "{\"queries\":\"bf16[64,32,256]\",\"keys\":\"f8_e4m3fn[64,2,256]\",\"values\":\"f8_e4m3fn[64,2,256]\",\"kv_cache\":\"f8_e4m3fn[1024,256,2,4,128]\",\"kv_lens\":\"i32[64]\",\"page_indices\":\"i32[1024]\",\"cu_q_lens\":\"i32[65]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 949.3784699589014,
+      "lower_time_ms": 69.04890201985836,
+      "evaluation_times_ms": [
+        88.038,
+        88.804,
+        87.955,
+        88.043,
+        88.389
+      ],
+      "metadata": {},
+      "peak_memory_mb": 18524.234272
+    }
+  },
+  "{\"queries\":\"bf16[64,8,256]\",\"keys\":\"f8_e4m3fn[64,1,256]\",\"values\":\"f8_e4m3fn[64,1,256]\",\"kv_cache\":\"f8_e4m3fn[1024,256,1,4,128]\",\"kv_lens\":\"i32[64]\",\"page_indices\":\"i32[1024]\",\"cu_q_lens\":\"i32[65]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 932.9612692818046,
+      "lower_time_ms": 66.36494025588036,
+      "evaluation_times_ms": [
+        34.761,
+        34.612,
+        34.762,
+        34.815,
+        34.699
+      ],
+      "metadata": {},
+      "peak_memory_mb": 5117.633568
+    }
+  },
+  "{\"queries\":\"bf16[64,4,256]\",\"keys\":\"f8_e4m3fn[64,1,256]\",\"values\":\"f8_e4m3fn[64,1,256]\",\"kv_cache\":\"f8_e4m3fn[1024,256,1,4,128]\",\"kv_lens\":\"i32[64]\",\"page_indices\":\"i32[1024]\",\"cu_q_lens\":\"i32[65]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 734.9528489867225,
+      "lower_time_ms": 65.36278501152992,
+      "evaluation_times_ms": [
+        23.865,
+        23.872,
+        23.864,
+        23.871,
+        23.867
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2969.881632
+    }
+  },
+  "{\"queries\":\"bf16[256,8,256]\",\"keys\":\"f8_e4m3fn[256,1,256]\",\"values\":\"f8_e4m3fn[256,1,256]\",\"kv_cache\":\"f8_e4m3fn[4096,256,1,4,128]\",\"kv_lens\":\"i32[256]\",\"page_indices\":\"i32[4096]\",\"cu_q_lens\":\"i32[257]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 825.1895090797916,
+      "lower_time_ms": 64.26429597195238,
+      "evaluation_times_ms": [
+        142.649,
+        142.159,
+        142.164,
+        141.889,
+        142.524
+      ],
+      "metadata": {},
+      "peak_memory_mb": 20470.470688
+    }
+  },
+  "{\"queries\":\"bf16[256,4,256]\",\"keys\":\"f8_e4m3fn[256,1,256]\",\"values\":\"f8_e4m3fn[256,1,256]\",\"kv_cache\":\"f8_e4m3fn[4096,256,1,4,128]\",\"kv_lens\":\"i32[256]\",\"page_indices\":\"i32[4096]\",\"cu_q_lens\":\"i32[257]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 1139.0425770077854,
+      "lower_time_ms": 61.10320694278926,
+      "evaluation_times_ms": [
+        97.941,
+        97.503,
+        97.688,
+        97.78,
+        97.657
+      ],
+      "metadata": {},
+      "peak_memory_mb": 11879.482912
+    }
+  },
+  "{\"queries\":\"bf16[2,32,256]\",\"keys\":\"f8_e4m3fn[2,2,256]\",\"values\":\"f8_e4m3fn[2,2,256]\",\"kv_cache\":\"f8_e4m3fn[512,256,2,4,128]\",\"kv_lens\":\"i32[2]\",\"page_indices\":\"i32[512]\",\"cu_q_lens\":\"i32[3]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 860.8724740042817,
+      "lower_time_ms": 66.36643900128547,
+      "evaluation_times_ms": [
+        43.057,
+        42.985,
+        42.929,
+        42.793,
+        42.828
+      ],
+      "metadata": {},
+      "peak_memory_mb": 9261.1144
+    }
+  },
+  "{\"queries\":\"bf16[111,16,256]\",\"keys\":\"f8_e4m3fn[111,1,256]\",\"values\":\"f8_e4m3fn[111,1,256]\",\"kv_cache\":\"f8_e4m3fn[3552,256,1,4,128]\",\"kv_lens\":\"i32[111]\",\"page_indices\":\"i32[3552]\",\"cu_q_lens\":\"i32[112]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 956.7629732191563,
+      "lower_time_ms": 62.13537324219942,
+      "evaluation_times_ms": [
+        182.367,
+        183.306,
+        182.863,
+        182.374,
+        182.747
+      ],
+      "metadata": {},
+      "peak_memory_mb": 32620.750368
+    }
+  },
+  "{\"queries\":\"bf16[178,8,256]\",\"keys\":\"f8_e4m3fn[178,1,256]\",\"values\":\"f8_e4m3fn[178,1,256]\",\"kv_cache\":\"f8_e4m3fn[5696,256,1,4,128]\",\"kv_lens\":\"i32[178]\",\"page_indices\":\"i32[5696]\",\"cu_q_lens\":\"i32[179]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 1688.3821710944176,
+      "lower_time_ms": 87.0159468613565,
+      "evaluation_times_ms": [
+        193.553,
+        192.77,
+        193.329,
+        193.626,
+        193.51
+      ],
+      "metadata": {},
+      "peak_memory_mb": 28418.531872
+    }
+  },
+  "{\"queries\":\"bf16[257,2,256]\",\"keys\":\"f8_e4m3fn[257,1,256]\",\"values\":\"f8_e4m3fn[257,1,256]\",\"kv_cache\":\"f8_e4m3fn[8224,256,1,4,128]\",\"kv_lens\":\"i32[257]\",\"page_indices\":\"i32[8224]\",\"cu_q_lens\":\"i32[258]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 1393.5438338667154,
+      "lower_time_ms": 60.60437019914389,
+      "evaluation_times_ms": [
+        162.237,
+        162.198,
+        161.807,
+        162.017,
+        162.032
+      ],
+      "metadata": {},
+      "peak_memory_mb": 12938.639904
+    }
+  },
+  "{\"queries\":\"bf16[512,2,256]\",\"keys\":\"f8_e4m3fn[512,1,256]\",\"values\":\"f8_e4m3fn[512,1,256]\",\"kv_cache\":\"f8_e4m3fn[16384,256,1,4,128]\",\"kv_lens\":\"i32[512]\",\"page_indices\":\"i32[16384]\",\"cu_q_lens\":\"i32[513]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 1359.1099940240383,
+      "lower_time_ms": 61.89811509102583,
+      "evaluation_times_ms": [
+        324.309,
+        324.232,
+        323.865,
+        325.474,
+        325.342
+      ],
+      "metadata": {},
+      "peak_memory_mb": 25771.205152
+    }
+  },
+  "{\"queries\":\"bf16[2048,32,256]\",\"keys\":\"f8_e4m3fn[2048,2,256]\",\"values\":\"f8_e4m3fn[2048,2,256]\",\"kv_cache\":\"f8_e4m3fn[8,256,2,4,128]\",\"kv_lens\":\"i32[1]\",\"page_indices\":\"i32[8]\",\"cu_q_lens\":\"i32[2]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 1199.3478919994232,
+      "lower_time_ms": 64.15494900011254,
+      "evaluation_times_ms": [
+        93.719,
+        93.844,
+        93.901,
+        93.838,
+        93.785
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2761.966624
+    }
+  },
+  "{\"queries\":\"bf16[2048,8,256]\",\"keys\":\"f8_e4m3fn[2048,1,256]\",\"values\":\"f8_e4m3fn[2048,1,256]\",\"kv_cache\":\"f8_e4m3fn[8,256,1,4,128]\",\"kv_lens\":\"i32[1]\",\"page_indices\":\"i32[8]\",\"cu_q_lens\":\"i32[2]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 1453.4172979992945,
+      "lower_time_ms": 64.56709899975976,
+      "evaluation_times_ms": [
+        21.723,
+        21.722,
+        21.724,
+        21.721,
+        21.718
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4316.996128
+    }
+  },
+  "{\"queries\":\"bf16[2048,4,256]\",\"keys\":\"f8_e4m3fn[2048,1,256]\",\"values\":\"f8_e4m3fn[2048,1,256]\",\"kv_cache\":\"f8_e4m3fn[8,256,1,4,128]\",\"kv_lens\":\"i32[1]\",\"page_indices\":\"i32[8]\",\"cu_q_lens\":\"i32[2]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 3253.1082619998415,
+      "lower_time_ms": 61.07779700050742,
+      "evaluation_times_ms": [
+        10.086,
+        10.088,
+        10.086,
+        10.087,
+        10.085
+      ],
+      "metadata": {},
+      "peak_memory_mb": 550.511648
+    }
+  },
+  "{\"queries\":\"bf16[4096,32,256]\",\"keys\":\"f8_e4m3fn[4096,2,256]\",\"values\":\"f8_e4m3fn[4096,2,256]\",\"kv_cache\":\"f8_e4m3fn[16,256,2,4,128]\",\"kv_lens\":\"i32[1]\",\"page_indices\":\"i32[16]\",\"cu_q_lens\":\"i32[2]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 2659.6446799994737,
+      "lower_time_ms": 65.79605800015997,
+      "evaluation_times_ms": [
+        379.018,
+        379.129,
+        379.32,
+        378.81,
+        379.171
+      ],
+      "metadata": {},
+      "peak_memory_mb": 10892.635168
+    }
+  },
+  "{\"queries\":\"bf16[4096,8,256]\",\"keys\":\"f8_e4m3fn[4096,1,256]\",\"values\":\"f8_e4m3fn[4096,1,256]\",\"kv_cache\":\"f8_e4m3fn[16,256,1,4,128]\",\"kv_lens\":\"i32[1]\",\"page_indices\":\"i32[16]\",\"cu_q_lens\":\"i32[2]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 3285.469520999868,
+      "lower_time_ms": 62.392338000790915,
+      "evaluation_times_ms": [
+        111.171,
+        111.415,
+        111.284,
+        111.155,
+        110.735
+      ],
+      "metadata": {},
+      "peak_memory_mb": 27961.338912
+    }
+  },
+  "{\"queries\":\"bf16[4096,4,256]\",\"keys\":\"f8_e4m3fn[4096,1,256]\",\"values\":\"f8_e4m3fn[4096,1,256]\",\"kv_cache\":\"f8_e4m3fn[16,256,1,4,128]\",\"kv_lens\":\"i32[1]\",\"page_indices\":\"i32[16]\",\"cu_q_lens\":\"i32[2]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 3332.2778628207743,
+      "lower_time_ms": 68.5901278629899,
+      "evaluation_times_ms": [
+        29.745,
+        29.745,
+        29.744,
+        29.744,
+        29.744
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1101.048864
+    }
+  },
+  "{\"queries\":\"bf16[8192,4,256]\",\"keys\":\"f8_e4m3fn[8192,1,256]\",\"values\":\"f8_e4m3fn[8192,1,256]\",\"kv_cache\":\"f8_e4m3fn[32,256,1,4,128]\",\"kv_lens\":\"i32[1]\",\"page_indices\":\"i32[32]\",\"cu_q_lens\":\"i32[2]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 2974.924633745104,
+      "lower_time_ms": 63.59237292781472,
+      "evaluation_times_ms": [
+        98.646,
+        98.64,
+        98.645,
+        98.644,
+        98.641
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2214.607392
+    }
+  },
+  "{\"queries\":\"bf16[1,32,256]\",\"keys\":\"f8_e4m3fn[1,2,256]\",\"values\":\"f8_e4m3fn[1,2,256]\",\"kv_cache\":\"f8_e4m3fn[36,256,2,4,128]\",\"kv_lens\":\"i32[1]\",\"page_indices\":\"i32[36]\",\"cu_q_lens\":\"i32[2]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 541.7146789841354,
+      "lower_time_ms": 67.82559398561716,
+      "evaluation_times_ms": [
+        0.834,
+        0.834,
+        0.833,
+        0.834,
+        0.833
+      ],
+      "metadata": {},
+      "peak_memory_mb": 320.912416
+    }
+  },
+  "{\"queries\":\"bf16[4,32,256]\",\"keys\":\"f8_e4m3fn[4,2,256]\",\"values\":\"f8_e4m3fn[4,2,256]\",\"kv_cache\":\"f8_e4m3fn[144,256,2,4,128]\",\"kv_lens\":\"i32[4]\",\"page_indices\":\"i32[144]\",\"cu_q_lens\":\"i32[5]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 2244.414043612778,
+      "lower_time_ms": 96.8497870489955,
+      "evaluation_times_ms": [
+        10.104,
+        10.106,
+        10.104,
+        10.103,
+        10.106
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2604.819488
+    }
+  },
+  "{\"queries\":\"bf16[8,32,256]\",\"keys\":\"f8_e4m3fn[8,2,256]\",\"values\":\"f8_e4m3fn[8,2,256]\",\"kv_cache\":\"f8_e4m3fn[288,256,2,4,128]\",\"kv_lens\":\"i32[8]\",\"page_indices\":\"i32[288]\",\"cu_q_lens\":\"i32[9]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 2311.3870872184634,
+      "lower_time_ms": 95.67066747695208,
+      "evaluation_times_ms": [
+        22.86,
+        22.952,
+        22.83,
+        22.858,
+        22.875
+      ],
+      "metadata": {},
+      "peak_memory_mb": 5209.618464
+    }
+  },
+  "{\"queries\":\"bf16[16,32,256]\",\"keys\":\"f8_e4m3fn[16,2,256]\",\"values\":\"f8_e4m3fn[16,2,256]\",\"kv_cache\":\"f8_e4m3fn[576,256,2,4,128]\",\"kv_lens\":\"i32[16]\",\"page_indices\":\"i32[576]\",\"cu_q_lens\":\"i32[17]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 836.028169374913,
+      "lower_time_ms": 68.49454995244741,
+      "evaluation_times_ms": [
+        48.156,
+        48.163,
+        48.271,
+        48.275,
+        48.368
+      ],
+      "metadata": {},
+      "peak_memory_mb": 10419.216416
+    }
+  },
+  "{\"queries\":\"bf16[32,32,256]\",\"keys\":\"f8_e4m3fn[32,2,256]\",\"values\":\"f8_e4m3fn[32,2,256]\",\"kv_cache\":\"f8_e4m3fn[1152,256,2,4,128]\",\"kv_lens\":\"i32[32]\",\"page_indices\":\"i32[1152]\",\"cu_q_lens\":\"i32[33]\",\"distribution\":\"i32[3]\",\"attention_sink\":null,\"sm_scale\":1.0,\"sliding_window\":null,\"soft_cap\":null,\"mask_value\":null,\"use_per_token_scale\":false,\"per_token_scale_dtype\":null,\"q_scale\":null,\"k_scale\":null,\"v_scale\":null,\"dynamic_k_scale\":null,\"dynamic_v_scale\":null,\"chunk_prefill_size\":null,\"decode_block_sizes\":null,\"prefill_block_sizes\":null,\"vmem_limit_bytes\":null,\"debug_mode\":false,\"out_dtype\":null,\"use_causal_mask\":true,\"skip_kv_update\":false,\"kv_layout\":\"HEAD_ALONG_SUBLANE\",\"decode_query_size\":1,\"cp_group_size\":null,\"cp_rank\":null,\"attention_scope\":\"FULL\",\"return_lse\":false,\"quantize_p\":false,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 998.1656540185213,
+      "lower_time_ms": 60.60466496273875,
+      "evaluation_times_ms": [
+        97.591,
+        97.997,
+        97.966,
+        97.502,
+        98.148
+      ],
+      "metadata": {},
+      "peak_memory_mb": 20838.410272
+    }
+  }
 }

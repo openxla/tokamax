@@ -89,6 +89,11 @@ class PallasMosaicGpuFlashAttention(base.DotProductAttention[Config, Key]):
       vjp_ = vjp.PallasMosaicGpuFlashAttentionVjp()
       object.__setattr__(self, "vjp", vjp_)
 
+    if self.rescale_threshold <= 0.0:
+      raise ValueError(
+          f"rescale_threshold must be positive, got {self.rescale_threshold}."
+      )
+
   @jaxtyping.jaxtyped
   @override
   def _fwd(
@@ -236,6 +241,7 @@ class PallasMosaicGpuFlashAttention(base.DotProductAttention[Config, Key]):
       f = lambda *args, f=f: combine_partial_results(*f(*args))  # pyrefly: ignore[bad-argument-type]
 
     out, residuals = base.vmap_batch_dims(f)(*args)
+    out = out.astype(out_dtype)
     if not return_residuals:
       residuals = None
     if config.fold_q_sequence_heads:
@@ -259,4 +265,8 @@ class PallasMosaicGpuFlashAttention(base.DotProductAttention[Config, Key]):
 
   @override
   def supported_on(self, device: jax.Device) -> bool:
-    return gpu_utils.has_mosaic_gpu_support(device)
+    return gpu_utils.has_mosaic_gpu_support(device) and (
+        gpu_utils.is_sm80(device)
+        or gpu_utils.is_sm90(device)
+        or gpu_utils.is_sm100(device)
+    )

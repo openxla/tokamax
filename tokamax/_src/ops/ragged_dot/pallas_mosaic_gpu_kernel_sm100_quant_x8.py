@@ -15,6 +15,7 @@
 """Ragged dot Pallas-Mosaic-GPU Quantized Kernel (Blackwell)."""
 
 import dataclasses
+import functools
 from absl import logging
 import jax
 from jax import lax
@@ -485,8 +486,9 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
     cluster_idx = lax.axis_index("x")
     is_lead_block = cluster_idx == 0
 
-    @plgpu.nd_loop((linear_grid,), collective_axes=("sm",))
-    def mn_loop(loop_info: plgpu.NDLoopInfo):
+    wg = jax.lax.axis_index("wg")
+
+    def mn_loop(loop_info: plgpu.NDLoopInfo, *, wg_id: int):
       (lin_idx,) = loop_info.index
       local_index = loop_info.local_index
       tid_m, tid_n = plgpu.planar_snake(
@@ -495,18 +497,12 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
           config.grid_minor_dim,
           config.grid_tile_width,
       )
-      group_id = group_id_gmem[tid_m]
-      start_within_block = start_within_block_gmem[tid_m]
-      actual_size = actual_size_gmem[tid_m]
-      block_start = block_start_gmem[tid_m]
-      block_start = pl.multiple_of(block_start, align_tile)
-      slice_m = pl.ds(block_start, cluster_block_m)
       slice_n = pl.ds(tid_n * cluster_block_n + cluster_idx * block_n, block_n)
-      wg = jax.lax.axis_index("wg")
 
-      @pl.when(wg == _MAIN_WG)
       def _mma_tma_wg():
-        kernel_config.set_max_registers(kernel_config.main_wg_regs)
+        group_id = group_id_gmem[tid_m]
+        block_start = pl.multiple_of(block_start_gmem[tid_m], align_tile)
+        slice_m = pl.ds(block_start, cluster_block_m)
 
         @plgpu.warp_map
         def _per_warp(warp_id):
@@ -642,10 +638,7 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
                   collective_axis="x" if collective else None,
               )
 
-      @pl.when(wg < _DEQ_WG)
       def _deq_wg():
-        kernel_config.set_max_registers(kernel_config.deq_wg_regs)
-
         tile_offset = local_index * num_k_iters
         # Barrier phases are tracked per thread, so each barrier slot must
         # always be waited on by the same warpgroup. Warpgroup `wg` takes the
@@ -701,9 +694,7 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
           with jax.named_scope("arrive"):
             plgpu.barrier_arrive(w_tmem_ready_barrier.at[w_slot])
 
-      @pl.when(wg == _STORE_WG)
       def _store_wg():
-        kernel_config.set_max_registers(kernel_config.store_wg_regs)
         acc_dtype = jnp.float32
         acc_carry = plgpu.layout_cast(
             jnp.zeros((block_n, cluster_block_m), dtype=acc_dtype),
@@ -767,6 +758,10 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
         if activation is not None:
           acc_carry = activation(acc_carry)
 
+        start_within_block = start_within_block_gmem[tid_m]
+        actual_size = actual_size_gmem[tid_m]
+        block_start = pl.multiple_of(block_start_gmem[tid_m], align_tile)
+
         with jax.named_scope("acc -> SMEM"):
           if out_scales_smem is None:
             out_smem.T[...] = plgpu.layout_cast(
@@ -827,6 +822,28 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
               ns=slice_n,
               max_rows=min(cluster_block_m, m),
           )
+
+      if wg_id == _MAIN_WG:
+        _mma_tma_wg()
+      elif wg_id == _STORE_WG:
+        _store_wg()
+      else:
+        _deq_wg()
+
+    def run_wg(is_wg: jax.Array, max_regs: int, wg_id: int):
+      @pl.when(is_wg)
+      def _():
+        kernel_config.set_max_registers(max_regs)
+        plgpu.nd_loop((linear_grid,), collective_axes=("sm",))(
+            functools.partial(mn_loop, wg_id=wg_id)
+        )
+
+    # Each warpgroup sets its register budget once and runs its own tile loop.
+    # In a shared loop, warpgroups with different budgets merge at every tile.
+    run_wg(wg == _MAIN_WG, kernel_config.main_wg_regs, _MAIN_WG)
+    # Every dequant warpgroup (`wg < _DEQ_WG`) runs the `_deq_wg` loop.
+    run_wg(wg < _DEQ_WG, kernel_config.deq_wg_regs, 0)
+    run_wg(wg == _STORE_WG, kernel_config.store_wg_regs, _STORE_WG)
 
   def kernel_entry(*refs):
     w_tmem = plgpu.TMEM(
@@ -982,7 +999,7 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
       group_info.start_within_block,
       group_info.actual_size,
       group_info.block_start,
-      (group_info.actual_size > 0).sum().astype(jnp.int32),
+      group_info.num_non_empty_blocks,
   )
   if epilogue_quant_dtype is not None:
     qvalue, scales = out

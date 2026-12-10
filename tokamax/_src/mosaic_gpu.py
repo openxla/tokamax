@@ -17,6 +17,7 @@
 from collections.abc import Callable
 import dataclasses
 import functools
+import inspect
 import math
 from typing import Any, cast, overload
 
@@ -460,12 +461,29 @@ def _persistent_kernel(
 
     def wrapped_body(*refs, **scratch_ref_kwargs):
 
-      def grid_loop[T](init_carry: T = None) -> Callable[[Callable[..., T]], T]:
-        return lambda body: loop_fn(init_carry=init_carry)(
-            functools.partial(body, refs)
-        )
+      def run_body(loop_fn):
 
-      return body(grid_loop, **scratch_ref_kwargs)
+        def grid_loop[T](
+            init_carry: T = None,
+        ) -> Callable[[Callable[..., T]], T]:
+          return lambda body: loop_fn(init_carry=init_carry)(
+              functools.partial(body, refs)
+          )
+
+        return body(grid_loop, **scratch_ref_kwargs)
+
+      if "allocations" not in inspect.signature(loop_fn).parameters:
+        return run_body(loop_fn)
+
+      # The loop state is allocated once, so that each thread can run its own
+      # `grid_loop`.
+      return pl.run_scoped(
+          lambda allocs: run_body(
+              functools.partial(loop_fn, allocations=allocs)
+          ),
+          allocs=loop_fn().get_allocations(),
+          collective_axes=kwargs.get("thread_name"),
+      )
 
     return plgpu.kernel(
         wrapped_body,
@@ -562,16 +580,3 @@ def not_persistent_grid_loop_kernel(
     return body(grid_loop, **kwargs)
 
   return plgpu.kernel(wrapped_body, grid_names=grid_names, **kwargs)
-
-
-def store(ref, value, *, optimized: bool = True) -> None:
-  """Stores `value` to `ref`, like `plgpu.store`.
-
-  Only the OSS export calls this; internal code calls `plgpu.store` directly.
-  JAX 0.11.2 has no `plgpu.store`, and there assigning through the ref already
-  does an unoptimized store.
-  """
-  if jax.__version_info__ >= (0, 12, 0):
-    plgpu.store(ref, value, optimized=optimized)
-  else:
-    ref[...] = value

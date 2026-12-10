@@ -228,8 +228,9 @@ unfused path.
         when `lhs` or `out` is fused in `gmm_v2` (and when `lhs` or `rhs` is
         fused in `tgmm_v2`).
     *   When `out` is fused, `out_size_n` (and `size_k` for `tgmm_v2`) must be
-        aligned to `num_lanes` (128) / tile size, and only single-output
-        epilogues are supported.
+        aligned to `num_lanes` (128) / tile size. Multi-output epilogues are
+        supported in `gmm_v2`; `tgmm_v2` currently supports single-output
+        epilogues only.
     *   `partial_sum` is not supported with fusion.
     *   Fused `rhs` in `gmm_v2` is not supported together with `fuse_act` or
         sub-byte packed weights.
@@ -342,16 +343,16 @@ rather than calling low-level `fuser` APIs directly:
     Returns `(fn, values, values_type)` where `values` is the tuple of HBM
     arrays closed over by the prologue and `values_type` holds their
     `ShapeDtypeStruct`s.
-*   **Unpack a single-output epilogue**:
+*   **Unpack an output epilogue**:
 
     ```python
-    out_fn, out_values, out_values_type, out_init = (
+    out_fn, out_values, out_values_type, out_inits = (
         fuser_adapter.unpack_output_fusion(out_fusions, raw_out_type)
     )
     ```
 
-    Unwraps Pallas Fuser's 1-tuple output convention into a single
-    `ShapeDtypeStruct` (`out_init`) and raises `NotImplementedError` on
+    Normalizes Pallas Fuser's output into a non-empty tuple of
+    `ShapeDtypeStruct`s (`out_inits`), supporting both single-output and
     multi-output epilogues.
 *   **Pull an input `BlockSpec` backward through a prologue**:
 
@@ -368,7 +369,7 @@ rather than calling low-level `fuser` APIs directly:
 *   **Push and pull an output `BlockSpec` through an epilogue**:
 
     ```python
-    pulled_out_fn, out_fusion_input_specs, final_out_spec = (
+    pulled_out_fn, out_fusion_input_specs, final_out_specs = (
         fuser_adapter.push_pull_block_spec(
             out_fn,
             out_spec,
@@ -383,8 +384,9 @@ rather than calling low-level `fuser` APIs directly:
     `fuser_adapter.push_pull_block_spec` handles shape-preserving reductions
     with size-1 broadcasts (such as `RMSNorm` epilogues that trip raw
     `fuser.push_block_spec`), verifies that the pulled spec matches the kernel's
-    written `out_spec`, unwraps the 1-tuple return value, and maintains
-    compatibility across supported JAX releases.
+    written `out_spec`, normalizes `final_out_specs` and `pulled_out_fn`'s
+    return value to tuples (length `>= 1`), and maintains compatibility across
+    supported JAX releases.
 
 #### Step 4: Wire Pulled Specs and Callbacks Into the Pallas Kernel
 
@@ -413,9 +415,10 @@ rather than calling low-level `fuser` APIs directly:
     # Prologue: compute the input tile from prefetched VMEM refs.
     tiled_lhs = lhs_fn(pids, (), tuple(r[...] for r in lhs_val_refs))
 
-    # Epilogue: transform the accumulated output tile before storing.
+    # Epilogue: transform the accumulated output tile into a tuple of output
+    # tiles before storing.
     out_vals = tuple(r[...] for r in tiled_out_fusion_input_refs)
-    out_tile = out_fn(pids, (), out_vals, acc_tile)
+    out_tiles = out_fn(pids, (), out_vals, acc_tile)
     ```
 
 #### Common Pitfalls
@@ -431,9 +434,10 @@ rather than calling low-level `fuser` APIs directly:
     `out_fn` *before* applying the zero mask so non-zero epilogues (like
     `+ bias`) do not corrupt masked rows.
 *   **`pl.kernel` with `Sequence` `out_type`**: `pl.kernel` unpacks a `tuple` or
-    `list` `out_type` into multiple positional `out_ref` arguments. Using
-    `fuser_adapter.unpack_output_fusion` keeps single-output `out_init` as a
-    bare `ShapeDtypeStruct`.
+    `list` `out_type` into multiple positional `out_ref` arguments. Wrap fused
+    output types in a custom `@jax.tree_util.register_dataclass` container (such
+    as `FusedOutRefs` in `gmm_v2.py`) so `pl.kernel` still passes a single
+    `out_ref` argument regardless of the number of epilogue outputs.
 *   **Host-side padding vs. fused shapes**: Because Pallas Fuser does not have a
     `lax.pad` rule or unaligned `lax.slice` push/pull rules, validate alignment
     requirements early in your fusion spec's `prepare()` method and raise

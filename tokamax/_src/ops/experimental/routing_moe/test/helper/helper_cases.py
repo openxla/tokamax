@@ -213,11 +213,24 @@ PROD_CASES = (
         (4, 8, 12, 16384),
         shardings=(MoESharding(tp=4),),
     ),
-    # Dual-core MoE-TP=2 serving (all 512 experts, 384-wide intermediate
-    # slice): 16 = decode at 16 sequences, 4096 = one 2 x 2K prefill step.
+    # Dual-core MoE-TP=2 serving (all 512 experts, 320->384 padded intermediate
+    # slice): decode (4, 16, 64) and prefill (2048, 4096).
     *_prod_sweep(
         helper_shapes.QWEN_38_FLASH_NEXT,
-        (16, 4096),
+        (4, 16, 64, 2048, 4096),
         shardings=(MoESharding(tp=2),),
+    ),
+    # Dual-core EP=2 serving (256 experts/core, 640-wide intermediate) across
+    # decode, prefill, and skewed prefill loads.
+    *_prod_sweep(
+        helper_shapes.QWEN_38_FLASH_NEXT,
+        (4, 16, 64, 2048, 4096),
+        shardings=(MoESharding(ep=2),),
+    ),
+    *_prod_sweep(
+        helper_shapes.QWEN_38_FLASH_NEXT,
+        (4096,),
+        shardings=(MoESharding(ep=2),),
+        max_to_mean_loads=(2.0, 4.0),
     ),
 )

@@ -57,6 +57,7 @@ def _make_rpa_spec(
     prefill_kv_lens: Sequence[int] | None = None,
     q_dtype: jax.typing.DTypeLike = jnp.bfloat16,
     kv_cache_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
+    kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
     project: str = "qwen3.5",
     tags: tuple[arg_spec.Tag, ...] = ("primary", "ci_tests"),
 ) -> arg_spec.ArgSpec:
@@ -130,24 +131,19 @@ def _make_rpa_spec(
   values = jax.ShapeDtypeStruct(
       (total_q_len, num_kv_heads, head_dim), kv_cache_dtype
   )
-  kv_packing = 32 // jax.dtypes.itemsize_bits(kv_cache_dtype)
-  num_folds = configs.num_lane_folds_in_head_dim(
-      head_dim,
-      jnp.dtype(kv_cache_dtype),
-      configs.KVLayout.HEAD_ALONG_SUBLANE,
-      128,
-  )
-  folded_head_dim = _cdiv(head_dim // num_folds, 128) * 128
-  kv_cache = jax.ShapeDtypeStruct(
-      (
-          total_num_pages,
-          page_size,
-          _cdiv(num_kv_heads * 2 * num_folds, kv_packing),
-          kv_packing,
-          folded_head_dim,
-      ),
-      kv_cache_dtype,
-  )
+  kv_cache_shape = configs.LayoutConfig(
+      num_q_heads=num_q_heads,
+      num_kv_heads=num_kv_heads,
+      head_dim=head_dim,
+      page_size=page_size,
+      dtype_q=jnp.dtype(q_dtype),
+      dtype_kv=jnp.dtype(kv_cache_dtype),
+      dtype_out=jnp.dtype(q_dtype),
+      kv_layout=kv_layout,
+      _num_lanes=128,
+      _num_sublanes=8,
+  ).kv_cache_shape(total_num_pages)
+  kv_cache = jax.ShapeDtypeStruct(kv_cache_shape, kv_cache_dtype)
 
   # Concrete integer metadata arrays (critical for valid kernel execution).
   kv_lens = HashableNPArray(np.array(kv_lens_list, dtype=np.int32))
@@ -165,6 +161,7 @@ def _make_rpa_spec(
           page_indices=page_indices,
           cu_q_lens=cu_q_lens,
           distribution=distribution,
+          kv_layout=kv_layout,
       ),
       project=project,
       name=name,

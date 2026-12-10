@@ -79,7 +79,10 @@ class PallasTpuSparseMla(base.SparseMla[Config]):
     tpu_info = pltpu.get_tpu_info()
     kernel_fn = (
         pallas_mosaic_tpu_tc_kernel.sparse_ragged_paged_attention
-        if tpu_info.generation >= 8 or tpu_info.sparse_core is None
+        if (
+            tpu_info.chip_version == pltpu.ChipVersion.TPU_8I
+            or tpu_info.sparse_core is None
+        )
         else pallas_mosaic_tpu_kernel.sparse_ragged_paged_attention
     )
     return (

@@ -1,0 +1,47 @@
+{
+  "{\"x\":\"bf16[512,1024]\",\"weights\":{\"norm_scale\":\"bf16[1024]\",\"w_pre\":\"bf16[1024,4]\",\"b_pre\":\"bf16[4]\",\"alpha_pre\":\"bf16[1]\",\"w_post\":\"bf16[1024,4]\",\"b_post\":\"bf16[4]\",\"alpha_post\":\"bf16[1]\",\"w_res\":\"bf16[1024,24]\",\"b_res\":\"bf16[24]\",\"alpha_res\":\"bf16[1]\"},\"permutations\":\"f32[24,4,4]\",\"rms_epsilon\":1e-6,\"pre_mapping_epsilon\":1e-6,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 465.4084180000382,
+      "lower_time_ms": 91.19085400004678,
+      "evaluation_times_ms": [
+        0.015968,
+        0.015969,
+        0.016001,
+        0.015968,
+        0.016032
+      ],
+      "metadata": {},
+      "peak_memory_mb": 4.550246
+    }
+  },
+  "{\"x\":\"bf16[8192,2048]\",\"weights\":{\"norm_scale\":\"bf16[2048]\",\"w_pre\":\"bf16[2048,4]\",\"b_pre\":\"bf16[4]\",\"alpha_pre\":\"bf16[1]\",\"w_post\":\"bf16[2048,4]\",\"b_post\":\"bf16[4]\",\"alpha_post\":\"bf16[1]\",\"w_res\":\"bf16[2048,24]\",\"b_res\":\"bf16[24]\",\"alpha_res\":\"bf16[1]\"},\"permutations\":\"f32[24,4,4]\",\"rms_epsilon\":1e-6,\"pre_mapping_epsilon\":1e-6,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 1816.0764049999898,
+      "lower_time_ms": 96.66057100002945,
+      "evaluation_times_ms": [
+        0.059998,
+        0.05987,
+        0.060541,
+        0.060315,
+        0.060635999999999995
+      ],
+      "metadata": {},
+      "peak_memory_mb": 143.136358
+    }
+  },
+  "{\"x\":\"bf16[196608,2048]\",\"weights\":{\"norm_scale\":\"bf16[2048]\",\"w_pre\":\"bf16[2048,4]\",\"b_pre\":\"bf16[4]\",\"alpha_pre\":\"bf16[1]\",\"w_post\":\"bf16[2048,4]\",\"b_post\":\"bf16[4]\",\"alpha_post\":\"bf16[1]\",\"w_res\":\"bf16[2048,24]\",\"b_res\":\"bf16[24]\",\"alpha_res\":\"bf16[1]\"},\"permutations\":\"f32[24,4,4]\",\"rms_epsilon\":1e-6,\"pre_mapping_epsilon\":1e-6,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 514.5980329999702,
+      "lower_time_ms": 93.54372100006003,
+      "evaluation_times_ms": [
+        1.005697,
+        1.005669,
+        1.000834,
+        1.004325,
+        1.003554
+      ],
+      "metadata": {},
+      "peak_memory_mb": 3432.126054
+    }
+  }
+}

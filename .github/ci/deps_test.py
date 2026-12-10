@@ -12,18 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Tests for `deps.py`, run against a fake package of fake changes.
-
-The fake package is named `tokamax` and built in a temp directory, so these
-exercise the real code paths -- real `ast` parsing, the real `PACKAGE_ROOT`
-check -- rather than a version of them parameterised for testing.
-
-Stdlib `unittest`, no pytest and no third-party imports, because this has to
-run in the `shard-matrix` job, which is the job that runs before anything is
-installed.
-
-  python3 -m unittest discover -s .github/ci -p '*_test.py'
-"""
+"""Tests for `deps.py`, run against a fake package in a temp directory."""
 
 import ast
 import os
@@ -34,24 +23,21 @@ import unittest
 
 import deps
 
-# A small package with one of each edge that has ever been a problem: a chain
-# to walk transitively, an import guarded by a backend check, an import inside
-# a function, a relative import, a cycle, a file that only the package
-# `__init__` reaches, and a source file no test imports at all.
+# Fake package covering transitive chains, guarded imports, local imports,
+# relative imports, cycles, package inits, and orphans.
 FAKE_PACKAGE = {
     'tokamax/__init__.py': 'from tokamax import api\n',
     'tokamax/conftest.py': 'import pytest\n',
     'tokamax/api.py': 'from tokamax._src import op\n',
     'tokamax/data/tuning.json': '{}\n',
-    # core <- util <- op <- op_test, the chain the reverse closure must walk.
+    # core <- util <- op <- op_test.
     'tokamax/_src/__init__.py': '',
     'tokamax/_src/core.py': 'import jax\n',
     'tokamax/_src/util.py': 'from tokamax._src import core\n',
     'tokamax/_src/op.py': 'from tokamax._src import util\n',
     'tokamax/_src/op_test.py': 'from tokamax._src import op\n',
     'tokamax/_src/core_test.py': 'from tokamax._src import core\n',
-    # The `ops/attention/api.py` shape: the implementation is imported only
-    # when the backend has it, so the edge exists only inside an `if`.
+    # Conditional import inside an if-block.
     'tokamax/_src/ops/__init__.py': '',
     'tokamax/_src/ops/backend.py': (
         'HAVE_CUDA = False\n'
@@ -70,16 +56,12 @@ FAKE_PACKAGE = {
     'tokamax/_src/ops/relative_test.py': (
         'from tokamax._src.ops import relative\n'
     ),
-    # A cycle. Neither file is reachable from a test; the point is that the
-    # walk terminates.
+    # A cycle; ensures the walk terminates.
     'tokamax/_src/cycle_a.py': 'from tokamax._src import cycle_b\n',
     'tokamax/_src/cycle_b.py': 'from tokamax._src import cycle_a\n',
     # Imported by nothing: changing it must select no test, not every test.
     'tokamax/_src/orphan.py': 'import jax\n',
-    # An op the autotuning cache serves, and its table. The table is named
-    # after the class, as `cache.py` names it, so module and table disagree
-    # the way they do in the real package: nothing about `ragged.py` says
-    # `pallas_mosaic_tpu_ragged_dot`.
+    # An op whose table is named after the class rather than the module.
     'tokamax/_src/ops/ragged.py': (
         'import jax\n\n\nclass PallasMosaicTpuRaggedDot(Op):\n  pass\n'
     ),
@@ -87,10 +69,7 @@ FAKE_PACKAGE = {
     'tokamax/data/autotuning/tpu7x/pallas_mosaic_tpu_ragged_dot.json': '{}\n',
 }
 
-# Kept out of the package above and written only by the tests that want it.
-# An unparseable file anywhere makes every selection a full run, so leaving
-# one in the fixture would quietly turn the rest of these tests into
-# assertions about the fail-open path instead of about the graph.
+# Unparseable file kept separate so it only tests the fail-open path.
 UNPARSEABLE = 'def f(\n'
 
 
@@ -123,11 +102,7 @@ class DepsTestCase(unittest.TestCase):
     self.edges, self.unparsed = deps.import_graph(self.files)
 
   def remove(self, path):
-    """Deletes a file from the fake package and rebuilds the graph.
-
-    The graph is rebuilt from what is left, which is the situation the CI job
-    is in: it checks out the merge result and never sees the old tree.
-    """
+    """Deletes a file from the fake package and rebuilds the graph."""
     os.remove(path)
     self.files = deps.python_files()
     self.edges, self.unparsed = deps.import_graph(self.files)
@@ -142,15 +117,12 @@ class DepsTestCase(unittest.TestCase):
 class GraphTest(DepsTestCase):
 
   def test_walks_a_transitive_chain(self):
-    # core <- util <- op <- op_test. The chain is the reason a glob cannot do
-    # this: nothing about op_test.py's path mentions core.py.
+    # core <- util <- op <- op_test.
     tests, _ = self.affected('tokamax/_src/core.py')
     self.assertIn('tokamax/_src/op_test.py', tests)
     self.assertIn('tokamax/_src/core_test.py', tests)
 
   def test_does_not_select_unrelated_tests(self):
-    # The value of the whole exercise. If this ever fails open, the graph is
-    # correct but useless.
     tests, _ = self.affected('tokamax/_src/ops/relative.py')
     self.assertEqual(tests, {'tokamax/_src/ops/relative_test.py'})
 
@@ -159,8 +131,7 @@ class GraphTest(DepsTestCase):
     self.assertIn('tokamax/_src/core_test.py', tests)
 
   def test_follows_import_guarded_by_a_backend_check(self):
-    # `ops/attention/api.py` imports pallas_triton only under `if cuda`. A
-    # scan of module-level statements would miss it and drop a real edge.
+    # Follows conditional imports inside if-blocks.
     tests, _ = self.affected('tokamax/_src/ops/triton.py')
     self.assertIn('tokamax/_src/ops/backend_test.py', tests)
 
@@ -173,11 +144,7 @@ class GraphTest(DepsTestCase):
     self.assertIn('tokamax/_src/ops/relative_test.py', tests)
 
   def test_importing_a_submodule_records_an_edge_to_the_package_init(self):
-    # `from tokamax._src import core` executes `_src/__init__.py`, and the
-    # graph does record that edge -- the package imported *from* is named by
-    # the statement. Asserted against the plain graph rather than through
-    # `affected_tests`, which also adds the edges no statement names; this one
-    # has to be there without them.
+    # Importing from a package records an edge to that package's __init__.py.
     index = deps.dependents(self.edges, self.files)
     self.assertIn(
         'tokamax/_src/core_test.py', index['tokamax/_src/__init__.py']
@@ -195,8 +162,7 @@ class GraphTest(DepsTestCase):
     self.assertEqual(tests, set())
 
   def test_file_no_test_reaches_selects_nothing(self):
-    # Empty, not None: no test covers it, so there is nothing to run. This is
-    # a coverage fact, and `--graph` reports it rather than hiding it.
+    # Returns an empty set rather than None (fail-open) when unimported.
     tests, reason = self.affected('tokamax/_src/orphan.py')
     self.assertEqual(tests, set())
     self.assertIsNone(reason)
@@ -219,23 +185,17 @@ class FailOpenTest(DepsTestCase):
     self.assert_full_run('tokamax/conftest.py')
 
   def test_package_data(self):
-    # The autotuning JSON decides which kernel configuration runs and is read
-    # by path, so no import edge covers it.
+    # Autotuning JSON is loaded by path, so import edges do not cover it.
     self.assert_full_run('tokamax/data/tuning.json')
 
   def test_documentation_does_not_force_a_full_run(self):
-    # The one carve-out from "not Python means full run": a README cannot
-    # change a kernel result, and a typo fix should not cost an accelerator.
+    # Documentation files are inert.
     tests, reason = self.affected('tokamax/README.md')
     self.assertEqual(tests, set())
     self.assertIsNone(reason)
 
   def test_documentation_outside_the_package_is_inert_too(self):
-    # Regression: the inert-suffix rule used to sit below the "outside
-    # tokamax/" rule, so it matched only the one markdown file that happens to
-    # live inside the package, and every README or docs/ change cost a full
-    # run of every shard. Documentation is the common case for a no-test PR,
-    # so getting this backwards was the expensive way round.
+    # Documentation files outside the package root are also inert.
     for path in (
         'README.md',
         'docs/index.md',
@@ -252,7 +212,7 @@ class FailOpenTest(DepsTestCase):
     self.assertIsNone(tests)
 
   def test_workflows_other_than_ci_build_are_inert(self):
-    # CI-Build runs none of them, so every shard ran without testing them.
+    # Workflows other than ci-build.yml do not affect CI-Build test runs.
     for path in (
         '.github/workflows/ci-nightly.yml',
         '.github/workflows/nightly_benchmarks.yml',
@@ -297,8 +257,7 @@ class FailOpenTest(DepsTestCase):
     self.assertIn('pyproject.toml', reason)
 
   def test_inert_files_do_not_exempt_the_rest_of_the_changeset(self):
-    # Skipping an inert path must not skip the loop. The docs-only case is
-    # cheap precisely because it is only reached when nothing else is there.
+    # Inert paths must not prevent non-inert changes from triggering tests.
     tests, reason = self.affected('README.md', 'pyproject.toml')
     self.assertIsNone(tests)
     self.assertIn('pyproject.toml', reason)
@@ -308,22 +267,14 @@ class FailOpenTest(DepsTestCase):
     self.assert_full_run('tokamax/_src/broken.py')
 
   def test_an_unparseable_file_anywhere_forces_a_full_run(self):
-    # The rule is a property of the graph, not of the changeset. A file that
-    # does not parse has no outgoing edges, so paths through it are missing
-    # and no narrowing is sound -- including for a change to a file that
-    # parses. The realistic cause is a parser older than the syntax in the
-    # tree, where the unparsed files are infrastructure nobody is editing:
-    # at python 3.11 that would be 53 of tokamax's 278 files.
+    # An unparseable file prevents reliable graph traversal, forcing a full run.
     self.add('tokamax/_src/broken.py', UNPARSEABLE)
     tests, reason = self.affected('tokamax/_src/core.py')
     self.assertIsNone(tests)
     self.assertIn('broken.py', reason)
 
   def test_a_prebuilt_graph_without_unparsed_still_fails_open(self):
-    # `edges` and `unparsed` are two halves of one answer, and a caller that
-    # passes only the first used to get a narrowed selection with the
-    # unreadable-file rule silently switched off -- the one failure mode this
-    # module exists to prevent, reachable by omitting an argument.
+    # Omitting unparsed files must still fail open if unparseable files exist.
     self.add('tokamax/_src/broken.py', UNPARSEABLE)
     tests, reason = deps.affected_tests(
         ['tokamax/_src/core.py'], self.edges, None, self.files
@@ -336,18 +287,14 @@ class FailOpenTest(DepsTestCase):
     self.assertIsNone(tests)
 
   def test_deleted_package_init(self):
-    # The one deletion the referrer scan is not trusted with: `module_name`
-    # collapses an `__init__.py` to the package, so deleting it re-resolves
-    # every sibling, and what is left behind is a namespace package rather
-    # than an import error anyone would notice.
+    # Deleting __init__.py turns the package into a namespace package.
     self.remove('tokamax/_src/ops/__init__.py')
     tests, reason = self.affected('tokamax/_src/ops/__init__.py')
     self.assertIsNone(tests)
     self.assertIn('deleted', reason)
 
   def test_package_init_without_the_file_list(self):
-    # Without `known`, an edited `__init__.py` cannot be told apart from a
-    # deleted one, so it has to take the deleted one's answer.
+    # Without known files, __init__.py cannot be distinguished from a deletion.
     reason = deps.full_run_reason(['tokamax/_src/ops/__init__.py'])
     self.assertIsNotNone(reason)
     self.assertIn('__init__.py', reason)
@@ -382,23 +329,19 @@ class PackageInitTest(DepsTestCase):
     self.assertEqual(tests, self.ALL_TESTS)
 
   def test_a_subpackage_init_runs_only_for_tests_inside_it(self):
-    # Nothing outside `_src/ops/` imports from it, so `op_test.py` and
-    # `core_test.py` never run `_src/ops/__init__.py`.
+    # Tests outside the subpackage do not run its __init__.py.
     self.add('tokamax/_src/ops/__init__.py', 'X = 1\n')
     tests, reason = self.affected('tokamax/_src/ops/__init__.py')
     self.assertIsNone(reason)
     self.assertEqual(tests, self.OPS_TESTS)
 
   def test_a_test_runs_every_enclosing_init(self):
-    # `relative_test.py` imports nothing from `_src` by that name, but pytest
-    # imports it as `tokamax._src.ops.relative_test`, which runs
-    # `_src/__init__.py` first.
+    # Pytest imports tests by qualified name, executing enclosing __init__.py.
     tests, _ = self.affected('tokamax/_src/__init__.py')
     self.assertIn('tokamax/_src/ops/relative_test.py', tests)
 
   def test_a_new_package_selects_only_its_own_tests(self):
-    # The new-op case: a new directory with an `__init__.py`, its modules and
-    # their tests. Nothing that existed before can import it.
+    # A new package is not yet imported by existing tests.
     self.add('tokamax/_src/ops/moba/__init__.py', '')
     self.add('tokamax/_src/ops/moba/base.py', 'from tokamax._src import core\n')
     self.add(
@@ -414,15 +357,14 @@ class PackageInitTest(DepsTestCase):
     self.assertEqual(tests, {'tokamax/_src/ops/moba/base_test.py'})
 
   def test_follows_an_enclosing_init_that_imports_the_package(self):
-    # `core_test.py` never names `kern`, but `_src/__init__.py` imports it, and
-    # importing `tokamax._src.core` runs `_src/__init__.py` first.
+    # Enclosing __init__.py imports execute before importing the test module.
     self.add('tokamax/_src/ops/kern/__init__.py', 'X = 1\n')
     self.add('tokamax/_src/__init__.py', 'from tokamax._src.ops import kern\n')
     tests, _ = self.affected('tokamax/_src/ops/kern/__init__.py')
     self.assertIn('tokamax/_src/core_test.py', tests)
 
   def test_an_init_does_not_widen_the_rest_of_the_changeset(self):
-    # It used to force a full run for everything changed alongside it.
+    # An __init__.py edit only affects tests reaching it, not unrelated files.
     tests, reason = self.affected(
         'tokamax/_src/orphan.py', 'tokamax/_src/ops/__init__.py'
     )
@@ -430,10 +372,7 @@ class PackageInitTest(DepsTestCase):
     self.assertEqual(tests, self.OPS_TESTS)
 
   def test_ordinary_edits_ignore_the_enclosing_init_edges(self):
-    # Selected over the plain graph, as before: `tokamax/__init__.py` imports
-    # `api`, which reaches `_src/op.py`, and every test runs
-    # `tokamax/__init__.py` -- over the execution graph, every test would
-    # select itself for any change to `op.py`.
+    # Non-init edits use the import graph without enclosing __init__.py edges.
     tests, _ = self.affected('tokamax/_src/op.py')
     self.assertEqual(tests, {'tokamax/_src/op_test.py'})
 
@@ -460,28 +399,17 @@ class PackageInitTest(DepsTestCase):
 
 
 class DeletedFileTest(DepsTestCase):
-  """Deletions, which the graph built from the surviving tree cannot see.
-
-  A deleted file is not a node, and `import_graph` drops the edges that
-  pointed at it, so `dependents` finds nothing for it -- an answer identical
-  to the one a genuinely inert change gets. What is recovered instead is the
-  set of `import` statements that still spell its name; each file holding one
-  is broken exactly as if it had been edited.
-  """
+  """Tests for deleted files, detected via remaining import statements."""
 
   def test_a_file_nothing_imports_selects_nothing(self):
-    # Empty and correct, not empty and lucky: `orphan.py` is named by no
-    # import in the tree, so removing it cannot break a test.
+    # Removing an unimported file cannot break any tests.
     self.remove('tokamax/_src/orphan.py')
     tests, reason = self.affected('tokamax/_src/orphan.py')
     self.assertEqual(tests, set())
     self.assertIsNone(reason)
 
   def test_a_file_still_imported_selects_its_dependents(self):
-    # The case that actually goes red: `util.py` and `core_test.py` still say
-    # `from tokamax._src import core`, so both fail at collection. Reached
-    # through the surviving import statement, then up the graph as usual --
-    # `op_test.py` is three edges away and has to run.
+    # Deleting a referenced file marks its importers as affected.
     self.remove('tokamax/_src/core.py')
     tests, reason = self.affected('tokamax/_src/core.py')
     self.assertIsNone(reason)
@@ -489,10 +417,7 @@ class DeletedFileTest(DepsTestCase):
     self.assertIn('tokamax/_src/op_test.py', tests)
 
   def test_a_deleted_chain_reaches_the_surviving_test(self):
-    # Two links of a chain deleted at once. Neither is a node any more, so the
-    # walk cannot be transitive -- it works because every link is itself in the
-    # changeset and gets its own turn, and the last one is named by a file that
-    # still exists.
+    # Deleting intermediate modules in a chain selects surviving dependents.
     self.remove('tokamax/_src/util.py')
     self.remove('tokamax/_src/op.py')
     tests, reason = self.affected('tokamax/_src/util.py', 'tokamax/_src/op.py')
@@ -506,11 +431,8 @@ class DeletedFileTest(DepsTestCase):
     self.assertNotIn('tokamax/_src/core_test.py', tests)
 
   def test_a_completed_rename_does_not_force_a_full_run(self):
-    # The change this was built for. `git diff --no-renames` reports both
-    # paths, and previously the old one alone cost the whole matrix. `op.py` is
-    # named by exactly one file, so a finished rename -- new name in place, its
-    # one importer updated -- leaves the old name spelled nowhere, and the
-    # selection is as narrow as an ordinary edit of the same module.
+    # A completed rename leaves no dangling imports, selecting only affected
+    # tests.
     self.remove('tokamax/_src/op.py')
     self.add('tokamax/_src/op_renamed.py', 'from tokamax._src import util\n')
     self.add('tokamax/_src/op_test.py', 'from tokamax._src import op_renamed\n')
@@ -523,12 +445,7 @@ class DeletedFileTest(DepsTestCase):
     self.assertEqual(tests, {'tokamax/_src/op_test.py'})
 
   def test_a_half_finished_rename_selects_the_importers_that_were_missed(self):
-    # The dangerous version of the same change, and the reason the scan reads
-    # raw import names rather than graph edges. `core.py` is named by three
-    # files and none of them were updated, so all three break at collection --
-    # including `triton.py`, which is reached only through an import inside an
-    # `if` and a second inside a function body, and is exactly the importer a
-    # human doing the rename would miss.
+    # Importers still referencing the old name are selected as affected.
     self.remove('tokamax/_src/core.py')
     self.add('tokamax/_src/core_renamed.py', 'import jax\n')
     tests, reason = self.affected(
@@ -542,7 +459,7 @@ class DeletedFileTest(DepsTestCase):
 
 
 class NewFileTest(DepsTestCase):
-  """Adding a file, which is where a change-detection scheme usually leaks."""
+  """Tests for adding files to the repository."""
 
   def test_new_test_file_selects_itself(self):
     self.add('tokamax/_src/ops/new_test.py', 'from tokamax._src import util\n')
@@ -550,9 +467,7 @@ class NewFileTest(DepsTestCase):
     self.assertEqual(tests, {'tokamax/_src/ops/new_test.py'})
 
   def test_new_test_file_is_selected_by_what_it_imports(self):
-    # The property that makes adding a test safe without touching this file:
-    # the new test is in the graph the moment it exists, so a later edit to
-    # `core.py` selects it with no configuration anywhere.
+    # A new test is in the graph and selected when its imports change.
     self.add('tokamax/_src/ops/new_test.py', 'from tokamax._src import core\n')
     tests, _ = self.affected('tokamax/_src/core.py')
     self.assertIn('tokamax/_src/ops/new_test.py', tests)
@@ -567,8 +482,7 @@ class NewFileTest(DepsTestCase):
     self.assertIn('tokamax/_src/op_test.py', tests)
 
   def test_new_untested_source_file_selects_nothing(self):
-    # Honest rather than safe-looking: nothing imports it, so no test covers
-    # it, and running the full suite would not cover it either.
+    # A new source file not imported by any test selects nothing.
     self.add('tokamax/_src/brand_new.py', 'import jax\n')
     tests, reason = self.affected('tokamax/_src/brand_new.py')
     self.assertEqual(tests, set())
@@ -742,9 +656,7 @@ class CiBuildWorkflowTest(unittest.TestCase):
   """Keeps `deps.CI_BUILD_WORKFLOW` the only workflow CI-Build depends on."""
 
   def test_ci_build_calls_no_local_workflow_or_action(self):
-    # Other workflows are inert only because CI-Build never runs them. A local
-    # `uses: ./...` -- a reusable workflow or a composite action -- would make
-    # one part of CI-Build, and a change to it would have to run every shard.
+    # ci-build.yml must not depend on local workflows or composite actions.
     root = os.path.abspath(
         os.path.join(os.path.dirname(__file__), os.pardir, os.pardir)
     )
@@ -844,12 +756,7 @@ class LoaderAgreementTest(unittest.TestCase):
 
 
 class ClosureInvariantTest(DepsTestCase):
-  """The property the whole module exists for, checked by brute force.
-
-  `affected_tests` walks forward from each test and inverts. This recomputes
-  the same answer by fixpoint relaxation over the edge set -- a different
-  algorithm, so agreement is evidence rather than a restatement.
-  """
+  """Verifies affected_tests against a naive fixpoint closure algorithm."""
 
   def naive_reach(self, edges):
     reach = {f: set(edges.get(f, ())) for f in self.files}
@@ -876,9 +783,7 @@ class ClosureInvariantTest(DepsTestCase):
     return edges
 
   def test_no_affected_test_is_ever_missed(self):
-    # A changed `__init__.py` is selected over the graph with the enclosing
-    # package edges added; everything else over the plain graph. A nested
-    # package that imports a sibling gives the walk more than one level.
+    # Compares affected_tests against the closure for all Python files.
     self.add(
         'tokamax/_src/ops/kern/__init__.py',
         'from tokamax._src.ops import triton\n',

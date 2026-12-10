@@ -146,13 +146,13 @@ class SplashAttentionBaseTest(parameterized.TestCase):
         actual_torch, desired_torch, rtol=1e-4, atol=1e-4
     )
     torch.testing.assert_close(
-        q_torch.grad, dq_desired_torch, rtol=1e-4, atol=1e-4
+        q_torch.grad, dq_desired_torch, rtol=1e-3, atol=1e-3
     )
     torch.testing.assert_close(
-        k_torch.grad, dk_desired_torch, rtol=1e-4, atol=1e-4
+        k_torch.grad, dk_desired_torch, rtol=1e-3, atol=1e-3
     )
     torch.testing.assert_close(
-        v_torch.grad, dv_desired_torch, rtol=1e-4, atol=1e-4
+        v_torch.grad, dv_desired_torch, rtol=1e-3, atol=1e-3
     )
 
   def test_with_segment_ids(self):

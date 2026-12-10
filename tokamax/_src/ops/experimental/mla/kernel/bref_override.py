@@ -31,19 +31,6 @@ import jax.numpy as jnp
 from tokamax._src.ops.experimental.mla.kernel import configs
 from tokamax._src.ops.experimental.mla.kernel import schedule
 
-# To support older JAX versions.
-if hasattr(pltpu, "BufferType"):
-  BufferType = pltpu.BufferType
-else:  # jax < 0.11
-  from jax._src.pallas.mosaic.pipeline import BufferType  # pylint: disable=g-import-not-at-top
-
-# The KV staging buffer needs separate (in, out) slot counts (see
-# `MlaConfigs.kv_buffer_count`): its writeback is waited a step late, so with a
-# single count a slot could be refilled before its writeback finished. Older
-# JAX releases only take an int and would silently misbuild the buffer, so the
-# kernel requires the feature rather than falling back.
-SUPPORTS_IN_OUT_BUFFER_COUNT = hasattr(pltpu.BufferedRef, "in_buffer_count")
-
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
@@ -94,18 +81,13 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
       cls,
       spec: pl.BlockSpec,
       dtype_or_type: Any,
-      buffer_type: BufferType,
+      buffer_type: pltpu.BufferType,
       buffer_count: int | tuple[int, int],
       use_lookahead: bool,
       cfgs: configs.MlaConfigs,
       **kwargs,
   ) -> "KVBufferedRefSeqAlongLane":
-    assert buffer_type == BufferType.INPUT_OUTPUT
-    if not SUPPORTS_IN_OUT_BUFFER_COUNT:
-      raise NotImplementedError(
-          "The MLA kernel needs a JAX with separate (in, out) Pallas"
-          f" buffer counts, which jax {jax.__version__} lacks."
-      )
+    assert buffer_type == pltpu.BufferType.INPUT_OUTPUT
 
     standard_ref = _BypassRef.create(
         spec=spec,
@@ -398,13 +380,13 @@ class BatchingQRef(pltpu.BufferedRef):
       cls,
       spec: pl.BlockSpec,
       dtype_or_type: Any,
-      buffer_type: BufferType,
+      buffer_type: pltpu.BufferType,
       buffer_count: int,
       use_lookahead: bool,
       cfgs: configs.MlaConfigs,
       **kwargs,
   ) -> "BatchingQRef":
-    assert buffer_type == BufferType.INPUT
+    assert buffer_type == pltpu.BufferType.INPUT
 
     standard_ref = pltpu.BufferedRef.create(
         spec=spec,
@@ -500,13 +482,13 @@ class BatchingORef(pltpu.BufferedRef):
       cls,
       spec: pl.BlockSpec,
       dtype_or_type: Any,
-      buffer_type: BufferType,
+      buffer_type: pltpu.BufferType,
       buffer_count: int,
       use_lookahead: bool,
       cfgs: configs.MlaConfigs,
       **kwargs,
   ) -> "BatchingORef":
-    assert buffer_type == BufferType.OUTPUT
+    assert buffer_type == pltpu.BufferType.OUTPUT
 
     standard_ref = pltpu.BufferedRef.create(
         spec=spec,

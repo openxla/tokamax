@@ -27,9 +27,12 @@ from tokamax._src import quantization
 from tokamax._src.ops import op
 from tokamax._src.ops.experimental.flex_attention import base
 from tokamax._src.ops.experimental.flex_attention import pallas_mosaic_gpu_common as common
+from tokamax._src.ops.experimental.flex_attention import pallas_mosaic_gpu_kernel_sm100 as sm100
 from tokamax._src.ops.experimental.flex_attention import pallas_mosaic_gpu_kernel_sm90 as sm90
 
-Config = sm90.Config
+ConfigSM90 = sm90.Config
+ConfigSM100 = sm100.Config
+type Config = ConfigSM90 | ConfigSM100
 type Key = immutabledict.immutabledict[str, Any]
 MaskMod = base.MaskMod
 QArray = base.QArray
@@ -42,7 +45,9 @@ def _get_kernel_module():
     raise NotImplementedError("Mosaic GPU not supported on this platform.")
   if gpu_utils.is_sm90():
     return sm90
-  raise NotImplementedError("Only supported for sm90 GPUs.")
+  if gpu_utils.is_sm100():
+    return sm100
+  raise NotImplementedError("Only supported for sm90 and sm100 GPUs.")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -58,7 +63,7 @@ class PallasMosaicGpuFlexAttention(base.FlexAttention[Config, Key]):
       stable softmax.
   """
 
-  config_cls: ClassVar[type[Config]] = Config
+  config_cls: ClassVar[type[Config]] = Config.__value__
   supports_symbolic_shapes: ClassVar[bool] = False
   use_base2: bool = True
   use_stable_softmax: bool = True
@@ -82,7 +87,17 @@ class PallasMosaicGpuFlexAttention(base.FlexAttention[Config, Key]):
       config: Config,
   ) -> tuple[Float[Array, "*B T H d"], Residuals | None]:
     """Performs FlexAttention, optionally returning softmax residuals."""
-    kernel_module = _get_kernel_module()
+    if not gpu_utils.has_mosaic_gpu_support():
+      raise NotImplementedError("Mosaic GPU not supported on this platform.")
+    if not (gpu_utils.is_sm90() or gpu_utils.is_sm100()):
+      raise NotImplementedError("Only supported for sm90 and sm100 GPUs.")
+
+    if isinstance(config, ConfigSM90):
+      kernel_module = sm90
+    elif isinstance(config, ConfigSM100):
+      kernel_module = sm100
+    else:
+      raise TypeError(f"Unsupported config type: {type(config)}")
 
     q, k, v = map(quantization.as_array, (q, k, v))
     supported_dtypes = (jnp.float32, jnp.float16, jnp.bfloat16)
@@ -106,7 +121,7 @@ class PallasMosaicGpuFlexAttention(base.FlexAttention[Config, Key]):
         use_base2=self.use_base2,
         use_stable_softmax=self.use_stable_softmax,
         rescale_threshold=self.rescale_threshold,
-        config=config,
+        config=config,  # pyrefly: ignore[bad-argument-type]
     )
 
   @override
@@ -119,6 +134,6 @@ class PallasMosaicGpuFlexAttention(base.FlexAttention[Config, Key]):
 
   @override
   def supported_on(self, device: jax.Device) -> bool:
-    return gpu_utils.has_mosaic_gpu_support(device) and gpu_utils.is_sm90(
-        device
+    return gpu_utils.has_mosaic_gpu_support(device) and (
+        gpu_utils.is_sm90(device) or gpu_utils.is_sm100(device)
     )

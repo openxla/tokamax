@@ -27,7 +27,6 @@ from tokamax.experimental.torch_tpu.ops.batched_rpa import torch_base
 import torch
 
 Config = jax_pallas_mosaic_tpu.Config
-_KV_LAYOUTS = tuple(jax_types.KVLayout.__members__)
 
 # Index of `kv_cache` in `op_impl_call`'s positional arguments. The kernel
 # writes the new keys and values into the cache and returns it, so the input
@@ -53,27 +52,38 @@ class _PallasMosaicTpuBatchedRpa(
   def deconstruct_config(  # pyrefly: ignore[bad-override]
       self, config: Config | None
   ) -> tuple[int, ...] | None:
-    """Deconstructs a Config object into a 6-int tuple for jax_op."""
+    """Deconstructs a Config into a 6-int tuple for jax_op.
+
+    Args:
+      config: Kernel configuration to serialize, or `None`. Unset (`None`)
+        block-size fields within `config` are encoded as `0`.
+
+    Returns:
+      A 6-int tuple representation of `config`, or `None` if `config` is `None`.
+    """
     if config is None:
       return None
     assert len(dataclasses.fields(config)) == 6, (
         f"Expected 6 fields in Config, got {len(dataclasses.fields(config))}."
     )
     return (
-        config.prefill_bq_sz,
-        config.prefill_bq_c_sz,
-        config.bkv_sz,
-        config.decode_batch_size,
-        config.prefill_batch_size,
-        _KV_LAYOUTS.index(config.kv_layout.upper()),
+        0 if config.prefill_bq_sz is None else config.prefill_bq_sz,
+        0 if config.prefill_bq_c_sz is None else config.prefill_bq_c_sz,
+        0 if config.decode_bkv_sz is None else config.decode_bkv_sz,
+        0 if config.prefill_bkv_sz is None else config.prefill_bkv_sz,
+        0 if config.decode_batch_size is None else config.decode_batch_size,
+        0 if config.prefill_batch_size is None else config.prefill_batch_size,
     )
 
   @override
   def reconstruct_config(self, *config_parts: Any) -> Config:
-    """Rebuilds the deconstructed 6-int tuple back into a Config."""
+    """Rebuilds the deconstructed 6-int tuple back into a Config.
+
+    Zero-valued block-size entries are restored as `None`.
+    """
     config = config_parts[0]
     assert config is not None, "Forward config not set."
-    return Config(*config[:5], kv_layout=_KV_LAYOUTS[config[5]])
+    return Config(*(None if v == 0 else v for v in config[:6]))
 
   @override
   def op_impl_call(
@@ -108,6 +118,7 @@ class _PallasMosaicTpuBatchedRpa(
       cp_group_size: int | None = None,
       attention_scope: str = "full",
       return_lse: bool = False,
+      quantize_p: bool = False,
       return_residuals: bool = False,
       config: tuple[int, ...] | None = None,
   ) -> tuple[jax.Array, jax.Array]:
@@ -141,6 +152,7 @@ class _PallasMosaicTpuBatchedRpa(
         cp_rank=cp_rank,
         attention_scope=jax_types.AttentionScope(attention_scope),
         return_lse=return_lse,
+        quantize_p=quantize_p,
         decode_block_sizes=torch_base.to_block_sizes(decode_block_sizes),
         prefill_block_sizes=torch_base.to_block_sizes(prefill_block_sizes),
         return_residuals=return_residuals,
@@ -180,6 +192,7 @@ class _PallasMosaicTpuBatchedRpa(
       cp_group_size: int | None = None,
       attention_scope: str = "full",
       return_lse: bool = False,
+      quantize_p: bool = False,
       return_residuals: bool = False,
       config: tuple[int, ...] | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -189,6 +202,7 @@ class _PallasMosaicTpuBatchedRpa(
     `torch.SymInt` token count, and serving stacks compile once for a range of
     batch sizes. The output is query-shaped and the cache keeps its shape.
     """
+    del quantize_p
     if return_lse:
       raise NotImplementedError(
           "return_lse adds an output and is not supported through the torch"
@@ -233,10 +247,15 @@ class _PallasMosaicTpuBatchedRpa(
       cp_group_size: int | None = None,
       attention_scope: str = "full",
       return_lse: bool = False,
+      quantize_p: bool = False,
       return_residuals: bool = False,
       config: Config | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor]:
     """Runs the Pallas Mosaic TPU batched ragged paged attention kernel.
+
+    When `quantize_p` is True, softmax probabilities are cast down to the KV
+    cache dtype before the PV matmul (required for a native fp8 PV matmul with
+    an fp8 KV cache, at the cost of PV precision; defaults to False).
 
     Note:
       `kv_cache` (argument 3) is donated (`donate_argnums=(3,)`) and updated in
@@ -282,6 +301,7 @@ class _PallasMosaicTpuBatchedRpa(
         cp_group_size=cp_group_size,
         attention_scope=attention_scope,
         return_lse=return_lse,
+        quantize_p=quantize_p,
         return_residuals=return_residuals,
         config=self.deconstruct_config(config),
     )

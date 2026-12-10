@@ -705,6 +705,82 @@ class SplashAttentionBaseTest(parameterized.TestCase):
     ).astype(x.dtype)
     chex.assert_trees_all_close(grad_x, expected_grad, rtol=2e-2, atol=1e-2)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="local",
+          mask_fn=lambda q_len, kv_len: mask_lib.LocalMask(
+              shape=(q_len, kv_len), window_size=(32, 0), offset=0
+          ),
+      ),
+      dict(
+          testcase_name="local_unbounded_right",
+          mask_fn=lambda q_len, kv_len: mask_lib.LocalMask(
+              shape=(q_len, kv_len), window_size=(32, None), offset=0
+          ),
+      ),
+      dict(
+          testcase_name="chunked_causal",
+          mask_fn=lambda q_len, kv_len: mask_lib.ChunkedCausalMask(
+              shape=(q_len, kv_len), chunk_size=64
+          ),
+      ),
+      dict(
+          testcase_name="causal_and_local",
+          mask_fn=lambda q_len, kv_len: (
+              mask_lib.CausalMask(shape=(q_len, kv_len))
+              & mask_lib.LocalMask(
+                  shape=(q_len, kv_len), window_size=(32, 32), offset=0
+              )
+          ),
+      ),
+  )
+  def test_static_splash_mask_preserved(self, mask_fn):
+    seq_len = 128
+    q = jnp.zeros((4, seq_len, 64), jnp.float32)
+    mask = mask_fn(seq_len, seq_len)
+
+    bound_mask = self.op.bind(q, q, q, mask).arguments["mask"]
+    self.assertIsNone(bound_mask.bool_mask)
+    resolved = base.resolve_splash_mask(bound_mask, seq_len, seq_len)
+    self.assertIsInstance(resolved, mask_lib.Mask)
+
+    expected = mask[:, :]
+    np.testing.assert_array_equal(
+        np.asarray(bound_mask.as_array(seq_len, seq_len)), expected
+    )
+    np.testing.assert_array_equal(resolved[:, :], expected)
+
+  def test_custom_q_sequence_falls_back_to_bool_mask(self):
+    seq_len = 64
+    q = jnp.zeros((4, seq_len, 64), jnp.float32)
+    mask = mask_lib.LocalMask(
+        shape=(seq_len, seq_len), window_size=(16, 0), offset=0
+    )
+    mask.q_sequence = np.arange(seq_len - 1, -1, -1, dtype=np.int32)
+
+    bound_mask = self.op.bind(q, q, q, mask).arguments["mask"]
+    self.assertIsNotNone(bound_mask.bool_mask)
+    np.testing.assert_array_equal(np.asarray(bound_mask.bool_mask), mask[:, :])
+
+  def test_reference_vjp_sinks_preserves_dtype(self):
+    seq_len, num_heads, head_dim = 64, 4, 32
+    key = jax.random.PRNGKey(0)
+    k1, k2, k3, k4, k5 = jax.random.split(key, 5)
+    shape = (num_heads, seq_len, head_dim)
+    q = jax.random.normal(k1, shape, dtype=jnp.bfloat16)
+    k = jax.random.normal(k2, shape, dtype=jnp.bfloat16)
+    v = jax.random.normal(k3, shape, dtype=jnp.bfloat16)
+    sinks = jax.random.normal(k4, (num_heads,), dtype=jnp.float32)
+    do = jax.random.normal(k5, shape, dtype=jnp.bfloat16)
+    mask = np.tril(np.ones((seq_len, seq_len), dtype=np.bool_))
+    o, stats = base.attention_reference(
+        q, k, v, mask, sinks=sinks, is_mqa=False, save_residuals=True
+    )
+    _, _, _, dsinks = base.attention_reference_vjp(
+        do, q, k, v, mask, None, sinks, o, stats["logsumexp"], is_mqa=False
+    )
+    self.assertEqual(dsinks.dtype, jnp.float32)
+
 
 if __name__ == "__main__":
   absltest.main()

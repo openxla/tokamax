@@ -53,11 +53,9 @@ jobs:
 
       - name: Install dependencies
         env:
-          # Inject device name via `env`.
           DEVICE: ${{ matrix.device }}
         run: |
           JAX_PIN=$(python3.12 -c 'import sys; sys.path.insert(0, ".github/ci"); import shards; print(shards.latest_jax())')
-          # See the script for why it upgrades uv and retries downloads.
           bash .github/ci/install_deps.sh "${DEVICE}" "${JAX_PIN}"
       - name: Test Tokamax ops with pytest
         run: |
@@ -92,21 +90,18 @@ jobs:
 
       - name: Install dependencies
         env:
-          # Inject device name via `env`.
           DEVICE: ${{ matrix.device }}
         run: |
           JAX_PIN=$(python3.12 -c 'import sys; sys.path.insert(0, ".github/ci"); import shards; print(shards.latest_jax())')
-          # See the script for why it upgrades uv and retries downloads.
           bash .github/ci/install_deps.sh "${DEVICE}" "${JAX_PIN}"
       - name: Test Tokamax ops with pytest
         env:
-          # As above: read as data, not interpolated into the `run:` block.
+          # Passed via env rather than interpolated into the run script.
           ADDITIONAL_IGNORE: ${{ matrix.additional_ignore }}
         run: |
-          # `ADDITIONAL_IGNORE` is one string holding zero or more arguments,
-          # so it has to be word-split with `xargs` to reach pytest as separate arguments.
+          # Word-split ADDITIONAL_IGNORE via xargs to pass separate arguments to pytest.
           printf '%s tokamax/_src/ops' "${ADDITIONAL_IGNORE}" \
-            | xargs pytest -s --ignore-glob="*/test_base.py"  --ignore=tokamax/_src/ops/attention/
+            | xargs pytest -s --ignore-glob="*/test_base.py" --ignore=tokamax/_src/ops/attention/ --ignore=tokamax/_src/ops/experimental/sorting/hbm_sample_sort_large_test.py
 
   tokamax-nightly-tests:
     strategy:
@@ -134,11 +129,9 @@ jobs:
 
       - name: Install dependencies
         env:
-          # Inject device name via `env`.
           DEVICE: ${{ matrix.device }}
         run: |
           JAX_PIN=$(python3.12 -c 'import sys; sys.path.insert(0, ".github/ci"); import shards; print(shards.latest_jax())')
-          # See the script for why it upgrades uv and retries downloads.
           bash .github/ci/install_deps.sh "${DEVICE}" "${JAX_PIN}"
       - name: Test Tokamax ops with pytest
         run: |

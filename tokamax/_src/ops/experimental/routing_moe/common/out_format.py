@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Target representation formats for kernel outputs.
 
 `ActivationFormat` and `QuantFormat` expose optional fields where `None` uses

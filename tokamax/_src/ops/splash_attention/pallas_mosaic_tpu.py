@@ -26,12 +26,13 @@ import pydantic
 from tokamax._src import jaxtyping
 from tokamax._src.ops import op
 from tokamax._src.ops.splash_attention import base
+from tokamax._src.ops.splash_attention import pallas_mosaic_tpu_common as common
 from tokamax._src.ops.splash_attention import pallas_mosaic_tpu_vjp
 from tokamax._src.ops.splash_attention import reference
 from tokamax._src.ops.splash_attention import splash_attention_kernel
 from tokamax._src.ops.splash_attention import splash_attention_mask as mask_lib
 
-NUM_LANES: Final[int] = 128
+NUM_LANES: Final[int] = common.NUM_LANES
 QKVLayout = splash_attention_kernel.QKVLayout
 
 
@@ -137,6 +138,7 @@ class PallasMosaicTpuSplashAttention(base.SplashAttention[Config]):
       is_mqa: bool = False,
       mask_value: float = reference.DEFAULT_MASK_VALUE,
       attn_logits_soft_cap: float | None = None,
+      sm_scale: float = 1.0,
       dropout_rate: float = 0.0,
       prng_key: jax.Array | None = None,
       return_residuals: bool = False,
@@ -145,6 +147,7 @@ class PallasMosaicTpuSplashAttention(base.SplashAttention[Config]):
     splash_config = dataclasses.replace(
         splash_attention_kernel.SplashConfig.get_default(),
         attn_logits_soft_cap=attn_logits_soft_cap,
+        sm_scale=sm_scale,
         dropout_rate=dropout_rate,
         block_q_dkv=None,
         block_kv_dkv=None,
@@ -157,23 +160,9 @@ class PallasMosaicTpuSplashAttention(base.SplashAttention[Config]):
     )
     q_seq_len = q.shape[-2]
     kv_seq_len = k.shape[-2]
-    mask_shape = (q_seq_len * q_seq_shards, kv_seq_len)
-
-    if isinstance(mask, mask_lib.Mask):
-      splash_mask = mask
-    elif isinstance(mask, base.Mask):
-      if mask.bool_mask is not None and mask.is_causal:
-        splash_mask = mask.as_array(q_seq_len, kv_seq_len)
-      elif mask.bool_mask is not None:
-        splash_mask = mask.bool_mask
-      elif mask.is_causal:
-        splash_mask = mask_lib.CausalMask(
-            shape=mask_shape, offset=mask.offset, shard_count=q_seq_shards
-        )
-      else:
-        splash_mask = mask_lib.FullMask(mask_shape)
-    else:
-      splash_mask = mask
+    splash_mask = base.resolve_splash_mask(
+        mask, q_seq_len, kv_seq_len, q_seq_shards
+    )
 
     if is_mqa and k.ndim == q.ndim:
       k_in = jnp.squeeze(k, axis=-3)
@@ -282,25 +271,29 @@ class PallasMosaicTpuSplashAttention(base.SplashAttention[Config]):
   def _get_heuristics_config(self, ba: op.BoundArguments) -> Config:
     q = ba.arguments["q"]
     k = ba.arguments["k"]
-    is_mqa = ba.arguments.get("is_mqa", False)
+    v = ba.arguments["v"]
+    mask = ba.arguments.get("mask")
     dropout_rate = ba.arguments.get("dropout_rate", 0.0)
-    q_seq_len = q.shape[-2]
-    kv_seq_len = k.shape[-2]
 
-    block_q = 128
-    if q_seq_len >= 1024 and q_seq_len % 1024 == 0:
-      block_q = 1024
+    block_q, block_kv, block_kv_compute = common.fwd_tiles(
+        q, k, v, mask, dropout_rate
+    )
+    dropout_block_q, dropout_block_kv = common.dropout_block_sizes(
+        q, k, v, mask, dropout_rate
+    )
 
-    block_kv = 128
-    block_kv_compute = 128
-    if kv_seq_len >= 1024 and kv_seq_len % 1024 == 0:
-      block_kv = 1024
-      block_kv_compute = 512
+    is_causal = common.is_causal_zero_offset(mask)
+    qk_diag_skip = (
+        is_causal
+        and block_q == block_kv
+        and block_kv_compute % (2 * NUM_LANES) == 0
+    )
+    diag_band_skip = (
+        qk_diag_skip
+        and block_q == block_kv == block_kv_compute
+        and dropout_rate == 0.0
+    )
 
-    dropout_block_q = block_q if dropout_rate > 0.0 else None
-    dropout_block_kv = block_kv_compute if dropout_rate > 0.0 else None
-
-    # TODO: Implement a more sophisticated heuristic.
     return Config(
         block_q=block_q,
         block_kv=block_kv,
@@ -311,30 +304,27 @@ class PallasMosaicTpuSplashAttention(base.SplashAttention[Config]):
         k_layout=QKVLayout.HEAD_DIM_MINOR,
         v_layout=QKVLayout.HEAD_DIM_MINOR,
         use_experimental_scheduler=True,
+        qk_diag_skip=qk_diag_skip,
+        diag_band_skip=diag_band_skip,
     )
 
   @override
   def _get_autotuning_configs(self, ba: op.BoundArguments) -> set[Config]:
     q = ba.arguments["q"]
     k = ba.arguments["k"]
-    is_mqa = ba.arguments.get("is_mqa", False)
+    v = ba.arguments["v"]
     mask = ba.arguments.get("mask")
     dropout_rate = ba.arguments.get("dropout_rate", 0.0)
     q_seq_len = q.shape[-2]
     kv_seq_len = k.shape[-2]
+    min_q_tile, min_kv_tile, max_tile = common.autotuning_tile_bounds(
+        q, k, v, mask
+    )
+    is_causal = common.is_causal_zero_offset(mask)
+    gen5_dropout = common.is_gen5_dropout(v, dropout_rate)
 
-    is_causal = False
-    if isinstance(mask, mask_lib.CausalMask) and mask.offset == 0:
-      is_causal = True
-    elif (
-        isinstance(mask, base.Mask)
-        and mask.is_causal
-        and mask.offset == 0
-        and mask.bool_mask is None
-    ):
-      is_causal = True
-
-    tiles = [128, 256, 512, 1024, 2048, 4096]
+    # Tiles >= 4096 exceed TPU VMEM.
+    tiles = [128, 256, 512, 1024, 2048]
     # TODO: Unify forward and VJP autotuning so that they use the
     # same dropout block shapes.
     dropout_tiles = tiles if dropout_rate > 0.0 else [None]
@@ -377,16 +367,22 @@ class PallasMosaicTpuSplashAttention(base.SplashAttention[Config]):
       if bkv_c > 1024:
         continue
 
-      if q_seq_len >= 1024 and bq < 1024:
+      if q_seq_len >= 1024 and bq < min_q_tile:
         continue
-      if kv_seq_len >= 1024 and bkv < 1024:
+      if kv_seq_len >= 1024 and bkv < min_kv_tile:
         continue
-      if q_seq_len >= 1024 and dbq is not None and dbq < 1024:
+      if q_seq_len >= 1024 and dbq is not None and dbq < min_q_tile:
         continue
-      if kv_seq_len >= 1024 and dbkv is not None and dbkv < min(1024, bkv_c):
+      if (
+          kv_seq_len >= 1024
+          and dbkv is not None
+          and dbkv < min(min_kv_tile, bkv_c)
+      ):
         continue
 
-      if bq >= 4096 or bkv >= 4096:
+      if bq > max_tile or bkv > max_tile:
+        continue
+      if gen5_dropout and bkv_c > 256:
         continue
 
       configs.add(

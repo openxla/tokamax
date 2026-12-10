@@ -912,6 +912,241 @@ class FlashLcePallasMosaicTpuKernelTest(parameterized.TestCase):
         kernel_grad_w, ref_grad_w, atol=5e-2, rtol=5e-2, name="grad_w"
     )
 
+  @parameterized.named_parameters(
+      dict(testcase_name="sum", reduction="sum"),
+      dict(testcase_name="mean", reduction="mean"),
+      dict(testcase_name="none", reduction="none"),
+  )
+  def test_fwd_split_v_odd_num_v_blocks(self, reduction: str) -> None:
+    """Tests forward split_v_across_cores with padded odd num_v_blocks."""
+    # b_dim=2560 (3 B blocks of 1024 -> odd on 2-core chips -> triggers
+    # split_v_across_cores=True) and v_dim=2664 (3 V blocks of 1024 -> padded
+    # to 4 on 2-core chips, with non-aligned B and V tails).
+    b_dim, h_dim, v_dim = 2560, 256, 2664
+    x_shape = jax.ShapeDtypeStruct((b_dim, h_dim), jnp.float32)
+    labels_shape = numerics.RangedArrayInitializer(
+        (b_dim,), jnp.int32, 0, v_dim
+    )
+    w_shape = jax.ShapeDtypeStruct((h_dim, v_dim), jnp.float32)
+    x, labels, w = numerics.random_initialize(
+        (x_shape, labels_shape, w_shape), seed=42
+    )
+    ref_loss, ref_lse = (
+        reference.linear_softmax_cross_entropy_loss_fwd_reference(
+            x, labels, w, reduction=reduction
+        )
+    )
+    kernel_loss, kernel_lse = (
+        kernel.linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
+            x,
+            labels,
+            w,
+            reduction=reduction,
+            b_block_size=1024,
+            h_block_size=256,
+            v_block_size=1024,
+        )
+    )
+    self._assert_allclose(
+        kernel_loss, ref_loss, atol=1e-4, rtol=1e-4, name="loss"
+    )
+    self._assert_allclose(kernel_lse, ref_lse, atol=1e-4, rtol=1e-4, name="lse")
+
+    # Also execute on CPU under 2-core TPU interpret mode so that
+    # split_v_across_cores=True and num_v_blocks_padded=4 > num_v_blocks=3 are
+    # verified even when physical TPU targets have num_cores == 1.
+    cpu_device = jax.devices("cpu")[0]
+    x_cpu, labels_cpu, w_cpu = jax.device_put((x, labels, w), cpu_device)
+    abstract_mesh_2c = jax.sharding.AbstractMesh(
+        (),
+        (),
+        abstract_device=jax.sharding.AbstractDevice("TPU v5p", 2, "tpu"),
+    )
+    captured_kernel_kwargs: list[dict[str, Any]] = []
+    orig_pl_kernel = kernel.pl.kernel
+
+    def recording_pl_kernel(*args: Any, **kwargs: Any) -> Any:
+      captured_kernel_kwargs.append(kwargs)
+      return orig_pl_kernel(*args, **kwargs)
+
+    # `thread_map` inside Mosaic TPU interpret mode runs simulated core bodies
+    # on `io_callback` / `ThreadPoolExecutor` worker threads that do not inherit
+    # the thread-local `jax.default_device` context manager. Pin the process
+    # default device to CPU (and reset interpret state) for the interpreted call
+    # so worker threads never lower `jit__run` to the physical TPU and deadlock
+    # host-transfer callbacks across consecutive cases in one process.
+    prev_default_device = jax.config.jax_default_device
+    pltpu.reset_tpu_interpret_mode_state()
+    jax.config.update("jax_default_device", cpu_device)
+    try:
+      with jax.default_device(cpu_device):
+        ref_loss_cpu, ref_lse_cpu = (
+            reference.linear_softmax_cross_entropy_loss_fwd_reference(
+                x_cpu, labels_cpu, w_cpu, reduction=reduction
+            )
+        )
+      with (
+          jax.default_device(cpu_device),
+          jax.sharding.use_abstract_mesh(abstract_mesh_2c),
+          mock.patch.object(
+              kernel.pltpu,
+              "with_memory_space_constraint",
+              side_effect=lambda arr, memory_space: arr,
+          ),
+          mock.patch.object(
+              kernel.pl, "kernel", side_effect=recording_pl_kernel
+          ),
+          # `BoundedSlice` aligns the non-multiple-of-128 vocab tail (2664 ->
+          # 2688) to TPU's 128-lane tile width; match padded hardware HBM reads.
+          pltpu.force_tpu_interpret_mode(
+              pltpu.InterpretParams(out_of_bounds_reads="uninitialized")
+          ),
+      ):
+        interp_loss, interp_lse = jax.block_until_ready(
+            kernel.linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
+                x_cpu,
+                labels_cpu,
+                w_cpu,
+                reduction=reduction,
+                b_block_size=1024,
+                h_block_size=256,
+                v_block_size=1024,
+            )
+        )
+    finally:
+      jax.config.update("jax_default_device", prev_default_device)
+      pltpu.reset_tpu_interpret_mode_state()
+    interp_loss, interp_lse, ref_loss_cpu, ref_lse_cpu = jax.device_put(
+        (interp_loss, interp_lse, ref_loss_cpu, ref_lse_cpu), ref_loss.device
+    )
+    self.assertLen(captured_kernel_kwargs, 1)
+    self.assertEqual(captured_kernel_kwargs[0]["mesh"].num_cores, 2)
+    self.assertEqual(
+        [out.shape for out in captured_kernel_kwargs[0]["out_type"]],
+        [(2, b_dim), (2, b_dim)],
+    )
+    self._assert_allclose(
+        interp_loss, ref_loss_cpu, atol=1e-4, rtol=1e-4, name="interp_loss"
+    )
+    self._assert_allclose(
+        interp_lse, ref_lse_cpu, atol=1e-4, rtol=1e-4, name="interp_lse"
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="aligned_sum", b_dim=2048, v_dim=2048, reduction="sum"
+      ),
+      dict(
+          testcase_name="aligned_mean", b_dim=2048, v_dim=2048, reduction="mean"
+      ),
+      dict(
+          testcase_name="aligned_none", b_dim=2048, v_dim=2048, reduction="none"
+      ),
+      dict(testcase_name="padded_sum", b_dim=2560, v_dim=2664, reduction="sum"),
+      dict(
+          testcase_name="padded_mean", b_dim=2560, v_dim=2664, reduction="mean"
+      ),
+      dict(
+          testcase_name="padded_none", b_dim=2560, v_dim=2664, reduction="none"
+      ),
+  )
+  def test_bwd_single_w_h1_multi_b_blocks(
+      self, b_dim: int, v_dim: int, reduction: str
+  ) -> None:
+    """Tests backward with num_h_blocks=1 (single_w_h1 on Gen7+) and num_b>1."""
+    h_dim = 256
+    x_shape = jax.ShapeDtypeStruct((b_dim, h_dim), jnp.float32)
+    labels_shape = numerics.RangedArrayInitializer(
+        (b_dim,), jnp.int32, 0, v_dim
+    )
+    w_shape = jax.ShapeDtypeStruct((h_dim, v_dim), jnp.float32)
+    x, labels, w = numerics.random_initialize(
+        (x_shape, labels_shape, w_shape), seed=42
+    )
+    lse = jax.nn.logsumexp(x @ w, axis=-1)
+    dout_shape = (b_dim,) if reduction == "none" else ()
+    dout = numerics.random_initialize(
+        (jax.ShapeDtypeStruct(dout_shape, jnp.float32),), seed=42
+    )[0]
+    kernel_grad_x, kernel_grad_w = (
+        kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+            dout,
+            lse,
+            x,
+            labels,
+            w,
+            reduction=reduction,
+            b_block_size=1024,
+            h_block_size=256,
+            v_block_size=1024,
+        )
+    )
+    ref_grad_x, ref_grad_w = (
+        reference.linear_softmax_cross_entropy_loss_bwd_reference(
+            dout, lse, x, labels, w, reduction=reduction
+        )
+    )
+    self._assert_allclose(
+        kernel_grad_x, ref_grad_x, atol=5e-2, rtol=5e-2, name="grad_x"
+    )
+    self._assert_allclose(
+        kernel_grad_w, ref_grad_w, atol=5e-2, rtol=5e-2, name="grad_w"
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="sum_h1", h_dim=256, h_block_size=256, reduction="sum"
+      ),
+      dict(
+          testcase_name="mean_h1", h_dim=256, h_block_size=256, reduction="mean"
+      ),
+      dict(
+          testcase_name="none_h1", h_dim=256, h_block_size=256, reduction="none"
+      ),
+      dict(
+          testcase_name="sum_multi_h",
+          h_dim=512,
+          h_block_size=128,
+          reduction="sum",
+      ),
+      dict(
+          testcase_name="none_multi_h",
+          h_dim=512,
+          h_block_size=128,
+          reduction="none",
+      ),
+  )
+  def test_bwd_non_finite_dout_oob_batch_masking(
+      self, h_dim: int, h_block_size: int, reduction: str
+  ) -> None:
+    """Verifies non-finite dout does not leak NaNs from OOB batch rows."""
+    b_dim, v_dim = 1152, 1024  # rem_b = 128 for b_block_size=1024
+    x = jnp.ones((b_dim, h_dim), dtype=jnp.float32)
+    w = jnp.zeros((h_dim, v_dim), dtype=jnp.float32)
+    labels = jnp.zeros((b_dim,), dtype=jnp.int32)
+    lse = jnp.full((b_dim,), math.log(v_dim), dtype=jnp.float32)
+    if reduction == "none":
+      dout = jnp.full((b_dim,), jnp.inf, dtype=jnp.float32)
+    else:
+      dout = jnp.asarray(jnp.inf, dtype=jnp.float32)
+
+    _, kernel_grad_w = (
+        kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+            dout,
+            lse,
+            x,
+            labels,
+            w,
+            reduction=reduction,
+            b_block_size=1024,
+            h_block_size=h_block_size,
+            v_block_size=512,
+        )
+    )
+    self.assertFalse(bool(jnp.any(jnp.isnan(kernel_grad_w))))
+    self.assertTrue(bool(jnp.all(kernel_grad_w[:, 0] == -jnp.inf)))
+    self.assertTrue(bool(jnp.all(kernel_grad_w[:, 1:] == jnp.inf)))
+
   def test_kernel_bwd_emit_pipeline_dimension_semantics(self) -> None:
     """Verifies backward emit_pipeline marks all stateful axes ARBITRARY."""
     b_dim, h_dim, v_dim = 2048, 512, 2048
@@ -1052,9 +1287,8 @@ class HeuristicConfigTest(parameterized.TestCase):
           h_dim=512,
           v_dim=32768,
           vmem_limit_bytes=16 * 1024 * 1024,
-          expected_config=kernel.Config(
-              b_block_size=1024, h_block_size=512, v_block_size=128
-          ),
+          expected_v_block_size=128,
+          expected_single_w_h1_v_block_size=256,
       ),
       dict(
           testcase_name="vmem_32mb",
@@ -1062,9 +1296,8 @@ class HeuristicConfigTest(parameterized.TestCase):
           h_dim=512,
           v_dim=32768,
           vmem_limit_bytes=32 * 1024 * 1024,
-          expected_config=kernel.Config(
-              b_block_size=1024, h_block_size=512, v_block_size=512
-          ),
+          expected_v_block_size=512,
+          expected_single_w_h1_v_block_size=1024,
       ),
       dict(
           testcase_name="vmem_57mb",
@@ -1072,9 +1305,8 @@ class HeuristicConfigTest(parameterized.TestCase):
           h_dim=512,
           v_dim=32768,
           vmem_limit_bytes=57 * 1024 * 1024,
-          expected_config=kernel.Config(
-              b_block_size=1024, h_block_size=512, v_block_size=1024
-          ),
+          expected_v_block_size=1024,
+          expected_single_w_h1_v_block_size=2048,
       ),
   )
   def test_get_heuristic_bwd_config(
@@ -1083,9 +1315,21 @@ class HeuristicConfigTest(parameterized.TestCase):
       h_dim,
       v_dim,
       vmem_limit_bytes,
-      expected_config,
+      expected_v_block_size,
+      expected_single_w_h1_v_block_size,
       dtype=jnp.float32,
   ):
+    tpu_info = pltpu.get_tpu_info()
+    single_w_h1 = kernel._is_single_w_h1(h_dim, h_dim, tpu_info.generation)
+    expected_config = kernel.Config(
+        b_block_size=1024,
+        h_block_size=512,
+        v_block_size=(
+            expected_single_w_h1_v_block_size
+            if single_w_h1
+            else expected_v_block_size
+        ),
+    )
     config = kernel.get_heuristic_bwd_config(
         b_dim=b_dim,
         h_dim=h_dim,
@@ -1113,6 +1357,9 @@ class HeuristicConfigTest(parameterized.TestCase):
         config.h_block_size,
         config.v_block_size,
         dtype=dtype,  # pyrefly: ignore[bad-argument-type]
+        single_w_h1=kernel._is_single_w_h1(
+            h_dim, config.h_block_size, tpu_info.generation
+        ),
     )
     self.assertLessEqual(vmem_used, vmem_limit_bytes)
 
@@ -1283,6 +1530,98 @@ class SafeInputOutputBufferCountTest(parameterized.TestCase):
     actual = kernel._safe_input_output_buffer_count(requested, revisit_distance)
     self.assertEqual(actual, expected)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="h2_b1_22",
+          num_b_blocks=1,
+          num_h_blocks=2,
+          num_v_blocks_per_core=8,
+          requested=(2, 2),
+          expected_revisit=2,
+          expected_buf=(2, 1),
+      ),
+      dict(
+          testcase_name="h2_b4_23",
+          num_b_blocks=4,
+          num_h_blocks=2,
+          num_v_blocks_per_core=8,
+          requested=(2, 3),
+          expected_revisit=2,
+          expected_buf=(2, 1),
+      ),
+      dict(
+          testcase_name="h3_b1_33",
+          num_b_blocks=1,
+          num_h_blocks=3,
+          num_v_blocks_per_core=8,
+          requested=(3, 3),
+          expected_revisit=3,
+          expected_buf=(3, 1),
+      ),
+      dict(
+          testcase_name="h4_b2_33",
+          num_b_blocks=2,
+          num_h_blocks=4,
+          num_v_blocks_per_core=8,
+          requested=(3, 3),
+          expected_revisit=4,
+          expected_buf=(3, 1),
+      ),
+      dict(
+          testcase_name="h5_b2_33_safe",
+          num_b_blocks=2,
+          num_h_blocks=5,
+          num_v_blocks_per_core=8,
+          requested=(3, 3),
+          expected_revisit=5,
+          expected_buf=(3, 3),
+      ),
+      dict(
+          testcase_name="h1_b1_none",
+          num_b_blocks=1,
+          num_h_blocks=1,
+          num_v_blocks_per_core=8,
+          requested=(3, 3),
+          expected_revisit=None,
+          expected_buf=(3, 3),
+      ),
+      dict(
+          testcase_name="h1_b4_v2",
+          num_b_blocks=4,
+          num_h_blocks=1,
+          num_v_blocks_per_core=2,
+          requested=(2, 2),
+          expected_revisit=2,
+          expected_buf=(2, 1),
+      ),
+      dict(
+          testcase_name="h1_b4_v4_safe",
+          num_b_blocks=4,
+          num_h_blocks=1,
+          num_v_blocks_per_core=4,
+          requested=(2, 2),
+          expected_revisit=4,
+          expected_buf=(2, 2),
+      ),
+  )
+  def test_w_grad_revisit_distance_avoids_waw_dma_overlap(
+      self,
+      num_b_blocks: int,
+      num_h_blocks: int,
+      num_v_blocks_per_core: int,
+      requested: tuple[int, int],
+      expected_revisit: int | None,
+      expected_buf: tuple[int, int],
+  ) -> None:
+    revisit = kernel._w_grad_revisit_distance(
+        num_b_blocks, num_h_blocks, num_v_blocks_per_core
+    )
+    self.assertEqual(revisit, expected_revisit)
+    self.assertEqual(
+        kernel._safe_input_output_buffer_count(requested, revisit),
+        expected_buf,
+    )
+
 
 def _mock_tpu_info(**overrides: int) -> kernel.pltpu.TpuInfo:
   """Returns a hermetic TpuInfo based on TPU v6e with the given overrides.
@@ -1298,6 +1637,447 @@ def _mock_tpu_info(**overrides: int) -> kernel.pltpu.TpuInfo:
   )
   overrides.setdefault("vmem_capacity_bytes", 128 * 1024 * 1024)
   return dataclasses.replace(base_info, **overrides)
+
+
+def _mock_chip_tpu_info(
+    chip_version: kernel.pltpu.ChipVersion,
+    num_cores: int,
+) -> kernel.pltpu.TpuInfo:
+  """Returns a hermetic TpuInfo for `chip_version` with `num_cores` cores."""
+  base_cores = (
+      2
+      if chip_version == kernel.pltpu.ChipVersion.TPU_V5P and num_cores == 2
+      else 1
+  )
+  info = kernel.pltpu.get_tpu_info_for_chip(chip_version, base_cores)
+  if info.num_cores != num_cores:
+    info = dataclasses.replace(info, num_cores=num_cores)
+  return info
+
+
+class LargeVocabHeuristicTest(parameterized.TestCase):
+  """Hermetic tests for large-vocabulary fwd/bwd heuristics across TPU chips."""
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="tpu_v5p_2c",
+          chip_version=pltpu.ChipVersion.TPU_V5P,
+          num_cores=2,
+      ),
+      dict(
+          testcase_name="tpu_v6e_1c",
+          chip_version=pltpu.ChipVersion.TPU_V6E,
+          num_cores=1,
+      ),
+      dict(
+          testcase_name="tpu_7_1c",
+          chip_version=pltpu.ChipVersion.TPU_7,
+          num_cores=1,
+      ),
+      dict(
+          testcase_name="tpu_7x_2c",
+          chip_version=pltpu.ChipVersion.TPU_7X,
+          num_cores=2,
+      ),
+      dict(
+          testcase_name="tpu_8i_2c",
+          chip_version=pltpu.ChipVersion.TPU_8I,
+          num_cores=2,
+      ),
+  )
+  def test_large_vocab_heuristics_fit_vmem_and_avoid_two_h_blocks(
+      self,
+      chip_version: pltpu.ChipVersion,
+      num_cores: int,
+  ) -> None:
+    tpu_info = _mock_chip_tpu_info(chip_version, num_cores)
+    shapes = (
+        (1024, 256, 119548),
+        (4096, 256, 119548),
+        (1024, 512, 119548),
+        (4096, 512, 119548),
+        (4096, 640, 119548),
+        (4096, 1024, 119548),
+        (4096, 2560, 262144),
+        (1024, 4096, 128256),
+        (16384, 7168, 128256),
+    )
+    with mock.patch.object(
+        kernel.pltpu, "get_tpu_info", autospec=True, return_value=tpu_info
+    ):
+      vmem_cap = kernel._get_vmem_limit_bytes(fraction=0.95)
+      for dtype in (jnp.float16, jnp.bfloat16, jnp.float32):
+        # TODO: jnp.dtype(...) returns DType vs jnp.dtype param.
+        dt = jnp.dtype(dtype)
+        for b_dim, h_dim, v_dim in shapes:
+          with self.subTest(dtype=dt.name, b=b_dim, h=h_dim, v=v_dim):
+            fwd_cfg = kernel.get_heuristic_fwd_config(
+                b_dim,
+                h_dim,
+                v_dim,
+                dtype=dt,  # pyrefly: ignore[bad-argument-type]
+            )
+            self.assertEqual(fwd_cfg.b_block_size % tpu_info.num_lanes, 0)
+            self.assertEqual(fwd_cfg.h_block_size % tpu_info.num_lanes, 0)
+            self.assertEqual(fwd_cfg.v_block_size % tpu_info.num_lanes, 0)
+            self.assertLessEqual(
+                kernel._calculate_fwd_vmem_bytes(
+                    fwd_cfg.b_block_size,
+                    fwd_cfg.h_block_size,
+                    fwd_cfg.v_block_size,
+                    dtype=dt,  # pyrefly: ignore[bad-argument-type]
+                ),
+                vmem_cap,
+            )
+
+            bwd_cfg = kernel.get_heuristic_bwd_config(
+                b_dim,
+                h_dim,
+                v_dim,
+                dtype=dt,  # pyrefly: ignore[bad-argument-type]
+            )
+            self.assertEqual(bwd_cfg.b_block_size % tpu_info.num_lanes, 0)
+            self.assertEqual(bwd_cfg.h_block_size % tpu_info.num_lanes, 0)
+            self.assertEqual(bwd_cfg.v_block_size % tpu_info.num_lanes, 0)
+            self.assertNotEqual(math.ceil(h_dim / bwd_cfg.h_block_size), 2)
+            single_w_h1 = kernel._is_single_w_h1(
+                h_dim, bwd_cfg.h_block_size, tpu_info.generation
+            )
+            self.assertLessEqual(
+                kernel._calculate_bwd_vmem_bytes(
+                    bwd_cfg.b_block_size,
+                    bwd_cfg.h_block_size,
+                    bwd_cfg.v_block_size,
+                    dtype=dt,  # pyrefly: ignore[bad-argument-type]
+                    buffer_count=bwd_cfg.buffer_count,
+                    single_w_h1=single_w_h1,
+                ),
+                vmem_cap,
+            )
+
+  def test_fwd_f32_h512_capped_at_2560_and_vmem_fallback(self) -> None:
+    """Caps float32 max_vt at 2560 for 256 < ht <= 512 on 64 MiB TPUs."""
+    # TODO: jnp.dtype(...) returns DType vs jnp.dtype param.
+    dt_f32 = jnp.dtype(jnp.float32)
+    for chip_version, num_cores in (
+        (pltpu.ChipVersion.TPU_7, 1),
+        (pltpu.ChipVersion.TPU_7X, 2),
+        (pltpu.ChipVersion.TPU_V5P, 2),
+    ):
+      tpu_info = _mock_chip_tpu_info(chip_version, num_cores)
+      with mock.patch.object(
+          kernel.pltpu, "get_tpu_info", autospec=True, return_value=tpu_info
+      ):
+        cfg = kernel.get_heuristic_fwd_config(
+            1024,
+            512,
+            119548,
+            dtype=dt_f32,  # pyrefly: ignore[bad-argument-type]
+        )
+        self.assertLessEqual(cfg.v_block_size, 2560)
+        self.assertLessEqual(
+            kernel._calculate_fwd_vmem_bytes(
+                cfg.b_block_size,
+                cfg.h_block_size,
+                cfg.v_block_size,
+                dtype=dt_f32,  # pyrefly: ignore[bad-argument-type]
+            ),
+            kernel._get_vmem_limit_bytes(fraction=0.95),
+        )
+
+    # Verify fallback when _select_effective_fwd_blocks exceeds vmem_cap.
+    tpu_info = _mock_chip_tpu_info(pltpu.ChipVersion.TPU_7, 1)
+    with (
+        mock.patch.object(
+            kernel.pltpu, "get_tpu_info", autospec=True, return_value=tpu_info
+        ),
+        mock.patch.object(
+            kernel,
+            "_select_effective_fwd_blocks",
+            autospec=True,
+            return_value=(1024, 512, 3072),
+        ),
+    ):
+      fallback_cfg = kernel.get_heuristic_fwd_config(
+          1024,
+          512,
+          119548,
+          dtype=dt_f32,  # pyrefly: ignore[bad-argument-type]
+      )
+      self.assertLess(fallback_cfg.v_block_size, 3072)
+      self.assertLessEqual(
+          kernel._calculate_fwd_vmem_bytes(
+              fallback_cfg.b_block_size,
+              fallback_cfg.h_block_size,
+              fallback_cfg.v_block_size,
+              dtype=dt_f32,  # pyrefly: ignore[bad-argument-type]
+          ),
+          kernel._get_vmem_limit_bytes(fraction=0.95),
+      )
+
+  def test_single_w_h1_vmem_savings_and_b4096_f32_expectations(self) -> None:
+    """Models single_w_h1 VMEM savings and b4096_f32 chip expectations."""
+    bt, ht, vt = 2048, 256, 1664
+    # TODO: jnp.dtype(...) returns DType vs jnp.dtype param.
+    dt_f32 = jnp.dtype(jnp.float32)
+    unfused = kernel._calculate_bwd_vmem_bytes(
+        bt,
+        ht,
+        vt,
+        dtype=dt_f32,  # pyrefly: ignore[bad-argument-type]
+        buffer_count=(2, 2),
+        single_w_h1=False,
+    )
+    fused = kernel._calculate_bwd_vmem_bytes(
+        bt,
+        ht,
+        vt,
+        dtype=dt_f32,  # pyrefly: ignore[bad-argument-type]
+        buffer_count=(2, 2),
+        single_w_h1=True,
+    )
+    expected_savings = (
+        bt * ht * 4  # x_grad output (2 buf) vs input_output (3 buf)
+        + ht * vt * (2 * 4)  # 1 fewer double-buffered float32 w tile
+        + bt * vt * 4  # 1 fewer xw_scratch slot
+    )
+    self.assertEqual(unfused - fused, expected_savings)
+
+    # On 64 MiB 2-core Gen7 (TPU_7X), single_w_h1 configs fit 0.95 * 64 MiB.
+    tpu_7x = _mock_chip_tpu_info(pltpu.ChipVersion.TPU_7X, 2)
+    with mock.patch.object(
+        kernel.pltpu, "get_tpu_info", autospec=True, return_value=tpu_7x
+    ):
+      cfg_b4096_f32 = kernel.get_heuristic_bwd_config(
+          4096,
+          256,
+          119548,
+          dtype=dt_f32,  # pyrefly: ignore[bad-argument-type]
+      )
+      self.assertEqual(cfg_b4096_f32.b_block_size, 2048)
+      self.assertEqual(cfg_b4096_f32.h_block_size, 256)
+      self.assertEqual(cfg_b4096_f32.v_block_size, 1664)
+      cfg_bf16 = kernel.get_heuristic_bwd_config(
+          4096,
+          512,
+          119548,
+          dtype=jnp.dtype(jnp.bfloat16),  # pyrefly: ignore[bad-argument-type]
+      )
+      self.assertEqual(cfg_bf16.b_block_size, 2048)
+      self.assertEqual(cfg_bf16.h_block_size, 512)
+      self.assertEqual(cfg_bf16.v_block_size, 1152)
+
+    # >64 MiB chips (128 MiB TPU_V6E, 192 MiB TPU_8I) keep un-clamped tiles.
+    tpu_v6e = _mock_chip_tpu_info(pltpu.ChipVersion.TPU_V6E, 1)
+    with mock.patch.object(
+        kernel.pltpu, "get_tpu_info", autospec=True, return_value=tpu_v6e
+    ):
+      dt_bf16 = jnp.dtype(jnp.bfloat16)
+      fwd_v6e = kernel.get_heuristic_fwd_config(
+          1024,
+          256,
+          119548,
+          dtype=dt_bf16,  # pyrefly: ignore[bad-argument-type]
+      )
+      bwd_v6e = kernel.get_heuristic_bwd_config(
+          1024,
+          256,
+          119548,
+          dtype=dt_bf16,  # pyrefly: ignore[bad-argument-type]
+      )
+      self.assertEqual(fwd_v6e.v_block_size, 6784)
+      self.assertEqual(bwd_v6e.v_block_size, 6144)
+
+    tpu_8i = _mock_chip_tpu_info(pltpu.ChipVersion.TPU_8I, 2)
+    with mock.patch.object(
+        kernel.pltpu, "get_tpu_info", autospec=True, return_value=tpu_8i
+    ):
+      cfg_8i = kernel.get_heuristic_bwd_config(
+          4096,
+          256,
+          119548,
+          dtype=dt_f32,  # pyrefly: ignore[bad-argument-type]
+      )
+      self.assertEqual(cfg_8i.b_block_size, 1024)
+      self.assertGreater(cfg_8i.v_block_size, 6144)
+
+    # On 64 MiB 2-core Gen5 (TPU_V5P, unfused), b4096_f32 falls back to 1024.
+    tpu_v5p = _mock_chip_tpu_info(pltpu.ChipVersion.TPU_V5P, 2)
+    with mock.patch.object(
+        kernel.pltpu, "get_tpu_info", autospec=True, return_value=tpu_v5p
+    ):
+      cfg_v5p = kernel.get_heuristic_bwd_config(
+          4096,
+          256,
+          119548,
+          dtype=dt_f32,  # pyrefly: ignore[bad-argument-type]
+      )
+      self.assertEqual(cfg_v5p.b_block_size, 1024)
+
+    # On 1-core chips (TPU_V6E, TPU_7), b4096_f32 keeps b_block_size=1024.
+    for chip_version in (pltpu.ChipVersion.TPU_V6E, pltpu.ChipVersion.TPU_7):
+      tpu_1c = _mock_chip_tpu_info(chip_version, 1)
+      with mock.patch.object(
+          kernel.pltpu, "get_tpu_info", autospec=True, return_value=tpu_1c
+      ):
+        cfg_1c = kernel.get_heuristic_bwd_config(
+            4096,
+            256,
+            119548,
+            dtype=dt_f32,  # pyrefly: ignore[bad-argument-type]
+        )
+        self.assertEqual(cfg_1c.b_block_size, 1024)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="int_1", buffer_count=1),
+      dict(testcase_name="tuple_1_1", buffer_count=(1, 1)),
+      dict(testcase_name="int_2", buffer_count=2),
+      dict(testcase_name="tuple_2_2", buffer_count=(2, 2)),
+      dict(testcase_name="tuple_3_2", buffer_count=(3, 2)),
+      dict(testcase_name="tuple_2_3", buffer_count=(2, 3)),
+      dict(testcase_name="tuple_3_3", buffer_count=(3, 3)),
+  )
+  def test_bwd_heuristic_preserves_buffer_count(
+      self, buffer_count: tuple[int, int] | int
+  ) -> None:
+    """Preserves explicit caller buffer_count across 64 MiB and 192 MiB TPUs."""
+    # TODO: jnp.dtype(...) returns DType vs jnp.dtype param.
+    dt_bf16 = jnp.dtype(jnp.bfloat16)
+    for chip_version in (
+        pltpu.ChipVersion.TPU_V5P,
+        pltpu.ChipVersion.TPU_7X,
+        pltpu.ChipVersion.TPU_8I,
+    ):
+      tpu_info = _mock_chip_tpu_info(chip_version, 2)
+      with mock.patch.object(
+          kernel.pltpu, "get_tpu_info", autospec=True, return_value=tpu_info
+      ):
+        for b_dim, h_dim, v_dim in (
+            (4096, 256, 119548),
+            (4096, 4096, 128256),
+        ):
+          with self.subTest(chip=chip_version.name, b=b_dim, h=h_dim):
+            cfg = kernel.get_heuristic_bwd_config(
+                b_dim,
+                h_dim,
+                v_dim,
+                dtype=dt_bf16,  # pyrefly: ignore[bad-argument-type]
+                buffer_count=buffer_count,
+            )
+            self.assertEqual(cfg.buffer_count, buffer_count)
+            self.assertLessEqual(
+                kernel._calculate_bwd_vmem_bytes(
+                    cfg.b_block_size,
+                    cfg.h_block_size,
+                    cfg.v_block_size,
+                    dtype=dt_bf16,  # pyrefly: ignore[bad-argument-type]
+                    buffer_count=cfg.buffer_count,
+                    single_w_h1=kernel._is_single_w_h1(
+                        h_dim, cfg.h_block_size, tpu_info.generation
+                    ),
+                ),
+                kernel._get_vmem_limit_bytes(fraction=0.95),
+            )
+
+  def test_float16_heuristics_match_upcasted_float32_and_direct_bt2048(
+      self,
+  ) -> None:
+    """Verifies float16->float32 normalization and direct bt=2048 VMEM sizing."""
+    # TODO: jnp.dtype(...) returns DType vs jnp.dtype param.
+    dt_f16 = jnp.dtype(jnp.float16)
+    dt_bf16 = jnp.dtype(jnp.bfloat16)
+    dt_f32 = jnp.dtype(jnp.float32)
+
+    for chip_version, num_cores in (
+        (pltpu.ChipVersion.TPU_V5P, 2),
+        (pltpu.ChipVersion.TPU_7, 1),
+        (pltpu.ChipVersion.TPU_7X, 2),
+        (pltpu.ChipVersion.TPU_8I, 2),
+    ):
+      tpu_info = _mock_chip_tpu_info(chip_version, num_cores)
+      with mock.patch.object(
+          kernel.pltpu, "get_tpu_info", autospec=True, return_value=tpu_info
+      ):
+        for b_dim, h_dim, v_dim in (
+            (1024, 512, 119548),
+            (4096, 256, 119548),
+            (4096, 4096, 128256),
+        ):
+          with self.subTest(chip=chip_version.name, b=b_dim, h=h_dim):
+            self.assertEqual(
+                kernel.get_heuristic_fwd_config(
+                    b_dim,
+                    h_dim,
+                    v_dim,
+                    dtype=dt_f16,  # pyrefly: ignore[bad-argument-type]
+                ),
+                kernel.get_heuristic_fwd_config(
+                    b_dim,
+                    h_dim,
+                    v_dim,
+                    dtype=dt_f32,  # pyrefly: ignore[bad-argument-type]
+                ),
+            )
+            self.assertEqual(
+                kernel.get_heuristic_bwd_config(
+                    b_dim,
+                    h_dim,
+                    v_dim,
+                    dtype=dt_f16,  # pyrefly: ignore[bad-argument-type]
+                ),
+                kernel.get_heuristic_bwd_config(
+                    b_dim,
+                    h_dim,
+                    v_dim,
+                    dtype=dt_f32,  # pyrefly: ignore[bad-argument-type]
+                ),
+            )
+
+    # Direct VMEM sizing in _select_effective_bwd_blocks avoids fallback on
+    # Gen<7 float32 and scales vt directly for larger caller buffer_count.
+    tpu_v5p = _mock_chip_tpu_info(pltpu.ChipVersion.TPU_V5P, 2)
+    with mock.patch.object(
+        kernel.pltpu, "get_tpu_info", autospec=True, return_value=tpu_v5p
+    ):
+      bt_f32, ht_f32, vt_f32 = kernel._select_effective_bwd_blocks(
+          b_dim=4096,
+          h_dim=256,
+          v_dim=119548,
+          dtype_bytes=4,
+          b_block_size=1024,
+          h_block_size=256,
+          v_block_size=1024,
+          buffer_count=(2, 2),
+      )
+      self.assertEqual((bt_f32, ht_f32, vt_f32), (1024, 256, 2432))
+
+      bt_33, ht_33, vt_33 = kernel._select_effective_bwd_blocks(
+          b_dim=4096,
+          h_dim=256,
+          v_dim=119548,
+          dtype_bytes=2,
+          b_block_size=1024,
+          h_block_size=256,
+          v_block_size=1024,
+          buffer_count=(3, 3),
+      )
+      self.assertEqual((bt_33, ht_33, vt_33), (2048, 256, 1280))
+      cfg_33 = kernel.get_heuristic_bwd_config(
+          4096,
+          256,
+          119548,
+          dtype=dt_bf16,  # pyrefly: ignore[bad-argument-type]
+          buffer_count=(3, 3),
+      )
+      self.assertEqual(
+          cfg_33,
+          kernel.Config(
+              b_block_size=2048,
+              h_block_size=256,
+              v_block_size=1280,
+              buffer_count=(3, 3),
+          ),
+      )
 
 
 class TpuLaneAndSublaneAlignmentTest(parameterized.TestCase):
@@ -1529,89 +2309,6 @@ class TpuLaneAndSublaneAlignmentTest(parameterized.TestCase):
         )
 
 
-class InputOutputBufferCountTest(parameterized.TestCase):
-
-  def test_has_separate_input_output_buffering_flag_on_head(self) -> None:
-    if jax.__version_info__ < (0, 12, 0):
-      self.skipTest(
-          "Separate input_output buffering is only expected on JAX >= 0.12.0."
-      )
-    self.assertTrue(
-        kernel._HAS_SEPARATE_INPUT_OUTPUT_BUFFERING,
-        msg=(
-            "kernel._HAS_SEPARATE_INPUT_OUTPUT_BUFFERING is unexpectedly False"
-            f" on JAX {jax.__version__}. Check if BufferedRef.in_buffer_count"
-            " was renamed."
-        ),
-    )
-
-  @parameterized.product(
-      requested=[(2, 2), (3, 2), (2, 1), 2, 1],
-      revisit_distance=[None, 1, 2, 8],
-  )
-  def test_fallback_returns_one_when_buffering_unsupported(
-      self,
-      requested: tuple[int, int] | int,
-      revisit_distance: int | None,
-  ) -> None:
-    with mock.patch.object(
-        kernel, "_HAS_SEPARATE_INPUT_OUTPUT_BUFFERING", False
-    ):
-      self.assertEqual(
-          kernel._input_output_buffer_count(requested, revisit_distance), 1
-      )
-
-  @parameterized.named_parameters(
-      dict(
-          testcase_name="tuple_2_2_none",
-          requested=(2, 2),
-          revisit_distance=None,
-      ),
-      dict(
-          testcase_name="tuple_2_2_dist_1",
-          requested=(2, 2),
-          revisit_distance=1,
-      ),
-      dict(
-          testcase_name="tuple_2_2_dist_2",
-          requested=(2, 2),
-          revisit_distance=2,
-      ),
-      dict(
-          testcase_name="tuple_2_2_dist_8",
-          requested=(2, 2),
-          revisit_distance=8,
-      ),
-      dict(
-          testcase_name="tuple_3_2_dist_2",
-          requested=(3, 2),
-          revisit_distance=2,
-      ),
-      dict(
-          testcase_name="tuple_2_1_dist_2",
-          requested=(2, 1),
-          revisit_distance=2,
-      ),
-      dict(testcase_name="int_2_dist_2", requested=2, revisit_distance=2),
-      dict(testcase_name="int_1_dist_2", requested=1, revisit_distance=2),
-  )
-  def test_delegates_to_safe_helper_when_buffering_supported(
-      self,
-      requested: tuple[int, int] | int,
-      revisit_distance: int | None,
-  ) -> None:
-    with mock.patch.object(
-        kernel, "_HAS_SEPARATE_INPUT_OUTPUT_BUFFERING", True
-    ):
-      expected = kernel._safe_input_output_buffer_count(
-          requested, revisit_distance
-      )
-      self.assertEqual(
-          kernel._input_output_buffer_count(requested, revisit_distance),
-          expected,
-      )
-
-
 class AutotuningCandidateConfigsTest(parameterized.TestCase):
   """Tests that `_get_autotuning_configs` generates valid candidate search spaces.
 
@@ -1644,8 +2341,7 @@ class AutotuningCandidateConfigsTest(parameterized.TestCase):
     configs = op._get_autotuning_configs(ba)
     self.assertNotEmpty(configs)
 
-    vmem_limit_bytes = kernel._get_vmem_limit_bytes()
-    max_cores = pltpu.get_tpu_info().num_cores
+    vmem_limit_bytes = kernel._get_vmem_limit_bytes(fraction=0.95)
 
     for config in configs:
       # 1. VMEM capacity check
@@ -1654,13 +2350,9 @@ class AutotuningCandidateConfigsTest(parameterized.TestCase):
           config.h_block_size,
           config.v_block_size,
           dtype=x.dtype,
+          w_dtype=w.dtype,
       )
       self.assertLessEqual(vmem_used, vmem_limit_bytes)
-
-      # 2. Multi-core partitioning compatibility check
-      num_v_blocks = math.ceil(119548 / config.v_block_size)
-      if max_cores > 1 and num_v_blocks >= max_cores:
-        self.assertEqual(num_v_blocks % max_cores, 0)
 
   @parameterized.named_parameters(
       ("h_dim_512", 512),
@@ -1688,8 +2380,9 @@ class AutotuningCandidateConfigsTest(parameterized.TestCase):
     configs = op_vjp._get_autotuning_configs(ba)
     self.assertNotEmpty(configs)
 
-    vmem_limit_bytes = kernel._get_vmem_limit_bytes()
-    max_cores = pltpu.get_tpu_info().num_cores
+    vmem_limit_bytes = kernel._get_vmem_limit_bytes(fraction=0.95)
+    tpu_info = pltpu.get_tpu_info()
+    max_cores = tpu_info.num_cores
 
     for config in configs:
       # 1. VMEM capacity check
@@ -1698,7 +2391,11 @@ class AutotuningCandidateConfigsTest(parameterized.TestCase):
           h_block_size=config.h_block_size,
           v_block_size=config.v_block_size,
           dtype=x.dtype,
+          w_dtype=w.dtype,
           buffer_count=config.buffer_count,
+          single_w_h1=kernel._is_single_w_h1(
+              h_dim, config.h_block_size, tpu_info.generation
+          ),
       )
       self.assertLessEqual(vmem_used, vmem_limit_bytes)
 
@@ -1947,14 +2644,45 @@ class NonAlignedVocabBwdTest(parameterized.TestCase):
     self.assertEqual(cfg_f32.b_block_size, 1024)
     self.assertEqual(cfg_f32.h_block_size, 256)
 
+    # TODO: jnp.dtype(...) returns DType vs jnp.dtype param.
     cfg_b4096_f32 = kernel.get_heuristic_bwd_config(
         4096,
         256,
         119548,
         dtype=jnp.dtype(jnp.float32),  # pyrefly: ignore[bad-argument-type]
     )
-    self.assertEqual(cfg_b4096_f32.b_block_size, 1024)
+    tpu_info = pltpu.get_tpu_info()
+    dt_f32 = jnp.dtype(jnp.float32)
+    supports_large_vocab = kernel._supports_large_vocab_heuristic(
+        tpu_info, 4096, 119548
+    )
+    fits_b2048 = kernel._calculate_bwd_vmem_bytes(
+        2048,
+        256,
+        1664,
+        dtype=dt_f32,  # pyrefly: ignore[bad-argument-type]
+        single_w_h1=kernel._is_single_w_h1(256, 256, tpu_info.generation),
+    ) <= kernel._get_vmem_limit_bytes(fraction=0.95)
+    expected_b_block_size = (
+        2048
+        if (supports_large_vocab and tpu_info.num_cores > 1 and fits_b2048)
+        else tpu_info.num_sublanes * tpu_info.num_lanes
+    )
+    self.assertEqual(cfg_b4096_f32.b_block_size, expected_b_block_size)
     self.assertEqual(cfg_b4096_f32.h_block_size, 256)
+    self.assertLessEqual(
+        kernel._calculate_bwd_vmem_bytes(
+            cfg_b4096_f32.b_block_size,
+            cfg_b4096_f32.h_block_size,
+            cfg_b4096_f32.v_block_size,
+            dtype=dt_f32,  # pyrefly: ignore[bad-argument-type]
+            buffer_count=cfg_b4096_f32.buffer_count,
+            single_w_h1=kernel._is_single_w_h1(
+                256, cfg_b4096_f32.h_block_size, tpu_info.generation
+            ),
+        ),
+        kernel._get_vmem_limit_bytes(fraction=0.95),
+    )
 
   def _run_non_aligned_vocab_bwd_test(
       self,
@@ -2045,11 +2773,21 @@ class NonAlignedVocabBwdTest(parameterized.TestCase):
           self._assert_allclose(
               loss_vjp, k_loss, atol=1e-4, rtol=1e-4, name="loss_vjp_vs_direct"
           )
+          self.assertEqual(dx_vjp.dtype, x.dtype)
+          self.assertEqual(dw_vjp.dtype, w.dtype)
           self._assert_allclose(
-              dx_vjp, k_dx, atol=1e-4, rtol=1e-4, name="dx_vjp_vs_direct"
+              dx_vjp,
+              k_dx.astype(x.dtype),
+              atol=1e-4,
+              rtol=1e-4,
+              name="dx_vjp_vs_direct",
           )
           self._assert_allclose(
-              dw_vjp, k_dw, atol=1e-4, rtol=1e-4, name="dw_vjp_vs_direct"
+              dw_vjp,
+              k_dw.astype(w.dtype),
+              atol=1e-4,
+              rtol=1e-4,
+              name="dw_vjp_vs_direct",
           )
 
         if scenario == "nan_in_x":

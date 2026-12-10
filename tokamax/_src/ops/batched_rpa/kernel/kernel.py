@@ -166,7 +166,7 @@ def _store_outputs(
       b_idx: int | jax.Array, batch_m: jax.Array, batch_l: jax.Array
   ):
     assert lse_o_vref is not None
-    lse_val = attention.compute_lse(batch_m, batch_l)
+    lse_val = attention.compute_lse(batch_m, batch_l, cfgs=cfgs)
     vmem_ldst.store_lse_lane(lse_o_vref, b_idx, lse_val, cfgs=cfgs)
 
   if cfgs.fuse_accum:
@@ -250,9 +250,11 @@ def rpa_body(
       if scope == configs.AttentionScope.NEW_TOKENS_ONLY
       else None
   )
+  # Non-causal attention bounds every query by `k_max`, the sequence's KV
+  # length minus the tile start, in place of the causal mask.
   k_max = (
       [m.k_max for m in metas]
-      if scope == configs.AttentionScope.CACHE_ONLY
+      if scope == configs.AttentionScope.CACHE_ONLY or not cfgs.model.causal
       else None
   )
   is_last_k_any = [m.is_last_k != 0 for m in metas]
@@ -304,6 +306,8 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
     name += "-cache_only"
   elif serve.attention_scope == configs.AttentionScope.FULL:
     name += "-full"
+  if not cfgs.model.causal:
+    name += "-nc"
   return name
 
 

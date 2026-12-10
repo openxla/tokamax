@@ -806,5 +806,160 @@
       "peak_memory_mb": 4831.877104
     }
   },
-  "{\"lhs\":\"bf16[262144,256]\",\"rhs\":\"bf16[262144,7168]\",\"group_sizes\":{\"num_groups\":256,\"total_size\":262144},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"activation\":null,\"manual_axis_type\":null,\"group_offset\":null,\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {}
+  "{\"lhs\":\"bf16[262144,256]\",\"rhs\":\"bf16[262144,7168]\",\"group_sizes\":{\"num_groups\":256,\"total_size\":262144},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[0],[0]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"activation\":null,\"manual_axis_type\":null,\"group_offset\":null,\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {},
+  "{\"lhs\":\"bf16[4096,4096]\",\"rhs\":\"bf16[8,4096,4096]\",\"group_sizes\":[4096,0,0,0,0,0,0,0],\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[1]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":true,\"activation\":null,\"manual_axis_type\":null,\"group_offset\":null,\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"block_m\":64,\"block_n\":128,\"block_k\":128,\"num_stages\":4,\"split_k\":1,\"split_m\":1,\"persistent\":false,\"post_scale\":true,\"collective\":true,\"grid_minor_dim\":0,\"grid_tile_width\":1,\"epilogue_quant_qtype\":null,\"epilogue_quant_subchannel_size\":null}": {
+      "compile_time_ms": 148.928001999991,
+      "lower_time_ms": 1244.0740669999855,
+      "evaluation_times_ms": [
+        0.096725,
+        0.097014,
+        0.09727100000000001,
+        0.09727000000000001,
+        0.096534
+      ],
+      "metadata": {},
+      "peak_memory_mb": 369.099268
+    },
+    "{\"block_m\":64,\"block_n\":128,\"block_k\":128,\"num_stages\":4,\"split_k\":1,\"split_m\":1,\"persistent\":false,\"post_scale\":false,\"collective\":true,\"grid_minor_dim\":0,\"grid_tile_width\":1,\"epilogue_quant_qtype\":null,\"epilogue_quant_subchannel_size\":null}": {
+      "compile_time_ms": 418.69289699997125,
+      "lower_time_ms": 1203.6501019999832,
+      "evaluation_times_ms": [
+        0.096951,
+        0.096949,
+        0.09711,
+        0.097045,
+        0.096887
+      ],
+      "metadata": {},
+      "peak_memory_mb": 369.099268
+    }
+  },
+  "{\"lhs\":\"bf16[8,4096]\",\"rhs\":\"bf16[8,4096,4096]\",\"group_sizes\":[1,1,1,1,1,1,1,1],\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[1]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":true,\"activation\":null,\"manual_axis_type\":null,\"group_offset\":null,\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"block_m\":8,\"block_n\":128,\"block_k\":128,\"num_stages\":4,\"split_k\":1,\"split_m\":1,\"persistent\":false,\"post_scale\":false,\"collective\":false,\"grid_minor_dim\":0,\"grid_tile_width\":1,\"epilogue_quant_qtype\":null,\"epilogue_quant_subchannel_size\":null}": {
+      "compile_time_ms": 353.55482299996766,
+      "lower_time_ms": 635.5523519999906,
+      "evaluation_times_ms": [
+        0.051724,
+        0.049485,
+        0.048108,
+        0.048459999999999996,
+        0.048878000000000005
+      ],
+      "metadata": {},
+      "peak_memory_mb": 268.63224
+    },
+    "{\"block_m\":16,\"block_n\":128,\"block_k\":128,\"num_stages\":4,\"split_k\":1,\"split_m\":1,\"persistent\":false,\"post_scale\":true,\"collective\":false,\"grid_minor_dim\":0,\"grid_tile_width\":1,\"epilogue_quant_qtype\":null,\"epilogue_quant_subchannel_size\":null}": {
+      "compile_time_ms": 154.78446800000256,
+      "lower_time_ms": 277.04176799989,
+      "evaluation_times_ms": [
+        0.050542000000000004,
+        0.048973,
+        0.048812,
+        0.04798,
+        0.048333
+      ],
+      "metadata": {},
+      "peak_memory_mb": 268.63224
+    }
+  },
+  "{\"lhs\":\"bf16[8192,4096]\",\"rhs\":\"bf16[8,4096,14336]\",\"group_sizes\":{\"num_groups\":8,\"total_size\":8192},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[1]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":null,\"return_residuals\":true,\"activation\":null,\"manual_axis_type\":null,\"group_offset\":null,\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"block_m\":64,\"block_n\":128,\"block_k\":128,\"num_stages\":4,\"split_k\":1,\"split_m\":1,\"persistent\":false,\"post_scale\":true,\"collective\":true,\"grid_minor_dim\":1,\"grid_tile_width\":8,\"epilogue_quant_qtype\":null,\"epilogue_quant_subchannel_size\":null}": {
+      "compile_time_ms": 379.1869209999845,
+      "lower_time_ms": 1537.710211999979,
+      "evaluation_times_ms": [
+        0.7208180000000001,
+        0.721746,
+        0.721136,
+        0.721426,
+        0.72053
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1476.39594
+    },
+    "{\"block_m\":64,\"block_n\":128,\"block_k\":128,\"num_stages\":4,\"split_k\":1,\"split_m\":1,\"persistent\":false,\"post_scale\":false,\"collective\":true,\"grid_minor_dim\":1,\"grid_tile_width\":8,\"epilogue_quant_qtype\":null,\"epilogue_quant_subchannel_size\":null}": {
+      "compile_time_ms": 271.7123689999994,
+      "lower_time_ms": 1179.7012019999897,
+      "evaluation_times_ms": [
+        0.730403,
+        0.7302109999999999,
+        0.732835,
+        0.7280650000000001,
+        0.7305940000000001
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1476.39594
+    }
+  },
+  "{\"lhs\":\"bf16[4096,4096]\",\"rhs\":\"bf16[8,4096,4096]\",\"group_sizes\":[4096,0,0,0,0,0,0,0],\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[2]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"group_offset\":null,\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"block_m\":64,\"block_n\":128,\"block_k\":128,\"num_stages\":4,\"split_k\":1,\"split_m\":1,\"persistent\":false,\"post_scale\":false,\"collective\":true,\"grid_minor_dim\":0,\"grid_tile_width\":1,\"epilogue_quant_qtype\":null,\"epilogue_quant_subchannel_size\":null}": {
+      "compile_time_ms": 268.4536620000131,
+      "lower_time_ms": 321.0633429999916,
+      "evaluation_times_ms": [
+        0.093185,
+        0.093408,
+        0.09372799999999999,
+        0.09257499999999999,
+        0.09312
+      ],
+      "metadata": {},
+      "peak_memory_mb": 335.544976
+    },
+    "{\"block_m\":64,\"block_n\":128,\"block_k\":128,\"num_stages\":4,\"split_k\":1,\"split_m\":1,\"persistent\":false,\"post_scale\":true,\"collective\":true,\"grid_minor_dim\":0,\"grid_tile_width\":1,\"epilogue_quant_qtype\":null,\"epilogue_quant_subchannel_size\":null}": {
+      "compile_time_ms": 133.0943759999741,
+      "lower_time_ms": 803.9381559999583,
+      "evaluation_times_ms": [
+        0.093878,
+        0.094582,
+        0.094548,
+        0.093588,
+        0.093173
+      ],
+      "metadata": {},
+      "peak_memory_mb": 335.544976
+    }
+  },
+  "{\"lhs\":\"bf16[8,4096]\",\"rhs\":\"bf16[8,4096,4096]\",\"group_sizes\":[1,1,1,1,1,1,1,1],\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[2]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"group_offset\":null,\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"block_m\":8,\"block_n\":128,\"block_k\":128,\"num_stages\":4,\"split_k\":1,\"split_m\":1,\"persistent\":false,\"post_scale\":true,\"collective\":false,\"grid_minor_dim\":0,\"grid_tile_width\":1,\"epilogue_quant_qtype\":null,\"epilogue_quant_subchannel_size\":null}": {
+      "compile_time_ms": 287.8363790000549,
+      "lower_time_ms": 1762.8327959999979,
+      "evaluation_times_ms": [
+        0.048588,
+        0.049677,
+        0.049357,
+        0.048780000000000004,
+        0.048205000000000005
+      ],
+      "metadata": {},
+      "peak_memory_mb": 268.566688
+    }
+  },
+  "{\"lhs\":\"bf16[8192,14336]\",\"rhs\":\"bf16[8,4096,14336]\",\"group_sizes\":{\"num_groups\":8,\"total_size\":8192},\"ragged_dot_dimension_numbers\":{\"dot_dimension_numbers\":[[[1],[2]],[[],[]]],\"lhs_ragged_dimensions\":[0],\"rhs_group_dimensions\":[0]},\"precision\":[\"DEFAULT\",\"DEFAULT\"],\"preferred_element_type\":\"bfloat16\",\"return_residuals\":false,\"activation\":null,\"manual_axis_type\":{\"varying\":[],\"unreduced\":[],\"reduced\":[]},\"group_offset\":null,\"zero_initialize\":false,\"fuse_gateup_activation\":null}": {
+    "{\"block_m\":64,\"block_n\":128,\"block_k\":128,\"num_stages\":4,\"split_k\":1,\"split_m\":1,\"persistent\":false,\"post_scale\":true,\"collective\":true,\"grid_minor_dim\":1,\"grid_tile_width\":4,\"epilogue_quant_qtype\":null,\"epilogue_quant_subchannel_size\":null}": {
+      "compile_time_ms": 336.01396100002034,
+      "lower_time_ms": 1765.5941650000102,
+      "evaluation_times_ms": [
+        0.743346,
+        0.742802,
+        0.740115,
+        0.7399859999999999,
+        0.741619
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1241.515184
+    },
+    "{\"block_m\":64,\"block_n\":128,\"block_k\":128,\"num_stages\":4,\"split_k\":1,\"split_m\":1,\"persistent\":false,\"post_scale\":false,\"collective\":true,\"grid_minor_dim\":1,\"grid_tile_width\":8,\"epilogue_quant_qtype\":null,\"epilogue_quant_subchannel_size\":null}": {
+      "compile_time_ms": 223.56225000004315,
+      "lower_time_ms": 1783.5157740000227,
+      "evaluation_times_ms": [
+        0.73988,
+        0.740777,
+        0.7382500000000001,
+        0.7398159999999999,
+        0.744075
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1241.515184
+    }
+  }
 }

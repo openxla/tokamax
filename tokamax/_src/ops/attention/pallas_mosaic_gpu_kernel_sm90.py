@@ -228,6 +228,12 @@ def flash_attention_kernel(
   num_stages = config.num_stages
   num_q_tiles = pl.cdiv(q_seq_len, block_q * 2)
   early_q_consumed = config.persistent and (bias is None or head_dim < 64)
+  pipeline_regs = (
+      block_q * head_dim_out
+      + block_q * block_kv
+      + block_q * block_kv * mgpu_lib.num_bits(v.dtype) // 32
+  ) // 128
+  use_wgmma_pipeline = pipeline_regs <= 192
 
   if bias is not None:
     if bias.shape[-2] != 1:
@@ -382,43 +388,51 @@ def flash_attention_kernel(
             lambda: (await_k(), plgpu.barrier_wait(q_produced)),
         )
 
-        if early_q_consumed:
+        if (use_wgmma_pipeline and config.persistent) or early_q_consumed:
           schedule_barrier_pred = (wg == 1) | (loop_info.local_index > 0)
           schedule_barrier_arrive_and_wait(predicate=schedule_barrier_pred)
-          mgpu_lib.bar_arrive(
-              q_consumed_barrier, num_threads=288, predicate=ub <= lb
-          )
+          if early_q_consumed:
+            mgpu_lib.bar_arrive(
+                q_consumed_barrier, num_threads=288, predicate=ub <= lb
+            )
         else:
           schedule_barrier_arrive_and_wait(predicate=wg == 1)
 
-        def kv_loop(ki, carry, *, do_causal=False):
-          acc, m_scale, m_i, l_i = carry
-          si = mgpu_lib.urem(prev_iters + ki - lb, num_stages)
-          k_base = ki * block_kv
-          ks = cast(pl.Slice, pl.ds(k_base, block_kv))
+        def compute_s_max(s):
+          max_ilp = block_q // 16
+          if block_q * block_kv <= 4096 and bias_gmem is None:
+            max_ilp *= 2
+          return plgpu.max(s, axis=1, accumulator_ilp=max_ilp)
 
-          def compute_qk(acc):
-            plgpu.wgmma(
-                acc, q_smem.at[pl.ds(wg * block_q, block_q)], k_smem.at[si].T
-            )
-            schedule_barrier_arrive()
-            if bias_gmem is None:
-              bias = None
-            elif bias_smem is None:
-              bias = _load_bcast(bias_gmem, (hi, qs, ks), layout=_WGMMA)
-            else:
-              bias = bias_smem[si, pl.ds(wg * block_q, block_q)]
-            mask = (q_base + iota(0) >= k_base + iota(1)) if do_causal else None
-            return acc[...], bias, mask
+        def compute_p_sum(p):
+          return plgpu.sum(p, axis=1, accumulator_ilp=(block_q // 16) * 2)
 
-          acc_type = plgpu.ACC((block_q, block_kv), jnp.float32)
-          s, bias, mask = pl.run_scoped(compute_qk, acc_type)
-          mgpu_lib.bar_arrive(k_consumed_barrier + si, num_threads=288)
-          if early_q_consumed:
-            mgpu_lib.bar_arrive(
-                q_consumed_barrier, num_threads=288, predicate=ki == ub - 1
-            )
+        def compute_needs_rescale(m_scale_old, m_new):
+          if rescale_threshold == 1.0:
+            return m_scale_old < m_new
+          return (m_scale_old - m_new) < math.log2(rescale_threshold)
 
+        def load_bias(ks, si_k):
+          if bias_gmem is None:
+            return None
+          if bias_smem is None:
+            return _load_bcast(bias_gmem, (hi, qs, ks), layout=_WGMMA)
+          return bias_smem[si_k, pl.ds(wg * block_q, block_q)]
+
+        def compute_step_softmax(
+            s,
+            bias,
+            causal_mask,
+            k_base,
+            ks,
+            si_k,
+            m_scale,
+            m_i,
+            *,
+            has_causal_mask: bool,
+            is_first: bool,
+            do_dynamic_causal: Any = None,
+        ):
           scale = logits_scale
 
           if bias is not None:
@@ -427,8 +441,15 @@ def flash_attention_kernel(
           if logits_soft_cap is not None:
             s, scale = jnp.tanh(s * (scale / logits_soft_cap)), logits_soft_cap
 
-          if mask is not None:
-            s = jnp.where(mask, s, -jnp.inf)
+          if causal_mask is not None:
+            s = jnp.where(causal_mask, s, -jnp.inf)
+          elif do_dynamic_causal is not None:
+
+            def apply_causal():
+              causal_mask = q_base + iota(0) >= k_base + iota(1)
+              return jnp.where(causal_mask, s, -jnp.inf)
+
+            s = lax.cond(do_dynamic_causal, apply_causal, lambda: s)
 
           bcast = lambda x, tgt=s: lax.broadcast_in_dim(x, tgt.shape, [0])
 
@@ -451,98 +472,368 @@ def flash_attention_kernel(
               mask = _load_bcast(mask_gmem, (hi, qs, ks), layout=_WGMMA)
             else:
               if mask_produced is not k_bias_produced:
-                plgpu.barrier_wait(mask_produced.at[si])
+                plgpu.barrier_wait(mask_produced.at[si_k])
               if mask_smem.ndim == 2:
-                mask = plgpu.load(mask_smem.at[si], layout=_WGMMA_COL)
+                mask = plgpu.load(mask_smem.at[si_k], layout=_WGMMA_COL)
                 mask = lax.broadcast_in_dim(mask, s.shape, [1])
               else:
-                mask = mask_smem[si, pl.ds(wg * block_q, block_q)]
-              mgpu_lib.bar_arrive(mask_consumed_barrier + si, num_threads=288)
+                mask = mask_smem[si_k, pl.ds(wg * block_q, block_q)]
+              mgpu_lib.bar_arrive(mask_consumed_barrier + si_k, num_threads=288)
             s = jnp.where(mask, s, -jnp.inf)
 
           scale *= math.log2(math.e)
+          has_mask = has_causal_mask or (mask_gmem is not None)
           if use_stable_softmax:
-            if jax.__version_info__ >= (0, 12, 0):
-              max_ilp = block_q // 16
-              if block_q * block_kv <= 4096 and bias_gmem is None:
-                max_ilp *= 2
-              s_max = plgpu.max(s, axis=1, accumulator_ilp=max_ilp)
+            m_i = jnp.maximum(m_i, compute_s_max(s) * scale)
+            m_valid = (not has_mask and not has_k_range) | (m_i != -jnp.inf)
+            if is_first or rescale_threshold == 1.0:
+              m_scale = m_i
             else:
-              s_max = s.max(axis=1)
-            m_i = jnp.maximum(m_i, s_max * scale)
-            m_valid = (mask is None and not has_k_range) | (m_i != -jnp.inf)
-            alpha = jnp.where(m_valid, jnp.exp2(m_scale - m_i), 1.0)
-            threshold_is_1 = rescale_threshold == 1.0
-            needs_rescale = alpha < rescale_threshold
-            m_scale = jnp.where(needs_rescale | threshold_is_1, m_i, m_scale)
+              needs_rescale = compute_needs_rescale(m_scale, m_i)
+              warp_rescale = common.warp_any(needs_rescale, _WGMMA_ROW)
+              m_scale = lax.cond(warp_rescale, lambda: m_i, lambda: m_scale)
             p = jnp.exp2(s * scale - bcast(jnp.where(m_valid, m_scale, 0.0)))
-            acc = jnp.where(
-                bcast(needs_rescale, acc), acc * bcast(alpha, acc), acc
-            )
-            l_i = jnp.where(needs_rescale | threshold_is_1, l_i * alpha, l_i)
           else:
             p = jnp.exp2(s * scale)
-          p_ = p.astype(v.dtype)
 
-          def p_sum():
-            if jax.__version_info__ >= (0, 12, 0):
-              return plgpu.sum(p, axis=1, accumulator_ilp=(block_q // 16) * 2)
-            return p.sum(axis=1)
+          l_step = compute_p_sum(p)
+          return p, m_scale, m_i, l_step
 
-          # Can't fully explain why, but empirically the ordering here
-          # influences the performance of the final kernel quite significantly.
-          if p_sum_before_barriers := (head_dim <= 128):
-            l_i += p_sum()
-            acc, p_ = lax.optimization_barrier((acc, p_))
-            l_i, m_i, m_scale = lax.optimization_barrier((l_i, m_i, m_scale))
+        def run_kv_pipeline(acc=acc, m_i=m_i):
+          s_acc_type = plgpu.ACC((block_q, block_kv), jnp.float32)
+          p_fp32_init = plgpu.layout_cast(
+              jnp.zeros((block_q, block_kv), jnp.float32), _WGMMA
+          )
+          if is_causal:
+            ub_no_causal = lax.min(ub, mgpu_lib.udiv(q_base, block_kv))
+          else:
+            ub_no_causal = None
 
-          plgpu.barrier_wait(v_produced.at[si])
+          # Prologue: first Q @ K^T and softmax before any P @ V is in flight.
+          si_0 = mgpu_lib.urem(prev_iters, num_stages)
+          k_base_0 = lb * block_kv
+          ks_0 = cast(pl.Slice, pl.ds(k_base_0, block_kv))
+
+          def compute_qk_prologue(acc):
+            plgpu.wgmma(
+                acc, q_smem.at[pl.ds(wg * block_q, block_q)], k_smem.at[si_0].T
+            )
+            bias = load_bias(ks_0, si_0)
+            return plgpu.wgmma_accumulator_load(acc, wait_n=0), bias
+
+          s_0, bias_0 = pl.run_scoped(compute_qk_prologue, s_acc_type)
+          mgpu_lib.bar_arrive(k_consumed_barrier + si_0, num_threads=288)
+          if early_q_consumed:
+            mgpu_lib.bar_arrive(
+                q_consumed_barrier, num_threads=288, predicate=lb == ub - 1
+            )
+          schedule_barrier_arrive()
+          common.ptxas_schedule_barrier()
+
+          p_0, m_scale_0, m_0, l_0 = compute_step_softmax(
+              s_0,
+              bias_0,
+              None,
+              k_base_0,
+              ks_0,
+              si_0,
+              m_i,
+              m_i,
+              has_causal_mask=is_causal,
+              is_first=True,
+              do_dynamic_causal=(lb >= ub_no_causal) if is_causal else None,
+          )
+
+          def kv_step(ki, carry, *, do_causal=False):
+            acc, m_scale, m_i, l_i, p = carry
+            si_k = mgpu_lib.urem(prev_iters + ki - lb, num_stages)
+            si_v = mgpu_lib.urem(prev_iters + ki - 1 - lb, num_stages)
+            k_base = ki * block_kv
+            ks = cast(pl.Slice, pl.ds(k_base, block_kv))
+
+            plgpu.barrier_wait(k_bias_produced.at[si_k])
+            plgpu.barrier_wait(v_produced.at[si_v])
+            schedule_barrier_arrive_and_wait()
+
+            def compute_overlapped_step(refs):
+              o_acc, p_fp32_ref, m_scale_ref, m_ref, l_step_ref = refs
+
+              def compute_qk_and_pv(s_acc):
+                plgpu.wgmma(
+                    s_acc,
+                    q_smem.at[pl.ds(wg * block_q, block_q)],
+                    k_smem.at[si_k].T,
+                )
+                plgpu.wgmma(o_acc, p, v_smem.at[si_v])
+                bias = load_bias(ks, si_k)
+                if do_causal:
+                  causal_mask = q_base + iota(0) >= k_base + iota(1)
+                else:
+                  causal_mask = None
+                # Wait only for Q @ K^T; P_{ki-1} @ V_{ki-1} stays in flight.
+                s = plgpu.wgmma_accumulator_load(s_acc, wait_n=1)
+                return s, bias, causal_mask
+
+              s, bias, causal_mask = pl.run_scoped(
+                  compute_qk_and_pv, s_acc_type
+              )
+              mgpu_lib.bar_arrive(k_consumed_barrier + si_k, num_threads=288)
+              if early_q_consumed:
+                mgpu_lib.bar_arrive(
+                    q_consumed_barrier, num_threads=288, predicate=ki == ub - 1
+                )
+              schedule_barrier_arrive()
+              common.ptxas_schedule_barrier()
+
+              p_fp32, m_scale_new, m_new, l_step = compute_step_softmax(
+                  s,
+                  bias,
+                  causal_mask,
+                  k_base,
+                  ks,
+                  si_k,
+                  m_scale,
+                  m_i,
+                  has_causal_mask=do_causal,
+                  is_first=False,
+              )
+              p_fp32, l_step, m_new, m_scale_new = lax.optimization_barrier(
+                  (p_fp32, l_step, m_new, m_scale_new)
+              )
+              common.ptxas_schedule_barrier()
+              p_fp32_ref[...] = p_fp32
+              m_scale_ref[...] = m_scale_new
+              m_ref[...] = m_new
+              l_step_ref[...] = l_step
+
+            acc, p_fp32, m_scale_new, m_i, l_step = pl.run_state(
+                compute_overlapped_step
+            )((plgpu.ACC.init(acc), p_fp32_init, m_scale, m_i, l_i))
+            # Keep p live past wgmma_wait(0) so ptxas does not reuse its
+            # registers while P_{ki-1} @ V_{ki-1} is in flight.
+            _, p_fp32 = lax.optimization_barrier((p, p_fp32))
+            mgpu_lib.bar_arrive(v_consumed_barrier + si_v, num_threads=288)
+            p = p_fp32.astype(v.dtype)
+
+            if use_stable_softmax:
+              has_mask = do_causal or (mask_gmem is not None)
+              needs_rescale = compute_needs_rescale(m_scale, m_i)
+              warp_rescale = common.warp_any(needs_rescale, _WGMMA_ROW)
+
+              def do_rescale():
+                m_valid = (not has_mask and not has_k_range) | (m_i != -jnp.inf)
+                alpha = jnp.where(m_valid, jnp.exp2(m_scale - m_i), 1.0)
+                return (
+                    acc * lax.broadcast_in_dim(alpha, acc.shape, [0]),
+                    l_i * alpha,
+                )
+
+              acc, l_i = lax.cond(warp_rescale, do_rescale, lambda: (acc, l_i))
+            l_i += l_step
+            return acc, m_scale_new, m_i, l_i, p
+
+          carry = (acc, m_scale_0, m_0, l_0, p_0.astype(v.dtype))
+          if is_causal:
+            assert ub_no_causal is not None
+            causal_step = functools.partial(kv_step, do_causal=True)
+            carry = lax.fori_loop(lb + 1, ub_no_causal, kv_step, carry)
+            lb_causal = lax.max(lb + 1, ub_no_causal)
+            carry = lax.cond(
+                lb_causal < ub,
+                lambda: lax.fori_loop(lb_causal, ub, causal_step, carry),
+                lambda: carry,
+            )
+          else:
+            carry = lax.fori_loop(lb + 1, ub, kv_step, carry)
+
+          acc, m_scale, m_i, l_i, p = carry
+
+          # Epilogue: final P_{ub-1} @ V_{ub-1}.
+          si_last = mgpu_lib.urem(prev_iters + ub - 1 - lb, num_stages)
+          plgpu.barrier_wait(v_produced.at[si_last])
           schedule_barrier_arrive_and_wait()
 
-          def compute_pv(refs):
-            acc, l_i = refs
-            plgpu.wgmma(acc, p_, v_smem.at[si])
+          def compute_final_pv(o_acc):
+            plgpu.wgmma(o_acc, p, v_smem.at[si_last])
+            if config.persistent:
+              schedule_barrier_arrive()
+              if not early_q_consumed:
+                mgpu_lib.bar_arrive(
+                    q_consumed_barrier, num_threads=160, predicate=wg == 0
+                )
+            else:
+              schedule_barrier_arrive(predicate=wg == 0)
 
-            if not p_sum_before_barriers:
-              l_i[...] += p_sum()
-
-            @pl.when(ki + 1 < ub)
-            def _():
-              si_next = mgpu_lib.urem(prev_iters + ki + 1 - lb, num_stages)
-              plgpu.barrier_wait(k_bias_produced.at[si_next])
-
-          acc, l_i = pl.run_state(compute_pv)((plgpu.ACC.init(acc), l_i))
-          mgpu_lib.bar_arrive(v_consumed_barrier + si, num_threads=288)
+          acc = pl.run_state(compute_final_pv)(plgpu.ACC.init(acc))
+          mgpu_lib.bar_arrive(v_consumed_barrier + si_last, num_threads=288)
           return acc, m_scale, m_i, l_i
 
-        carry = (acc, m_i, m_i, l_i)
+        def skip_kv_pipeline():
+          if early_q_consumed:
+            schedule_barrier_arrive()
+          elif config.persistent:
+            mgpu_lib.bar_sync(
+                schedule_barrier + 1, num_threads=256, predicate=wg == 0
+            )
+            mgpu_lib.bar_arrive(
+                q_consumed_barrier, num_threads=160, predicate=wg == 0
+            )
+            schedule_barrier_arrive(predicate=wg == 1)
+          else:
+            schedule_barrier_arrive(predicate=wg == 0)
+          return acc, m_i, m_i, l_i
 
-        if is_causal:
-          causal_loop_body = functools.partial(kv_loop, do_causal=True)
-          ub_no_causal = lax.min(ub, mgpu_lib.udiv(q_base, block_kv))
-          carry = lax.fori_loop(lb, ub_no_causal, kv_loop, carry)
-          # TODO: This cond should be redundant, but without it we
-          # hit a weird compiler bug.
+        def run_kv_sequential():
+          def kv_loop(ki, carry, *, do_causal=False):
+            acc, m_scale, m_i, l_i = carry
+            si = mgpu_lib.urem(prev_iters + ki - lb, num_stages)
+            k_base = ki * block_kv
+            ks = cast(pl.Slice, pl.ds(k_base, block_kv))
+
+            def compute_qk(acc):
+              plgpu.wgmma(
+                  acc, q_smem.at[pl.ds(wg * block_q, block_q)], k_smem.at[si].T
+              )
+              schedule_barrier_arrive()
+              bias = load_bias(ks, si)
+              if do_causal:
+                causal_mask = q_base + iota(0) >= k_base + iota(1)
+              else:
+                causal_mask = None
+              return acc[...], bias, causal_mask
+
+            s_acc_type = plgpu.ACC((block_q, block_kv), jnp.float32)
+            s, bias, causal_mask = pl.run_scoped(compute_qk, s_acc_type)
+            mgpu_lib.bar_arrive(k_consumed_barrier + si, num_threads=288)
+            if early_q_consumed:
+              mgpu_lib.bar_arrive(
+                  q_consumed_barrier, num_threads=288, predicate=ki == ub - 1
+              )
+
+            scale = logits_scale
+            if bias is not None:
+              s, scale = s * scale + bias.astype(s.dtype), 1.0
+            if logits_soft_cap is not None:
+              s = jnp.tanh(s * (scale / logits_soft_cap))
+              scale = logits_soft_cap
+            if causal_mask is not None:
+              s = jnp.where(causal_mask, s, -jnp.inf)
+
+            bcast = lambda x, tgt=s: lax.broadcast_in_dim(x, tgt.shape, [0])
+
+            if k_start is not None:
+
+              def apply_k_start():
+                k_start_mask = k_base + iota(1) >= bcast(k_start)
+                return jnp.where(k_start_mask, s, -jnp.inf)
+
+              s = lax.cond(k_base < k_start_max, apply_k_start, lambda: s)
+
+            if k_end is not None:
+
+              def apply_k_end():
+                return jnp.where(k_base + iota(1) < bcast(k_end), s, -jnp.inf)
+
+              do_k_end = k_base + block_kv > k_end_min
+              s = lax.cond(do_k_end, apply_k_end, lambda: s)
+
+            if mask_gmem is not None:
+              if mask_smem is None:
+                mask = _load_bcast(mask_gmem, (hi, qs, ks), layout=_WGMMA)
+              else:
+                if mask_produced is not k_bias_produced:
+                  plgpu.barrier_wait(mask_produced.at[si])
+                if mask_smem.ndim == 2:
+                  mask = plgpu.load(mask_smem.at[si], layout=_WGMMA_COL)
+                  mask = lax.broadcast_in_dim(mask, s.shape, [1])
+                else:
+                  mask = mask_smem[si, pl.ds(wg * block_q, block_q)]
+                mgpu_lib.bar_arrive(mask_consumed_barrier + si, num_threads=288)
+              s = jnp.where(mask, s, -jnp.inf)
+
+            scale *= math.log2(math.e)
+            has_mask = do_causal or (mask_gmem is not None)
+            if use_stable_softmax:
+              m_i = jnp.maximum(m_i, compute_s_max(s) * scale)
+              m_valid = (not has_mask and not has_k_range) | (m_i != -jnp.inf)
+
+              def do_rescale():
+                alpha = jnp.where(m_valid, jnp.exp2(m_scale - m_i), 1.0)
+                return acc * bcast(alpha, acc), m_i, l_i * alpha
+
+              if rescale_threshold == 1.0:
+                acc, m_scale, l_i = do_rescale()
+              else:
+                needs_rescale = compute_needs_rescale(m_scale, m_i)
+                acc, m_scale, l_i = lax.cond(
+                    common.warp_any(needs_rescale, _WGMMA_ROW),
+                    do_rescale,
+                    lambda: (acc, m_scale, l_i),
+                )
+              p = jnp.exp2(s * scale - bcast(jnp.where(m_valid, m_scale, 0.0)))
+            else:
+              p = jnp.exp2(s * scale)
+            p_ = p.astype(v.dtype)
+
+            if p_sum_before_barriers := (head_dim <= 128):
+              l_i += compute_p_sum(p)
+              acc, p_ = lax.optimization_barrier((acc, p_))
+              l_i, m_i, m_scale = lax.optimization_barrier((l_i, m_i, m_scale))
+
+            plgpu.barrier_wait(v_produced.at[si])
+            schedule_barrier_arrive_and_wait()
+
+            def compute_pv(refs):
+              acc, l_i = refs
+              plgpu.wgmma(acc, p_, v_smem.at[si])
+
+              if not p_sum_before_barriers:
+                l_i[...] += compute_p_sum(p)
+
+              @pl.when(ki + 1 < ub)
+              def _():
+                si_next = mgpu_lib.urem(prev_iters + ki + 1 - lb, num_stages)
+                plgpu.barrier_wait(k_bias_produced.at[si_next])
+
+            acc, l_i = pl.run_state(compute_pv)((plgpu.ACC.init(acc), l_i))
+            mgpu_lib.bar_arrive(v_consumed_barrier + si, num_threads=288)
+            return acc, m_scale, m_i, l_i
+
+          carry = (acc, m_i, m_i, l_i)
+          if is_causal:
+            ub_no_causal = lax.min(ub, mgpu_lib.udiv(q_base, block_kv))
+            carry = lax.fori_loop(lb, ub_no_causal, kv_loop, carry)
+            causal_loop = functools.partial(kv_loop, do_causal=True)
+            lb_causal = lax.max(lb, ub_no_causal)
+            # TODO: This cond should be redundant, but without it
+            # we hit a compiler bug.
+            carry = lax.cond(
+                lb_causal < ub,
+                lambda: lax.fori_loop(lb_causal, ub, causal_loop, carry),
+                lambda: carry,
+            )
+          else:
+            carry = lax.fori_loop(lb, ub, kv_loop, carry)
+
+          if early_q_consumed:
+            schedule_barrier_arrive()
+          elif config.persistent:
+            mgpu_lib.bar_sync(
+                schedule_barrier + 1, num_threads=256, predicate=wg == 0
+            )
+            mgpu_lib.bar_arrive(
+                q_consumed_barrier, num_threads=160, predicate=wg == 0
+            )
+          else:
+            schedule_barrier_arrive(predicate=wg == 0)
+          return carry
+
+        if use_wgmma_pipeline:
           acc, m_scale, m_i, l_i = lax.cond(
-              ub_no_causal < ub,
-              lambda: lax.fori_loop(ub_no_causal, ub, causal_loop_body, carry),
-              lambda: carry,
+              ub > lb, run_kv_pipeline, skip_kv_pipeline
           )
         else:
-          acc, m_scale, m_i, l_i = lax.fori_loop(lb, ub, kv_loop, carry)
-
-        if early_q_consumed:
-          schedule_barrier_arrive()
-        elif config.persistent:
-          # We must sync here to ensure that WG1 is finished with `q_smem`.
-          mgpu_lib.bar_sync(
-              schedule_barrier + 1, num_threads=256, predicate=wg == 0
-          )
-          mgpu_lib.bar_arrive(
-              q_consumed_barrier, num_threads=160, predicate=wg == 0
-          )
-        else:
-          schedule_barrier_arrive(predicate=wg == 0)
+          acc, m_scale, m_i, l_i = run_kv_sequential()
 
         m_valid = (mask is None and not has_k_range) | (m_i != -jnp.inf)
         alpha = jnp.where(m_valid, jnp.exp2(m_scale - m_i), 1.0)

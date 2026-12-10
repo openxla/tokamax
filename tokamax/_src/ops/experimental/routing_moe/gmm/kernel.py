@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Module that handles XLA side preprocessing and invokes routing gmm kernel.
 
 Many of the tensor manipulation logic is intentionally placed here instead of
@@ -20,6 +19,7 @@ other modules. This is because we want any XLA side logic that is handled
 outside of the kernel to be consolidated here without scavenging other modules.
 """
 
+import dataclasses
 import functools
 from typing import Any
 
@@ -28,6 +28,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import arg
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config
@@ -102,10 +103,28 @@ def _prepare_kernel_args(
   )
 
   idx_space = pltpu.SMEM if smem_indices else pltpu.HBM
-  inputs = inputs.with_memory_constraints(idx_space=idx_space)
+  inputs = inputs.with_memory_constraints(
+      x_space=cfg.x.memory_space, idx_space=idx_space
+  )
   metadata_in = memory_ref.map_memory_constraint(metadata_in, pltpu.SMEM)
   out = pltpu.HBM(cfg.out.spec.physical_compact_shape, cfg.out.spec.dtype)
   return metadata_in, metadata_scratch, inputs, out
+
+
+def _unfused_plans(
+    custom_plan: plan.RoutingGmmPlan | None,
+    x_spec: tensor_spec.ActivationSpec,
+) -> tuple[plan.RoutingGmmPlan | None, plan.RoutingGmmPlan | None]:
+  """Returns per-projection custom plans for unfused gate/up and down."""
+  if custom_plan is None:
+    return None, None
+  w1_plan = custom_plan
+  if x_spec.quant is not None:
+    # Dynamic-quant block size only applies to the down projection here.
+    w1_plan = dataclasses.replace(custom_plan, x_quant_block_size=None)
+  # The w2 call reads the gathered `gmm1_res`, so `prefetched_x` is skipped.
+  w2_plan = dataclasses.replace(custom_plan, prefetched_x=None)
+  return w1_plan, w2_plan
 
 
 @jax.jit(static_argnames=("fuse_act", "out_format", "custom_plan"))
@@ -136,18 +155,22 @@ def routing_gmm(
     scatter: Optional output row-index map. Writes contiguously when None.
     fuse_act: Optional gated activation applied after the w projection.
     out_format: Optional target output format. Defaults to unquantized
-      x.spec.dtype when None.
+      `bfloat16` when `x` is pre-quantized, or `x.spec.dtype` otherwise.
     custom_plan: Optional execution plan overriding heuristic defaults.
 
   Returns:
     Output activation in compact layout.
   """
+  if x.scale is not None:
+    raise NotImplementedError(
+        "Separate x.scale is not supported; pass scales inline in x.data."
+    )
   gather_spec = None if gather is None else gather.spec
   scatter_spec = None if scatter is None else scatter.spec
   w2_spec = None if w2 is None else w2.spec
 
   # Step 1: Build problem spec, resolve format and plan, and assemble config.
-  tpu_info = pltpu.get_tpu_info()
+  tpu_info = extended_tpu_info.get_extended_tpu_info()
   size_ep = 1
   if scatter_spec is not None and scatter_spec.remote_axis is not None:
     size_ep = jax.lax.axis_size(scatter_spec.remote_axis)
@@ -164,7 +187,7 @@ def routing_gmm(
   )
   resolved_out_format = out_format_lib.ResolvedActivationFormat.create(
       out_format,
-      default_dtype=x.spec.dtype,
+      default_dtype=plan.inter_dtype(x.spec),
       default_quant=out_format_lib.ResolvedLaneStrided(
           block_col_size=out_format_lib.tile_size
       ),
@@ -180,6 +203,7 @@ def routing_gmm(
     # override custom plan as we need to respect user's custom plan.
     # TODO: Figure out a better way to handle this. Maybe simply
     # raise error if up down fusion is not possible.
+    w1_plan, w2_plan = _unfused_plans(custom_plan, x.spec)
     gmm1_res = routing_gmm(
         x=x,
         w=w,
@@ -188,7 +212,7 @@ def routing_gmm(
         group_offset=group_offset,
         gather=gather,
         fuse_act=fuse_act,
-        custom_plan=custom_plan,
+        custom_plan=w1_plan,
     )
     return routing_gmm(
         x=gmm1_res,
@@ -198,7 +222,7 @@ def routing_gmm(
         group_offset=group_offset,
         scatter=scatter,
         out_format=resolved_out_format,
-        custom_plan=custom_plan,
+        custom_plan=w2_plan,
     )
 
   cfg = config.RoutingGmmConfig.create(
@@ -224,7 +248,7 @@ def routing_gmm(
 
   # Step 3: Call kernel.
   num_cores = cfg.tpu_info.num_cores
-  # NOTE: On megacore hardware, this will incur redundant compute. Furture work
+  # NOTE: On megacore hardware, this will incur redundant compute. Frture work
   # is needed to enable parallelism in such hardware.
   out_data = pl.kernel(
       functools.partial(pipeline.outer_pipeline, cfg=cfg),
@@ -236,7 +260,7 @@ def routing_gmm(
           disable_bounds_checks=True,
           # Remote DMA barriers use the collective barrier semaphore.
           collective_id=0 if remote else None,
-          # NOTE: This is critical to ensure DMA instruction are correctly
+          # NOTE: This is critical to ensure DMA instructions are correctly
           # scheduled to avoid resource contention.
           flags={"XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True},
       ),

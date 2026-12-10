@@ -102,7 +102,7 @@ def get_tpu_version() -> int:
     return -1
   if kind.endswith(" lite"):
     kind = kind[: -len(" lite")]
-  if kind.endswith(("p", "e", "x", "i")):
+  if kind.endswith(("p", "e", "x", "i", "t")):
     kind = kind[:-1]
   if kind.startswith("TPU") and kind[3:].isdigit():
     return int(kind[3:])

@@ -22,6 +22,7 @@ from jaxtyping import Int
 from tokamax._src import jaxtyping
 from tokamax._src.ops import op
 from tokamax._src.ops.experimental.routing_moe.adaptor import reference
+from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from typing_extensions import override
 
 _Config = TypeVar("_Config")
@@ -46,8 +47,8 @@ class RoutingMoe(op.Op[Any, jax.Array, None, _Config, Any]):
       w2_bias: Array | AbstractArray | None = None,
       mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None,
       activation: str = "silu",
-      tp_axis: str | None = None,
-      ep_axis: str | None = None,
+      tp_axis: tensor_spec.AxisSpec = None,
+      ep_axis: tensor_spec.AxisSpec = None,
       use_sp: bool = False,
       reduce_output: bool = True,
       *,
@@ -97,8 +98,8 @@ class RoutingMoe(op.Op[Any, jax.Array, None, _Config, Any]):
       w2_bias: Array | None = None,
       mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None,
       activation: str = "silu",
-      tp_axis: str | None = None,
-      ep_axis: str | None = None,
+      tp_axis: tensor_spec.AxisSpec = None,
+      ep_axis: tensor_spec.AxisSpec = None,
       use_sp: bool = False,
       reduce_output: bool = True,
       *,

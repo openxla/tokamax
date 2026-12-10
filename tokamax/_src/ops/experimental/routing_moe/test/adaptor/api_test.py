@@ -201,7 +201,7 @@ class ApiTest(parameterized.TestCase):
         atol=1e-3,
     )
 
-  def test_mesh_is_forwarded_to_op_instances_only(self):
+  def test_mesh_is_forwarded_to_all_implementations(self):
     seen = {}
     _RecordingRoutingMoe.recorder = seen
     mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:1]), ("d",))
@@ -209,7 +209,7 @@ class ApiTest(parameterized.TestCase):
     api.routing_moe(**args, mesh=mesh, implementation=[_RecordingRoutingMoe()])
     api.routing_moe(**args, mesh=mesh, implementation=[_PlainCallable(seen)])
     self.assertEqual(seen["op"], mesh)
-    self.assertIsNone(seen["callable"])
+    self.assertEqual(seen["callable"], mesh)
 
 
 if __name__ == "__main__":

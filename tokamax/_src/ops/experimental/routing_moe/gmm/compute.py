@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Functions required to perform matrix multiplication."""
 
 import jax
@@ -30,7 +29,7 @@ def _swigluoai(
   """Activation used in some models such as GPT-OSS."""
 
   # Use the limit value provided in GPT-OSS config.
-  # TODO: Add ability configure limit values.
+  # TODO: Add ability to configure limit values.
   gate = jnp.clip(gate, max=limit)
   up = jnp.clip(up, min=-limit, max=limit)
   glu = gate * jax.nn.sigmoid(alpha * gate)
@@ -40,7 +39,7 @@ def _swigluoai(
 def _silu_and_mul_with_clamp(
     gate: jax.Array, up: jax.Array, limit: float = 10.0
 ) -> jax.Array:
-  """Activation used in some models DeepSeek V4."""
+  """Activation used in some models such as DeepSeek V4."""
   # Use the limit value provided in DSV4's config.
   # TODO: Add ability configure limit values.
   gate = jnp.clip(gate, max=limit)
@@ -86,27 +85,16 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None) -> jax.Array:
 def _quantized_block_matmul(
     cfg: config.ComputeConfig,
     block_x: jax.Array,
+    block_x_scale: jax.Array,
     block_w: jax.Array,
-    w_scale: jax.Array,
+    block_w_scale: jax.Array,
     *,
-    start_k: int,
-    start_n: int,
-    end_n: int,
     w_q_block_size: int,
     preferred_element_type: jnp.dtype,
 ) -> jax.Array:
-  """Computes one dynamically quantized K-block matmul over weight blocks."""
-  assert isinstance(cfg.dynamic_quant, tensor_spec.SubchannelQuantSpec)
+  """Computes one quantized K-block matmul over weight blocks."""
   x_q_dtype = cfg.matmul_dtype
   block_k = block_x.shape[1]
-
-  # Perform lhs quantization. Note that for every block_lhs,
-  # same computation will be performed tiles_n//mxu_size times.
-  # But we can let compiler perform CSE and avoid recomputation.
-  block_scale, block_scale_inv = quant_util.compute_scale(
-      block_x, x_q_dtype, cfg.dynamic_quant
-  )
-  block_x_q = quant_util.quantize(block_x, block_scale_inv, x_q_dtype)
 
   # Unlike unquantized path, compiler may not perform implicit type
   # conversion due to numeric concerns. As this can cause unsupported
@@ -118,26 +106,27 @@ def _quantized_block_matmul(
   # q_block_size // w_q_block_size times. Otherwise it runs once over the
   # whole x block (end_w is clipped to block_k), and consecutive
   # x blocks share one weight scale.
-  # Don't initialize block_acc to jnp.zero because jnp.zeros causes zero
+  # Don't initialize block_acc to jnp.zeros because jnp.zeros causes zero
   # initialization values to materialize.
   block_acc = None
-  for start_w in range(0, block_k, w_q_block_size):
+  for w_idx, start_w in enumerate(range(0, block_k, w_q_block_size)):
     end_w = min(block_k, start_w + w_q_block_size)
     sub_acc = jnp.matmul(
-        # block_x_q: [tile_m, block_k]
-        block_x_q[:, start_w:end_w],
+        # block_x: [tile_m, block_k]
+        block_x[:, start_w:end_w],
         # block_w: [block_k, col_size]
         block_w[start_w:end_w],
         preferred_element_type=preferred_element_type,
     ).astype(cfg.acc_dtype)
 
-    # w_scale: [tile_k // w_q_block_size, 1, tile_n]
-    scale_idx = (start_k + start_w) // w_q_block_size
-    sub_acc *= w_scale[scale_idx, :, start_n:end_n].astype(cfg.acc_dtype)
+    # block_w_scale: [num_sub_blocks, 1, col_size]
+    sub_acc *= block_w_scale[w_idx].astype(cfg.acc_dtype)
     block_acc = sub_acc if block_acc is None else block_acc + sub_acc
 
   assert block_acc is not None
-  return block_acc * block_scale.astype(cfg.acc_dtype)
+  if block_x_scale.shape[1] > block_acc.shape[1]:
+    block_x_scale = block_x_scale[:, : block_acc.shape[1]]
+  return block_acc * block_x_scale.astype(cfg.acc_dtype)
 
 
 def _quantized_matmul(
@@ -145,19 +134,23 @@ def _quantized_matmul(
     x: jax.Array,
     w: jax.Array,
     w_scale: jax.Array,
+    x_scale: list[jax.Array] | None = None,
 ) -> jax.Array:
-  """Computes dynamically quantized matrix multiplication for a single tile."""
-  assert isinstance(cfg.dynamic_quant, tensor_spec.SubchannelQuantSpec)
+  """Computes quantized matrix multiplication for a single tile."""
+  lhs_quant = cfg.lhs_quant
+  assert isinstance(lhs_quant, tensor_spec.SubchannelQuantSpec)
   mxu_size = cfg.tpu_info.mxu_column_size
   tile_k, tile_n = w.shape
   num_w_blocks = w_scale.shape[0]
   x_q_dtype = cfg.matmul_dtype
-  x_q_block_size = cfg.dynamic_quant.block_size
-  assert x_q_block_size is not None
+  x_q_block_size = lhs_quant.block_size
   assert tile_k % num_w_blocks == 0, f"{num_w_blocks=} must divide {tile_k=}."
   w_q_block_size = tile_k // num_w_blocks
+  if cfg.static_quant is not None:
+    assert x.dtype == x_q_dtype and x_scale is not None
+    assert len(x_scale) == (tile_k + x_q_block_size - 1) // x_q_block_size
   # TODO: I think current code assumes x_q_block_size is always
-  # smaller than w_q_block_size? Revist this later.
+  # smaller than w_q_block_size? Revisit this later.
   if num_w_blocks > 1:
     # With a single weight block (per-channel), every x block lies within it,
     # so the block sizes need not divide one another.
@@ -181,16 +174,28 @@ def _quantized_matmul(
   for start_n in range(0, tile_n, mxu_size):
     end_n = min(tile_n, start_n + mxu_size)
     tile_acc = None
-    for start_k in range(0, tile_k, x_q_block_size):
+    for k_idx, start_k in enumerate(range(0, tile_k, x_q_block_size)):
       end_k = min(tile_k, start_k + x_q_block_size)
+      block_x = x[:, start_k:end_k]
+      if cfg.dynamic_quant is not None:
+        # Perform lhs quantization. Note that for every block_lhs,
+        # same computation will be performed tile_n//mxu_size times.
+        # But we can let compiler perform CSE and avoid recomputation.
+        block_x_scale, block_x_scale_inv = quant_util.compute_scale(
+            block_x, x_q_dtype, cfg.dynamic_quant
+        )
+        block_x = quant_util.quantize(block_x, block_x_scale_inv, x_q_dtype)
+      else:
+        assert x_scale is not None
+        block_x_scale = x_scale[k_idx]
+      start_w_idx = start_k // w_q_block_size
+      end_w_idx = (end_k - 1) // w_q_block_size + 1
       block_acc = _quantized_block_matmul(
           cfg,
-          x[:, start_k:end_k],
+          block_x,
+          block_x_scale,
           w[start_k:end_k, start_n:end_n],
-          w_scale,
-          start_k=start_k,
-          start_n=start_n,
-          end_n=end_n,
+          w_scale[start_w_idx:end_w_idx, :, start_n:end_n],
           w_q_block_size=w_q_block_size,
           preferred_element_type=preferred_element_type,
       )
@@ -211,7 +216,7 @@ def _scale_after_matmul(
     cfg: Compute config. `cfg.dynamic_quant` must be None.
     x: Activation tile of shape (tile_m, tile_k), not quantized.
     w: Quantized weight tile of shape (tile_k, tile_n).
-    w_scale: Weight scale of shape (num_q_blocks, 1, tile_n), where
+    w_scale: Weight scale of shape (num_w_blocks, 1, tile_n), where
       `num_w_blocks` is 1 for per-channel quantization.
 
   Returns:
@@ -281,9 +286,29 @@ def matmul(
     w: jax.Array,
     w_scale: jax.Array | None,
     w_bias: jax.Array | None,
+    x_scale: list[jax.Array] | None = None,
 ) -> jax.Array:
-  """Performs stateless matrix multiplication for a single tile."""
+  """Performs stateless matrix multiplication for a single tile.
 
+  Args:
+    cfg: Execution dtype, accumulator dtype, and dynamic quantization settings.
+    x: LHS activation tile, pre-quantized when `x_scale` is provided.
+    w: RHS expert weight tile.
+    w_scale: Optional per-channel or sub-channel RHS scales; None when `w` is
+      unquantized.
+    w_bias: Optional bias added after accumulation; None when unbiased.
+    x_scale: Optional pre-computed LHS dynamic quantization scales. When None,
+      dynamic quantization scales are computed on-the-fly from `x` if
+      `cfg.dynamic_quant` is set.
+
+  Returns:
+    Accumulated output tile of shape `[rows, tile_n]`.
+  """
+
+  if cfg.static_quant is not None and x_scale is None:
+    raise ValueError("x_scale must be provided when static_quant is set.")
+  if cfg.static_quant is None and x_scale is not None:
+    raise ValueError("x_scale cannot be provided when static_quant is None.")
   match cfg.matmul_mode:
     case config.MatmulMode.UNQUANTIZED:
       acc = jnp.matmul(x, w, preferred_element_type=jnp.float32).astype(
@@ -291,7 +316,7 @@ def matmul(
       )
     case config.MatmulMode.QUANTIZED:
       assert w_scale is not None
-      acc = _quantized_matmul(cfg, x, w, w_scale)
+      acc = _quantized_matmul(cfg, x, w, w_scale, x_scale)
     case config.MatmulMode.BLOCK_SCALED:
       assert w_scale is not None
       acc = block_scaled.matmul(

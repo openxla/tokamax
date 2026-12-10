@@ -24,7 +24,6 @@ import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.mla import reference
 from tokamax._src.ops.experimental.mla import test_base
-from tokamax._src.ops.experimental.mla.kernel import bref_override
 from tokamax._src.ops.experimental.mla.kernel import mla_wrapper
 
 
@@ -58,10 +57,6 @@ class MlaRaggedPagedAttentionKernelTest(
       v_scale: float | None = None,
       distribution_override: tuple[int, int, int] | None = None,
   ):
-    if not bref_override.SUPPORTS_IN_OUT_BUFFER_COUNT:
-      self.skipTest(
-          f"jax {jax.__version__} lacks (in, out) Pallas buffer counts."
-      )
     if not jax.devices() or jax.devices()[0].platform != "tpu":
       self.skipTest("Expect TPU")
     if page_size % 128 != 0:

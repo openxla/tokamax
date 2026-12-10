@@ -252,7 +252,10 @@ OPS: tuple[Op, ...] = (
     ),
     Op(
         name="sparse_mla",
-        apis=("tokamax.ops.sparse_mla",),
+        apis=(
+            "tokamax.ops.sparse_mla",
+            "tokamax.ops.sparse_mla_training",
+        ),
         impls=(
             Impl(
                 name="xla",
@@ -466,9 +469,14 @@ OPS: tuple[Op, ...] = (
                 module="_src/ops/experimental/rwkv7/base.py",
             ),
             Impl(
-                name="mosaic",
+                name="mosaic_tpu",
                 backend=MOSAIC_TPU,
                 module="_src/ops/experimental/rwkv7/pallas_mosaic_tpu.py",
+            ),
+            Impl(
+                name="mosaic_gpu",
+                backend=MOSAIC_GPU,
+                module="_src/ops/experimental/rwkv7/pallas_mosaic_gpu.py",
             ),
         ),
     ),
@@ -666,13 +674,6 @@ OPS: tuple[Op, ...] = (
                 module="_src/ops/linear_softmax_cross_entropy_loss/base.py",
             ),
             Impl(
-                name="chunked_xla",
-                backend=XLA,
-                module=(
-                    "_src/ops/linear_softmax_cross_entropy_loss/chunked_xla.py"
-                ),
-            ),
-            Impl(
                 name="mosaic_tpu",
                 backend=MOSAIC_TPU,
                 module=(
@@ -807,6 +808,17 @@ OPS: tuple[Op, ...] = (
         ),
     ),
     Op(
+        name="ple",
+        apis=(),
+        impls=(
+            Impl(
+                name="mosaic_tpu",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/ple/ple_gate_conv.py",
+            ),
+        ),
+    ),
+    Op(
         name="ssd_scan",
         apis=(),
         impls=(
@@ -853,6 +865,29 @@ OPS: tuple[Op, ...] = (
                 name="out_proj",
                 backend=MOSAIC_TPU,
                 module="_src/ops/experimental/fused_qkv_proj/kernel/out_proj/kernel.py",
+            ),
+        ),
+    ),
+    Op(
+        name="sorting",
+        apis=(),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module="_src/ops/experimental/sorting/base.py",
+            ),
+            Impl(
+                name="mosaic_tpu_vmem",
+                backend=MOSAIC_TPU,
+                module=(
+                    "_src/ops/experimental/sorting/transpose_planar_sort.py"
+                ),
+            ),
+            Impl(
+                name="mosaic_tpu_hbm",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/sorting/hbm_sample_sort.py",
             ),
         ),
     ),

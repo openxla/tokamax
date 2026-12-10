@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 import collections
+import dataclasses
 import inspect
 import math
 from unittest import mock
@@ -96,8 +97,13 @@ def reference_gmm(
         if rhs_scale is not None:
           acc *= rhs_scale[group][block]
         out += acc
-      if lhs_scale is not None:
-        out *= lhs_scale
+      if lhs_scale is not None and group_size > 0:
+        lhs_s = (
+            lhs_scale
+            if lhs_scale.shape == (1, 1)
+            else lhs_scale[start:end].reshape(int(group_size), -1)[:, :1]
+        )
+        out *= lhs_s
       if rhs_bias is not None:
         out = out + rhs_bias[group]
       if partial_sum is not None:
@@ -127,6 +133,7 @@ def reference_tgmm(
     # jnp.arange(0, num_experts, num_experts_per_shard)
     group_offset=None,
     out_dtype: jnp.dtype | None = None,
+    lhs_scale: jax.Array | None = None,
 ):  # [num_groups, k, n]
   # Compute lhs[:, sizes[i-1]:sizes[i]] @ rhs[sizes[i-1]:sizes[i], :]
   if group_offset is None:
@@ -149,10 +156,9 @@ def reference_tgmm(
     group = global_group - group_offset[0]
     end = start + group_size
     if 0 <= group and group < num_actual_groups:
-      if rhs_scale is None:
+      if rhs_scale is None and lhs_scale is None:
         out.append(lhs[:, start:end] @ rhs[start:end, :])
       else:
-        # rhs_scale.shape==(1, 1, N).
         partial = jax.lax.dot_general(
             lhs[:, start:end].astype(jnp.float32),
             rhs[start:end, :].astype(jnp.float32),
@@ -160,7 +166,14 @@ def reference_tgmm(
             preferred_element_type=jnp.float32,
             precision=jax.lax.Precision.HIGHEST,
         )
-        partial *= rhs_scale[0]  # rhs_scale[0]: shape [1, N]
+        if lhs_scale is not None:
+          # lhs_scale.shape is (1, 1, K) (pooled) or (num_actual_groups, 1, K).
+          lhs_scale_idx = 0 if lhs_scale.shape[0] == 1 else group
+          partial *= lhs_scale[lhs_scale_idx].reshape(-1, 1)  # shape [K, 1]
+        if rhs_scale is not None:
+          # rhs_scale.shape is (1, 1, N) (pooled) or (num_actual_groups, 1, N).
+          rhs_scale_idx = 0 if rhs_scale.shape[0] == 1 else group
+          partial *= rhs_scale[rhs_scale_idx]  # shape [1, N]
         output_dtype = out_dtype if out_dtype is not None else lhs.dtype
         out.append(partial.astype(output_dtype))
     start = end
@@ -1455,6 +1468,397 @@ class GmmTest(parameterized.TestCase):
 
   @parameterized.product(
       batch_size=[128, 512],
+      in_size=[256],
+      out_size=[256],
+      num_groups=[16],
+      group_offset=[0, 2],
+      dtype_pair=[
+          (jnp.float8_e4m3fn, jnp.float8_e5m2),
+          (jnp.float8_e4m3fn, jnp.float8_e4m3fn),
+      ],
+  )
+  def test_tgmm_with_per_group_rhs_scale(
+      self, batch_size, in_size, out_size, num_groups, group_offset, dtype_pair
+  ):
+    lhs_dtype, rhs_quant_dtype = dtype_pair
+    num_local_groups = num_groups - group_offset
+
+    key1, key2, key3 = jax.random.split(jax.random.key(0), 3)
+    lhs = jax.random.normal(
+        key1, (batch_size, in_size), dtype=jnp.bfloat16
+    ).astype(lhs_dtype)
+    grad = jax.random.normal(key2, (batch_size, out_size), dtype=jnp.float32)
+    grad_q, base_scale = quantize_tensor(
+        grad,
+        rhs_quant_dtype,
+        axis=0,
+        block_size=batch_size,
+    )
+    grad_scale = base_scale[None, :, :] * jax.random.uniform(
+        key3, (num_local_groups, 1, out_size), dtype=jnp.float32, minval=0.5, maxval=1.5
+    )
+
+    group_sizes = get_group_sizes(batch_size, num_groups)
+    # Ensure at least one empty local group when num_local_groups > 1.
+    if num_local_groups > 1:
+      moved = group_sizes[group_offset]
+      group_sizes = group_sizes.at[group_offset].set(0)
+      group_sizes = group_sizes.at[group_offset + 1].add(moved)
+    group_offset_arr = jnp.array([group_offset], dtype=jnp.int32)
+
+    expected = reference_tgmm(
+        lhs.swapaxes(0, 1),
+        grad_q,
+        group_sizes,
+        num_local_groups,
+        rhs_scale=grad_scale,
+        group_offset=group_offset_arr,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+    )
+    tgmm_v2.validate_tgmm_inputs(
+        group_sizes, num_local_groups, group_offset_arr
+    )
+    actual = tgmm_v2.tgmm_v2(
+        lhs,
+        grad_q,
+        group_sizes,
+        num_local_groups,
+        rhs_scale=grad_scale,
+        group_offset=group_offset_arr,
+        preferred_element_type=jnp.bfloat16,
+    )
+    self.assertEqual(actual.shape, (num_local_groups, in_size, out_size))
+    chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
+
+  def test_tgmm_with_per_group_rhs_scale_n_padding(self):
+    batch_size, in_size, out_size = 128, 256, 300
+    num_groups = 4
+    key1, key2, key3 = jax.random.split(jax.random.key(0), 3)
+    lhs = jax.random.normal(
+        key1, (batch_size, in_size), dtype=jnp.bfloat16
+    ).astype(jnp.float8_e4m3fn)
+    grad = jax.random.normal(key2, (batch_size, out_size), dtype=jnp.float32)
+    grad_q, base_scale = quantize_tensor(
+        grad, jnp.dtype(jnp.float8_e5m2), axis=0, block_size=batch_size
+    )
+    grad_scale = base_scale[None, :, :] * jax.random.uniform(
+        key3, (num_groups, 1, out_size), dtype=jnp.float32, minval=0.5, maxval=1.5
+    )
+    group_sizes = get_group_sizes(batch_size, num_groups)
+    tile_info = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=128, bucket_base=128
+    )
+    expected = reference_tgmm(
+        lhs.swapaxes(0, 1),
+        grad_q,
+        group_sizes,
+        num_groups,
+        rhs_scale=grad_scale,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+    )
+    tgmm_v2.validate_tgmm_inputs(group_sizes, num_groups)
+    for has_pad_ref in sorted({gmm_v2.HAS_PAD_REF, False}):
+      jax.clear_caches()
+      with mock.patch.object(gmm_v2, "HAS_PAD_REF", has_pad_ref):
+        actual = tgmm_v2.tgmm_v2(
+            lhs,
+            grad_q,
+            group_sizes,
+            num_groups,
+            rhs_scale=grad_scale,
+            tile_info=tile_info,
+            preferred_element_type=jnp.bfloat16,
+        )
+      self.assertEqual(actual.shape, (num_groups, in_size, out_size))
+      chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
+
+  def test_tgmm_with_per_group_rhs_scale_matches_pooled_bitwise(self):
+    batch_size, in_size, out_size = 128, 256, 300
+    num_groups, group_offset = 6, 2
+    num_local_groups = num_groups - group_offset
+    key1, key2, key3 = jax.random.split(jax.random.key(0), 3)
+    lhs = jax.random.normal(
+        key1, (batch_size, in_size), dtype=jnp.bfloat16
+    ).astype(jnp.float8_e4m3fn)
+    rhs = jax.random.normal(
+        key2, (batch_size, out_size), dtype=jnp.bfloat16
+    ).astype(jnp.float8_e5m2)
+    rhs_scale = 10.0 ** jax.random.uniform(
+        key3,
+        (num_local_groups, 1, out_size),
+        dtype=jnp.float32,
+        minval=-3.0,
+        maxval=3.0,
+    )
+    # Nonzero group_offset with an empty group in the middle (local group 1).
+    group_sizes = jnp.array([10, 10, 40, 0, 48, 20], dtype=jnp.int32)
+    group_offset_arr = jnp.array([group_offset], dtype=jnp.int32)
+    tile_info = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=128, bucket_base=128
+    )
+    tgmm_v2.validate_tgmm_inputs(
+        group_sizes, num_local_groups, group_offset_arr
+    )
+    kwargs = dict(
+        group_sizes=group_sizes,
+        num_actual_groups=num_local_groups,
+        group_offset=group_offset_arr,
+        tile_info=tile_info,
+        preferred_element_type=jnp.bfloat16,
+    )
+    out_per_group = tgmm_v2.tgmm_v2(lhs, rhs, rhs_scale=rhs_scale, **kwargs)
+    for g in range(num_local_groups):
+      out_pooled = tgmm_v2.tgmm_v2(
+          lhs, rhs, rhs_scale=rhs_scale[g : g + 1], **kwargs
+      )
+      chex.assert_trees_all_equal(out_per_group[g], out_pooled[g])
+
+  @parameterized.parameters(
+      (5, 1, 256),  # mismatched leading dim (num_groups=4)
+      (4, 2, 256),  # non-unit middle dim
+      (4, 1, 255),  # mismatched size_n
+      (1, 256),     # wrong ndim
+  )
+  def test_tgmm_with_invalid_rhs_scale_shape(self, *scale_shape):
+    batch_size, in_size, out_size, num_groups = 128, 256, 256, 4
+    lhs = jnp.ones((batch_size, in_size), dtype=jnp.float8_e4m3fn)
+    rhs = jnp.ones((batch_size, out_size), dtype=jnp.float8_e5m2)
+    group_sizes = get_group_sizes(batch_size, num_groups)
+    rhs_scale = jnp.ones(scale_shape, dtype=jnp.float32)
+    with self.assertRaises((ValueError, NotImplementedError)):
+      tgmm_v2.tgmm_v2(
+          lhs,
+          rhs,
+          group_sizes,
+          num_groups,
+          rhs_scale=rhs_scale,
+          preferred_element_type=jnp.bfloat16,
+      )
+
+  @parameterized.product(
+      lhs_scale_mode=["pooled", "per_group"],
+      rhs_scale_mode=[None, "pooled", "per_group"],
+      in_size=[256, 300],
+      group_offset=[0, 2],
+  )
+  def test_tgmm_with_lhs_scale(
+      self, lhs_scale_mode, rhs_scale_mode, in_size, group_offset
+  ):
+    batch_size, out_size, num_groups = 128, 256, 6
+    num_local_groups = num_groups - group_offset
+    key1, key2, key3, key4 = jax.random.split(jax.random.key(0), 4)
+    lhs_f = jax.random.normal(key1, (batch_size, in_size), dtype=jnp.float32)
+    lhs_q, lhs_base_scale = quantize_tensor(
+        lhs_f,
+        jnp.dtype(jnp.float8_e4m3fn),
+        axis=0,
+        block_size=batch_size,
+    )
+    if lhs_scale_mode == "pooled":
+      lhs_scale = jnp.expand_dims(lhs_base_scale, axis=1)
+    else:
+      lhs_scale = lhs_base_scale[None, :, :] * jax.random.uniform(
+          key3,
+          (num_local_groups, 1, in_size),
+          dtype=jnp.float32,
+          minval=0.5,
+          maxval=1.5,
+      )
+
+    if rhs_scale_mode is None:
+      rhs_q = jax.random.normal(
+          key2, (batch_size, out_size), dtype=jnp.bfloat16
+      ).astype(jnp.float8_e5m2)
+      rhs_scale = None
+    else:
+      rhs_f = jax.random.normal(key2, (batch_size, out_size), dtype=jnp.float32)
+      rhs_q, rhs_base_scale = quantize_tensor(
+          rhs_f,
+          jnp.dtype(jnp.float8_e5m2),
+          axis=0,
+          block_size=batch_size,
+      )
+      if rhs_scale_mode == "pooled":
+        rhs_scale = jnp.expand_dims(rhs_base_scale, axis=1)
+      else:
+        rhs_scale = rhs_base_scale[None, :, :] * jax.random.uniform(
+            key4,
+            (num_local_groups, 1, out_size),
+            dtype=jnp.float32,
+            minval=0.5,
+            maxval=1.5,
+        )
+
+    group_sizes = get_group_sizes(batch_size, num_groups)
+    # Ensure at least one empty local group.
+    moved = group_sizes[group_offset]
+    group_sizes = group_sizes.at[group_offset].set(0)
+    group_sizes = group_sizes.at[group_offset + 1].add(moved)
+    group_offset_arr = jnp.array([group_offset], dtype=jnp.int32)
+
+    expected = reference_tgmm(
+        lhs_q.swapaxes(0, 1),
+        rhs_q,
+        group_sizes,
+        num_local_groups,
+        rhs_scale=rhs_scale,
+        group_offset=group_offset_arr,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        lhs_scale=lhs_scale,
+    )
+    tgmm_v2.validate_tgmm_inputs(
+        group_sizes, num_local_groups, group_offset_arr
+    )
+
+    if in_size == 300:
+      # tile_k=256 does not divide align_to(300, 128)=384.
+      tile_info = gmm_v2.TileSizes(
+          tile_m=128, tile_k=256, tile_n=128, bucket_base=128
+      )
+      for has_pad_ref in sorted({gmm_v2.HAS_PAD_REF, False}):
+        jax.clear_caches()
+        with mock.patch.object(gmm_v2, "HAS_PAD_REF", has_pad_ref):
+          actual = tgmm_v2.tgmm_v2(
+              lhs_q,
+              rhs_q,
+              group_sizes,
+              num_local_groups,
+              rhs_scale=rhs_scale,
+              group_offset=group_offset_arr,
+              lhs_scale=lhs_scale,
+              tile_info=tile_info,
+              preferred_element_type=jnp.bfloat16,
+          )
+        self.assertEqual(actual.shape, (num_local_groups, in_size, out_size))
+        chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
+      return
+
+    actual = tgmm_v2.tgmm_v2(
+        lhs_q,
+        rhs_q,
+        group_sizes,
+        num_local_groups,
+        rhs_scale=rhs_scale,
+        group_offset=group_offset_arr,
+        lhs_scale=lhs_scale,
+        preferred_element_type=jnp.bfloat16,
+    )
+    self.assertEqual(actual.shape, (num_local_groups, in_size, out_size))
+    chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
+
+  @parameterized.product(
+      with_rhs_scale=[False, True],
+      transpose_out=[False, True],
+  )
+  def test_tgmm_with_lhs_scale_int8_int32_acc(
+      self, with_rhs_scale, transpose_out
+  ):
+    """Fractional float32 lhs_scale is preserved when acc_dtype=int32."""
+    batch_size, in_size, out_size, num_groups = 128, 256, 256, 4
+    key1, key2 = jax.random.split(jax.random.key(11), 2)
+    lhs_f = jax.random.normal(key1, (batch_size, in_size), dtype=jnp.float32)
+    rhs_f = jax.random.normal(key2, (batch_size, out_size), dtype=jnp.float32)
+    lhs_q, lhs_base_scale = quantize_tensor(
+        lhs_f, jnp.dtype(jnp.int8), axis=0, block_size=batch_size
+    )
+    rhs_q, rhs_base_scale = quantize_tensor(
+        rhs_f, jnp.dtype(jnp.int8), axis=0, block_size=batch_size
+    )
+    lhs_scale = jnp.expand_dims(lhs_base_scale, axis=1)
+    rhs_scale = (
+        jnp.expand_dims(rhs_base_scale, axis=1) if with_rhs_scale else None
+    )
+    group_sizes = get_group_sizes(batch_size, num_groups)
+    expected = reference_tgmm(
+        lhs_q.swapaxes(0, 1),
+        rhs_q,
+        group_sizes,
+        num_groups,
+        rhs_scale=rhs_scale,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        lhs_scale=lhs_scale,
+    )
+    if transpose_out:
+      expected = jnp.swapaxes(expected, 1, 2)
+    actual = tgmm_v2.tgmm_v2(
+        lhs_q,
+        rhs_q,
+        group_sizes,
+        num_groups,
+        rhs_scale=rhs_scale,
+        lhs_scale=lhs_scale,
+        preferred_element_type=jnp.bfloat16,
+        acc_dtype=jnp.int32,
+        transpose_out=transpose_out,
+    )
+    self.assertGreater(float(jnp.max(jnp.abs(actual))), 0.0)
+    chex.assert_trees_all_close(actual, expected, rtol=2e-2, atol=2e-1)
+
+  def test_tgmm_with_per_group_lhs_scale_matches_pooled_bitwise(self):
+    batch_size, in_size, out_size = 128, 300, 256
+    num_groups, group_offset = 6, 2
+    num_local_groups = num_groups - group_offset
+    key1, key2, key3 = jax.random.split(jax.random.key(0), 3)
+    lhs = jax.random.normal(
+        key1, (batch_size, in_size), dtype=jnp.bfloat16
+    ).astype(jnp.float8_e4m3fn)
+    rhs = jax.random.normal(
+        key2, (batch_size, out_size), dtype=jnp.bfloat16
+    ).astype(jnp.float8_e5m2)
+    lhs_scale = 10.0 ** jax.random.uniform(
+        key3,
+        (num_local_groups, 1, in_size),
+        dtype=jnp.float32,
+        minval=-3.0,
+        maxval=3.0,
+    )
+    # Nonzero group_offset with an empty group in the middle (local group 1).
+    group_sizes = jnp.array([10, 10, 40, 0, 48, 20], dtype=jnp.int32)
+    group_offset_arr = jnp.array([group_offset], dtype=jnp.int32)
+    tile_info = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=128, bucket_base=128
+    )
+    tgmm_v2.validate_tgmm_inputs(
+        group_sizes, num_local_groups, group_offset_arr
+    )
+    kwargs = dict(
+        group_sizes=group_sizes,
+        num_actual_groups=num_local_groups,
+        group_offset=group_offset_arr,
+        tile_info=tile_info,
+        preferred_element_type=jnp.bfloat16,
+    )
+    out_per_group = tgmm_v2.tgmm_v2(lhs, rhs, lhs_scale=lhs_scale, **kwargs)
+    for g in range(num_local_groups):
+      out_pooled = tgmm_v2.tgmm_v2(
+          lhs, rhs, lhs_scale=lhs_scale[g : g + 1], **kwargs
+      )
+      chex.assert_trees_all_equal(out_per_group[g], out_pooled[g])
+
+  @parameterized.parameters(
+      (5, 1, 256),  # mismatched leading dim (num_groups=4)
+      (4, 2, 256),  # non-unit middle dim
+      (4, 1, 255),  # mismatched size_k
+      (1, 256),     # wrong ndim
+  )
+  def test_tgmm_with_invalid_lhs_scale_shape(self, *scale_shape):
+    batch_size, in_size, out_size, num_groups = 128, 256, 256, 4
+    lhs = jnp.ones((batch_size, in_size), dtype=jnp.float8_e4m3fn)
+    rhs = jnp.ones((batch_size, out_size), dtype=jnp.float8_e5m2)
+    group_sizes = get_group_sizes(batch_size, num_groups)
+    lhs_scale = jnp.ones(scale_shape, dtype=jnp.float32)
+    with self.assertRaises((ValueError, NotImplementedError)):
+      tgmm_v2.tgmm_v2(
+          lhs,
+          rhs,
+          group_sizes,
+          num_groups,
+          lhs_scale=lhs_scale,
+          preferred_element_type=jnp.bfloat16,
+      )
+
+  @parameterized.product(
+      batch_size=[128, 512],
       in_size=[256, 512],
       out_size=[256, 512],
       group_offset=[0, 2],
@@ -1625,6 +2029,48 @@ class GmmTest(parameterized.TestCase):
         num_groups,
         rhs_scale=grad_scale,
         partial_sum=partial_sum,
+        preferred_element_type=jnp.bfloat16,
+    )
+    chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
+
+  def test_tgmm_partial_sum_with_lhs_scale(self):
+    """The partial sum is added after the per-K lhs scale is applied."""
+    batch_size, in_size, out_size, num_groups = 128, 256, 256, 16
+    k0, k1, k2 = jax.random.split(jax.random.key(0), 3)
+    lhs_f = jax.random.normal(k0, (batch_size, in_size), dtype=jnp.float32)
+    lhs_q, lhs_scale = quantize_tensor(
+        lhs_f,
+        jnp.dtype(jnp.float8_e4m3fn),
+        axis=0,
+        block_size=batch_size,
+    )
+    lhs_scale = jnp.expand_dims(lhs_scale, axis=1)  # [1, 1, K]
+    grad = jax.random.normal(
+        k1, (batch_size, out_size), dtype=jnp.bfloat16
+    ).astype(jnp.float8_e5m2)
+    partial_sum = jax.random.normal(
+        k2, (num_groups, in_size, out_size), dtype=jnp.bfloat16
+    )
+    group_sizes = get_group_sizes(batch_size, num_groups)
+
+    expected = (
+        reference_tgmm(
+            lhs_q.swapaxes(0, 1),
+            grad,
+            group_sizes,
+            num_groups,
+            out_dtype=jnp.dtype(jnp.bfloat16),
+            lhs_scale=lhs_scale,
+        )
+        + partial_sum
+    )
+    actual = tgmm_v2.tgmm_v2(
+        lhs_q,
+        grad,
+        group_sizes,
+        num_groups,
+        partial_sum=partial_sum,
+        lhs_scale=lhs_scale,
         preferred_element_type=jnp.bfloat16,
     )
     chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
@@ -2806,6 +3252,356 @@ class GmmTest(parameterized.TestCase):
     chex.assert_trees_all_close(actual, expected, atol=2e-1, rtol=5e-2)
 
   @parameterized.product(
+      out_size=[300, 384],
+      group_offset=[0, 2],
+  )
+  def test_tgmm_transpose_out_unscaled(self, out_size, group_offset):
+    """tgmm_v2(transpose_out=True) matches transposed unscaled reference."""
+    _poison_vmem_all_cores()
+    batch_size, in_size, num_groups = 256, 256, 6
+    num_local_groups = num_groups - group_offset
+    k0, k1 = jax.random.split(jax.random.key(504), 2)
+    lhs = jax.random.normal(k0, (batch_size, in_size), dtype=jnp.bfloat16)
+    grad = jax.random.normal(k1, (batch_size, out_size), dtype=jnp.bfloat16)
+    gs = jnp.array([0, 19, 0, 33, 65, 139], dtype=jnp.int32)
+    group_offset_arr = jnp.array([group_offset], dtype=jnp.int32)
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=128, tile_n=128, bucket_base=128
+    )
+
+    ref_untransposed = reference_tgmm(
+        lhs.swapaxes(0, 1),
+        grad,
+        gs,
+        num_local_groups,
+        group_offset=group_offset_arr,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+    )
+    expected = jnp.swapaxes(ref_untransposed, 1, 2)
+    actual = tgmm_v2.tgmm_v2(
+        lhs,
+        grad,
+        gs,
+        num_local_groups,
+        group_offset=group_offset_arr,
+        tile_info=tiles,
+        preferred_element_type=jnp.bfloat16,
+        transpose_out=True,
+    )
+    self.assertEqual(actual.shape, (num_local_groups, out_size, in_size))
+    self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
+    assert_arrays_all_close(actual, expected)
+
+  @parameterized.product(
+      scale_mode=["pooled", "per_group"],
+      use_lhs_scale=[False, True],
+      out_size=[300, 384],
+      group_offset=[0, 2],
+  )
+  def test_tgmm_transpose_out_with_scales(
+      self, scale_mode, use_lhs_scale, out_size, group_offset
+  ):
+    """tgmm_v2(transpose_out=True) supports pooled/per-group scales."""
+    _poison_vmem_all_cores()
+    batch_size, in_size, num_groups = 256, 256, 6
+    num_local_groups = num_groups - group_offset
+    k0, k1, k2, k3 = jax.random.split(jax.random.key(505), 4)
+
+    lhs_f = jax.random.normal(k0, (batch_size, in_size), dtype=jnp.float32)
+    if use_lhs_scale:
+      lhs, base_lhs_scale = quantize_tensor(
+          lhs_f, jnp.dtype(jnp.float8_e4m3fn), axis=0, block_size=batch_size
+      )
+      if scale_mode == "pooled":
+        lhs_scale = jnp.expand_dims(base_lhs_scale, axis=1)
+      else:
+        lhs_scale = base_lhs_scale[None, :, :] * jax.random.uniform(
+            k2,
+            (num_local_groups, 1, in_size),
+            dtype=jnp.float32,
+            minval=0.5,
+            maxval=1.5,
+        )
+    else:
+      lhs = lhs_f.astype(jnp.float8_e4m3fn)
+      lhs_scale = None
+
+    grad_f = jax.random.normal(k1, (batch_size, out_size), dtype=jnp.float32)
+    grad, base_scale = quantize_tensor(
+        grad_f, jnp.dtype(jnp.float8_e5m2), axis=0, block_size=batch_size
+    )
+    if scale_mode == "pooled":
+      rhs_scale = jnp.expand_dims(base_scale, axis=1)
+    else:
+      rhs_scale = base_scale[None, :, :] * jax.random.uniform(
+          k3,
+          (num_local_groups, 1, out_size),
+          dtype=jnp.float32,
+          minval=0.5,
+          maxval=1.5,
+      )
+
+    gs = jnp.array([0, 19, 0, 33, 65, 139], dtype=jnp.int32)
+    group_offset_arr = jnp.array([group_offset], dtype=jnp.int32)
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=128, tile_n=128, bucket_base=128
+    )
+
+    ref_untransposed = reference_tgmm(
+        lhs.swapaxes(0, 1),
+        grad,
+        gs,
+        num_local_groups,
+        rhs_scale=rhs_scale,
+        group_offset=group_offset_arr,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        lhs_scale=lhs_scale,
+    )
+    expected = jnp.swapaxes(ref_untransposed, 1, 2)
+    actual = tgmm_v2.tgmm_v2(
+        lhs,
+        grad,
+        gs,
+        num_local_groups,
+        rhs_scale=rhs_scale,
+        group_offset=group_offset_arr,
+        lhs_scale=lhs_scale,
+        tile_info=tiles,
+        preferred_element_type=jnp.bfloat16,
+        transpose_out=True,
+    )
+    self.assertEqual(actual.shape, (num_local_groups, out_size, in_size))
+    self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
+    chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
+
+  def test_tgmm_transpose_out_matches_swapped_call(self):
+    """transpose_out=True matches the swapped call and scales bitwise."""
+    batch_size, in_size, out_size, num_groups = 256, 256, 300, 6
+    group_offset = 2
+    num_local_groups = num_groups - group_offset
+    k0, k1, k2, k3 = jax.random.split(jax.random.key(506), 4)
+    x = jax.random.normal(k0, (batch_size, in_size), dtype=jnp.bfloat16).astype(
+        jnp.float8_e4m3fn
+    )
+    dy = jax.random.normal(
+        k1, (batch_size, out_size), dtype=jnp.bfloat16
+    ).astype(jnp.float8_e5m2)
+    a = 10.0 ** jax.random.uniform(
+        k2,
+        (num_local_groups, 1, in_size),
+        dtype=jnp.float32,
+        minval=-2.0,
+        maxval=2.0,
+    )
+    b = 10.0 ** jax.random.uniform(
+        k3,
+        (num_local_groups, 1, out_size),
+        dtype=jnp.float32,
+        minval=-2.0,
+        maxval=2.0,
+    )
+    gs = jnp.array([10, 10, 40, 0, 60, 136], dtype=jnp.int32)
+    group_offset_arr = jnp.array([group_offset], dtype=jnp.int32)
+
+    transposed = tgmm_v2.tgmm_v2(
+        x,
+        dy,
+        gs,
+        num_local_groups,
+        rhs_scale=b,
+        group_offset=group_offset_arr,
+        lhs_scale=a,
+        preferred_element_type=jnp.bfloat16,
+        transpose_out=True,
+    )
+    swapped = tgmm_v2.tgmm_v2(
+        dy,
+        x,
+        gs,
+        num_local_groups,
+        rhs_scale=a,
+        group_offset=group_offset_arr,
+        lhs_scale=b,
+        preferred_element_type=jnp.bfloat16,
+    )
+    chex.assert_trees_all_equal(transposed, swapped)
+
+  @parameterized.product(
+      use_rhs_scale=[False, True],
+      out_size=[300, 384],
+  )
+  def test_tgmm_transpose_out_partial_sum(self, use_rhs_scale, out_size):
+    """transpose_out=True accumulates [G, N, K] partial_sum accurately."""
+    batch_size, in_size, num_groups = 208, 256, 6
+    gs = jnp.array([0, 1, 7, 15, 33, 129], dtype=jnp.int32)
+    k0, k1, k2, k3 = jax.random.split(jax.random.key(606), 4)
+    lhs = jax.random.normal(k0, (batch_size, in_size), dtype=jnp.bfloat16)
+    grad = jax.random.normal(k1, (batch_size, out_size), dtype=jnp.bfloat16)
+    rhs_scale = None
+    if use_rhs_scale:
+      rhs_scale = (
+          jnp.abs(jax.random.normal(k2, (1, 1, out_size), dtype=jnp.float32))
+          * 0.1
+          + 0.05
+      )
+    ps = (
+        jax.random.normal(k3, (num_groups, in_size, out_size), jnp.float32)
+        * 0.1
+    ).astype(jnp.bfloat16)
+    ps_t = jnp.swapaxes(ps, 1, 2)
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=128, tile_n=256, bucket_base=128
+    )
+
+    ref = tgmm_v2.tgmm_v2(
+        lhs,
+        grad,
+        gs,
+        num_groups,
+        rhs_scale=rhs_scale,
+        partial_sum=ps,
+        tile_info=tiles,
+        preferred_element_type=jnp.bfloat16,
+        transpose_out=False,
+    )
+    actual = tgmm_v2.tgmm_v2(
+        lhs,
+        grad,
+        gs,
+        num_groups,
+        rhs_scale=rhs_scale,
+        partial_sum=ps_t,
+        tile_info=tiles,
+        preferred_element_type=jnp.bfloat16,
+        transpose_out=True,
+    )
+    self.assertEqual(actual.shape, (num_groups, out_size, in_size))
+    # Empty group 0 preserves its partial_sum slice bit-for-bit.
+    chex.assert_trees_all_equal(actual[0], ps_t[0])
+    chex.assert_trees_all_close(
+        actual, jnp.swapaxes(ref, 1, 2), rtol=1e-2, atol=2e-2
+    )
+
+  def test_tgmm_transpose_out_partial_sum_aliases_in_place(self):
+    """Tile-aligned [G, N, K] partial_sum aliases output without padding."""
+    batch_size, in_size, out_size, num_groups = 256, 256, 384, 4
+    gs = get_group_sizes(batch_size, num_groups)
+    k0, k1, k2 = jax.random.split(jax.random.key(607), 3)
+    lhs = jax.random.normal(k0, (batch_size, in_size), dtype=jnp.bfloat16)
+    grad = jax.random.normal(k1, (batch_size, out_size), dtype=jnp.bfloat16)
+    ps_t = jax.random.normal(
+        k2, (num_groups, out_size, in_size), dtype=jnp.bfloat16
+    )
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=128, tile_n=128, bucket_base=128
+    )
+
+    plain = jax.jit(
+        lambda l, g, s: tgmm_v2.tgmm_v2(
+            l,
+            g,
+            s,
+            num_groups,
+            tile_info=tiles,
+            preferred_element_type=jnp.bfloat16,
+            transpose_out=True,
+        )
+    )
+    plain_text = plain.lower(lhs, grad, gs).compile().as_text()
+    assert plain_text is not None
+    self.assertEqual(plain_text.count("output_to_operand_aliasing"), 0)
+
+    fused = jax.jit(
+        lambda l, g, s, p: tgmm_v2.tgmm_v2(
+            l,
+            g,
+            s,
+            num_groups,
+            partial_sum=p,
+            tile_info=tiles,
+            preferred_element_type=jnp.bfloat16,
+            transpose_out=True,
+        )
+    )
+    fused_text = fused.lower(lhs, grad, gs, ps_t).compile().as_text()
+    assert fused_text is not None
+    self.assertGreater(fused_text.count("output_to_operand_aliasing"), 0)
+    self.assertNotIn("pad(", fused_text)
+
+  def test_tgmm_transpose_out_validation_errors(self):
+    """Validates partial_sum shape and dtype when transpose_out=True."""
+    lhs = jnp.zeros((128, 256), dtype=jnp.bfloat16)
+    grad = jnp.zeros((128, 384), dtype=jnp.bfloat16)
+    gs = get_group_sizes(128, 4)
+
+    # Unswapped [G, K, N] partial_sum when transpose_out=True expects [G, N, K].
+    with self.assertRaisesRegex(AssertionError, "partial_sum shape"):
+      tgmm_v2.tgmm_v2(
+          lhs,
+          grad,
+          gs,
+          4,
+          partial_sum=jnp.zeros((4, 256, 384), dtype=jnp.bfloat16),
+          preferred_element_type=jnp.bfloat16,
+          transpose_out=True,
+      )
+    # Wrong partial_sum dtype.
+    with self.assertRaisesRegex(ValueError, "must match output dtype"):
+      tgmm_v2.tgmm_v2(
+          lhs,
+          grad,
+          gs,
+          4,
+          partial_sum=jnp.zeros((4, 384, 256), dtype=jnp.float32),
+          preferred_element_type=jnp.bfloat16,
+          transpose_out=True,
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unsupported_leading_dim",
+          bad_shape=(5, 1, 384),
+          exc_type=NotImplementedError,
+          err_regex=r"lhs_scale\.shape|lhs_scale;",
+      ),
+      dict(
+          testcase_name="invalid_middle_dim",
+          bad_shape=(1, 2, 384),
+          exc_type=ValueError,
+          err_regex=r"lhs_scale\.shape|lhs_scale;",
+      ),
+      dict(
+          testcase_name="mismatched_channel_dim",
+          bad_shape=(1, 1, 255),
+          exc_type=ValueError,
+          err_regex=r"lhs_scale\.shape|lhs_scale;",
+      ),
+      dict(
+          testcase_name="rank_2_scale",
+          bad_shape=(1, 384),
+          exc_type=ValueError,
+          err_regex=r"lhs_scale\.shape|lhs_scale;",
+      ),
+  )
+  def test_tgmm_transpose_out_invalid_rhs_scale_shape(
+      self, bad_shape, exc_type, err_regex
+  ):
+    """Rejects unsupported rhs_scale (-> lhs_scale) shapes cleanly."""
+    lhs = jnp.zeros((128, 256), dtype=jnp.bfloat16)
+    grad = jnp.zeros((128, 384), dtype=jnp.bfloat16)
+    gs = get_group_sizes(128, 4)
+    with self.assertRaisesRegex(exc_type, err_regex):
+      tgmm_v2.tgmm_v2(
+          lhs,
+          grad,
+          gs,
+          4,
+          rhs_scale=jnp.ones(bad_shape, dtype=jnp.float32),
+          preferred_element_type=jnp.bfloat16,
+          transpose_out=True,
+      )
+
+  @parameterized.product(
       dtype=[jnp.bfloat16, jnp.int8, jnp.float8_e4m3fn],
       has_scale=[False, True],
       has_bias=[False, True],
@@ -2969,6 +3765,116 @@ class GmmTest(parameterized.TestCase):
       gmm_v2.gmm_v2(lhs, rhs_wrong_k, group_sizes, transpose_rhs=True)
     with self.assertRaisesRegex(ValueError, "rhs shape mismatch"):
       gmm_v2.gmm_v2(lhs, rhs_wrong_k, group_sizes, transpose_rhs=False)
+
+  @parameterized.product(
+      transpose_rhs=[False, True],
+      fuse_act=[None, "silu"],
+  )
+  def test_gmm_rhs_buffer_count_on_tpu(self, transpose_rhs, fuse_act):
+    """Explicit rhs_buffer_count=2 matches default output bit-for-bit."""
+    m_rows, in_size, out_size = 256, 256, 256
+    rhs_n = out_size * 2 if fuse_act is not None else out_size
+    gs = jnp.array([31, 0, 129, 64], dtype=jnp.int32)
+    k0, k1 = jax.random.split(jax.random.key(404), 2)
+    lhs = jax.random.normal(k0, (m_rows, in_size), dtype=jnp.bfloat16)
+    rhs_shape = (4, rhs_n, in_size) if transpose_rhs else (4, in_size, rhs_n)
+    rhs = (jax.random.normal(k1, rhs_shape, dtype=jnp.float32) * 0.1).astype(
+        jnp.bfloat16
+    )
+
+    base_tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=128, bucket_base=128
+    )
+    expected = gmm_v2.gmm_v2(
+        lhs,
+        rhs,
+        gs,
+        tile_info=base_tiles,
+        transpose_rhs=transpose_rhs,
+        fuse_act=fuse_act,
+        preferred_element_type=jnp.bfloat16,
+    )
+    opt_tiles = gmm_v2.TileSizes(
+        tile_m=128,
+        tile_k=256,
+        tile_n=128,
+        bucket_base=128,
+        rhs_buffer_count=2,
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs,
+        gs,
+        tile_info=opt_tiles,
+        transpose_rhs=transpose_rhs,
+        fuse_act=fuse_act,
+        preferred_element_type=jnp.bfloat16,
+    )
+    chex.assert_trees_all_equal(actual, expected)
+
+  def test_gmm_rhs_buffer_count_metadata_and_scope(self):
+    """Default TileSizes uses 3 RHS buffers (-rhsbuf_3); 2 emits -rhsbuf_2."""
+    lhs = jnp.zeros((256, 256), dtype=jnp.bfloat16)
+    rhs = jnp.zeros((4, 256, 512), dtype=jnp.bfloat16)
+    gs = jnp.array([64, 64, 64, 64], dtype=jnp.int32)
+    off = jnp.array([0], dtype=jnp.int32)
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=256, bucket_base=128
+    )
+    dummy_meta = gmm_v2.MetadataRef(
+        gm_id_to_group_id=jnp.zeros((8,), dtype=jnp.int32),
+        gm_id_to_m_offset=jnp.zeros((9,), dtype=jnp.int32),
+    )
+
+    base_cfgs = gmm_v2.make_gmm_configs(
+        lhs,
+        rhs,
+        None,
+        None,
+        None,
+        gs,
+        off,
+        tile_info=tiles,
+        vmem_limit_bytes=32 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+    )
+    (_, base_rhs_spec, _), _ = gmm_v2.generate_block_specs(
+        dummy_meta, base_cfgs, num_gm=jnp.int32(4)
+    )
+    self.assertEqual(base_cfgs.tiles.rhs_buffer_count, 3)
+    self.assertEqual(base_rhs_spec.weight.pipeline_mode.buffer_count, 3)
+    base_meta = gmm_v2.get_metadata(base_cfgs)
+    self.assertEqual(base_meta.pop("tiles.rhs_buffer_count"), 3)
+    base_scope = gmm_v2.get_scope_name(base_cfgs)
+    self.assertIn("-rhsbuf_3", base_scope)
+
+    opt_tiles = dataclasses.replace(tiles, rhs_buffer_count=2)
+    opt_cfgs = dataclasses.replace(base_cfgs, tiles=opt_tiles)
+    (_, opt_rhs_spec, _), _ = gmm_v2.generate_block_specs(
+        dummy_meta, opt_cfgs, num_gm=jnp.int32(4)
+    )
+    self.assertEqual(opt_cfgs.tiles.rhs_buffer_count, 2)
+    self.assertEqual(opt_rhs_spec.weight.pipeline_mode.buffer_count, 2)
+    opt_meta = gmm_v2.get_metadata(opt_cfgs)
+    self.assertEqual(opt_meta.pop("tiles.rhs_buffer_count"), 2)
+    self.assertEqual(opt_meta, base_meta)
+    opt_scope = gmm_v2.get_scope_name(opt_cfgs)
+    self.assertIn("-rhsbuf_2", opt_scope)
+    self.assertEqual(opt_scope, base_scope.replace("-rhsbuf_3", "-rhsbuf_2"))
+
+  @parameterized.parameters(1, 0, -1)
+  def test_rejects_invalid_rhs_buffer_count(self, invalid_count):
+    with self.assertRaisesRegex(ValueError, "rhs_buffer_count must be >= 2"):
+      gmm_v2.TileSizes(
+          tile_m=128,
+          tile_k=256,
+          tile_n=256,
+          bucket_base=128,
+          rhs_buffer_count=invalid_count,
+      )
 
 
 _VMEM_LIMIT_BYTES = int(64 * 1024 * 1024 * 0.9)
@@ -4049,6 +4955,819 @@ class GmmV2OddLaneMultipleMegaCoreTest(parameterized.TestCase):
         )
         self.assertEqual(actual.shape, (num_groups, in_size, out_size))
         assert_arrays_all_close(actual, expected)
+
+
+class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
+  """Tests per-row lhs_scale support in gmm_v2."""
+
+  def setUp(self):
+    if jax.default_backend() != "tpu":
+      self.skipTest("Only supported on TPUs.")
+    if pltpu.get_tpu_info().generation <= 5:
+      self.skipTest("FP8 tests require TPU gen 6+.")
+    super().setUp()
+
+  @parameterized.product(
+      lhs_dtype=[jnp.float8_e4m3fn, jnp.float8_e5m2],
+      scale_mode=["1d", "2d_col1"],
+      fuse_act=[None, "silu"],
+  )
+  def test_prequantized_fp8_lhs_with_row_scale(
+      self, lhs_dtype, scale_mode, fuse_act
+  ):
+    _poison_vmem_all_cores()
+    m_rows, in_size, out_size, num_groups = 100, 512, 256, 5
+    rhs_n = out_size * 2 if fuse_act is not None else out_size
+    gs = jnp.array([0, 19, 13, 45, 23], dtype=jnp.int32)
+    k0, k1, k2 = jax.random.split(jax.random.key(801), 3)
+
+    lhs_f = jax.random.uniform(k0, (m_rows, in_size), jnp.float32, -1.0, 1.0)
+    lhs_q, row_scale_2d = quantize_tensor(
+        lhs_f, jnp.dtype(lhs_dtype), axis=1, block_size=in_size
+    )
+    if scale_mode == "1d":
+      lhs_scale = row_scale_2d.reshape(m_rows)
+    else:
+      lhs_scale = row_scale_2d.reshape(m_rows, 1)
+
+    rhs_f = jax.random.uniform(
+        k1, (num_groups, in_size, rhs_n), jnp.float32, -0.1, 0.1
+    )
+    tpu_info = pltpu.get_tpu_info()
+    weight_dtype = (
+        jnp.float8_e4m3fn
+        if tpu_info.is_matmul_supported(lhs_dtype, jnp.float8_e4m3fn)
+        else lhs_dtype
+    )
+    rhs_q, rhs_scale_q = quantize_tensor(
+        rhs_f, jnp.dtype(weight_dtype), axis=1, block_size=256
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale_q, axis=2)
+    rhs_bias = jax.random.uniform(
+        k2, (num_groups, 1, rhs_n), jnp.bfloat16, -0.1, 0.1
+    )
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=128, bucket_base=128
+    )
+
+    actual = gmm_v2.gmm_v2(
+        lhs_q,
+        rhs_q,
+        gs,
+        rhs_scale=rhs_scale,
+        rhs_bias=rhs_bias,
+        lhs_scale=lhs_scale,
+        tile_info=tiles,
+        acc_dtype=jnp.float32,
+        maybe_quantize_lhs=True,
+        fuse_act=fuse_act,
+        preferred_element_type=jnp.bfloat16,
+    )
+    raw_ref = reference_gmm(
+        lhs_q.astype(jnp.float32),
+        rhs_q,
+        gs,
+        rhs_scale=rhs_scale,
+        rhs_bias=rhs_bias,
+        lhs_scale=row_scale_2d.reshape(m_rows, 1),
+    )
+    if fuse_act is not None:
+      ref_gate, ref_up = jnp.split(raw_ref, 2, axis=-1)
+      raw_ref = gmm_v2.interleave_lane(ref_gate, ref_up)
+    expected = gmm_v2.apply_act_fn(raw_ref, fuse_act).astype(jnp.bfloat16)
+
+    self.assertEqual(actual.shape, (m_rows, out_size))
+    self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
+    assert_arrays_all_close(actual, expected)
+
+    # Uniform per-row `lhs_scale` must match per-tensor `(1, 1)` `lhs_scale`
+    # bit-for-bit on the same TPU hardware path (including `fuse_act`).
+    scalar_val = row_scale_2d.reshape(-1)[0]
+    uniform_row_scale = jnp.full_like(lhs_scale, scalar_val)
+    scalar_scale = jnp.full((1, 1), scalar_val, dtype=jnp.float32)
+    common_kw = dict(
+        rhs_scale=rhs_scale,
+        rhs_bias=rhs_bias,
+        tile_info=tiles,
+        acc_dtype=jnp.float32,
+        maybe_quantize_lhs=True,
+        fuse_act=fuse_act,
+        preferred_element_type=jnp.bfloat16,
+    )
+    out_row = gmm_v2.gmm_v2(
+        lhs_q, rhs_q, gs, lhs_scale=uniform_row_scale, **common_kw
+    )
+    out_scalar = gmm_v2.gmm_v2(
+        lhs_q, rhs_q, gs, lhs_scale=scalar_scale, **common_kw
+    )
+    chex.assert_trees_all_equal(out_row, out_scalar)
+
+  @parameterized.product(scale_1d=[False, True])
+  def test_online_quantized_lhs_with_row_scale_and_zero_scale(self, scale_1d):
+    _poison_vmem_all_cores()
+    m_rows, in_size, out_size, num_groups = 108, 512, 256, 4
+    gs = jnp.array([25, 0, 51, 32], dtype=jnp.int32)
+    k0, k1, k2 = jax.random.split(jax.random.key(802), 3)
+
+    lhs = jax.random.uniform(k0, (m_rows, in_size), jnp.bfloat16, -1.0, 1.0)
+    lhs = lhs.at[0].set(0)
+    fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
+    row_scale = (
+        jax.random.uniform(k1, (m_rows, 1), jnp.float32, 0.2, 1.5) / fp8_max
+    )
+    row_scale = row_scale.at[0].set(0.0)
+    lhs_scale = row_scale.reshape(m_rows) if scale_1d else row_scale
+
+    rhs_f = jax.random.uniform(
+        k2, (num_groups, in_size, out_size), jnp.bfloat16, -0.5, 0.5
+    )
+    rhs_q, rhs_scale_q = quantize_tensor(
+        rhs_f, jnp.dtype(jnp.float8_e4m3fn), axis=1, block_size=256
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale_q, axis=2)
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=128, bucket_base=128
+    )
+
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_q,
+        gs,
+        rhs_scale=rhs_scale,
+        lhs_scale=lhs_scale,
+        tile_info=tiles,
+        maybe_quantize_lhs=True,
+        preferred_element_type=jnp.bfloat16,
+    )
+    # Match `test_gmm_quantize_lhs_with_lhs_scale`: simulate the fp8 round-trip
+    # and allow bf16 in-kernel accumulation vs f32 reference accumulation.
+    scale_bf16 = row_scale.astype(jnp.bfloat16)
+    inv_scale = jnp.where(scale_bf16 == 0, 0, 1.0 / scale_bf16)
+    lhs_q = jnp.clip(lhs * inv_scale, -fp8_max, fp8_max).astype(
+        jnp.float8_e4m3fn
+    )
+    lhs_sim = (
+        lhs_q.astype(jnp.float32) * scale_bf16.astype(jnp.float32)
+    ).astype(jnp.bfloat16)
+    expected = reference_gmm(lhs_sim, rhs_q, gs, rhs_scale=rhs_scale).astype(
+        jnp.bfloat16
+    )
+
+    self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
+    chex.assert_trees_all_equal(actual[0], jnp.zeros_like(actual[0]))
+    chex.assert_trees_all_close(actual, expected, rtol=3e-2, atol=0.75)
+
+  def test_row_lhs_scale_validation_and_metadata(self):
+    lhs = jnp.zeros((100, 512), dtype=jnp.bfloat16)
+    rhs_bf16 = jnp.zeros((4, 512, 256), dtype=jnp.bfloat16)
+    rhs_fp8 = jnp.zeros((4, 512, 256), dtype=jnp.float8_e4m3fn)
+    rhs_scale = jnp.ones((4, 1, 1, 256), dtype=jnp.float32)
+    gs = jnp.array([25, 25, 25, 25], dtype=jnp.int32)
+    off = jnp.array([0], dtype=jnp.int32)
+
+    # Padded size_m=112 and (size_m, num_lanes) must not be accepted when
+    # unpadded lhs has 100 rows.
+    with self.assertRaisesRegex(ValueError, "lhs_scale must have shape"):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8,
+          gs,
+          rhs_scale=rhs_scale,
+          lhs_scale=jnp.ones((112, 1), dtype=jnp.float32),
+      )
+    num_lanes = pltpu.get_tpu_info().num_lanes
+    with self.assertRaisesRegex(ValueError, "lhs_scale must have shape"):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8,
+          gs,
+          rhs_scale=rhs_scale,
+          lhs_scale=jnp.ones((100, num_lanes), dtype=jnp.float32),
+      )
+    # Empty (0, 1) lhs_scale must not silently pad to (1, 1) when size_m=15->16.
+    with self.assertRaisesRegex(ValueError, "lhs_scale must have shape"):
+      gmm_v2.gmm_v2(
+          jnp.zeros((15, 512), dtype=jnp.bfloat16),
+          rhs_fp8,
+          jnp.array([15, 0, 0, 0], dtype=jnp.int32),
+          rhs_scale=rhs_scale,
+          lhs_scale=jnp.ones((0, 1), dtype=jnp.float32),
+      )
+    with self.assertRaisesRegex(
+        ValueError, "lhs_scale with unquantized lhs requires lhs quantization"
+    ):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_bf16,
+          gs,
+          lhs_scale=jnp.ones((100, 1), dtype=jnp.float32),
+      )
+
+    lhs_aligned = jnp.zeros((128, 512), dtype=jnp.bfloat16)
+    gs_128 = jnp.array([32, 32, 32, 32], dtype=jnp.int32)
+    # `lhs_quant_dtype` without `rhs_scale` must not quantize `lhs`
+    # (preserving `ragged_dot` `dlhs` `AsQArray` behavior).
+    no_scale_cfgs = gmm_v2.make_gmm_configs(
+        lhs_aligned,
+        jnp.zeros((4, 512, 256), dtype=jnp.bfloat16),
+        None,
+        None,
+        None,
+        gs_128,
+        off,
+        tile_info=gmm_v2.calculate_tiling_from_request,
+        vmem_limit_bytes=32 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+        lhs_quant_dtype=jnp.dtype(jnp.float8_e4m3fn),
+    )
+    self.assertIsNone(no_scale_cfgs.lhs_cfgs.quant_dtype)
+    k0, k1 = jax.random.split(jax.random.key(809), 2)
+    bf16_lhs = jax.random.normal(k0, (128, 512), dtype=jnp.bfloat16)
+    bf16_rhs = jax.random.normal(k1, (4, 512, 256), dtype=jnp.bfloat16)
+    chex.assert_trees_all_equal(
+        gmm_v2.gmm_v2(
+            bf16_lhs,
+            bf16_rhs,
+            gs_128,
+            lhs_quant_dtype=jnp.float8_e4m3fn,
+            maybe_quantize_lhs=True,
+        ),
+        gmm_v2.gmm_v2(bf16_lhs, bf16_rhs, gs_128),
+    )
+    with self.assertRaisesRegex(
+        ValueError, "lhs_scale with unquantized lhs requires lhs quantization"
+    ):
+      gmm_v2.make_gmm_configs(
+          lhs_aligned,
+          jnp.zeros((4, 512, 256), dtype=jnp.bfloat16),
+          None,
+          None,
+          None,
+          gs_128,
+          off,
+          tile_info=gmm_v2.calculate_tiling_from_request,
+          vmem_limit_bytes=32 * 1024 * 1024,
+          out_dtype=jnp.dtype(jnp.bfloat16),
+          acc_dtype=None,
+          maybe_quantize_lhs=True,
+          zero_initialize=True,
+          lhs_scale=jnp.ones((128, 1), dtype=jnp.float32),
+          lhs_quant_dtype=jnp.dtype(jnp.float8_e4m3fn),
+      )
+
+    default_cfgs = gmm_v2.make_gmm_configs(
+        lhs_aligned,
+        rhs_fp8,
+        rhs_scale,
+        None,
+        None,
+        gs_128,
+        off,
+        tile_info=gmm_v2.calculate_tiling_from_request,
+        vmem_limit_bytes=32 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+    )
+    self.assertNotIn("lhs_cfgs.is_row_scale", gmm_v2.get_metadata(default_cfgs))
+
+    row_scale_cfgs = gmm_v2.make_gmm_configs(
+        lhs_aligned,
+        rhs_fp8,
+        rhs_scale,
+        None,
+        None,
+        gs_128,
+        off,
+        tile_info=gmm_v2.calculate_tiling_from_request,
+        vmem_limit_bytes=32 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+        lhs_scale=jnp.ones((128, 1), dtype=jnp.float32),
+    )
+    self.assertTrue(
+        gmm_v2.get_metadata(row_scale_cfgs)["lhs_cfgs.is_row_scale"]
+    )
+    self.assertEqual(
+        gmm_v2.get_cost_estimate(row_scale_cfgs).bytes_accessed
+        - gmm_v2.get_cost_estimate(default_cfgs).bytes_accessed,
+        128 * 4,
+    )
+
+  def test_prequantized_8bit_lhs_default_tiling_and_acc_dtype(self):
+    tpu_info = pltpu.get_tpu_info()
+    vmem_limit = int(tpu_info.vmem_capacity_bytes * 0.9)
+    m_rows, in_size, out_size, num_groups = 8192, 1024, 4096, 64
+    gs = jnp.full((num_groups,), m_rows // num_groups, dtype=jnp.int32)
+    off = jnp.array([0], dtype=jnp.int32)
+
+    lhs_fp8 = jnp.zeros((m_rows, in_size), dtype=jnp.float8_e4m3fn)
+    lhs_bf16 = jnp.zeros((m_rows, in_size), dtype=jnp.bfloat16)
+    rhs_fp8 = jnp.zeros(
+        (num_groups, in_size, out_size), dtype=jnp.float8_e4m3fn
+    )
+    rhs_scale = jnp.ones((num_groups, 1, 1, out_size), dtype=jnp.float32)
+
+    def _cfg(
+        lhs_arr,
+        rhs_arr,
+        *,
+        lhs_scale_arr=None,
+        maybe_quantize_lhs=True,
+        acc_dtype=None,
+    ):
+      return gmm_v2.make_gmm_configs(
+          lhs_arr,
+          rhs_arr,
+          rhs_scale,
+          None,
+          None,
+          gs,
+          off,
+          tile_info=gmm_v2.calculate_tiling_from_request,
+          vmem_limit_bytes=vmem_limit,
+          out_dtype=jnp.dtype(jnp.bfloat16),
+          acc_dtype=acc_dtype,
+          maybe_quantize_lhs=maybe_quantize_lhs,
+          zero_initialize=True,
+          lhs_scale=lhs_scale_arr,
+      )
+
+    bf16_no_q = _cfg(lhs_bf16, rhs_fp8, maybe_quantize_lhs=False)
+    for scale_arr in (
+        None,
+        jnp.ones((1, 1), dtype=jnp.float32),
+        jnp.ones((m_rows, 1), dtype=jnp.float32),
+    ):
+      cfgs = _cfg(lhs_fp8, rhs_fp8, lhs_scale_arr=scale_arr)
+      no_q_cfgs = _cfg(
+          lhs_fp8,
+          rhs_fp8,
+          lhs_scale_arr=scale_arr,
+          maybe_quantize_lhs=False,
+      )
+      self.assertIsNone(no_q_cfgs.lhs_cfgs.quant_dtype)
+      self.assertEqual(no_q_cfgs.acc_dtype, jnp.dtype(jnp.float32))
+      self.assertEqual(cfgs.tiles, no_q_cfgs.tiles)
+      if tpu_info.is_matmul_supported(jnp.float8_e4m3fn, jnp.float8_e4m3fn):
+        self.assertEqual(no_q_cfgs.tiles.tile_m, 2 * bf16_no_q.tiles.tile_m)
+      if tpu_info.fp8_ops_per_second > 0:
+        dyn_cfgs = _cfg(lhs_bf16, rhs_fp8, lhs_scale_arr=None)
+        self.assertEqual(
+            cfgs.lhs_cfgs.quant_dtype, jnp.dtype(jnp.float8_e4m3fn)
+        )
+        self.assertFalse(cfgs.lhs_cfgs.should_quantize)
+        self.assertEqual(cfgs.acc_dtype, jnp.dtype(jnp.bfloat16))
+        if tpu_info.is_matmul_supported(jnp.float8_e4m3fn, jnp.float8_e4m3fn):
+          self.assertEqual(cfgs.tiles.bucket_base, dyn_cfgs.tiles.bucket_base)
+          self.assertEqual(cfgs.tiles.tile_m, dyn_cfgs.tiles.tile_m)
+        self.assertEqual(
+            gmm_v2.get_metadata(cfgs)["lhs_cfgs.quant_dtype"],
+            "float8_e4m3fn",
+        )
+      else:
+        self.assertIsNone(cfgs.lhs_cfgs.quant_dtype)
+        self.assertEqual(cfgs.acc_dtype, jnp.dtype(jnp.float32))
+
+    # Native fp8_e5m2 x fp8_e5m2 (supported on both TPU v6e and v7x).
+    lhs_e5m2 = jnp.zeros((m_rows, in_size), dtype=jnp.float8_e5m2)
+    rhs_e5m2 = jnp.zeros(
+        (num_groups, in_size, out_size), dtype=jnp.float8_e5m2
+    )
+    e5m2_q = _cfg(lhs_e5m2, rhs_e5m2, maybe_quantize_lhs=True)
+    e5m2_no_q = _cfg(lhs_e5m2, rhs_e5m2, maybe_quantize_lhs=False)
+    self.assertEqual(e5m2_q.tiles, e5m2_no_q.tiles)
+    if tpu_info.is_matmul_supported(jnp.float8_e5m2, jnp.float8_e5m2):
+      bf16_e5m2_no_q = _cfg(lhs_bf16, rhs_e5m2, maybe_quantize_lhs=False)
+      self.assertEqual(
+          e5m2_no_q.tiles.tile_m, 2 * bf16_e5m2_no_q.tiles.tile_m
+      )
+
+    explicit_f32_cfgs = _cfg(
+        lhs_fp8,
+        rhs_fp8,
+        lhs_scale_arr=jnp.ones((m_rows, 1), dtype=jnp.float32),
+        acc_dtype=jnp.dtype(jnp.float32),
+    )
+    self.assertEqual(explicit_f32_cfgs.acc_dtype, jnp.dtype(jnp.float32))
+
+    # A4+: int8 lhs x int8 rhs (+ rhs_scale) preserves HEAD parity.
+    lhs_int8 = jnp.zeros((m_rows, in_size), dtype=jnp.int8)
+    rhs_int8 = jnp.zeros((num_groups, in_size, out_size), dtype=jnp.int8)
+    int8_no_q = _cfg(lhs_int8, rhs_int8, maybe_quantize_lhs=False)
+    self.assertIsNone(int8_no_q.lhs_cfgs.quant_dtype)
+    self.assertEqual(int8_no_q.acc_dtype, jnp.dtype(jnp.float32))
+    int8_q = _cfg(lhs_int8, rhs_int8, maybe_quantize_lhs=True)
+    self.assertEqual(int8_q.tiles, int8_no_q.tiles)
+    if tpu_info.is_matmul_supported(jnp.int8, jnp.int8):
+      self.assertEqual(int8_q.lhs_cfgs.quant_dtype, jnp.dtype(jnp.int8))
+      self.assertFalse(int8_q.lhs_cfgs.should_quantize)
+      self.assertEqual(int8_q.acc_dtype, jnp.dtype(jnp.bfloat16))
+      bf16_int8_no_q = _cfg(lhs_bf16, rhs_int8, maybe_quantize_lhs=False)
+      self.assertEqual(int8_no_q.tiles.tile_m, 2 * bf16_int8_no_q.tiles.tile_m)
+    else:
+      self.assertIsNone(int8_q.lhs_cfgs.quant_dtype)
+      self.assertEqual(int8_q.acc_dtype, jnp.dtype(jnp.float32))
+
+    # Numerics: end-to-end pre-quantized fp8 lhs + (M, 1) lhs_scale at defaults.
+    num_m, num_k, num_n, num_g = 640, 512, 256, 4
+    num_gs = jnp.array([150, 170, 140, 180], dtype=jnp.int32)
+    k0, k1 = jax.random.split(jax.random.key(812), 2)
+    lhs_f = jax.random.normal(k0, (num_m, num_k), dtype=jnp.float32)
+    lhs_q, row_scale = quantize_tensor(
+        lhs_f, jnp.dtype(jnp.float8_e4m3fn), axis=1, block_size=num_k
+    )
+    rhs_f = jax.random.normal(
+        k1, (num_g, num_k, num_n), dtype=jnp.float32
+    ) * 0.1
+    rhs_q, rhs_scale_q = quantize_tensor(
+        rhs_f, jnp.dtype(jnp.float8_e4m3fn), axis=1, block_size=num_k
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs_q,
+        rhs_q,
+        num_gs,
+        rhs_scale=jnp.expand_dims(rhs_scale_q, axis=2),
+        lhs_scale=row_scale.reshape(num_m, 1),
+        maybe_quantize_lhs=True,
+        preferred_element_type=jnp.bfloat16,
+    )
+    expected = reference_gmm(
+        lhs_q.astype(jnp.float32),
+        rhs_q,
+        num_gs,
+        rhs_scale=jnp.expand_dims(rhs_scale_q, axis=2),
+        lhs_scale=row_scale.reshape(num_m, 1),
+    )
+    self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
+    rel_l2 = float(
+        jnp.linalg.norm(actual.astype(jnp.float32) - expected)
+        / jnp.linalg.norm(expected)
+    )
+    self.assertLess(rel_l2, 2e-2)
+
+  @parameterized.product(
+      size_m=[1, 7, 17, 100],
+      lhs_mode=["bf16_online", "fp8_prequant"],
+      scale_1d=[False, True],
+  )
+  def test_row_lhs_scale_small_unaligned_m(self, size_m, lhs_mode, scale_1d):
+    _poison_vmem_all_cores()
+    in_size, out_size, num_groups = 512, 256, 4
+    gs = jnp.array([size_m // 2, 0, size_m - size_m // 2, 0], dtype=jnp.int32)
+    k0, k1, k2 = jax.random.split(jax.random.key(814 + size_m), 3)
+
+    fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
+    if lhs_mode == "bf16_online":
+      lhs = jax.random.uniform(k0, (size_m, in_size), jnp.bfloat16, -1.0, 1.0)
+      row_scale = (
+          jax.random.uniform(k1, (size_m, 1), jnp.float32, 0.2, 1.5) / fp8_max
+      )
+    else:
+      lhs_f = jax.random.uniform(k0, (size_m, in_size), jnp.float32, -1.0, 1.0)
+      lhs, row_scale = quantize_tensor(
+          lhs_f, jnp.dtype(jnp.float8_e4m3fn), axis=1, block_size=in_size
+      )
+      row_scale = row_scale.reshape(size_m, 1)
+
+    lhs_scale = row_scale.reshape(size_m) if scale_1d else row_scale
+
+    rhs_f = jax.random.uniform(
+        k2, (num_groups, in_size, out_size), jnp.float32, -0.5, 0.5
+    )
+    rhs_q, rhs_scale_q = quantize_tensor(
+        rhs_f, jnp.dtype(jnp.float8_e4m3fn), axis=1, block_size=256
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale_q, axis=2)
+
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_q,
+        gs,
+        rhs_scale=rhs_scale,
+        lhs_scale=lhs_scale,
+        maybe_quantize_lhs=True,
+        preferred_element_type=jnp.bfloat16,
+    )
+    self.assertEqual(actual.shape, (size_m, out_size))
+    self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
+
+    if lhs_mode == "bf16_online":
+      scale_bf16 = row_scale.astype(jnp.bfloat16)
+      inv_scale = jnp.where(scale_bf16 == 0, 0, 1.0 / scale_bf16)
+      lhs_q = jnp.clip(lhs * inv_scale, -fp8_max, fp8_max).astype(
+          jnp.float8_e4m3fn
+      )
+      lhs_sim = (
+          lhs_q.astype(jnp.float32) * scale_bf16.astype(jnp.float32)
+      ).astype(jnp.bfloat16)
+      expected = reference_gmm(
+          lhs_sim, rhs_q, gs, rhs_scale=rhs_scale
+      ).astype(jnp.bfloat16)
+      chex.assert_trees_all_close(actual, expected, rtol=3e-2, atol=0.75)
+    else:
+      expected = reference_gmm(
+          lhs.astype(jnp.float32),
+          rhs_q,
+          gs,
+          rhs_scale=rhs_scale,
+          lhs_scale=row_scale,
+      ).astype(jnp.bfloat16)
+      assert_arrays_all_close(actual, expected)
+
+  @parameterized.product(
+      maybe_quantize_lhs=[False, True],
+      use_lhs_scale=[False, True],
+  )
+  def test_fp8_lhs_bf16_rhs_no_silent_downcast(
+      self, maybe_quantize_lhs, use_lhs_scale
+  ):
+    m_rows, in_size, out_size, num_groups = 128, 256, 256, 4
+    gs = jnp.array([32, 32, 32, 32], dtype=jnp.int32)
+    k0, k1, k2, k3 = jax.random.split(jax.random.key(813), 4)
+
+    lhs_left = jax.random.uniform(
+        k0, (m_rows, in_size // 2), jnp.float32, -0.05, 0.05
+    ).astype(jnp.float8_e4m3fn)
+    lhs_right = jax.random.uniform(
+        k1, (m_rows, in_size // 2), jnp.float32, 64.0, 128.0
+    ).astype(jnp.float8_e4m3fn)
+    lhs = jnp.concatenate([lhs_left, lhs_right], axis=1)
+
+    rhs_high = (
+        jax.random.uniform(
+            k2,
+            (num_groups, in_size // 2, out_size // 2),
+            jnp.bfloat16,
+            -1.0,
+            1.0,
+        )
+        * 1000.0
+    )
+    rhs_low = jax.random.uniform(
+        k3,
+        (num_groups, in_size // 2, out_size // 2),
+        jnp.bfloat16,
+        2.0**-12,
+        2.0**-10,
+    )
+    rhs = jnp.zeros((num_groups, in_size, out_size), dtype=jnp.bfloat16)
+    rhs = rhs.at[:, : in_size // 2, : out_size // 2].set(rhs_high)
+    rhs = rhs.at[:, in_size // 2 :, out_size // 2 :].set(rhs_low)
+
+    lhs_scale = (
+        jax.random.uniform(k0, (m_rows, 1), jnp.float32, 0.5, 1.5)
+        if use_lhs_scale
+        else None
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs,
+        gs,
+        lhs_scale=lhs_scale,
+        maybe_quantize_lhs=maybe_quantize_lhs,
+        preferred_element_type=jnp.bfloat16,
+    )
+    expected = reference_gmm(
+        lhs.astype(jnp.float32), rhs, gs, lhs_scale=lhs_scale
+    ).astype(jnp.bfloat16)
+    assert_arrays_all_close(actual, expected)
+
+  def test_fp8_lhs_int4_rhs_upcast(self):
+    m_rows, logical_k, out_size, num_groups = 128, 512, 256, 4
+    block_size = 256
+    storage_k = logical_k // 8
+    gs = get_group_sizes(m_rows, num_groups)
+    k0, k1 = jax.random.split(jax.random.key(815), 2)
+
+    lhs_f = jax.random.uniform(k0, (m_rows, logical_k), jnp.float32, -1.0, 1.0)
+    lhs_q, row_scale = quantize_tensor(
+        lhs_f, jnp.dtype(jnp.float8_e4m3fn), axis=1, block_size=logical_k
+    )
+    rhs_f = jax.random.uniform(
+        k1, (num_groups, logical_k, out_size), jnp.bfloat16, -1.0, 1.0
+    )
+    rhs_int4, rhs_scale = quantize_tensor(
+        rhs_f,
+        jnp.int4,  # pyrefly: ignore[bad-argument-type]
+        axis=1,
+        block_size=block_size,
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+
+    rhs_uint4 = (rhs_int4.astype(jnp.uint32) + 8) & 0x0F
+    packing_factor = gmm_v2.get_packing_factor(jnp.int32, jnp.int4)  # pyrefly: ignore[bad-argument-type]
+    rhs_reshaped = rhs_uint4.reshape(
+        num_groups, storage_k, packing_factor, out_size
+    )
+    shifts = jnp.arange(packing_factor, dtype=jnp.int32) * 4
+    rhs_packed_uint32 = jnp.sum(
+        rhs_reshaped << shifts[None, None, :, None], axis=2
+    ).astype(jnp.int32)
+    rhs_packed_int32 = (rhs_packed_uint32 ^ -2004318072).astype(jnp.int32)
+
+    lhs_scale = row_scale.reshape(m_rows, 1)
+    actual = gmm_v2.gmm_v2(
+        lhs_q,
+        rhs_packed_int32,
+        gs,
+        rhs_scale=rhs_scale,
+        lhs_scale=lhs_scale,
+        rhs_quant_dtype=jnp.int4,
+        maybe_quantize_lhs=True,
+        preferred_element_type=jnp.bfloat16,
+    )
+    expected = reference_gmm(
+        lhs_q.astype(jnp.float32),
+        rhs_int4,
+        gs,
+        rhs_scale=rhs_scale,
+        lhs_scale=lhs_scale,
+    ).astype(jnp.bfloat16)
+    self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
+    chex.assert_trees_all_close(actual, expected, atol=3e-1, rtol=3e-1)
+
+  @parameterized.product(
+      lhs_quant_block_size=[0, 256],
+      lhs_f32_scale=[False, True],
+  )
+  def test_dynamic_lhs_quant_options(self, lhs_quant_block_size, lhs_f32_scale):
+    m_rows, in_size, out_size, num_groups = 128, 1024, 512, 4
+    gs = get_group_sizes(m_rows, num_groups)
+    k0, k1 = jax.random.split(jax.random.key(803), 2)
+    lhs = jax.random.uniform(k0, (m_rows, in_size), jnp.bfloat16, -1.0, 1.0)
+    lhs = lhs.at[3].set(0)
+    rhs_f = jax.random.uniform(
+        k1, (num_groups, in_size, out_size), jnp.bfloat16, -0.25, 0.25
+    )
+    rhs_q, rhs_scale_q = quantize_tensor(
+        rhs_f, jnp.dtype(jnp.float8_e4m3fn), axis=1, block_size=512
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale_q, axis=2)
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=in_size, tile_n=256, bucket_base=128
+    )
+
+    unhoisted = gmm_v2.gmm_v2(
+        lhs,
+        rhs_q,
+        gs,
+        rhs_scale=rhs_scale,
+        tile_info=tiles,
+        acc_dtype=jnp.float32,
+        maybe_quantize_lhs=True,
+        lhs_quant_block_size=lhs_quant_block_size,
+        lhs_f32_scale=lhs_f32_scale,
+        lhs_hoist_quant=False,
+        preferred_element_type=jnp.bfloat16,
+    )
+    hoisted = gmm_v2.gmm_v2(
+        lhs,
+        rhs_q,
+        gs,
+        rhs_scale=rhs_scale,
+        tile_info=tiles,
+        acc_dtype=jnp.float32,
+        maybe_quantize_lhs=True,
+        lhs_quant_block_size=lhs_quant_block_size,
+        lhs_f32_scale=lhs_f32_scale,
+        lhs_hoist_quant=True,
+        preferred_element_type=jnp.bfloat16,
+    )
+    self.assertFalse(bool(jnp.any(jnp.isnan(unhoisted))))
+    chex.assert_trees_all_equal(hoisted, unhoisted)
+    chex.assert_trees_all_equal(unhoisted[3], jnp.zeros_like(unhoisted[3]))
+
+    # Simulate exact blockwise dynamic LHS quantization (`q_block_size` and
+    # `lhs_f32_scale` vs `bf16` reciprocal) to verify block-size & scale math.
+    qbs = in_size if lhs_quant_block_size == 0 else lhs_quant_block_size
+    fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
+    lhs_blocks = lhs.reshape(m_rows, in_size // qbs, qbs)
+    if lhs_f32_scale:
+      x_f32 = lhs_blocks.astype(jnp.float32)
+      b_amax = jnp.max(jnp.abs(x_f32), axis=2, keepdims=True)
+      b_scale = jnp.maximum(b_amax, 1e-12) / fp8_max
+      lhs_q_sim = (x_f32 / b_scale).astype(jnp.float8_e4m3fn)
+      lhs_sim = (lhs_q_sim.astype(jnp.float32) * b_scale).reshape(lhs.shape)
+    else:
+      b_scale = jnp.max(jnp.abs(lhs_blocks), axis=2, keepdims=True) / fp8_max
+      b_inv = jnp.where(b_scale == 0, 0, 1 / b_scale)
+      lhs_q_sim = (lhs_blocks * b_inv).astype(jnp.float8_e4m3fn)
+      lhs_sim = (
+          lhs_q_sim.astype(jnp.float32) * b_scale.astype(jnp.float32)
+      ).reshape(lhs.shape)
+    if lhs_quant_block_size == 0:
+      prequant_tpu = gmm_v2.gmm_v2(
+          lhs_q_sim.reshape(lhs.shape),
+          rhs_q,
+          gs,
+          rhs_scale=rhs_scale,
+          lhs_scale=b_scale.reshape(m_rows, 1),
+          tile_info=tiles,
+          acc_dtype=jnp.float32,
+          maybe_quantize_lhs=False,
+          preferred_element_type=jnp.bfloat16,
+      )
+      chex.assert_trees_all_close(
+          unhoisted, prequant_tpu, rtol=1.5e-2, atol=2e-2
+      )
+    expected = reference_gmm(lhs_sim, rhs_q, gs, rhs_scale=rhs_scale).astype(
+        jnp.bfloat16
+    )
+    assert_arrays_all_close(unhoisted, expected)
+
+  def test_dynamic_lhs_quant_validation_and_metadata(self):
+    lhs = jnp.zeros((100, 512), dtype=jnp.bfloat16)
+    rhs_bf16 = jnp.zeros((4, 512, 256), dtype=jnp.bfloat16)
+    rhs_fp8 = jnp.zeros((4, 512, 256), dtype=jnp.float8_e4m3fn)
+    rhs_scale = jnp.ones((4, 1, 1, 256), dtype=jnp.float32)
+    gs = jnp.array([25, 25, 25, 25], dtype=jnp.int32)
+    off = jnp.array([0], dtype=jnp.int32)
+
+    with self.assertRaisesRegex(ValueError, "lhs_quant_block_size"):
+      gmm_v2.gmm_v2(lhs, rhs_bf16, gs, lhs_quant_block_size=-1)
+    with self.assertRaisesRegex(ValueError, "lhs_quant_block_size"):
+      gmm_v2.gmm_v2(lhs, rhs_bf16, gs, lhs_quant_block_size=False)
+    with self.assertRaisesRegex(ValueError, "lhs_quant_block_size"):
+      gmm_v2.gmm_v2(lhs, rhs_bf16, gs, lhs_quant_block_size=True)
+    with self.assertRaisesRegex(ValueError, "multiple of"):
+      gmm_v2.gmm_v2(lhs, rhs_bf16, gs, lhs_quant_block_size=192)
+    with self.assertRaisesRegex(NotImplementedError, "single K tile"):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8,
+          gs,
+          rhs_scale=rhs_scale,
+          lhs_quant_block_size=0,
+          tile_info=gmm_v2.TileSizes(128, 256, 256, 128),
+      )
+    with self.assertRaisesRegex(NotImplementedError, "exceeds tile_k"):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8,
+          gs,
+          rhs_scale=rhs_scale,
+          lhs_quant_block_size=512,
+          tile_info=gmm_v2.TileSizes(128, 256, 256, 128),
+      )
+
+    lhs_aligned = jnp.zeros((128, 512), dtype=jnp.bfloat16)
+    gs_aligned = jnp.array([32, 32, 32, 32], dtype=jnp.int32)
+    default_cfgs = gmm_v2.make_gmm_configs(
+        lhs_aligned,
+        rhs_fp8,
+        rhs_scale,
+        None,
+        None,
+        gs_aligned,
+        off,
+        tile_info=gmm_v2.calculate_tiling_from_request,
+        vmem_limit_bytes=32 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+    )
+    default_scope = gmm_v2.get_scope_name(default_cfgs)
+    self.assertNotIn("-lqbs_", default_scope)
+    self.assertNotIn("-lf32s", default_scope)
+    self.assertNotIn("-lhoist", default_scope)
+    default_meta = gmm_v2.get_metadata(default_cfgs)
+    self.assertNotIn("lhs_f32_scale", default_meta)
+    self.assertNotIn("lhs_hoist_quant", default_meta)
+
+    active_cfgs = gmm_v2.make_gmm_configs(
+        lhs_aligned,
+        rhs_fp8,
+        rhs_scale,
+        None,
+        None,
+        gs_aligned,
+        off,
+        tile_info=gmm_v2.calculate_tiling_from_request,
+        vmem_limit_bytes=32 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+        lhs_quant_block_size=256,
+        lhs_f32_scale=True,
+        lhs_hoist_quant=True,
+    )
+    active_scope = gmm_v2.get_scope_name(active_cfgs)
+    self.assertIn("-lqbs_256", active_scope)
+    self.assertIn("-lf32s", active_scope)
+    self.assertIn("-lhoist", active_scope)
+    active_meta = gmm_v2.get_metadata(active_cfgs)
+    self.assertTrue(active_meta["lhs_f32_scale"])
+    self.assertTrue(active_meta["lhs_hoist_quant"])
+    self.assertEqual(active_meta["lhs_cfgs.quant_block_size"], 256)
 
 
 if __name__ == "__main__":
