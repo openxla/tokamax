@@ -321,8 +321,8 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
       in_format: out_format_lib.ActivationFormat | None = None,
       out_format: out_format_lib.ActivationFormat | None = None,
       custom_plan: gmm_plan.RoutingGmmPlan | None = None,
-      max_underestimate: float = 0.10,
-      max_overestimate: float = 0.10,
+      max_underestimate: float = 0.03,
+      max_overestimate: float = 0.06,
   ) -> None:
     """Checks VMEM estimates for unfused gate/up and down `routing_gmm`."""
     if (
@@ -391,8 +391,8 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
       in_format: out_format_lib.ActivationFormat | None = None,
       out_format: out_format_lib.ActivationFormat | None = None,
       custom_plan: gmm_plan.RoutingGmmPlan | None = None,
-      max_underestimate: float = 0.10,
-      max_overestimate: float = 0.10,
+      max_underestimate: float = 0.02,
+      max_overestimate: float = 0.05,
   ) -> None:
     """Checks VMEM estimate for fused gate/up + down `routing_gmm`."""
     if (
@@ -616,6 +616,7 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         topology,
         in_format=in_format,
         custom_plan=gmm_plan.RoutingGmmPlan(acc_dtype=jnp.float32),
+        max_overestimate=0.08,
     )
 
   @parameterized.product(
@@ -650,7 +651,7 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         topology,
         remote_scatter=remote_scatter,
         custom_plan=gmm_plan.RoutingGmmPlan(matmul_dtype=jnp.bfloat16),
-        max_overestimate=0.30,
+        max_overestimate=0.26,
     )
 
   @parameterized.product(
