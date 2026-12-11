@@ -577,6 +577,18 @@ class BenchDiffLibTest(parameterized.TestCase):
     ):
       self.assertIn(line + '\n', md)
 
+  def test_compare_records_warns_on_duplicate_keys(self):
+    with self.assertLogs(level='WARNING') as logs:
+      diffs = bench_diff_lib.compare_records(
+          [_record('dup', 10.0), _record('dup', 20.0)],
+          [_record('dup', 20.0)],
+      )
+    self.assertIn(
+        'Overwrote 1 duplicate base benchmark record(s)', '\n'.join(logs.output)
+    )
+    (diff,) = diffs[_GPU]['Impl (op)']
+    self.assertEqual(diff.base.time_us, 20.0)
+
 
 if __name__ == '__main__':
   absltest.main()
