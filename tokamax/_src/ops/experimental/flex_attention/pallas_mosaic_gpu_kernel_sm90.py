@@ -112,7 +112,7 @@ def _get_scratch_types(
   if config.persistent:
     qko_scratch = (q_scratch, k_scratch, o_scratch, *residuals_scratch)
   else:
-    qko_scratch = plgpu.RefUnion(
+    qko_scratch = mgpu_lib.RefUnion(
         (q_scratch, k_scratch), (o_scratch, *residuals_scratch)
     )
 
