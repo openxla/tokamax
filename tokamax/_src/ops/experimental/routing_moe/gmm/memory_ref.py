@@ -281,7 +281,11 @@ class RoutingBufferedRef(pltpu.BufferedRef):
 
   @abc.abstractmethod
   def branchless_copy_out(
-      self, dst_ref: hijax.TransformedRef, grid_indices: GridIndices
+      self,
+      dst_ref: hijax.TransformedRef,
+      grid_indices: GridIndices,
+      *,
+      no_hazard_no_deps: bool = True,
   ) -> None:
     ...
 
@@ -314,9 +318,17 @@ class BranchedBufferedRef(RoutingBufferedRef):
   def _no_op(self, ref, grid_indices) -> None:
     del ref, grid_indices
 
-  branchless_copy_in = branchless_wait_in = branchless_copy_out = (
-      branchless_wait_out
-  ) = _no_op
+  @override
+  def branchless_copy_out(
+      self,
+      dst_ref: hijax.TransformedRef,
+      grid_indices: GridIndices,
+      *,
+      no_hazard_no_deps: bool = True,
+  ) -> None:
+    del dst_ref, grid_indices, no_hazard_no_deps
+
+  branchless_copy_in = branchless_wait_in = branchless_wait_out = _no_op
 
 
 @jax.tree_util.register_dataclass
@@ -735,7 +747,9 @@ class BranchlessBufferedRef(RoutingBufferedRef):
     src = src_ref
     if self.act_cfg.memory_space == pltpu.VMEM:
       src = pltpu.annotate(src_ref, no_store=True)
-    vmem_dst = pltpu.annotate(self._window_ref_at(slot), no_hazard_no_deps=True)
+    vmem_dst = self._window_ref_at(slot)
+    if self.act_cfg.memory_space != pltpu.VMEM:
+      vmem_dst = pltpu.annotate(vmem_dst, no_hazard_no_deps=True)
     offset = self._idx_offset(grid_indices, rows_ds)
 
     for r in range(self.cfg.plan.tile_m):
@@ -745,7 +759,11 @@ class BranchlessBufferedRef(RoutingBufferedRef):
 
   @override
   def branchless_copy_out(
-      self, dst_ref: hijax.TransformedRef, grid_indices: GridIndices
+      self,
+      dst_ref: hijax.TransformedRef,
+      grid_indices: GridIndices,
+      *,
+      no_hazard_no_deps: bool = True,
   ) -> None:
     assert self.idx_ref is not None
 
@@ -754,9 +772,9 @@ class BranchlessBufferedRef(RoutingBufferedRef):
     offset = self._idx_offset(grid_indices, rows_ds)
 
     vmem_src = self._window_ref_at(slot)
-    if self.quant_stash is None:
+    if self.quant_stash is None and no_hazard_no_deps:
       # Unquantized outputs were written in the previous step, whereas
-      # quant_stash writes vmem_src right before the row DMAs below.
+      # quant_stash and the epilogue read vmem_src right after it is written.
       vmem_src = pltpu.annotate(vmem_src, no_hazard_no_deps=True)
 
     stash_slot = None
