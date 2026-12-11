@@ -863,20 +863,34 @@ def _resolve_dtypes(
   return matmul_dtype, acc_dtype, x_quant_block_size
 
 
+def should_use_live_group_walk(
+    plan: RoutingGmmPlan | None,
+    *,
+    size_out_m: int,
+    num_global_groups: int,
+) -> bool:
+  """Returns whether metadata walks only the groups with rows."""
+  if plan is not None and plan.live_group_walk is not None:
+    return plan.live_group_walk
+  # The walk pays off while most of this shard's groups are empty.
+  # size_out_m counts the routed rows of all shards, i.e. (token, pick)
+  # pairs, num_tokens * top-k. A shard gets size_out_m * group_size /
+  # num_global_groups of them on average, which is fewer than its
+  # group_size groups exactly when size_out_m < num_global_groups, under TP
+  # or EP alike. This also keeps row_group, one int32 per routed row in
+  # SMEM, small.
+  return size_out_m < num_global_groups
+
+
 def _resolve_live_group_walk(
     plan: RoutingGmmPlan, *, spec: gmm_spec_lib.RoutingGmmSpec
 ) -> bool:
   """Resolves whether metadata walks only the groups with rows."""
-  live_group_walk = plan.live_group_walk
-  if live_group_walk is None:
-    # The walk pays off while most of this shard's groups are empty.
-    # size_out_m counts the routed rows of all shards, i.e. (token, pick)
-    # pairs, num_tokens * top-k. A shard gets size_out_m * group_size /
-    # num_global_groups of them on average, which is fewer than its
-    # group_size groups exactly when size_out_m < num_global_groups, under TP
-    # or EP alike. This also keeps row_group, one int32 per routed row in
-    # SMEM, small.
-    live_group_walk = spec.size_out_m < spec.num_global_groups
+  live_group_walk = should_use_live_group_walk(
+      plan,
+      size_out_m=spec.size_out_m,
+      num_global_groups=spec.num_global_groups,
+  )
   if live_group_walk and not spec.size_row_group:
     if plan.live_group_walk:
       raise ValueError("live_group_walk requires the row_group input.")
@@ -1399,7 +1413,8 @@ def _vmem_estimate(
     out_bits = jax.dtypes.itemsize_bits(out_dtype)
     stash_bits = jax.dtypes.itemsize_bits(stash_dtype)
     stash_ratio = max(stash_bits // out_bits, 1)
-    out_vmem += num_stash_buffers * tile_m * tile_n * stash_bits // 8
+    stash_cols = out_logical_chunks * out_chunk_cols
+    out_vmem += num_stash_buffers * tile_m * stash_cols * stash_bits // 8
     out_vmem += num_stash_buffers * (1 + stash_ratio) * tile_m * chunk_bytes
 
   num_w1_refs = 2 if is_fused_act else 1

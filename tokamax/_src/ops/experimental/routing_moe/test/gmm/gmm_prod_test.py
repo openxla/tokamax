@@ -154,7 +154,7 @@ class RoutingGmmProdTest(parameterized.TestCase):
       self, case_spec: helper_cases.Case
   ):
     """Times fused gather-gmm-gmm-scatter on bf16 vs per-row pre-quantized x."""
-    case = gmm_test_lib.GmmCase.make_case(case_spec, fused_up_and_down=True)
+    case = gmm_test_lib.GmmCase.make_case(case_spec)
     routing = case.routing
     kwargs = dict(
         w2=case.w2,
@@ -191,7 +191,7 @@ class RoutingGmmProdTest(parameterized.TestCase):
   @parameterized.product(case_spec=helper_cases.PROD_CASES)
   def test_gather_gmm_gmm_scatter(self, case_spec: helper_cases.Case):
     """Times gather, gate/up, down, and scatter in one call."""
-    case = gmm_test_lib.GmmCase.make_case(case_spec, fused_up_and_down=True)
+    case = gmm_test_lib.GmmCase.make_case(case_spec)
     routing = case.routing
     helper_util.log_expert_load(
         case_spec.name, routing.group_sizes, ep=case_spec.sharding.ep

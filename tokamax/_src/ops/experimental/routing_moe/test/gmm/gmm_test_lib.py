@@ -101,7 +101,6 @@ class GmmCase:
       num_skipped: int = 0,
       balanced_ep: int | None = None,
       has_bias: bool = False,
-      fused_up_and_down: bool = False,
       weight_only: bool = False,
   ) -> Self:
     """Builds the layer inputs of `case` for the shard at `group_offset`."""
@@ -110,7 +109,6 @@ class GmmCase:
     )
     helper_util.check_gmm_supported(
         case,
-        fused_up_and_down=fused_up_and_down,
         w_dtype=effective_w_dtype,
         weight_only=weight_only,
     )
@@ -172,7 +170,8 @@ class GmmCase:
 
 def to_large_layout(out: arg.ActivationWrapper[jax.Array]) -> jax.Array:
   """Reshapes `out` to the `[rows, cols]` layout."""
-  return out.data.reshape(out.spec.large_shape)
+  rows, cols = out.spec.large_shape
+  return out.data.reshape(rows, -1)[:, :cols]
 
 
 def split_scaled_rows(
@@ -204,13 +203,17 @@ def split_scaled_rows(
   return payload.reshape(layout_util.to_large_shape(payload.shape)), scales
 
 
-def dequantize_rows(x: jax.Array, *, num_blocks: int = 1) -> jax.Array:
+def dequantize_rows(
+    x: jax.Array, *, num_blocks: int = 1, col_size: int | None = None
+) -> jax.Array:
   """Dequantizes compact `routing_gmm` output rows to `f32[m, cols]`.
 
   Args:
     x: Compact output array of shape `[m, chunks + num_blocks, 4, lanes]` from
       `routing_gmm`.
     num_blocks: Number of lane-strided quantization blocks per row (`num_n`).
+    col_size: Logical column width to slice to, or `None` to keep all padded
+      compact payload columns.
 
   Returns:
     Dequantized `f32[m, cols]` array where column `c` in block `b` is scaled by
@@ -220,9 +223,11 @@ def dequantize_rows(x: jax.Array, *, num_blocks: int = 1) -> jax.Array:
   m, lanes = x.shape[0], x.shape[-1]
   if num_blocks == 1:
     chunks = payload.astype(jnp.float32).reshape(m, -1, lanes)
-    return (chunks * scales[:, None, :]).reshape(m, -1)
-  chunks = payload.astype(jnp.float32).reshape(m, num_blocks, -1, lanes)
-  return (chunks * scales[:, :, None, :]).reshape(m, -1)
+    deq = (chunks * scales[:, None, :]).reshape(m, -1)
+  else:
+    chunks = payload.astype(jnp.float32).reshape(m, num_blocks, -1, lanes)
+    deq = (chunks * scales[:, :, None, :]).reshape(m, -1)
+  return deq if col_size is None else deq[:, :col_size]
 
 
 @jax.jit(

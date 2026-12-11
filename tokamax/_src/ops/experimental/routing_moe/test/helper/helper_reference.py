@@ -236,13 +236,16 @@ def _pack_activation(
   )
   out_spec = spec_lib.ActivationSpec(rows, cols, dtype, quant)
   if quant is None:
-    out = x.astype(dtype).reshape(out_spec.physical_compact_shape)
+    padded = _pad_last(x.astype(dtype), out_spec.padded_col_size)
+    out = padded.reshape(out_spec.physical_compact_shape)
     return arg.ActivationWrapper(data=out, scale=None, spec=out_spec)
 
   lanes = out_spec.logical_compact_shape[-1]
   q_x, scales = _quantize_activation(x, dtype, quant, lanes=lanes)
   uint_dtype = layout_util.get_uint_dtype(dtype.itemsize)
-  q_u = helper_bitcast.bitcast(q_x, uint_dtype)
+  q_u = _pad_last(
+      helper_bitcast.bitcast(q_x, uint_dtype), out_spec.padded_col_size
+  )
   payload_u32 = helper_bitcast.bitcast(
       q_u.reshape(out_spec.logical_compact_shape).swapaxes(-2, -1), jnp.uint32
   )
@@ -307,18 +310,18 @@ def _unpack_activation(x: arg.ActivationWrapper[jax.Array]) -> jax.Array:
         "Separate x.scale is not supported; pass scales inline in x.data."
     )
   spec = x.spec
+  rows, cols = spec.large_shape
   if spec.quant is None:
-    return x.data.reshape(spec.large_shape)
+    return x.data.reshape(rows, -1)[:, :cols]
 
   assert x.data.dtype.itemsize < 4
-  rows, cols = spec.large_shape
 
   match spec.quant:
     case spec_lib.LaneStridedQuantSpec():
       payload, scales = _unpack_lane_strided(x)
       return (payload.astype(jnp.float32) * scales[:, :, None, :]).reshape(
-          rows, cols
-      )
+          rows, -1
+      )[:, :cols]
     case spec_lib.SubchannelQuantSpec(block_size=block_size):
       # Reinterpret as raw bytes before slicing or transposing scale chunks.
       uint_dtype = layout_util.get_uint_dtype(x.data.dtype.itemsize)
@@ -331,7 +334,7 @@ def _unpack_activation(x: arg.ActivationWrapper[jax.Array]) -> jax.Array:
           helper_bitcast.bitcast(
               raw_u[:, : spec.num_logical_chunks], x.data.dtype
           )
-          .reshape(spec.large_shape)
+          .reshape(rows, -1)[:, :cols]
           .astype(jnp.float32)
       )
       num_blocks = (cols + block_size - 1) // block_size
@@ -377,7 +380,9 @@ def _compute_weighted_rows(
   zero = jnp.zeros((), dtype=acc_dtype)
   match rows.spec.quant:
     case None:
-      row_acc = rows.data.reshape(num_tokens, topk, cols).astype(acc_dtype)
+      row_acc = rows.data.reshape(num_tokens, topk, -1)[:, :, :cols].astype(
+          acc_dtype
+      )
       w_eff = w[:, :, None]
       return jnp.where(w_eff != 0, row_acc * w_eff, zero)
     case spec_lib.LaneStridedQuantSpec():
@@ -392,8 +397,8 @@ def _compute_weighted_rows(
       w_eff = w[:, :, None, None, None]
       w_eff = jnp.where(w_eff != 0, w_eff * scales_acc, zero)
       return jnp.where(w_eff != 0, payload_acc * w_eff, zero).reshape(
-          num_tokens, topk, cols
-      )
+          num_tokens, topk, -1
+      )[:, :, :cols]
     case _:
       raise NotImplementedError(
           f"Unsupported quant spec for output_reduce_unpack: {rows.spec.quant}"

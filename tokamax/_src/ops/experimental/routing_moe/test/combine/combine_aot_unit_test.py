@@ -202,7 +202,7 @@ class OutputReduceAotTest(parameterized.TestCase):
 
   @parameterized.product(
       rows=[128],
-      cols=[4096],
+      cols=[4096, 4224],
       topk=[10],
       act_format=[_BF16_FORMAT, _FP8_FORMAT],
       topology_name=["tpu7x=1x1x1", "tpu8t=1x1x1"],
@@ -375,33 +375,40 @@ class OutputReduceAotTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       dict(
-          testcase_name="bf16_non_multiple_of_256",
-          cols=128,
-          act_format=_BF16_FORMAT,
+          testcase_name="bf16_non_multiple_of_128",
+          cols=64,
+          dtype=jnp.bfloat16,
           topology_name="tpu7x=1x1x1",
       ),
       dict(
-          testcase_name="fp8_non_multiple_of_512",
-          cols=256,
-          act_format=_FP8_FORMAT,
+          testcase_name="fp8_non_multiple_of_128",
+          cols=192,
+          dtype=jnp.float8_e4m3fn,
           topology_name="tpu7x=1x1x1",
       ),
   )
   def test_aot_issue_unaligned_cols_raises_error(
       self,
       cols: int,
-      act_format: out_format.ResolvedActivationFormat,
+      dtype: jax.typing.DTypeLike,
       topology_name: str,
   ):
     mesh = self._make_mesh(topology_name)
     rows, topk = 128, 10
+    dtype = jnp.dtype(dtype)
+    packing = 4 // dtype.itemsize
+    act_spec = spec.ActivationSpec(rows * topk, cols, dtype, quant=None)
+    data = arg.ActivationWrapper(
+        jax.ShapeDtypeStruct((rows * topk, 1, packing, 128), dtype),
+        scale=None,
+        spec=act_spec,
+    )
+    weight = jax.ShapeDtypeStruct((rows, topk), jnp.float32)
 
     with self.assertRaisesRegex(
         AssertionError,
-        expected_regex=r"must be a positive multiple of packing \* lanes",
+        expected_regex=r"must be a multiple of lanes",
     ):
-      data = _make_rows(rows, cols, topk, act_format)
-      weight = jax.ShapeDtypeStruct((rows, topk), jnp.float32)
       jax.jit(functools.partial(called_with_shard_map, mesh=mesh)).lower(
           data, weight
       ).compile()

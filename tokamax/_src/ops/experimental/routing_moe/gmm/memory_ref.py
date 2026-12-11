@@ -574,9 +574,12 @@ class QuantStash:
     scale, inv_scale = quant_util.compute_scale(
         value, self.act_cfg.spec.dtype, quant
     )
-    rows = value.shape[0]
+    rows, cols = value.shape
     stash_dtype = self.stash.dtype
-    chunks = jnp.split(value.astype(stash_dtype), self.stash.shape[1], axis=-1)
+    _, num_chunks, *chunk_shape = map(int, self.stash.shape)
+    total = num_chunks * layout_util.to_large_shape(chunk_shape)[1]
+    padded = jnp.pad(value.astype(stash_dtype), ((0, 0), (0, total - cols)))
+    chunks = jnp.split(padded, num_chunks, axis=-1)
     for chunk, chunk_value in enumerate(chunks):
       layout_util.store_large_to_compact(
           self.stash.at[slot, chunk, :rows], chunk_value

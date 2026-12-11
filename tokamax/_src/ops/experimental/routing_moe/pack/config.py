@@ -25,7 +25,6 @@ from typing import Self
 from jax.experimental import pallas as pl
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
-from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.pack import plan as plan_lib
 from tokamax._src.ops.experimental.routing_moe.pack import spec as spec_lib
 
@@ -41,11 +40,10 @@ class InputPackConfig:
 
   def __post_init__(self) -> None:
     num_lanes = self.tpu_info.num_lanes
-    chunk_cols = layout_util.get_packing(self.spec.out_dtype) * num_lanes
-    if self.spec.dim_size % chunk_cols != 0:
+    if self.spec.dim_size % num_lanes != 0:
       raise ValueError(
-          f"dim_size ({self.spec.dim_size}) must be divisible by packing *"
-          f" num_lanes ({chunk_cols}) for dtype {self.spec.out_dtype}."
+          f"dim_size ({self.spec.dim_size}) must be divisible by num_lanes"
+          f" ({num_lanes})."
       )
     if (quant := self.spec.out_quant) is not None:
       if quant.block_size % num_lanes != 0:

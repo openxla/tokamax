@@ -58,7 +58,7 @@ BASIC = MoEShape("basic", 128, 8, 1024, 1024)
 
 GMM_PREFILL = MoEShape("gmm_prefill", 512, 10, 4096, 1024)
 GMM_TOP1 = MoEShape("gmm_top1", 1, 1, 4096, 1024)
-GMM_DECODE = MoEShape("gmm_decode", 512, 10, 512, 512)
+GMM_DECODE = MoEShape("gmm_decode", 512, 10, 384, 512)
 GMM_FEW_EXPERTS = MoEShape("gmm_few_experts", 16, 8, 512, 512)
 # EP=4 layer used to compare local and remote scatter.
 REMOTE_SCATTER = MoEShape("remote_scatter", 256, 8, 4096, 1024)

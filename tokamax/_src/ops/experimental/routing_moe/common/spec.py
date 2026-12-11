@@ -135,7 +135,8 @@ class ActivationSpec:
   """Static shape, dtype, and quantization spec of a compact activation."""
 
   row_size: int
-  # Logical column size. Physical column size is `col_size + quant_col_size`.
+  # Logical column size. Physical compact storage rounds this up to
+  # `padded_col_size` before appending `quant_col_size`.
   col_size: int
   dtype: jnp.dtype
   quant: QuantSpec | None
@@ -190,6 +191,11 @@ class ActivationSpec:
     return self.physical_compact_shape[1]
 
   @property
+  def padded_col_size(self) -> int:
+    """Logical column width padded up to a whole compact chunk."""
+    return layout_util.to_large_shape(self.logical_compact_shape)[1]
+
+  @property
   def logical_compact_shape(self) -> tuple[int, int, int, int]:
     return layout_util.to_compact_shape(
         (self.row_size, self.col_size), self.dtype
@@ -198,7 +204,7 @@ class ActivationSpec:
   @property
   def physical_compact_shape(self) -> tuple[int, int, int, int]:
     return layout_util.to_compact_shape(
-        (self.row_size, self.col_size + self.quant_col_size), self.dtype
+        (self.row_size, self.padded_col_size + self.quant_col_size), self.dtype
     )
 
   @property
