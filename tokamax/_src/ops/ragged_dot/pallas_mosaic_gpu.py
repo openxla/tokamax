@@ -106,6 +106,8 @@ class PallasMosaicGpuRaggedDot(base.RaggedDot[Config, None]):
   # `mosaic_gpu.apply_int4_to_fp8_offline_permute`. Only supported by the SM100
   # fp8 x int4 kernel.
   int4_to_fp8_offline_permute: bool = False
+  # See the SM100 x8 quantized kernel, the only one that supports it.
+  pdl_weight_prefetch: bool = False
 
   def __post_init__(self):
     if self.vjp is None:
@@ -262,6 +264,17 @@ class PallasMosaicGpuRaggedDot(base.RaggedDot[Config, None]):
             " x int4 kernel."
         )
       fn = partial(fn, int4_to_fp8_offline_permute=True)
+
+    if self.pdl_weight_prefetch:
+      if (
+          getattr(fn, "func", fn)
+          is not sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel
+      ):
+        raise NotImplementedError(
+            "`pdl_weight_prefetch` is only supported by the SM100 x8 quantized"
+            " kernel."
+        )
+      fn = partial(fn, pdl_weight_prefetch=True)
 
     dot_out = fn(
         lhs,  # pyrefly: ignore[bad-argument-type]
