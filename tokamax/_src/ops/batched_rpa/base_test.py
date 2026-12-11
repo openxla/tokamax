@@ -708,6 +708,30 @@ class BatchedRpaBaseTest(parameterized.TestCase):
     )
     self.assertTrue(jnp.all(jnp.isfinite(out_skip)))
 
+  def test_quantize_p_fp8_preserves_small_weights_with_sink(self):
+    # Sink logit +7.0 puts token probs at exp(-7) = 9.1e-4, below unscaled E4M3
+    # min subnormal (1.95e-3) but normal under 256x scaling.
+    common = dict(
+        queries=jnp.zeros((4, 4, 64), dtype=jnp.bfloat16),
+        keys=jnp.zeros((4, 2, 64), dtype=jnp.float8_e4m3fn),
+        values=jnp.ones((4, 2, 64), dtype=jnp.float8_e4m3fn),
+        kv_cache=jnp.zeros((8, 8, 2, 2, 128), dtype=jnp.float8_e4m3fn),
+        kv_lens=jnp.array([2, 2], dtype=jnp.int32),
+        page_indices=jnp.array([0, 1, 2, 3], dtype=jnp.int32),
+        cu_q_lens=jnp.array([0, 2, 4], dtype=jnp.int32),
+        distribution=jnp.array([0, 0, 2], dtype=jnp.int32),
+        attention_sink=jnp.full((4,), 7.0, dtype=jnp.float32),
+        out_dtype=jnp.float32,
+    )
+    out_unquant, _ = reference.batched_ragged_paged_attention_reference(
+        **common, quantize_p=False
+    )
+    out_quant, _ = reference.batched_ragged_paged_attention_reference(
+        **common, quantize_p=True
+    )
+    self.assertTrue(jnp.all(out_quant > 0.0))
+    self.assertTrue(jnp.allclose(out_quant, out_unquant, rtol=0.1, atol=1e-4))
+
 
 if __name__ == "__main__":
   absltest.main()

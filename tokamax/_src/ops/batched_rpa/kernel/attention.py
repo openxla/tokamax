@@ -38,7 +38,7 @@ def init_softmax_values(
   else:
     m = jnp.concat([sink * cfgs.softmax_log_scale] * cfgs.bq_sz, axis=1)
     m = m.astype(dtype)
-    l = jnp.ones(cfgs.lm_scratch_shape, dtype=dtype)
+    l = jnp.full(cfgs.lm_scratch_shape, cfgs.fp8_p_scale, dtype=dtype)
   acc = jnp.zeros(cfgs.acc_scratch_shape, dtype=dtype)
   return m, l, acc
 
@@ -341,7 +341,8 @@ def qk_softmax_step(
   softmax_dtype = cfgs.layout.softmax_dtype
 
   if cfgs.serve.scale_q is not None:
-    q = q / cfgs.serve.scale_q
+    if float(cfgs.serve.scale_q) != 1.0:
+      q = q / cfgs.serve.scale_q
     if jnp.issubdtype(k.dtype, jnp.floating):
       dtype_info = jnp.finfo(k.dtype)
       q = jnp.clip(q, min=float(dtype_info.min), max=float(dtype_info.max))
@@ -393,10 +394,13 @@ def qk_softmax_step(
 
   m_next = jnp.stack(m_next_list, axis=0)
   p = exp(qk - utils.broadcast_minor(m_next, qk.shape))
+  if cfgs.use_fp8_p_scaling:
+    # Scales P and l by 256x to avoid FP8 underflow; cancels in o / l.
+    p = p * jnp.asarray(cfgs.fp8_p_scale, dtype=p.dtype)
   p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=softmax_dtype)
 
   l_next_list = []
-  l_reset = 0.0 if attention_sink is None else 1.0
+  l_reset = 0.0 if attention_sink is None else cfgs.fp8_p_scale
   for b_idx in range(cfgs.block.batch_size):
     l_next_b = alpha_list[b_idx] * l_prev + p_rowsum[b_idx]
     l_next_list.append(l_next_b)
@@ -491,4 +495,5 @@ def compute_lse(
   m = batch_m
   if cfgs.use_base2_softmax:
     m = m / cfgs.softmax_log_scale
-  return m + jnp.log(jnp.maximum(batch_l, 1e-9))
+  l = batch_l * (1.0 / cfgs.fp8_p_scale) if cfgs.use_fp8_p_scaling else batch_l
+  return m + jnp.log(jnp.maximum(l, 1e-9))

@@ -1369,6 +1369,21 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
           "qscale1_kscale_attention_sink", "one", 0.5, False, None, True, 7e-3,
           0.12,
       ),
+      ("qscale1_kscale_fp8p", "one", 0.5, True, None, False, 3.2e-2, 0.12),
+      (
+          "qscale1_kscale_fp8p_soft_cap", "one", 0.5, True, 30.0, False,
+          3.2e-2, 0.12,
+      ),
+      (
+          "qscale1_kscale_fp8p_attention_sink", "one", 0.5, True, None, True,
+          3.2e-2, 0.12,
+      ),
+      # Sink logit +7.0 puts token probs around exp(-7) = 9.1e-4, which
+      # underflow to zero in unscaled float8_e4m3fn but stay normal at 256x.
+      (
+          "qscale1_kscale_fp8p_strong_sink", "one", 0.5, True, None, 7.0,
+          4.5e-2, 0.12,
+      ),
   )
   def test_softmax_vs_f32_reference(
       self,
@@ -1402,7 +1417,9 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         / float(jnp.finfo(kv_dtype).max),
     }[q_mode]
     sinks = None
-    if sink:
+    if isinstance(sink, float):
+      sinks = jnp.full((num_q_heads,), sink, jnp.float32)
+    elif sink:
       sinks = jnp.array(rng.normal(size=(num_q_heads,)), jnp.float32)
     num_pages = seq // page_size
     kv_cache = jnp.zeros(

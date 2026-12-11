@@ -375,9 +375,7 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
     )
 
     self.assertEqual(pallas_out.shape, ref_out.shape)
-    # Both kernel and reference cast unnormalized p = exp(scores - m) to
-    # float8_e4m3fn before the PV matmul and divide by f32 rowsum l; 0.15
-    # matches the standard bf16 Pallas-vs-reference tolerance in this suite.
+    # Both kernel and reference scale p by 256x before casting to float8_e4m3fn.
     chex.assert_trees_all_close(pallas_out, ref_out, atol=0.15, rtol=0.15)
 
   @parameterized.parameters((8, 1), (8, 2))
