@@ -64,6 +64,13 @@ def _reference_peak_hbm_bytes(
   return 2 * logits_bytes + 2 * inputs_bytes
 
 
+def _dtype_short_name(dtype: jax.typing.DTypeLike) -> str:
+  name = jnp.dtype(dtype).name
+  return {'bfloat16': 'bf16', 'float32': 'f32', 'float16': 'f16'}.get(
+      name, name
+  )
+
+
 def _create_arg_spec(
     batch_dim: int,
     hidden_dim: int,
@@ -89,6 +96,12 @@ def _create_arg_spec(
       > _TPU_V5P_HBM_BYTES
   ):
     excluded.extend(_TPU_V5P_PLATFORMS)
+  x_dtype_str = _dtype_short_name(x_dtype)
+  w_dtype_str = _dtype_short_name(w_dtype)
+  name = (
+      f'b{batch_dim}_h{hidden_dim}_v{output_dim}_{reduction}_'
+      f'{x_dtype_str}_{w_dtype_str}'
+  )
   return arg_spec.ArgSpec(
       dict(
           x=ShapeDtype((batch_dim, hidden_dim), x_dtype),
@@ -97,6 +110,7 @@ def _create_arg_spec(
           reduction=reduction,
       ),
       project=project,
+      name=name,
       tags=tags,
       excluded_platforms=tuple(dict.fromkeys(excluded)),
   )

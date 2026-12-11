@@ -138,11 +138,13 @@ class GmmFusionSpec:
     if cfgs.has_partial_sum:
       raise NotImplementedError("Fused gmm_v2 does not support partial_sum.")
     if self.is_rhs_fused and (
-        cfgs.fuse_act is not None or cfgs.rhs_cfgs.should_unpack
+        cfgs.fuse_act is not None
+        or cfgs.rhs_cfgs.should_unpack
+        or cfgs.rhs_contract_dequant
     ):
       raise NotImplementedError(
-          "Fused rhs in gmm_v2 is not supported with fuse_act or packed"
-          " sub-byte weights."
+          "Fused rhs in gmm_v2 is not supported with fuse_act, packed"
+          " sub-byte weights, or rhs_contract_scale."
       )
 
     lhs_in: gmm_v2.LhsRef[jax.Array] | gmm_v2.FusedLhsRef[jax.Array]
@@ -634,6 +636,9 @@ def _run_gmm_v2_fusible(
     lhs_quant_block_size: int | None = None,
     lhs_f32_scale: bool = False,
     lhs_hoist_quant: bool = False,
+    dequant_rhs_in_vmem: bool = False,
+    rhs_contract_scale: jax.Array | None = None,
+    rhs_dequant_dtype: jax.typing.DTypeLike | None = None,
     out_fusions: fuser_adapter.OutputFusion | None = None,
 ) -> jax.Array:
   """Runs unwrapped `gmm_v2` with an optional `GmmFusionSpec`."""
@@ -673,6 +678,9 @@ def _run_gmm_v2_fusible(
       lhs_quant_block_size=lhs_quant_block_size,
       lhs_f32_scale=lhs_f32_scale,
       lhs_hoist_quant=lhs_hoist_quant,
+      dequant_rhs_in_vmem=dequant_rhs_in_vmem,
+      rhs_contract_scale=rhs_contract_scale,
+      rhs_dequant_dtype=rhs_dequant_dtype,
       fusion_spec=fusion_spec,
   )
 
@@ -703,6 +711,9 @@ def gmm_v2_fusible(
     lhs_quant_block_size: int | None = None,
     lhs_f32_scale: bool = False,
     lhs_hoist_quant: bool = False,
+    dequant_rhs_in_vmem: bool = False,
+    rhs_contract_scale: jax.Array | None = None,
+    rhs_dequant_dtype: jax.typing.DTypeLike | None = None,
     out_fusions: fuser_adapter.OutputFusion | None = None,
 ) -> jax.Array:
   """Fusible GMM v2 entrypoint for `@fuser.fuse` / `@op_fusion.fuse` callers.
@@ -736,6 +747,13 @@ def gmm_v2_fusible(
       if `None`, uses the kernel default (`512`).
     lhs_f32_scale: Whether to compute dynamic `lhs` block scales in `float32`.
     lhs_hoist_quant: Whether to hoist dynamic `lhs` quantization outside N loop.
+    dequant_rhs_in_vmem: Whether to dequantize `rhs` in VMEM before MXU matmul,
+      feeding the MXU the same weights as HBM pre-dequantization; slower than
+      post-matmul scaling (`maybe_quantize_lhs=False`). See `gmm_v2`.
+    rhs_contract_scale: Optional `[size_group, 1, size_k]` contraction scale; if
+      `None`, contraction-axis VMEM dequantization is disabled.
+    rhs_dequant_dtype: Optional target dtype for VMEM weight dequantization; if
+      `None`, defaults to `lhs.dtype` when VMEM weight dequantization is active.
     out_fusions: Optional output epilogue fusion from `pallas.fuser`, or None.
 
   Returns:
@@ -769,6 +787,9 @@ def gmm_v2_fusible(
         lhs_quant_block_size=lhs_quant_block_size,
         lhs_f32_scale=lhs_f32_scale,
         lhs_hoist_quant=lhs_hoist_quant,
+        dequant_rhs_in_vmem=dequant_rhs_in_vmem,
+        rhs_contract_scale=rhs_contract_scale,
+        rhs_dequant_dtype=rhs_dequant_dtype,
         out_fusions=out_fusions,
     )
 
@@ -781,6 +802,7 @@ def gmm_v2_fusible(
       group_offset_f,
       lhs_scale_f,
       partial_sum_f,
+      rhs_contract_scale_f,
       out_fusions_f,
   ):
     return _run_gmm_v2_fusible(
@@ -806,6 +828,9 @@ def gmm_v2_fusible(
         lhs_quant_block_size=lhs_quant_block_size,
         lhs_f32_scale=lhs_f32_scale,
         lhs_hoist_quant=lhs_hoist_quant,
+        dequant_rhs_in_vmem=dequant_rhs_in_vmem,
+        rhs_contract_scale=fuser_adapter.materialize(rhs_contract_scale_f),
+        rhs_dequant_dtype=rhs_dequant_dtype,
         out_fusions=out_fusions_f,
     )
 
@@ -818,6 +843,7 @@ def gmm_v2_fusible(
       group_offset,
       lhs_scale,
       partial_sum,
+      rhs_contract_scale,
   )
 
 

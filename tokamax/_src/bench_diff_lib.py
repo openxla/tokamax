@@ -32,6 +32,7 @@ import enum
 import functools
 import html
 import json
+import logging
 import re
 import statistics
 from typing import Any
@@ -427,11 +428,31 @@ def compare(
 
 def _results_by_device(
     records: Iterable[Record],
+    *,
+    side: str = '',
 ) -> dict[str, dict[str, Result]]:
   """Returns the records' results by device and key."""
   results = collections.defaultdict(dict)
+  duplicates = collections.Counter()
   for record in records:
-    results[record.device][record.key] = record.to_result()
+    device_results = results[record.device]
+    if record.key in device_results:
+      duplicates[(record.device, record.key)] += 1
+    device_results[record.key] = record.to_result()
+  if duplicates:
+    samples = ', '.join(
+        f'{device}:{key} ({count + 1}x)'
+        for (device, key), count in duplicates.most_common(5)
+    )
+    side_prefix = f'{side} ' if side else ''
+    logging.warning(
+        'Overwrote %d duplicate %sbenchmark record(s) across %d key(s)'
+        ' (e.g. %s).',
+        sum(duplicates.values()),
+        side_prefix,
+        len(duplicates),
+        samples,
+    )
   return results
 
 
@@ -439,8 +460,8 @@ def compare_records(
     base: Iterable[Record], change: Iterable[Record]
 ) -> DiffsByDevice:
   """Returns the `compare` results per device, in order of appearance."""
-  base_results = _results_by_device(base)
-  change_results = _results_by_device(change)
+  base_results = _results_by_device(base, side='base')
+  change_results = _results_by_device(change, side='change')
   devices = dict.fromkeys([*base_results, *change_results])
   return {
       device: compare(
