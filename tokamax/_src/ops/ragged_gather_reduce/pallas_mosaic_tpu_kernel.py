@@ -39,10 +39,15 @@ TOKEN_SUBCHUNK = 16
 NUM_TOKEN_SUBCHUNKS = 4
 # Destination tokens accumulated per pipeline step.
 TOKEN_BLOCK = TOKEN_SUBCHUNK * NUM_TOKEN_SUBCHUNKS
-# A route's metadata word holds its source row in the low `ROUTE_INDEX_BITS`
-# bits and its destination token within the block above them.
+# Columns each unrolled inner column-loop iteration processes.
+_COL_UNROLL_FACTOR = 4
+_COL_UNROLL_STEP = _COL_UNROLL_FACTOR * TOKEN_SUBCHUNK
+# A route's metadata word packs `(source_row >> 1)` in bits `[0, 18]`,
+# `(~source_row & 1)` in bit `19`, and destination token in bits `[20, 25]`.
 ROUTE_INDEX_BITS = 20
-ROUTE_INDEX_MASK = (1 << ROUTE_INDEX_BITS) - 1
+ROUTE_PARITY_BIT = ROUTE_INDEX_BITS - 1
+ROUTE_GATHER_INDEX_MASK = (1 << ROUTE_PARITY_BIT) - 1
+ROUTE_SHIFT_OFFSET = ROUTE_PARITY_BIT - 4
 # Most rows of `x` the route metadata can address.
 MAX_SOURCE_ROWS = 1 << ROUTE_INDEX_BITS
 
@@ -267,6 +272,7 @@ def main_kernel(
   row_partition_id = core_id // num_column_partitions
   col_partition_id = core_id % num_column_partitions
   col_chunk_size = accum_vmem_ref.shape[-1]
+  assert col_chunk_size % _COL_UNROLL_STEP == 0
   col_start = col_partition_id * num_col_chunks * col_chunk_size
   metadata_block_size = reduce_group_size * TOKEN_BLOCK
   # bf16 rows 2r and 2r + 1 are the low and high halves of int32 row r.
@@ -295,7 +301,10 @@ def main_kernel(
   ):
     block_id = outer_step.index[0]
     global_block_id = row_partition_id * blocks_per_row_partition + block_id
-    valid_route_count = route_counts_ref[...][0]
+    # `_route_metadata` negates the count of two-route blocks whose adjacent
+    # route pairs do not share a destination.
+    raw_route_count = route_counts_ref[...][0]
+    valid_route_count = jnp.abs(raw_route_count)
     # A block is "dense" (`dense_routes`) when all `TOKEN_BLOCK * G` routes
     # (`G = reduce_group_size`) are valid with no masked gaps, so routes sit
     # contiguously in token order and each token can be reduced in registers and
@@ -308,12 +317,12 @@ def main_kernel(
     can_be_dense = TOKEN_SUBCHUNK % reduce_group_size == 0
     dense_routes = valid_route_count == reduce_group_size * TOKEN_BLOCK
     # Pair-add scatter fast path: `_route_metadata` leaves the block count at
-    # `2 * TOKEN_BLOCK` only when adjacent route pairs share a destination
-    # (else bumping it by 1). Only needed for `reduce_group_size > 2`: for `1`
+    # `+2 * TOKEN_BLOCK` only when adjacent route pairs share a destination
+    # (else negating it). Only needed for `reduce_group_size > 2`: for `1`
     # it's unreachable, and for `2` it means all routes are valid
     # (`dense_routes`).
     can_be_fixed_two = reduce_group_size > 2
-    fixed_two_routes = valid_route_count == 2 * TOKEN_BLOCK
+    fixed_two_routes = raw_route_count == 2 * TOKEN_BLOCK
     num_route_chunks = pl.cdiv(valid_route_count, TOKEN_SUBCHUNK)
 
     def dma_output_tiles(chunk_start, pack_fn=None):
@@ -355,7 +364,7 @@ def main_kernel(
       def route_indices_slice(route_chunk):
         start = route_chunk * TOKEN_SUBCHUNK
         metadata = route_metadata_ref[pl.ds(start, TOKEN_SUBCHUNK)]
-        return jnp.bitwise_and(metadata, ROUTE_INDEX_MASK)
+        return jnp.bitwise_and(metadata, ROUTE_GATHER_INDEX_MASK)
 
       @functools.partial(
           pltpu.emit_pipeline,
@@ -363,7 +372,7 @@ def main_kernel(
           in_specs=pl.BlockSpec(
               (pl.Indirect(TOKEN_SUBCHUNK), col_chunk_size),
               lambda route_chunk: (
-                  jnp.bitwise_right_shift(route_indices_slice(route_chunk), 1),
+                  route_indices_slice(route_chunk),
                   col_partition_id * num_col_chunks + col_chunk_id,
               ),
           ),
@@ -375,22 +384,21 @@ def main_kernel(
         metadata_start = route_chunk * TOKEN_SUBCHUNK
         metadata_slice = pl.ds(metadata_start, TOKEN_SUBCHUNK)
         route_metadata = route_metadata_ref[metadata_slice]
-        source_indices = jnp.bitwise_and(route_metadata, ROUTE_INDEX_MASK)
-        route_shifts = jnp.where(
-            jnp.bitwise_and(source_indices, 1) == 0, 16, 0
+        route_shifts = jnp.bitwise_and(
+            jnp.bitwise_right_shift(route_metadata, ROUTE_SHIFT_OFFSET), 16
         )
         route_weights = route_weights_ref[metadata_slice]
 
-        def weighted_route(route_lane, col_slice):
+        def weighted_route(route_idx, col_slice):
           # Moves the route's bf16 half of the gathered int32 word into the
           # high bits, which makes it a float32 of the same value.
-          value_i32 = gather_ref[route_lane, col_slice]
+          value_i32 = gather_ref[route_idx, col_slice]
           shifted = jnp.bitwise_and(
-              jnp.left_shift(value_i32, route_shifts[route_lane]),
+              jnp.left_shift(value_i32, route_shifts[route_idx]),
               jnp.int32(-65536),  # 0xFFFF0000
           )
           value_f32 = jax.lax.bitcast_convert_type(shifted, jnp.float32)
-          return value_f32 * route_weights[route_lane]
+          return value_f32 * route_weights[route_idx]
 
         # Dense blocks have all `TOKEN_BLOCK * reduce_group_size` routes valid,
         # and `_route_metadata`'s stable sort keeps them in token order, so
@@ -400,86 +408,108 @@ def main_kernel(
         # each of the `TOKEN_BLOCK` accumulator rows exactly once (no zeroing or
         # cross-chunk accumulation needed).
         def dense_column_loop(col_offset):
-          col_slice = pl.ds(col_offset, TOKEN_SUBCHUNK)
+          # Keep 4x16 slicing here; a single 64-wide slice produces a worse
+          # schedule.
+          col_slices = [
+              pl.ds(col_offset + sub, TOKEN_SUBCHUNK)
+              for sub in range(0, _COL_UNROLL_STEP, TOKEN_SUBCHUNK)
+          ]
           tokens_per_chunk = TOKEN_SUBCHUNK // reduce_group_size
           tokens_per_batch = max(1, 4 // reduce_group_size)
-
+          # Sum at most 8 routes at a time to limit vector register pressure.
+          group = min(reduce_group_size, 8)
           for batch_start in range(0, tokens_per_chunk, tokens_per_batch):
             token_batch = range(batch_start, batch_start + tokens_per_batch)
-            token_sums = [
-                _tree_sum([
-                    weighted_route(lane, col_slice)
-                    for lane in range(
-                        t * reduce_group_size, (t + 1) * reduce_group_size
-                    )
-                ])
-                for t in token_batch
-            ]
-            for t, token_sum in zip(token_batch, token_sums):
-              token_row = route_chunk * tokens_per_chunk + t
-              accum_vmem_ref[token_row, col_slice] = token_sum
+            slice_sums = [[None] * tokens_per_batch for _ in col_slices]
+            for g0 in range(0, reduce_group_size, group):
+              for token_sums, col_slice in zip(slice_sums, col_slices):
+                for i, t in enumerate(token_batch):
+                  route_start = t * reduce_group_size + g0
+                  part = _tree_sum([
+                      weighted_route(route_idx, col_slice)
+                      for route_idx in range(route_start, route_start + group)
+                  ])
+                  token_sums[i] = part if g0 == 0 else token_sums[i] + part
+            for col_slice, token_sums in zip(col_slices, slice_sums):
+              for t, token_sum in zip(token_batch, token_sums):
+                token_row = route_chunk * tokens_per_chunk + t
+                accum_vmem_ref[token_row, col_slice] = token_sum
 
         def run_non_dense_path():
           route_destinations = jnp.bitwise_right_shift(
               route_metadata, ROUTE_INDEX_BITS
           )
 
+          def make_feature_indices(col_offset):
+            # TODO: Switch to
+            # `col_offset + jnp.arange(_COL_UNROLL_STEP, dtype=jnp.int32)`;
+            # workaround for JAX <= 0.12.1 rejecting multi-vreg SC iota.
+            base = col_offset + jnp.arange(TOKEN_SUBCHUNK, dtype=jnp.int32)
+            slices = [
+                (base + sub)[None, :]
+                for sub in range(0, _COL_UNROLL_STEP, TOKEN_SUBCHUNK)
+            ]
+            return jnp.concatenate(slices, axis=0).reshape((_COL_UNROLL_STEP,))
+
           def fixed_two_route_column_loop(col_offset):
-            col_slice = pl.ds(col_offset, TOKEN_SUBCHUNK)
-            feature_indices = col_offset + jnp.arange(
-                TOKEN_SUBCHUNK, dtype=jnp.int32
-            )
-            for route_batch_start in range(0, TOKEN_SUBCHUNK, 4):
+            col_slice = pl.ds(col_offset, _COL_UNROLL_STEP)
+            feat_idx = make_feature_indices(col_offset)
+            route_batch_size = 8
+            # pyformat: disable
+            # pylint: disable=line-too-long
+            for route_batch_start in range(0, TOKEN_SUBCHUNK, route_batch_size):
+              batch_routes = range(route_batch_start, route_batch_start + route_batch_size)
+              # pylint: enable=line-too-long
+              # pyformat: enable
               weighted_values = [
-                  weighted_route(route_lane, col_slice)
-                  for route_lane in range(
-                      route_batch_start, route_batch_start + 4
-                  )
+                  weighted_route(route_idx, col_slice)
+                  for route_idx in batch_routes
               ]
               # Routes 2i and 2i + 1 share a destination: add them before the
               # scatter.
-              for pair in range(0, 4, 2):
-                route_lane = route_batch_start + pair
+              for pair in range(0, route_batch_size, 2):
                 destination_indices = jnp.full_like(
-                    feature_indices, route_destinations[route_lane]
+                    feat_idx, route_destinations[route_batch_start + pair]
                 )
                 plsc.addupdate_scatter(
                     accum_vmem_ref,
-                    (destination_indices, feature_indices),
+                    (destination_indices, feat_idx),
                     weighted_values[pair] + weighted_values[pair + 1],
                 )
 
           def generic_column_loop(col_offset, *, masked: bool):
-            col_slice = pl.ds(col_offset, TOKEN_SUBCHUNK)
-            feature_indices = col_offset + jnp.arange(
-                TOKEN_SUBCHUNK, dtype=jnp.int32
-            )
+            col_slice = pl.ds(col_offset, _COL_UNROLL_STEP)
+            feat_idx = make_feature_indices(col_offset)
             route_batch_size = 4
-            for route_batch_start in range(
-                0, TOKEN_SUBCHUNK, route_batch_size
-            ):
-              route_lanes = range(
-                  route_batch_start, route_batch_start + route_batch_size
-              )
+            # pyformat: disable
+            # pylint: disable=line-too-long
+            for route_batch_start in range(0, TOKEN_SUBCHUNK, route_batch_size):
+              batch_routes = range(route_batch_start, route_batch_start + route_batch_size)
+              # pylint: enable=line-too-long
+              # pyformat: enable
+              if masked:
+                scatter_masks = [
+                    jnp.broadcast_to(
+                        metadata_start + route_idx < valid_route_count,
+                        (_COL_UNROLL_STEP,),
+                    )
+                    for route_idx in batch_routes
+                ]
+              else:
+                scatter_masks = [None] * route_batch_size
               weighted_values = [
-                  weighted_route(route_lane, col_slice)
-                  for route_lane in route_lanes
+                  weighted_route(route_idx, col_slice)
+                  for route_idx in batch_routes
               ]
-              for route_lane, weighted_value in zip(
-                  route_lanes, weighted_values
+              for route_idx, weighted_value, scatter_mask in zip(
+                  batch_routes, weighted_values, scatter_masks
               ):
                 destination_indices = jnp.full_like(
-                    feature_indices, route_destinations[route_lane]
+                    feat_idx, route_destinations[route_idx]
                 )
-                scatter_mask = None
-                if masked:
-                  route_valid = metadata_start + route_lane < valid_route_count
-                  scatter_mask = jnp.broadcast_to(
-                      route_valid, (TOKEN_SUBCHUNK,)
-                  )
                 plsc.addupdate_scatter(
                     accum_vmem_ref,
-                    (destination_indices, feature_indices),
+                    (destination_indices, feat_idx),
                     weighted_value,
                     mask=scatter_mask,
                 )
@@ -491,13 +521,13 @@ def main_kernel(
 
             @pl.when(is_full_chunk)
             def _run_unmasked_generic_path():
-              plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(
+              plsc.parallel_loop(0, col_chunk_size, step=_COL_UNROLL_STEP)(
                   functools.partial(generic_column_loop, masked=False)
               )
 
             @pl.when(jnp.logical_not(is_full_chunk))
             def _run_masked_generic_path():
-              plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(
+              plsc.parallel_loop(0, col_chunk_size, step=_COL_UNROLL_STEP)(
                   functools.partial(generic_column_loop, masked=True)
               )
 
@@ -505,7 +535,7 @@ def main_kernel(
 
             @pl.when(fixed_two_routes)
             def _run_fixed_two_route_path():
-              plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(
+              plsc.parallel_loop(0, col_chunk_size, step=_COL_UNROLL_STEP)(
                   fixed_two_route_column_loop
               )
 
@@ -520,7 +550,7 @@ def main_kernel(
 
           @pl.when(dense_routes)
           def _run_dense_path():
-            plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(
+            plsc.parallel_loop(0, col_chunk_size, step=_COL_UNROLL_STEP)(
                 dense_column_loop
             )
 
@@ -545,12 +575,14 @@ def main_kernel(
 
       def pack_tile(output_buffer, accum_row_start):
         def cast_column(col_offset):
-          col_slice = pl.ds(col_offset, TOKEN_SUBCHUNK)
+          col_slice = pl.ds(col_offset, _COL_UNROLL_STEP)
           out_tile_vmem_ref[output_buffer, :, col_slice] = accum_vmem_ref[
               pl.ds(accum_row_start, TOKEN_SUBCHUNK), col_slice
           ].astype(jnp.bfloat16)
 
-        plsc.parallel_loop(0, col_chunk_size, step=TOKEN_SUBCHUNK)(cast_column)
+        plsc.parallel_loop(0, col_chunk_size, step=_COL_UNROLL_STEP)(
+            cast_column
+        )
 
       dma_output_tiles(chunk_start, pack_fn=pack_tile)
 
@@ -616,10 +648,12 @@ def _route_metadata(
   Returns:
     `(route_metadata, route_weights, route_counts)`. `route_metadata` and
     `route_weights` hold `TOKEN_BLOCK * reduce_group_size` entries per block,
-    valid routes first: int32 `source_row | (destination << ROUTE_INDEX_BITS)`
-    and float32 weights, both zero for invalid routes. `route_counts` holds
-    `TOKEN_SUBCHUNK` int32 copies of the number of routes the kernel processes
-    in each block.
+    valid routes first: int32 words packing `source_row >> 1`, the inverted
+    parity bit `~source_row & 1` at `ROUTE_PARITY_BIT` and `destination <<
+    ROUTE_INDEX_BITS`, and float32 weights, both zero for invalid routes.
+    `route_counts` holds `TOKEN_SUBCHUNK` int32 copies of the number of valid
+    routes in each block, negated for two-route blocks whose adjacent route
+    pairs do not share a destination.
   """
   num_blocks = padded_num_tokens // TOKEN_BLOCK
   metadata_block_size = TOKEN_BLOCK * reduce_group_size
@@ -644,8 +678,14 @@ def _route_metadata(
   destination_template = jnp.repeat(
       jnp.arange(TOKEN_BLOCK, dtype=jnp.int32), reduce_group_size
   )
+  packed_indices = jnp.bitwise_or(
+      jnp.bitwise_right_shift(indices_blocks, 1),
+      jnp.left_shift(
+          jnp.bitwise_and(jnp.bitwise_not(indices_blocks), 1), ROUTE_PARITY_BIT
+      ),
+  )
   combined_meta = jnp.bitwise_or(
-      indices_blocks,
+      packed_indices,
       jnp.left_shift(destination_template[None, :], ROUTE_INDEX_BITS),
   )
   # Zero invalid entries before sorting so compacted tails are already zero.
@@ -672,12 +712,14 @@ def _route_metadata(
     )
     # Count 128 selects the adjacent-pair fast path in the SC kernel. If a
     # full two-route block does not actually have adjacent equal
-    # destinations, expose one already-zero compacted slot as a harmless
-    # sentinel so the block takes the generic path instead.
-    needs_zero_weight_sentinel = jnp.logical_and(
+    # destinations, report `-2 * TOKEN_BLOCK` instead: the kernel uses the
+    # absolute value as the route count, so the block takes the generic path
+    # without colliding with genuine 129-route blocks or adding a sentinel
+    # route.
+    uneven_pairs = jnp.logical_and(
         full_two_route_blocks, jnp.logical_not(adjacent_pairs)
     )
-    route_counts += needs_zero_weight_sentinel.astype(jnp.int32)
+    route_counts = jnp.where(uneven_pairs, -route_counts, route_counts)
 
   if active_blocks < num_blocks:
     block_padding = num_blocks - active_blocks
