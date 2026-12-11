@@ -4559,7 +4559,8 @@ def _splash_attention_bwd(
         - logsumexp_[..., None].astype(jnp.float32)
     )
     dsinks = jnp.sum(  # pyrefly: ignore[bad-argument-type]
-        sinks_exp.astype(o.dtype) * o * do, axis=(-1, -2)
+        sinks_exp * o.astype(jnp.float32) * do.astype(jnp.float32),
+        axis=(-1, -2),
     ).astype(sinks.dtype)
   # Match the signature of the fwd function.
   assert dq is not None
