@@ -3756,6 +3756,43 @@ class GmmTest(parameterized.TestCase):
     )
     assert_arrays_all_close(actual, expected)
 
+  @parameterized.product(
+      transpose_rhs=[False, True],
+  )
+  def test_pre_matmul_dequant_sub_mxu_single_k_block(self, transpose_rhs):
+    """Pre-matmul dequant handles size_k=quant_block_size < tile_k."""
+    batch_size, in_size, out_size, num_groups = 128, 64, 256, 4
+    k0, k1 = jax.random.split(jax.random.key(17), 2)
+    lhs = jax.random.uniform(k0, (batch_size, in_size), jnp.bfloat16, -1, 1)
+    rhs_f = jax.random.uniform(
+        k1, (num_groups, in_size, out_size), jnp.bfloat16, -1, 1
+    )
+    # quant_block_size=64 == size_k < mxu_column_size triggers
+    # should_dequantize_before_matmul with num_quant_blocks_per_tile_k=1 and
+    # padded tile_k=128.
+    rhs, rhs_scale_q = quantize_tensor(
+        rhs_f, jnp.dtype(jnp.int8), axis=1, block_size=in_size
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale_q, axis=2)
+    rhs_in = jnp.swapaxes(rhs, 1, 2) if transpose_rhs else rhs
+    group_sizes = jnp.array([32, 0, 64, 32], dtype=jnp.int32)
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=128, tile_n=128, bucket_base=128
+    )
+
+    expected = reference_gmm(lhs, rhs, group_sizes, rhs_scale=rhs_scale)
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_in,
+        group_sizes,
+        rhs_scale=rhs_scale,
+        tile_info=tiles,
+        transpose_rhs=transpose_rhs,
+        maybe_quantize_lhs=False,
+        preferred_element_type=jnp.bfloat16,
+    )
+    assert_arrays_all_close(actual, expected)
+
   def test_transpose_rhs_shape_mismatch_raises(self):
     """validate_inputs raises ValueError when rhs K disagrees with lhs K."""
     lhs = jnp.zeros((128, 256), dtype=jnp.bfloat16)
@@ -4338,6 +4375,81 @@ class GmmV2CalculateTilingTest(parameterized.TestCase):
     self.assertEqual(tiles.tile_m, 512)
     self.assertEqual(tiles.bucket_base, 128)
     self.assertEqual(tiles.tile_n, 640)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="megacore_384_no_padded_n",
+          size_k=384,
+          size_n=384,
+          num_cores=2,
+          vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+          want_tile_k=384,
+          want_tile_n=384,
+      ),
+      dict(
+          testcase_name="tight_vmem_384_skips_256_k",
+          size_k=384,
+          size_n=384,
+          num_cores=2,
+          vmem_limit_bytes=1000 * 1024,
+          want_tile_k=128,
+          want_tile_n=384,
+      ),
+      dict(
+          testcase_name="tight_vmem_1152_n_finds_exact_384",
+          size_k=384,
+          size_n=1152,
+          num_cores=2,
+          vmem_limit_bytes=3000 * 1024,
+          want_tile_k=384,
+          want_tile_n=384,
+      ),
+      dict(
+          testcase_name="tight_vmem_640_n_reverts_indivisible_limit",
+          size_k=384,
+          size_n=640,
+          num_cores=2,
+          vmem_limit_bytes=2000 * 1024,
+          want_tile_k=128,
+          want_tile_n=640,
+      ),
+  )
+  def test_calculate_tiling_rhs_contract_scale_exact_divisibility(
+      self,
+      size_k: int,
+      size_n: int,
+      num_cores: int,
+      vmem_limit_bytes: int,
+      want_tile_k: int,
+      want_tile_n: int,
+  ) -> None:
+    dims = _make_dims(size_m=256, size_k=size_k, size_n=size_n)
+    rhs_cfgs = gmm_v2.InputConfigs(
+        quant_dtype=None,
+        quant_block_size=None,
+        dtype=jnp.dtype(jnp.float8_e4m3fn),
+        is_transposed=True,
+    )
+    with (
+        mock.patch.object(
+            gmm_v2.pltpu,
+            "get_tpu_info",
+            return_value=_mock_tpu_info(num_cores=num_cores),
+        ),
+        config.disable_multi_core_mode(False),
+    ):
+      tiles = gmm_v2.calculate_tiling(
+          dims=dims,
+          lhs_cfgs=_bf16_input_configs(),
+          rhs_cfgs=rhs_cfgs,
+          vmem_limit_bytes=vmem_limit_bytes,
+          rhs_dequant_dtype=jnp.dtype(jnp.bfloat16),
+          has_rhs_contract_scale=True,
+      )
+    self.assertEqual(tiles.tile_k, want_tile_k)
+    self.assertEqual(tiles.tile_n, want_tile_n)
+    self.assertEqual(size_k % tiles.tile_k, 0)
+    self.assertEqual(size_n % tiles.tile_n, 0)
 
 
 class SplitForCoresTest(parameterized.TestCase):
@@ -5768,6 +5880,853 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
     self.assertTrue(active_meta["lhs_f32_scale"])
     self.assertTrue(active_meta["lhs_hoist_quant"])
     self.assertEqual(active_meta["lhs_cfgs.quant_block_size"], 256)
+
+  @parameterized.product(
+      rhs_dtype=[jnp.float8_e4m3fn, jnp.float8_e5m2],
+      num_k=[1, 2, 3],
+      disable_multi_core_mode=[False, True],
+  )
+  def test_rhs_contract_scale_cached_and_uncached(
+      self, rhs_dtype, num_k, disable_multi_core_mode
+  ):
+    _poison_vmem_all_cores()
+    tile_k = 256
+    in_size = tile_k * num_k
+    m_rows, out_size, num_groups = 300, 512, 4
+    # Group 1 spans > 2 M-tiles (`180 > 128`) so `rhs_dequant_cache` hits on
+    # consecutive gm steps, then misses on group transitions and N-tiles.
+    gs = jnp.array([25, 180, 0, 95], dtype=jnp.int32)
+    k0, k1, k2 = jax.random.split(jax.random.key(804), 3)
+    lhs = jax.random.normal(k0, (m_rows, in_size), dtype=jnp.bfloat16)
+    rhs_codes = jax.random.normal(
+        k1, (num_groups, out_size, in_size), dtype=jnp.float32
+    ).astype(rhs_dtype)
+    contract_scale = (
+        jnp.abs(jax.random.normal(k2, (num_groups, 1, in_size), jnp.float32))
+        * 0.05
+        + 0.01
+    )
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=tile_k, tile_n=256, bucket_base=128
+    )
+    rhs_dequant = gmm_v2.dequantize_fp8_codes(
+        rhs_codes, contract_scale, jnp.bfloat16
+    )
+
+    with config.disable_multi_core_mode(disable_multi_core_mode):
+      expected = gmm_v2.gmm_v2(
+          lhs,
+          rhs_dequant,
+          gs,
+          tile_info=tiles,
+          transpose_rhs=True,
+          preferred_element_type=jnp.bfloat16,
+      )
+      actual = gmm_v2.gmm_v2(
+          lhs,
+          rhs_codes,
+          gs,
+          tile_info=tiles,
+          transpose_rhs=True,
+          rhs_contract_scale=contract_scale,
+          preferred_element_type=jnp.bfloat16,
+      )
+    self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
+    chex.assert_trees_all_equal(actual, expected)
+
+  def test_rhs_contract_scale_4d_and_f32_dequant_dtype(self):
+    m_rows, in_size, out_size, num_groups = 256, 256, 256, 3
+    gs = jnp.array([150, 40, 66], dtype=jnp.int32)
+    k0, k1, k2 = jax.random.split(jax.random.key(805), 3)
+    lhs = jax.random.normal(k0, (m_rows, in_size), dtype=jnp.bfloat16)
+    rhs_codes = jax.random.normal(
+        k1, (num_groups, out_size, in_size), dtype=jnp.float32
+    ).astype(jnp.float8_e4m3fn)
+    scale_4d = (
+        jnp.abs(jax.random.normal(k2, (num_groups, 1, 1, in_size), jnp.float32))
+        * 0.05
+        + 0.01
+    )
+    rhs_f32 = gmm_v2.dequantize_fp8_codes(
+        rhs_codes, scale_4d.reshape(num_groups, 1, in_size), jnp.float32
+    )
+    expected = gmm_v2.gmm_v2(
+        lhs,
+        rhs_f32,
+        gs,
+        transpose_rhs=True,
+        preferred_element_type=jnp.float32,
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_codes,
+        gs,
+        transpose_rhs=True,
+        rhs_contract_scale=scale_4d,
+        rhs_dequant_dtype=jnp.float32,
+        preferred_element_type=jnp.float32,
+    )
+    chex.assert_trees_all_equal(actual, expected)
+
+  @parameterized.product(
+      fuse_act=[None, "silu"],
+      num_blocks=[1, 2],
+      tile_k=[256, 512],
+  )
+  def test_dequant_rhs_in_vmem_forward(self, fuse_act, num_blocks, tile_k):
+    m_rows, in_size, out_size, num_groups = 140, 512, 256, 4
+    rhs_n = out_size * 2 if fuse_act is not None else out_size
+    gs = jnp.array([19, 0, 77, 44], dtype=jnp.int32)
+    k0, k1 = jax.random.split(jax.random.key(806), 2)
+    lhs = jax.random.normal(k0, (m_rows, in_size), dtype=jnp.bfloat16)
+    rhs_f = jax.random.uniform(
+        k1, (num_groups, in_size, rhs_n), jnp.float32, -0.5, 0.5
+    )
+    rhs_q, rhs_scale_q = quantize_tensor(
+        rhs_f,
+        jnp.dtype(jnp.float8_e4m3fn),
+        axis=1,
+        block_size=in_size // num_blocks,
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale_q, axis=2)
+    rhs_deq = (
+        (
+            rhs_q.astype(jnp.float32).reshape(
+                num_groups, num_blocks, in_size // num_blocks, rhs_n
+            )
+            * rhs_scale
+        )
+        .reshape(num_groups, in_size, rhs_n)
+        .astype(jnp.bfloat16)
+    )
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=tile_k, tile_n=128, bucket_base=128
+    )
+
+    expected = gmm_v2.gmm_v2(
+        lhs,
+        rhs_deq,
+        gs,
+        tile_info=tiles,
+        fuse_act=fuse_act,
+        preferred_element_type=jnp.bfloat16,
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_q,
+        gs,
+        rhs_scale=rhs_scale,
+        tile_info=tiles,
+        fuse_act=fuse_act,
+        dequant_rhs_in_vmem=True,
+        preferred_element_type=jnp.bfloat16,
+    )
+    chex.assert_trees_all_equal(actual, expected)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="per_n_multi_k_rect",
+          in_size=512,
+          out_size=256,
+          num_blocks=1,
+          fuse_act=None,
+      ),
+      dict(
+          testcase_name="per_n_square_no_ambiguity",
+          in_size=256,
+          out_size=256,
+          num_blocks=1,
+          fuse_act=None,
+      ),
+      dict(
+          testcase_name="per_n_square_fuse_act",
+          in_size=512,
+          out_size=256,
+          num_blocks=1,
+          fuse_act="silu",
+      ),
+      dict(
+          testcase_name="subchannel_along_n",
+          in_size=512,
+          out_size=256,
+          num_blocks=2,
+          fuse_act=None,
+      ),
+      dict(
+          testcase_name="subchannel_two_blocks_per_tile",
+          in_size=512,
+          out_size=256,
+          num_blocks=4,
+          fuse_act=None,
+      ),
+      dict(
+          testcase_name="subchannel_fuse_act",
+          in_size=512,
+          out_size=256,
+          num_blocks=2,
+          fuse_act="silu",
+      ),
+  )
+  def test_dequant_rhs_in_vmem_transposed(
+      self, in_size, out_size, num_blocks, fuse_act
+  ):
+    m_rows, num_groups = 140, 4
+    rhs_n = out_size * 2 if fuse_act is not None else out_size
+    gs = jnp.array([33, 65, 0, 42], dtype=jnp.int32)
+    k0, k1, k2 = jax.random.split(jax.random.key(807), 3)
+    lhs = jax.random.normal(k0, (m_rows, in_size), dtype=jnp.bfloat16)
+    rhs_codes = jax.random.normal(
+        k1, (num_groups, rhs_n, in_size), dtype=jnp.float32
+    ).astype(jnp.float8_e4m3fn)
+    rhs_scale = (
+        jnp.abs(
+            jax.random.normal(
+                k2, (num_groups, num_blocks, 1, rhs_n), jnp.float32
+            )
+        )
+        * 0.05
+        + 0.01
+    )
+    rhs_deq = (
+        (
+            rhs_codes.astype(jnp.float32).reshape(
+                num_groups, rhs_n, num_blocks, in_size // num_blocks
+            )
+            * jnp.moveaxis(rhs_scale, -1, 1)
+        )
+        .reshape(num_groups, rhs_n, in_size)
+        .astype(jnp.bfloat16)
+    )
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=128, bucket_base=128
+    )
+
+    expected = gmm_v2.gmm_v2(
+        lhs,
+        rhs_deq,
+        gs,
+        tile_info=tiles,
+        fuse_act=fuse_act,
+        transpose_rhs=True,
+        preferred_element_type=jnp.bfloat16,
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_codes,
+        gs,
+        rhs_scale=rhs_scale,
+        tile_info=tiles,
+        fuse_act=fuse_act,
+        transpose_rhs=True,
+        dequant_rhs_in_vmem=True,
+        preferred_element_type=jnp.bfloat16,
+    )
+    chex.assert_trees_all_equal(actual, expected)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="single_block_sub_tile_k_fwd",
+          in_size=96,
+          num_blocks=1,
+          transpose_rhs=False,
+      ),
+      dict(
+          testcase_name="single_block_sub_tile_k_transposed",
+          in_size=96,
+          num_blocks=1,
+          transpose_rhs=True,
+      ),
+      dict(
+          testcase_name="multi_block_sub_tile_k_fwd",
+          in_size=192,
+          num_blocks=3,
+          transpose_rhs=False,
+      ),
+      dict(
+          testcase_name="multi_block_sub_tile_k_transposed",
+          in_size=192,
+          num_blocks=3,
+          transpose_rhs=True,
+      ),
+      dict(
+          testcase_name="multi_tile_partial_tail_blocks_fwd",
+          in_size=448,
+          num_blocks=7,
+          transpose_rhs=False,
+      ),
+      dict(
+          testcase_name="multi_tile_partial_tail_blocks_transposed",
+          in_size=448,
+          num_blocks=7,
+          transpose_rhs=True,
+      ),
+  )
+  def test_dequant_rhs_in_vmem_sub_tile_k(
+      self, in_size, num_blocks, transpose_rhs
+  ):
+    _poison_vmem_all_cores()
+    m_rows, out_size, num_groups = 140, 256, 4
+    gs = jnp.array([29, 0, 67, 44], dtype=jnp.int32)
+    k0, k1 = jax.random.split(jax.random.key(808), 2)
+    lhs = jax.random.normal(k0, (m_rows, in_size), dtype=jnp.bfloat16)
+    rhs_f = jax.random.uniform(
+        k1, (num_groups, in_size, out_size), jnp.float32, -0.5, 0.5
+    )
+    rhs_q, rhs_scale_q = quantize_tensor(
+        rhs_f,
+        jnp.dtype(jnp.float8_e4m3fn),
+        axis=1,
+        block_size=in_size // num_blocks,
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale_q, axis=2)
+    rhs_deq = (
+        (
+            rhs_q.astype(jnp.float32).reshape(
+                num_groups, num_blocks, in_size // num_blocks, out_size
+            )
+            * rhs_scale
+        )
+        .reshape(num_groups, in_size, out_size)
+        .astype(jnp.bfloat16)
+    )
+    if transpose_rhs:
+      rhs_q_in = jnp.swapaxes(rhs_q, 1, 2)
+      rhs_deq_in = jnp.swapaxes(rhs_deq, 1, 2)
+    else:
+      rhs_q_in = rhs_q
+      rhs_deq_in = rhs_deq
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=128, bucket_base=128
+    )
+
+    expected = gmm_v2.gmm_v2(
+        lhs,
+        rhs_deq_in,
+        gs,
+        tile_info=tiles,
+        transpose_rhs=transpose_rhs,
+        preferred_element_type=jnp.bfloat16,
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_q_in,
+        gs,
+        rhs_scale=rhs_scale,
+        tile_info=tiles,
+        transpose_rhs=transpose_rhs,
+        dequant_rhs_in_vmem=True,
+        preferred_element_type=jnp.bfloat16,
+    )
+    self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
+    chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=1e-4)
+
+  def test_vmem_rhs_dequant_validation_metadata_and_tiling(self):
+    lhs = jnp.zeros((100, 512), dtype=jnp.bfloat16)
+    rhs_bf16 = jnp.zeros((4, 512, 256), dtype=jnp.bfloat16)
+    rhs_fp8_t = jnp.zeros((4, 256, 512), dtype=jnp.float8_e4m3fn)
+    rhs_fp8 = jnp.zeros((4, 512, 256), dtype=jnp.float8_e4m3fn)
+    rhs_scale = jnp.ones((4, 1, 1, 256), dtype=jnp.float32)
+    contract_scale = jnp.ones((4, 1, 512), dtype=jnp.float32)
+    gs = jnp.array([25, 25, 25, 25], dtype=jnp.int32)
+    off = jnp.array([0], dtype=jnp.int32)
+
+    with self.assertRaisesRegex(ValueError, "Cannot specify both"):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8_t,
+          gs,
+          rhs_scale=rhs_scale,
+          transpose_rhs=True,
+          dequant_rhs_in_vmem=True,
+          rhs_contract_scale=contract_scale,
+      )
+    with self.assertRaisesRegex(ValueError, "multiple or divisor"):
+      gmm_v2.gmm_v2(
+          jnp.zeros((128, 768), dtype=jnp.bfloat16),
+          jnp.zeros((4, 768, 256), dtype=jnp.float8_e4m3fn),
+          jnp.array([32, 32, 32, 32], dtype=jnp.int32),
+          rhs_scale=jnp.ones((4, 2, 1, 256), dtype=jnp.float32),
+          dequant_rhs_in_vmem=True,
+          tile_info=gmm_v2.TileSizes(128, 256, 256, 128),
+      )
+    with self.assertRaisesRegex(ValueError, "multiple or divisor"):
+      gmm_v2.gmm_v2(
+          jnp.zeros((128, 192), dtype=jnp.bfloat16),
+          jnp.zeros((4, 192, 128), dtype=jnp.float8_e4m3fn),
+          jnp.array([32, 32, 32, 32], dtype=jnp.int32),
+          rhs_scale=jnp.ones((4, 2, 1, 128), dtype=jnp.float32),
+          dequant_rhs_in_vmem=False,
+          tile_info=gmm_v2.TileSizes(128, 128, 128, 128),
+      )
+    with self.assertRaisesRegex(ValueError, "requires rhs_scale"):
+      gmm_v2.gmm_v2(lhs, rhs_fp8, gs, dequant_rhs_in_vmem=True)
+    with self.assertRaisesRegex(ValueError, "rhs_scale must be 4D"):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8,
+          gs,
+          rhs_scale=contract_scale,
+      )
+    with self.assertRaisesRegex(
+        ValueError, "lhs_scale with unquantized lhs requires lhs quantization"
+    ):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8,
+          gs,
+          rhs_scale=rhs_scale,
+          lhs_scale=jnp.ones((100, 1), dtype=jnp.float32),
+          dequant_rhs_in_vmem=True,
+      )
+    with self.assertRaisesRegex(ValueError, "integer lhs dtypes"):
+      gmm_v2.gmm_v2(
+          jnp.zeros((100, 512), dtype=jnp.int8),
+          rhs_fp8,
+          gs,
+          rhs_scale=rhs_scale,
+          dequant_rhs_in_vmem=True,
+      )
+    with self.assertRaisesRegex(ValueError, "quantized or <=8-bit lhs"):
+      gmm_v2.gmm_v2(
+          jnp.zeros((100, 512), dtype=jnp.float8_e4m3fn),
+          rhs_fp8,
+          gs,
+          rhs_scale=rhs_scale,
+          dequant_rhs_in_vmem=True,
+          rhs_dequant_dtype=jnp.bfloat16,
+      )
+    rhs_fp8_e5m2 = jnp.zeros((4, 512, 256), dtype=jnp.float8_e5m2)
+    with self.assertRaisesRegex(
+        ValueError, "lhs_scale with unquantized lhs requires lhs quantization"
+    ):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8_e5m2,
+          gs,
+          rhs_scale=rhs_scale,
+          lhs_scale=jnp.ones((100, 1), dtype=jnp.float32),
+          lhs_quant_dtype=jnp.float8_e5m2,
+          dequant_rhs_in_vmem=True,
+      )
+    with self.assertRaisesRegex(
+        ValueError, "quantized or <=8-bit lhs.*float8_e5m2"
+    ):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8_e5m2,
+          gs,
+          rhs_scale=rhs_scale,
+          lhs_quant_dtype=jnp.float8_e5m2,
+          dequant_rhs_in_vmem=True,
+      )
+    with self.assertRaisesRegex(NotImplementedError, "transpose_rhs=True"):
+      gmm_v2.gmm_v2(lhs, rhs_fp8, gs, rhs_contract_scale=contract_scale)
+    with self.assertRaisesRegex(
+        NotImplementedError, "unscaled, unquantized lhs"
+    ):
+      gmm_v2.gmm_v2(
+          lhs,
+          jnp.swapaxes(rhs_fp8_e5m2, 1, 2),
+          gs,
+          lhs_quant_dtype=jnp.float8_e5m2,
+          transpose_rhs=True,
+          rhs_contract_scale=contract_scale,
+      )
+    with self.assertRaisesRegex(
+        NotImplementedError, "unscaled, unquantized lhs"
+    ):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8_t,
+          gs,
+          lhs_scale=jnp.ones((1, 1), dtype=jnp.float32),
+          transpose_rhs=True,
+          rhs_contract_scale=contract_scale,
+      )
+    for lhs_8bit_dtype in (jnp.float8_e4m3fn, jnp.int8):
+      with self.assertRaisesRegex(
+          NotImplementedError, "unscaled, unquantized lhs"
+      ):
+        gmm_v2.gmm_v2(
+            jnp.zeros((100, 512), dtype=lhs_8bit_dtype),
+            rhs_fp8_t,
+            gs,
+            transpose_rhs=True,
+            rhs_contract_scale=contract_scale,
+        )
+    with self.assertRaisesRegex(ValueError, "float8 rhs codes"):
+      gmm_v2.gmm_v2(
+          lhs,
+          jnp.swapaxes(rhs_bf16, 1, 2),
+          gs,
+          transpose_rhs=True,
+          rhs_contract_scale=contract_scale,
+      )
+    with self.assertRaisesRegex(ValueError, "rhs_contract_scale must have"):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8_t,
+          gs,
+          transpose_rhs=True,
+          rhs_contract_scale=jnp.ones((4, 2, 512), dtype=jnp.float32),
+      )
+    with self.assertRaisesRegex(ValueError, "rhs_dequant_dtype requires"):
+      gmm_v2.gmm_v2(lhs, rhs_bf16, gs, rhs_dequant_dtype=jnp.float32)
+    with self.assertRaisesRegex(ValueError, "floating-point dtype"):
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8_t,
+          gs,
+          transpose_rhs=True,
+          rhs_contract_scale=contract_scale,
+          rhs_dequant_dtype=jnp.int8,
+      )
+    with self.assertRaisesRegex(NotImplementedError, "whole tiles"):
+      gmm_v2.gmm_v2(
+          jnp.zeros((128, 384), dtype=jnp.bfloat16),
+          jnp.zeros((4, 256, 384), dtype=jnp.float8_e4m3fn),
+          jnp.array([32, 32, 32, 32], dtype=jnp.int32),
+          transpose_rhs=True,
+          rhs_contract_scale=jnp.ones((4, 1, 384), dtype=jnp.float32),
+          tile_info=gmm_v2.TileSizes(128, 256, 256, 128),
+      )
+
+    # Verify scope/metadata emit active flags and omit defaults.
+    lhs_aligned = jnp.zeros((128, 512), dtype=jnp.bfloat16)
+    gs_aligned = jnp.array([32, 32, 32, 32], dtype=jnp.int32)
+    default_cfgs = gmm_v2.make_gmm_configs(
+        lhs_aligned,
+        rhs_fp8_t,
+        None,
+        None,
+        None,
+        gs_aligned,
+        off,
+        tile_info=gmm_v2.calculate_tiling_from_request,
+        vmem_limit_bytes=32 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+        transpose_rhs=True,
+    )
+    default_meta = gmm_v2.get_metadata(default_cfgs)
+    self.assertNotIn("dequant_rhs_in_vmem", default_meta)
+    self.assertNotIn("rhs_contract_dequant", default_meta)
+    self.assertNotIn("rhs_dequant_dtype", default_meta)
+    self.assertNotIn("rhs_cfgs.dequant_in_vmem", default_meta)
+
+    cdq_cfgs = gmm_v2.make_gmm_configs(
+        lhs_aligned,
+        rhs_fp8_t,
+        None,
+        None,
+        None,
+        gs_aligned,
+        off,
+        tile_info=gmm_v2.calculate_tiling_from_request,
+        vmem_limit_bytes=32 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+        transpose_rhs=True,
+        rhs_contract_scale=contract_scale,
+    )
+    self.assertTrue(cdq_cfgs.rhs_contract_dequant)
+    self.assertTrue(cdq_cfgs.rhs_dequant_cache)
+    self.assertIn("-rhs_cdq", gmm_v2.get_scope_name(cdq_cfgs))
+    cdq_meta = gmm_v2.get_metadata(cdq_cfgs)
+    self.assertTrue(cdq_meta["rhs_contract_dequant"])
+    self.assertEqual(cdq_meta["rhs_dequant_dtype"], "bfloat16")
+
+    # Under tight VMEM, `has_rhs_contract_scale=True` accounts for the VMEM
+    # cache tile and shrinks `tile_n` relative to plain 1-byte FP8 weights.
+    dims_large = gmm_v2.Dimensions(
+        size_m=512,
+        size_k=2048,
+        size_n=4096,
+        size_group=4,
+        size_lhs_group=4,
+        size_lhs_sublane=16,
+    )
+    lhs_c = gmm_v2.InputConfigs(
+        quant_dtype=None, quant_block_size=512, dtype=jnp.dtype(jnp.bfloat16)
+    )
+    rhs_c = gmm_v2.InputConfigs(
+        quant_dtype=None,
+        quant_block_size=2048,
+        dtype=jnp.dtype(jnp.float8_e4m3fn),
+        is_transposed=True,
+    )
+    tiles_no_cache = gmm_v2.calculate_tiling(
+        dims_large, lhs_c, rhs_c, vmem_limit_bytes=36 * 1024 * 1024
+    )
+    tiles_with_cache = gmm_v2.calculate_tiling(
+        dims_large,
+        lhs_c,
+        rhs_c,
+        vmem_limit_bytes=36 * 1024 * 1024,
+        rhs_dequant_dtype=jnp.dtype(jnp.bfloat16),
+        has_rhs_contract_scale=True,
+    )
+    self.assertLess(tiles_with_cache.tile_n, tiles_no_cache.tile_n)
+
+    # Per-N-strip `dequant_in_vmem` surcharge does not shrink forward `tile_n`
+    # below `dequant_in_vmem=False` on `silu` shapes with 57 MiB VMEM.
+    dims_fwd_silu = gmm_v2.Dimensions(
+        size_m=4096,
+        size_k=4096,
+        size_n=2048,
+        size_group=4,
+        size_lhs_group=4,
+        size_lhs_sublane=16,
+    )
+    rhs_fwd_c = gmm_v2.InputConfigs(
+        quant_dtype=None,
+        quant_block_size=256,
+        dtype=jnp.dtype(jnp.float8_e4m3fn),
+        has_scale=True,
+        is_transposed=False,
+    )
+    rhs_fwd_dq_c = dataclasses.replace(rhs_fwd_c, dequant_in_vmem=True)
+    tiles_fwd_no_dq = gmm_v2.calculate_tiling(
+        dims_fwd_silu,
+        lhs_c,
+        rhs_fwd_c,
+        vmem_limit_bytes=57 * 1024 * 1024,
+        fuse_act="silu",
+    )
+    tiles_fwd_dq = gmm_v2.calculate_tiling(
+        dims_fwd_silu,
+        lhs_c,
+        rhs_fwd_dq_c,
+        vmem_limit_bytes=57 * 1024 * 1024,
+        fuse_act="silu",
+        rhs_dequant_dtype=jnp.dtype(jnp.bfloat16),
+    )
+    self.assertEqual(tiles_fwd_dq.tile_n, tiles_fwd_no_dq.tile_n)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="default_vmem_384x384",
+          out_size=384,
+          vmem_limit_bytes=None,
+      ),
+      dict(
+          testcase_name="tight_vmem_384x384",
+          out_size=384,
+          vmem_limit_bytes=1000 * 1024,
+      ),
+      dict(
+          testcase_name="tight_vmem_384x640",
+          out_size=640,
+          vmem_limit_bytes=1500 * 1024,
+      ),
+  )
+  def test_rhs_contract_scale_default_tiling_non_pow2(
+      self, out_size, vmem_limit_bytes
+  ):
+    m_rows, in_size, num_groups = 128, 384, 3
+    gs = jnp.array([50, 30, 48], dtype=jnp.int32)
+    k0, k1, k2 = jax.random.split(jax.random.key(810), 3)
+    lhs = jax.random.normal(k0, (m_rows, in_size), dtype=jnp.bfloat16)
+    rhs_codes = jax.random.normal(
+        k1, (num_groups, out_size, in_size), dtype=jnp.float32
+    ).astype(jnp.float8_e4m3fn)
+    contract_scale = (
+        jnp.abs(jax.random.normal(k2, (num_groups, 1, in_size), jnp.float32))
+        * 0.05
+        + 0.01
+    )
+    rhs_deq = gmm_v2.dequantize_fp8_codes(
+        rhs_codes, contract_scale, jnp.bfloat16
+    )
+
+    expected = gmm_v2.gmm_v2(
+        lhs,
+        rhs_deq,
+        gs,
+        transpose_rhs=True,
+        preferred_element_type=jnp.bfloat16,
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_codes,
+        gs,
+        transpose_rhs=True,
+        vmem_limit_bytes=vmem_limit_bytes,
+        rhs_contract_scale=contract_scale,
+        preferred_element_type=jnp.bfloat16,
+    )
+    if vmem_limit_bytes is None:
+      chex.assert_trees_all_equal(actual, expected)
+    else:
+      chex.assert_trees_all_close(actual, expected, atol=1e-2, rtol=1e-2)
+
+  @parameterized.product(
+      num_k=[1, 2, 3],
+      transpose_rhs=[False, True],
+  )
+  def test_dequant_rhs_in_vmem_num_k_dispatch(self, num_k, transpose_rhs):
+    tile_k = 256
+    in_size = tile_k * num_k
+    num_blocks = num_k * 2
+    m_rows, out_size, num_groups = 140, 256, 4
+    gs = jnp.array([33, 65, 0, 42], dtype=jnp.int32)
+    k0, k1, k2 = jax.random.split(jax.random.key(813), 3)
+    lhs = jax.random.normal(k0, (m_rows, in_size), dtype=jnp.bfloat16)
+    rhs_shape = (
+        (num_groups, out_size, in_size)
+        if transpose_rhs
+        else (num_groups, in_size, out_size)
+    )
+    rhs_codes = jax.random.normal(k1, rhs_shape, dtype=jnp.float32).astype(
+        jnp.float8_e4m3fn
+    )
+    rhs_scale = (
+        jnp.abs(
+            jax.random.normal(
+                k2, (num_groups, num_blocks, 1, out_size), jnp.float32
+            )
+        )
+        * 0.05
+        + 0.01
+    )
+    if transpose_rhs:
+      rhs_deq = (
+          (
+              rhs_codes.astype(jnp.float32).reshape(
+                  num_groups, out_size, num_blocks, in_size // num_blocks
+              )
+              * jnp.moveaxis(rhs_scale, -1, 1)
+          )
+          .reshape(num_groups, out_size, in_size)
+          .astype(jnp.bfloat16)
+      )
+    else:
+      rhs_deq = (
+          (
+              rhs_codes.astype(jnp.float32).reshape(
+                  num_groups, num_blocks, in_size // num_blocks, out_size
+              )
+              * rhs_scale
+          )
+          .reshape(num_groups, in_size, out_size)
+          .astype(jnp.bfloat16)
+      )
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=tile_k, tile_n=128, bucket_base=128
+    )
+
+    expected = gmm_v2.gmm_v2(
+        lhs,
+        rhs_deq,
+        gs,
+        tile_info=tiles,
+        transpose_rhs=transpose_rhs,
+        preferred_element_type=jnp.bfloat16,
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_codes,
+        gs,
+        rhs_scale=rhs_scale,
+        tile_info=tiles,
+        transpose_rhs=transpose_rhs,
+        dequant_rhs_in_vmem=True,
+        preferred_element_type=jnp.bfloat16,
+    )
+    chex.assert_trees_all_equal(actual, expected)
+
+  @parameterized.product(
+      transpose_rhs=[False, True],
+      rhs_dequant_dtype=[jnp.bfloat16, jnp.float32],
+      with_partial_sum=[False, True],
+  )
+  def test_dequant_rhs_in_vmem_f32_and_partial_sum(
+      self, transpose_rhs, rhs_dequant_dtype, with_partial_sum
+  ):
+    m_rows, in_size, out_size, num_groups = 140, 512, 256, 4
+    num_blocks = 4
+    gs = jnp.array([29, 0, 67, 44], dtype=jnp.int32)
+    k0, k1, k2, k3 = jax.random.split(jax.random.key(814), 4)
+    lhs = jax.random.normal(k0, (m_rows, in_size), dtype=jnp.bfloat16)
+    rhs_shape = (
+        (num_groups, out_size, in_size)
+        if transpose_rhs
+        else (num_groups, in_size, out_size)
+    )
+    rhs_codes = jax.random.normal(k1, rhs_shape, dtype=jnp.float32).astype(
+        jnp.float8_e4m3fn
+    )
+    rhs_scale = (
+        jnp.abs(
+            jax.random.normal(
+                k2, (num_groups, num_blocks, 1, out_size), jnp.float32
+            )
+        )
+        * 0.05
+        + 0.01
+    )
+    if transpose_rhs:
+      rhs_deq = (
+          (
+              rhs_codes.astype(jnp.float32).reshape(
+                  num_groups, out_size, num_blocks, in_size // num_blocks
+              )
+              * jnp.moveaxis(rhs_scale, -1, 1)
+          )
+          .reshape(num_groups, out_size, in_size)
+          .astype(rhs_dequant_dtype)
+      )
+    else:
+      rhs_deq = (
+          (
+              rhs_codes.astype(jnp.float32).reshape(
+                  num_groups, num_blocks, in_size // num_blocks, out_size
+              )
+              * rhs_scale
+          )
+          .reshape(num_groups, in_size, out_size)
+          .astype(rhs_dequant_dtype)
+      )
+    out_dtype = (
+        jnp.float32
+        if rhs_dequant_dtype == jnp.float32
+        else jnp.bfloat16
+    )
+    partial_sum = (
+        jax.random.normal(k3, (m_rows, out_size), dtype=out_dtype)
+        if with_partial_sum
+        else None
+    )
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=128, bucket_base=128
+    )
+
+    expected = gmm_v2.gmm_v2(
+        lhs,
+        rhs_deq,
+        gs,
+        partial_sum=partial_sum,
+        tile_info=tiles,
+        transpose_rhs=transpose_rhs,
+        preferred_element_type=out_dtype,
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_codes,
+        gs,
+        rhs_scale=rhs_scale,
+        partial_sum=partial_sum,
+        tile_info=tiles,
+        transpose_rhs=transpose_rhs,
+        dequant_rhs_in_vmem=True,
+        rhs_dequant_dtype=rhs_dequant_dtype,
+        preferred_element_type=out_dtype,
+    )
+    chex.assert_trees_all_equal(actual, expected)
 
 
 if __name__ == "__main__":
