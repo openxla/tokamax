@@ -660,6 +660,7 @@ SHARDS: ShardMap = {
             'tokamax/_src/ops/experimental/fused_moe/api_test.py',
             'tokamax/_src/ops/experimental/fused_moe/base_test.py',
             'tokamax/_src/ops/experimental/fused_moe/pallas_mosaic_tpu_test.py',
+            'tokamax/_src/ops/experimental/fused_moe/sc_combine_test.py',
             'tokamax/_src/ops/experimental/fused_moe/sc_routing_test.py',
             'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2.py',
             'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2_router.py',

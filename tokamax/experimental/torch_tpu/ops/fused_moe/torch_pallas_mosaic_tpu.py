@@ -44,6 +44,14 @@ def _decode_slab_scatter(code: int) -> str | None:
   return None if code < 0 else jax_host.SLAB_SCATTER_MODES[int(code)]
 
 
+def _encode_optional_bool(val: bool | None) -> int:
+  return -1 if val is None else int(bool(val))
+
+
+def _decode_optional_bool(code: int) -> bool | None:
+  return None if code < 0 else bool(code)
+
+
 class _PallasMosaicTpuFusedMoe(
     torch_base._FusedMoe[Config]  # pylint: disable=protected-access
 ):
@@ -59,12 +67,12 @@ class _PallasMosaicTpuFusedMoe(
   @override
   def deconstruct_config(
       self, config: Config | tuple[Any, ...] | list[Any] | None
-  ) -> tuple[int, int, int, int, int, int] | None:
-    """Converts Config into a 6-int tuple for jax_op static_argnums.
+  ) -> tuple[int, int, int, int, int, int, int] | None:
+    """Converts Config into a 7-int tuple for jax_op static_argnums.
 
     slab_scatter is encoded as its index in host.SLAB_SCATTER_MODES, or -1
-    for None. A 5-field tuple or list (without slab_scatter) is also
-    accepted and means slab_scatter=None.
+    for None. sc_combine_gather is encoded as -1 (None), 0 (False), or 1
+    (True). 5- and 6-field tuples/lists are also accepted.
     """
     if config is None:
       return None
@@ -75,15 +83,32 @@ class _PallasMosaicTpuFusedMoe(
       rhs_qb = config.rhs_qb
       sharded_plan = config.sharded_plan
       slab_scatter = _encode_slab_scatter(config.slab_scatter)
+      sc_combine_gather = _encode_optional_bool(config.sc_combine_gather)
     elif len(config) == 5:
       capacity, block, ragged_stride, rhs_qb, sharded_plan = config
       slab_scatter = -1
-    else:
+      sc_combine_gather = -1
+    elif len(config) == 6:
       capacity, block, ragged_stride, rhs_qb, sharded_plan, slab_scatter = (
           config
       )
       if slab_scatter is None or isinstance(slab_scatter, str):
         slab_scatter = _encode_slab_scatter(slab_scatter)
+      sc_combine_gather = -1
+    else:
+      (
+          capacity,
+          block,
+          ragged_stride,
+          rhs_qb,
+          sharded_plan,
+          slab_scatter,
+          sc_combine_gather,
+      ) = config
+      if slab_scatter is None or isinstance(slab_scatter, str):
+        slab_scatter = _encode_slab_scatter(slab_scatter)
+      if sc_combine_gather is None or isinstance(sc_combine_gather, bool):
+        sc_combine_gather = _encode_optional_bool(sc_combine_gather)
     return (
         int(capacity),
         -1 if block is None else int(block),
@@ -91,20 +116,33 @@ class _PallasMosaicTpuFusedMoe(
         -1 if rhs_qb is None else int(rhs_qb),
         int(bool(sharded_plan)),
         int(slab_scatter),
+        int(sc_combine_gather),
     )
 
   @override
   def reconstruct_config(self, *config_parts: Any) -> Config:
-    """Rebuilds the 5- or 6-int tuple back into a Config."""
+    """Rebuilds a 5-, 6-, or 7-int tuple back into a Config."""
     config = config_parts[0]
     assert config is not None, "Config not set."
     if len(config) == 5:
       capacity, block, ragged_stride, rhs_qb, sharded_plan = config
       slab_scatter = -1
-    else:
+      sc_combine_gather = -1
+    elif len(config) == 6:
       capacity, block, ragged_stride, rhs_qb, sharded_plan, slab_scatter = (
           config
       )
+      sc_combine_gather = -1
+    else:
+      (
+          capacity,
+          block,
+          ragged_stride,
+          rhs_qb,
+          sharded_plan,
+          slab_scatter,
+          sc_combine_gather,
+      ) = config
     return Config(
         capacity=int(capacity),
         block=None if block < 0 else int(block),
@@ -112,6 +150,7 @@ class _PallasMosaicTpuFusedMoe(
         rhs_qb=None if rhs_qb < 0 else int(rhs_qb),
         sharded_plan=bool(sharded_plan),
         slab_scatter=_decode_slab_scatter(slab_scatter),
+        sc_combine_gather=_decode_optional_bool(sc_combine_gather),
     )
 
   @override
