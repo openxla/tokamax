@@ -48,6 +48,9 @@ def linear_softmax_cross_entropy_loss(
     *,
     reduction: Literal["sum", "mean", "none"] = "sum",
     precision: jax.lax.PrecisionLike = None,
+    num_valid_rows: (
+        Integer[Array, ""] | Integer[Array, "1"] | int | None
+    ) = None,
     implementation: (
         Implementation
         | Sequence[Implementation | Callable[..., jax.Array]]
@@ -73,6 +76,13 @@ def linear_softmax_cross_entropy_loss(
       "sum", "mean", or "none" explicitly.
     precision: The precision used for jax.lax.dot_general for the linear
       projection and gradient calculation.
+    num_valid_rows: Optional runtime integer scalar (or shape `(1,)` array)
+      giving the count of valid leading rows in `[0, num_valid_rows)`. Changing
+      its array value does not recompile. Trailing padded rows `>=
+      num_valid_rows` are masked out (producing exact zero per-row loss and
+      gradients, and skipped in the Mosaic TPU kernel), and `reduction="mean"`
+      averages over `num_valid_rows` (returning `0.0` when `num_valid_rows <=
+      0`). `None` or a value `>= B` produces the full result.
     implementation: By default `None` will be used to pick the best available
       backend. Can be set to `"mosaic_tpu"` or `"xla"` explicitly, or a sequence
       of implementations/callables to try in order. Both implementations chunk
@@ -89,12 +99,6 @@ def linear_softmax_cross_entropy_loss(
     ExceptionGroup: If all implementations failed.
   """
 
-  if precision is not None:
-    # TODO: Add support for precision customization.
-    raise NotImplementedError(
-        "Customization of precision is currently not supported."
-    )
-
   if implementation is None:
     implementation = _DEFAULT_IMPLEMENTATION
   elif isinstance(implementation, str):
@@ -110,11 +114,18 @@ def linear_softmax_cross_entropy_loss(
       impl = IMPLEMENTATIONS[impl]
 
     try:
+      kwargs = (
+          {"num_valid_rows": num_valid_rows}
+          if num_valid_rows is not None
+          else {}
+      )
       return impl(
           x,
           labels,
           weights,
           reduction=reduction,
+          precision=precision,
+          **kwargs,
       )
     except NotImplementedError as e:
       if len(implementation) == 1:

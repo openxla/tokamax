@@ -15,7 +15,7 @@
 
 import dataclasses
 import math
-from typing import Any
+from typing import Any, Literal
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -917,7 +917,9 @@ class FlashLcePallasMosaicTpuKernelTest(parameterized.TestCase):
       dict(testcase_name="mean", reduction="mean"),
       dict(testcase_name="none", reduction="none"),
   )
-  def test_fwd_split_v_odd_num_v_blocks(self, reduction: str) -> None:
+  def test_fwd_split_v_odd_num_v_blocks(
+      self, reduction: Literal["sum", "mean", "none"]
+  ) -> None:
     """Tests forward split_v_across_cores with padded odd num_v_blocks."""
     # b_dim=2560 (3 B blocks of 1024 -> odd on 2-core chips -> triggers
     # split_v_across_cores=True) and v_dim=2664 (3 V blocks of 1024 -> padded
@@ -1051,7 +1053,7 @@ class FlashLcePallasMosaicTpuKernelTest(parameterized.TestCase):
       ),
   )
   def test_bwd_single_w_h1_multi_b_blocks(
-      self, b_dim: int, v_dim: int, reduction: str
+      self, b_dim: int, v_dim: int, reduction: Literal["sum", "mean", "none"]
   ) -> None:
     """Tests backward with num_h_blocks=1 (single_w_h1 on Gen7+) and num_b>1."""
     h_dim = 256
@@ -1117,7 +1119,10 @@ class FlashLcePallasMosaicTpuKernelTest(parameterized.TestCase):
       ),
   )
   def test_bwd_non_finite_dout_oob_batch_masking(
-      self, h_dim: int, h_block_size: int, reduction: str
+      self,
+      h_dim: int,
+      h_block_size: int,
+      reduction: Literal["sum", "mean", "none"],
   ) -> None:
     """Verifies non-finite dout does not leak NaNs from OOB batch rows."""
     b_dim, v_dim = 1152, 1024  # rem_b = 128 for b_block_size=1024
@@ -1146,6 +1151,928 @@ class FlashLcePallasMosaicTpuKernelTest(parameterized.TestCase):
     self.assertFalse(bool(jnp.any(jnp.isnan(kernel_grad_w))))
     self.assertTrue(bool(jnp.all(kernel_grad_w[:, 0] == -jnp.inf)))
     self.assertTrue(bool(jnp.all(kernel_grad_w[:, 1:] == jnp.inf)))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="small_sum_f32",
+          b_dim=1024,
+          h_dim=512,
+          v_dim=2048,
+          reduction="sum",
+          dtype=jnp.float32,
+          buffer_count=(2, 2),
+      ),
+      dict(
+          testcase_name="medium_mean_bf16",
+          b_dim=4096,
+          h_dim=1024,
+          v_dim=4096,
+          reduction="mean",
+          dtype=jnp.bfloat16,
+          buffer_count=(2, 2),
+      ),
+      dict(
+          testcase_name="unaligned_none_f32",
+          b_dim=2176,
+          h_dim=640,
+          v_dim=2664,
+          reduction="none",
+          dtype=jnp.float32,
+          buffer_count=(2, 2),
+      ),
+      dict(
+          testcase_name="single_buffered_bf16",
+          b_dim=2048,
+          h_dim=1024,
+          v_dim=2560,
+          reduction="sum",
+          dtype=jnp.bfloat16,
+          buffer_count=1,
+      ),
+  )
+  def test_kernel_bwd_skip_w_grad_matches_full(
+      self, b_dim, h_dim, v_dim, reduction, dtype, buffer_count
+  ):
+    config = kernel.get_heuristic_bwd_config(
+        b_dim,
+        h_dim,
+        v_dim,
+        dtype=dtype,
+        buffer_count=buffer_count,
+        compute_w_grad=False,
+    )
+    x_shape = jax.ShapeDtypeStruct((b_dim, h_dim), dtype)
+    labels_shape = numerics.RangedArrayInitializer(
+        (b_dim,), jnp.int32, 0, v_dim
+    )
+    w_shape = jax.ShapeDtypeStruct((h_dim, v_dim), dtype)
+    x, labels, w = numerics.random_initialize(
+        (x_shape, labels_shape, w_shape), seed=42
+    )
+    lse = jax.nn.logsumexp(
+        x.astype(jnp.float32) @ w.astype(jnp.float32), axis=-1
+    )
+    dout_shape = (b_dim,) if reduction == "none" else ()
+    dout = numerics.random_initialize(
+        (jax.ShapeDtypeStruct(dout_shape, jnp.float32),), seed=42
+    )[0]
+
+    dx_only = kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+        dout,
+        lse,
+        x,
+        labels,
+        w,
+        reduction=reduction,
+        b_block_size=config.b_block_size,
+        h_block_size=config.h_block_size,
+        v_block_size=config.v_block_size,
+        buffer_count=buffer_count,
+        compute_w_grad=False,
+    )
+    self.assertIsInstance(dx_only, jax.Array)
+    self.assertEqual(dx_only.shape, (b_dim, h_dim))
+
+    full_config = kernel.get_heuristic_bwd_config(
+        b_dim, h_dim, v_dim, dtype=dtype, buffer_count=buffer_count
+    )
+    dx_full, _ = kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+        dout,
+        lse,
+        x,
+        labels,
+        w,
+        reduction=reduction,
+        b_block_size=full_config.b_block_size,
+        h_block_size=full_config.h_block_size,
+        v_block_size=full_config.v_block_size,
+        buffer_count=buffer_count,
+    )
+    self._assert_allclose(dx_only, dx_full, atol=1e-4, rtol=1e-4, name="dx")
+
+    ref_dx, _ = reference.linear_softmax_cross_entropy_loss_bwd_reference(
+        dout,
+        lse,
+        x.astype(jnp.float32),
+        labels,
+        w.astype(jnp.float32),
+        reduction=reduction,
+    )
+    self._assert_allclose(
+        dx_only, ref_dx, atol=5e-2, rtol=5e-2, name="dx_vs_ref"
+    )
+
+  def test_resolve_tpu_precision(self):
+    self.assertEqual(
+        kernel._resolve_tpu_precision(None), jax.lax.Precision.DEFAULT
+    )
+    self.assertEqual(
+        kernel._resolve_tpu_precision(jax.lax.DotAlgorithmPreset.DEFAULT),
+        jax.lax.Precision.DEFAULT,
+    )
+    self.assertEqual(
+        kernel._resolve_tpu_precision(jax.lax.DotAlgorithmPreset.BF16_BF16_F32),
+        jax.lax.Precision.DEFAULT,
+    )
+    self.assertEqual(
+        kernel._resolve_tpu_precision(jax.lax.Precision.HIGH),
+        jax.lax.Precision.HIGH,
+    )
+    self.assertEqual(
+        kernel._resolve_tpu_precision(
+            (jax.lax.Precision.HIGH, jax.lax.Precision.HIGH)
+        ),
+        jax.lax.Precision.HIGH,
+    )
+    self.assertEqual(
+        kernel._resolve_tpu_precision(
+            jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3
+        ),
+        jax.lax.Precision.HIGH,
+    )
+    self.assertEqual(
+        kernel._resolve_tpu_precision(jax.lax.Precision.HIGHEST),
+        jax.lax.Precision.HIGHEST,
+    )
+    self.assertEqual(
+        kernel._resolve_tpu_precision(
+            jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X6
+        ),
+        jax.lax.Precision.HIGHEST,
+    )
+    self.assertEqual(
+        kernel._resolve_tpu_precision(jax.lax.DotAlgorithmPreset.F32_F32_F32),
+        jax.lax.Precision.HIGHEST,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="f16_f16_f32",
+          unsupported=jax.lax.DotAlgorithmPreset.F16_F16_F32,
+      ),
+      dict(
+          testcase_name="bf16_bf16_f32_x9",
+          unsupported=jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X9,
+      ),
+      dict(
+          testcase_name="mismatched_precision_tuple",
+          unsupported=(jax.lax.Precision.HIGH, jax.lax.Precision.DEFAULT),
+      ),
+      dict(
+          testcase_name="dot_algorithm",
+          unsupported=jax.lax.DotAlgorithm(
+              lhs_precision_type=jnp.float16,
+              rhs_precision_type=jnp.float16,
+              accumulation_type=jnp.float32,
+              lhs_component_count=1,
+              rhs_component_count=1,
+              num_primitive_operations=1,
+          ),
+      ),
+  )
+  def test_resolve_tpu_precision_unsupported(self, unsupported):
+    with self.assertRaisesRegex(NotImplementedError, "not supported"):
+      kernel._resolve_tpu_precision(unsupported)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="default_preserves_bf16_operands",
+          lhs_dtype=jnp.bfloat16,
+          rhs_dtype=jnp.float32,
+          precision=jax.lax.Precision.DEFAULT,
+          expected_lhs_dtype=jnp.bfloat16,
+          expected_rhs_dtype=jnp.float32,
+          expected_precision=jax.lax.Precision.DEFAULT,
+      ),
+      dict(
+          testcase_name="bf16_x_bf16_high_uses_default",
+          lhs_dtype=jnp.bfloat16,
+          rhs_dtype=jnp.bfloat16,
+          precision=jax.lax.Precision.HIGH,
+          expected_lhs_dtype=jnp.bfloat16,
+          expected_rhs_dtype=jnp.bfloat16,
+          expected_precision=jax.lax.Precision.DEFAULT,
+      ),
+      dict(
+          testcase_name="bf16_x_f32_high_upcasts_lhs",
+          lhs_dtype=jnp.bfloat16,
+          rhs_dtype=jnp.float32,
+          precision=jax.lax.Precision.HIGH,
+          expected_lhs_dtype=jnp.float32,
+          expected_rhs_dtype=jnp.float32,
+          expected_precision=jax.lax.Precision.HIGH,
+      ),
+      dict(
+          testcase_name="f32_x_bf16_highest_upcasts_rhs",
+          lhs_dtype=jnp.float32,
+          rhs_dtype=jnp.bfloat16,
+          precision=jax.lax.Precision.HIGHEST,
+          expected_lhs_dtype=jnp.float32,
+          expected_rhs_dtype=jnp.float32,
+          expected_precision=jax.lax.Precision.HIGHEST,
+      ),
+  )
+  def test_dot_general_precision_operand_normalization(
+      self,
+      lhs_dtype,
+      rhs_dtype,
+      precision,
+      expected_lhs_dtype,
+      expected_rhs_dtype,
+      expected_precision,
+  ):
+    lhs = jnp.zeros((4, 4), dtype=lhs_dtype)
+    rhs = jnp.zeros((4, 4), dtype=rhs_dtype)
+    dims = (((1,), (0,)), ((), ()))
+    with mock.patch.object(jax.lax, "dot_general") as mock_dot:
+      kernel._dot_general(
+          lhs,
+          rhs,
+          dims,
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
+    mock_dot.assert_called_once()
+    call_lhs, call_rhs = mock_dot.call_args.args[:2]
+    self.assertEqual(call_lhs.dtype, expected_lhs_dtype)
+    self.assertEqual(call_rhs.dtype, expected_rhs_dtype)
+    self.assertEqual(mock_dot.call_args.kwargs["precision"], expected_precision)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="f32_x_f32",
+          x_dtype=jnp.float32,
+          w_dtype=jnp.float32,
+      ),
+      dict(
+          testcase_name="f32_x_bf16",
+          x_dtype=jnp.float32,
+          w_dtype=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="bf16_x_f32",
+          x_dtype=jnp.bfloat16,
+          w_dtype=jnp.float32,
+      ),
+  )
+  def test_kernel_fwd_precision_accuracy(self, x_dtype, w_dtype):
+    b_dim, h_dim, v_dim = 2048, 1024, 4096
+    x, labels, w = numerics.random_initialize(
+        (
+            jax.ShapeDtypeStruct((b_dim, h_dim), x_dtype),
+            numerics.RangedArrayInitializer((b_dim,), jnp.int32, 0, v_dim),
+            jax.ShapeDtypeStruct((h_dim, v_dim), w_dtype),
+        ),
+        seed=42,
+    )
+    ref_loss, ref_lse = (
+        reference.linear_softmax_cross_entropy_loss_fwd_reference(
+            x.astype(jnp.float32),
+            labels,
+            w.astype(jnp.float32),
+            reduction="mean",
+            precision=jax.lax.Precision.HIGHEST,
+        )
+    )
+
+    def run_fwd(prec):
+      return kernel.linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
+          x,
+          labels,
+          w,
+          reduction="mean",
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          precision=prec,
+      )
+
+    _, lse_default = run_fwd(jax.lax.DotAlgorithmPreset.BF16_BF16_F32)
+    loss_high, lse_high = run_fwd(jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3)
+    loss_highest, lse_highest = run_fwd(jax.lax.DotAlgorithmPreset.F32_F32_F32)
+
+    err_lse_default = float(jnp.max(jnp.abs(lse_default - ref_lse)))
+    err_lse_high = float(jnp.max(jnp.abs(lse_high - ref_lse)))
+    self.assertLess(err_lse_high, err_lse_default / 10.0)
+    self._assert_allclose(
+        loss_high, ref_loss, atol=5e-4, rtol=5e-4, name="loss_high"
+    )
+    self._assert_allclose(
+        lse_high, ref_lse, atol=5e-4, rtol=5e-4, name="lse_high"
+    )
+    self._assert_allclose(
+        loss_highest, ref_loss, atol=1e-4, rtol=1e-4, name="loss_highest"
+    )
+    self._assert_allclose(
+        lse_highest, ref_lse, atol=1e-4, rtol=1e-4, name="lse_highest"
+    )
+    with self.assertRaisesRegex(NotImplementedError, "not supported"):
+      run_fwd(jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X9)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="bf16_full_grads",
+          dtype=jnp.bfloat16,
+          compute_w_grad=True,
+          b_dim=1024,
+          h_dim=512,
+          v_dim=2048,
+          block_sizes=None,
+      ),
+      dict(
+          testcase_name="bf16_dx_only",
+          dtype=jnp.bfloat16,
+          compute_w_grad=False,
+          b_dim=1024,
+          h_dim=512,
+          v_dim=2048,
+          block_sizes=None,
+      ),
+      dict(
+          testcase_name="f32_full_grads",
+          dtype=jnp.float32,
+          compute_w_grad=True,
+          b_dim=1024,
+          h_dim=512,
+          v_dim=2048,
+          block_sizes=None,
+      ),
+      dict(
+          testcase_name="bf16_multi_block_full_grads",
+          dtype=jnp.bfloat16,
+          compute_w_grad=True,
+          b_dim=2048,
+          h_dim=1024,
+          v_dim=4096,
+          block_sizes=(1024, 512, 1024),
+      ),
+  )
+  def test_kernel_bwd_precision_accuracy(
+      self, dtype, compute_w_grad, b_dim, h_dim, v_dim, block_sizes
+  ):
+    x_shape = jax.ShapeDtypeStruct((b_dim, h_dim), dtype)
+    labels_shape = numerics.RangedArrayInitializer(
+        (b_dim,), jnp.int32, 0, v_dim
+    )
+    w_shape = jax.ShapeDtypeStruct((h_dim, v_dim), dtype)
+    x, labels, w = numerics.random_initialize(
+        (x_shape, labels_shape, w_shape), seed=42
+    )
+    # Use high-precision f32 reference so precision differences in the backward
+    # contractions (especially f32 s x bf16 w/x) are measured cleanly.
+    x_f32 = x.astype(jnp.float32)
+    w_f32 = w.astype(jnp.float32)
+    lse = jax.nn.logsumexp(
+        jnp.matmul(x_f32, w_f32, precision=jax.lax.Precision.HIGHEST), axis=-1
+    )
+    ref_dx, ref_dw = reference.linear_softmax_cross_entropy_loss_bwd_reference(
+        1.0,
+        lse,
+        x_f32,
+        labels,
+        w_f32,
+        reduction="mean",
+        precision=jax.lax.Precision.HIGHEST,
+    )
+
+    def run_bwd(prec):
+      if block_sizes is None:
+        config = kernel.get_heuristic_bwd_config(
+            b_dim,
+            h_dim,
+            v_dim,
+            dtype=dtype,
+            compute_w_grad=compute_w_grad,
+            precision=prec,
+        )
+        bt, ht, vt = (
+            config.b_block_size,
+            config.h_block_size,
+            config.v_block_size,
+        )
+      else:
+        bt, ht, vt = block_sizes
+      return kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+          1.0,
+          lse,
+          x,
+          labels,
+          w,
+          reduction="mean",
+          b_block_size=bt,
+          h_block_size=ht,
+          v_block_size=vt,
+          compute_w_grad=compute_w_grad,
+          precision=prec,
+      )
+
+    res_default = run_bwd(jax.lax.DotAlgorithmPreset.BF16_BF16_F32)
+    res_high = run_bwd(jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3)
+    res_highest = run_bwd(jax.lax.DotAlgorithmPreset.F32_F32_F32)
+
+    if compute_w_grad:
+      dx_default, dw_default = res_default
+      dx_high, dw_high = res_high
+      dx_highest, dw_highest = res_highest
+    else:
+      dx_default, dx_high, dx_highest = res_default, res_high, res_highest
+      dw_default = dw_high = dw_highest = None
+
+    err_dx_default = float(jnp.max(jnp.abs(dx_default - ref_dx)))
+    err_dx_high = float(jnp.max(jnp.abs(dx_high - ref_dx)))
+    err_dx_highest = float(jnp.max(jnp.abs(dx_highest - ref_dx)))
+    # HIGH (bf16x3) recovers ~16 mantissa bits vs 7 for DEFAULT (1-pass bf16).
+    self.assertLess(err_dx_high, err_dx_default / 10.0)
+    self._assert_allclose(dx_high, ref_dx, atol=5e-4, rtol=5e-4, name="dx_high")
+    self._assert_allclose(
+        dx_highest, ref_dx, atol=1e-4, rtol=1e-4, name="dx_highest"
+    )
+    self.assertLessEqual(err_dx_highest, err_dx_high + 1e-6)
+
+    if compute_w_grad:
+      self.assertIsNotNone(dw_default)
+      self.assertIsNotNone(dw_high)
+      self.assertIsNotNone(dw_highest)
+      err_dw_default = float(jnp.max(jnp.abs(dw_default - ref_dw)))
+      err_dw_high = float(jnp.max(jnp.abs(dw_high - ref_dw)))
+      self.assertLess(err_dw_high, err_dw_default / 10.0)
+      self._assert_allclose(
+          dw_high, ref_dw, atol=5e-4, rtol=5e-4, name="dw_high"
+      )
+      self._assert_allclose(
+          dw_highest, ref_dw, atol=1e-4, rtol=1e-4, name="dw_highest"
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="zero_rows_sum",
+          b_dim=2048,
+          h_dim=512,
+          v_dim=2048,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          nv=0,
+          reduction="sum",
+          dtype=jnp.bfloat16,
+          compute_w_grad=True,
+      ),
+      dict(
+          testcase_name="negative_clamped_mean",
+          b_dim=2048,
+          h_dim=512,
+          v_dim=2048,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          nv=-7,
+          reduction="mean",
+          dtype=jnp.float32,
+          compute_w_grad=True,
+      ),
+      dict(
+          testcase_name="straddle_block0_none_dx_only",
+          b_dim=2048,
+          h_dim=512,
+          v_dim=2048,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          nv=300,
+          reduction="none",
+          dtype=jnp.bfloat16,
+          compute_w_grad=False,
+      ),
+      dict(
+          testcase_name="exact_block_boundary_mean_multi_h",
+          b_dim=2048,
+          h_dim=1024,
+          v_dim=2048,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          nv=1024,
+          reduction="mean",
+          dtype=jnp.bfloat16,
+          compute_w_grad=True,
+      ),
+      dict(
+          testcase_name="straddle_mid_unaligned_sum",
+          b_dim=2300,
+          h_dim=520,
+          v_dim=2100,
+          b_block_size=1024,
+          h_block_size=256,
+          v_block_size=1024,
+          nv=1500,
+          reduction="sum",
+          dtype=jnp.float32,
+          compute_w_grad=True,
+      ),
+      dict(
+          testcase_name="full_batch_none",
+          b_dim=2048,
+          h_dim=512,
+          v_dim=2048,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          nv=2048,
+          reduction="none",
+          dtype=jnp.float32,
+          compute_w_grad=True,
+      ),
+      dict(
+          testcase_name="above_b_dim_clamped_mean",
+          b_dim=2048,
+          h_dim=512,
+          v_dim=2048,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          nv=5000,
+          reduction="mean",
+          dtype=jnp.bfloat16,
+          compute_w_grad=True,
+      ),
+      dict(
+          testcase_name="unaligned_b_dim_above_b_dim_sum",
+          b_dim=2300,
+          h_dim=520,
+          v_dim=2100,
+          b_block_size=1024,
+          h_block_size=256,
+          v_block_size=1024,
+          nv=2500,
+          reduction="sum",
+          dtype=jnp.float32,
+          compute_w_grad=True,
+      ),
+      dict(
+          testcase_name="straddle_final_partial_block_sum",
+          b_dim=2300,
+          h_dim=520,
+          v_dim=2100,
+          b_block_size=1024,
+          h_block_size=256,
+          v_block_size=1024,
+          nv=2100,
+          reduction="sum",
+          dtype=jnp.float32,
+          compute_w_grad=True,
+      ),
+      dict(
+          testcase_name="straddle_mid_mean_dx_only",
+          b_dim=2048,
+          h_dim=512,
+          v_dim=2048,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          nv=1500,
+          reduction="mean",
+          dtype=jnp.bfloat16,
+          compute_w_grad=False,
+      ),
+      dict(
+          testcase_name="zero_rows_mean_dx_only",
+          b_dim=2048,
+          h_dim=512,
+          v_dim=2048,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          nv=0,
+          reduction="mean",
+          dtype=jnp.bfloat16,
+          compute_w_grad=False,
+      ),
+  )
+  def test_kernel_num_valid_rows_matches_sliced(
+      self,
+      b_dim,
+      h_dim,
+      v_dim,
+      b_block_size,
+      h_block_size,
+      v_block_size,
+      nv,
+      reduction,
+      dtype,
+      compute_w_grad,
+  ):
+    x_shape = jax.ShapeDtypeStruct((b_dim, h_dim), dtype)
+    labels_shape = numerics.RangedArrayInitializer(
+        (b_dim,), jnp.int32, 0, v_dim
+    )
+    w_shape = jax.ShapeDtypeStruct((h_dim, v_dim), dtype)
+    x, labels, w = numerics.random_initialize(
+        (x_shape, labels_shape, w_shape), seed=42
+    )
+    clamped_nv = max(0, min(nv, b_dim))
+
+    # Poison padded rows with NaN and sentinel labels (-1) so any leak past
+    # num_valid_rows is caught.
+    x_poisoned = x.at[clamped_nv:].set(jnp.nan)
+    labels_poisoned = labels.at[clamped_nv:].set(-1)
+    if reduction == "none":
+      dout = numerics.random_initialize(
+          (jax.ShapeDtypeStruct((b_dim,), jnp.float32),), seed=99
+      )[0]
+      dout_poisoned = dout.at[clamped_nv:].set(jnp.nan)
+    else:
+      dout = jnp.array(1.3, dtype=jnp.float32)
+      dout_poisoned = dout
+
+    nv_arg = jnp.array([nv], dtype=jnp.int32) if nv % 2 == 0 else jnp.int32(nv)
+    loss, lse = kernel.linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
+        x_poisoned,
+        labels_poisoned,
+        w,
+        b_block_size=b_block_size,
+        h_block_size=h_block_size,
+        v_block_size=v_block_size,
+        reduction=reduction,
+        num_valid_rows=nv_arg,
+    )
+    bwd_out = kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+        dout_poisoned,
+        lse,
+        x_poisoned,
+        labels_poisoned,
+        w,
+        b_block_size=b_block_size,
+        h_block_size=h_block_size,
+        v_block_size=v_block_size,
+        reduction=reduction,
+        compute_w_grad=compute_w_grad,
+        num_valid_rows=nv_arg,
+    )
+    if compute_w_grad:
+      dx, dw = bwd_out
+    else:
+      dx, dw = bwd_out, None
+
+    self.assertTrue(jnp.all(lse[clamped_nv:] == 0.0))
+    self.assertTrue(jnp.all(dx[clamped_nv:] == 0.0))
+    if reduction == "none":
+      self.assertTrue(jnp.all(loss[clamped_nv:] == 0.0))
+
+    if clamped_nv == 0:
+      self.assertTrue(jnp.all(loss == 0.0))
+      self.assertTrue(jnp.all(lse == 0.0))
+      self.assertTrue(jnp.all(dx == 0.0))
+      if dw is not None:
+        self.assertTrue(jnp.all(dw == 0.0))
+      return
+
+    ref_loss, ref_lse = (
+        reference.linear_softmax_cross_entropy_loss_fwd_reference(
+            x[:clamped_nv].astype(jnp.float32),
+            labels[:clamped_nv],
+            w.astype(jnp.float32),
+            reduction=reduction,
+        )
+    )
+    ref_dout = dout[:clamped_nv] if reduction == "none" else dout
+    ref_dx, ref_dw = reference.linear_softmax_cross_entropy_loss_bwd_reference(
+        ref_dout,
+        ref_lse,
+        x[:clamped_nv].astype(jnp.float32),
+        labels[:clamped_nv],
+        w.astype(jnp.float32),
+        reduction=reduction,
+    )
+    if reduction == "none":
+      self._assert_allclose(
+          loss[:clamped_nv], ref_loss, atol=5e-2, rtol=5e-2, name="loss"
+      )
+    else:
+      self._assert_allclose(loss, ref_loss, atol=5e-2, rtol=5e-2, name="loss")
+    self._assert_allclose(
+        lse[:clamped_nv], ref_lse, atol=5e-2, rtol=5e-2, name="lse"
+    )
+    self._assert_allclose(
+        dx[:clamped_nv], ref_dx, atol=5e-2, rtol=5e-2, name="dx"
+    )
+    if dw is not None:
+      self._assert_allclose(dw, ref_dw, atol=5e-2, rtol=5e-2, name="dw")
+
+  def test_kernel_num_valid_rows_no_recompilation(self):
+    b_dim, h_dim, v_dim = 2048, 512, 2048
+    x, labels, w = numerics.random_initialize(
+        (
+            jax.ShapeDtypeStruct((b_dim, h_dim), jnp.bfloat16),
+            numerics.RangedArrayInitializer((b_dim,), jnp.int32, 0, v_dim),
+            jax.ShapeDtypeStruct((h_dim, v_dim), jnp.bfloat16),
+        ),
+        seed=42,
+    )
+    trace_count = 0
+
+    @jax.jit
+    def fwd_bwd(x_in, labels_in, w_in, nv_in):
+      nonlocal trace_count
+      trace_count += 1
+      loss, lse = (
+          kernel.linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
+              x_in,
+              labels_in,
+              w_in,
+              b_block_size=1024,
+              h_block_size=512,
+              v_block_size=1024,
+              reduction="mean",
+              num_valid_rows=nv_in,
+          )
+      )
+      dx, dw = kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+          1.0,
+          lse,
+          x_in,
+          labels_in,
+          w_in,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          reduction="mean",
+          num_valid_rows=nv_in,
+      )
+      return loss, lse, dx, dw
+
+    for nv in (0, 2048, 500, 1024, 0):
+      loss, lse, dx, dw = fwd_bwd(x, labels, w, jnp.int32(nv))
+      if nv == 0:
+        self.assertEqual(float(loss), 0.0)
+        self.assertTrue(jnp.all(lse == 0.0))
+        self.assertTrue(jnp.all(dx == 0.0))
+        self.assertTrue(jnp.all(dw == 0.0))
+      else:
+        ref_loss, ref_lse = (
+            reference.linear_softmax_cross_entropy_loss_fwd_reference(
+                x[:nv].astype(jnp.float32),
+                labels[:nv],
+                w.astype(jnp.float32),
+                reduction="mean",
+            )
+        )
+        ref_dx, ref_dw = (
+            reference.linear_softmax_cross_entropy_loss_bwd_reference(
+                1.0,
+                ref_lse,
+                x[:nv].astype(jnp.float32),
+                labels[:nv],
+                w.astype(jnp.float32),
+                reduction="mean",
+            )
+        )
+        self._assert_allclose(
+            loss, ref_loss, atol=5e-2, rtol=5e-2, name=f"loss_nv_{nv}"
+        )
+        self._assert_allclose(
+            lse[:nv], ref_lse, atol=5e-2, rtol=5e-2, name=f"lse_nv_{nv}"
+        )
+        self.assertTrue(jnp.all(lse[nv:] == 0.0))
+        self._assert_allclose(
+            dx[:nv], ref_dx, atol=5e-2, rtol=5e-2, name=f"dx_nv_{nv}"
+        )
+        self.assertTrue(jnp.all(dx[nv:] == 0.0))
+        self._assert_allclose(
+            dw, ref_dw, atol=5e-2, rtol=5e-2, name=f"dw_nv_{nv}"
+        )
+    self.assertEqual(trace_count, 1)
+
+  def test_kernel_num_valid_rows_clamps_wide_integers(self):
+    int32_max = jnp.iinfo(jnp.int32).max
+    int32_min = jnp.iinfo(jnp.int32).min
+    for raw_nv, expected in (
+        (jnp.uint32(2**31 + 100), int32_max),
+        (jnp.uint32(2**32 - 1), int32_max),
+        (2**40, int32_max),
+        (-(2**40), int32_min),
+    ):
+      prepared = kernel._prepare_num_valid_rows(raw_nv)
+      self.assertIsNotNone(prepared)
+      self.assertEqual(int(prepared[0]), expected)
+    with jax.enable_x64():
+      for raw_nv, expected in (
+          (jnp.int64(2**40), int32_max),
+          (jnp.int64(-(2**40)), int32_min),
+      ):
+        prepared = kernel._prepare_num_valid_rows(raw_nv)
+        self.assertIsNotNone(prepared)
+        self.assertEqual(int(prepared[0]), expected)
+
+    b_dim, h_dim, v_dim = 1024, 512, 1024
+    x, labels, w = numerics.random_initialize(
+        (
+            jax.ShapeDtypeStruct((b_dim, h_dim), jnp.float32),
+            numerics.RangedArrayInitializer((b_dim,), jnp.int32, 0, v_dim),
+            jax.ShapeDtypeStruct((h_dim, v_dim), jnp.float32),
+        ),
+        seed=42,
+    )
+    nv_overflow = jnp.uint32(2**31 + 100)
+    ref_loss, ref_lse = (
+        reference.linear_softmax_cross_entropy_loss_fwd_reference(
+            x, labels, w, reduction="mean"
+        )
+    )
+    ref_dx, ref_dw = reference.linear_softmax_cross_entropy_loss_bwd_reference(
+        1.0, ref_lse, x, labels, w, reduction="mean"
+    )
+    for nv_high in (nv_overflow, 2**40):
+      loss, lse = (
+          kernel.linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
+              x,
+              labels,
+              w,
+              b_block_size=1024,
+              h_block_size=512,
+              v_block_size=1024,
+              reduction="mean",
+              num_valid_rows=nv_high,
+          )
+      )
+      dx, dw = kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+          1.0,
+          lse,
+          x,
+          labels,
+          w,
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+          reduction="mean",
+          num_valid_rows=nv_high,
+      )
+      self._assert_allclose(loss, ref_loss, atol=5e-2, rtol=5e-2, name="loss")
+      self._assert_allclose(dx, ref_dx, atol=5e-2, rtol=5e-2, name="dx")
+      self._assert_allclose(dw, ref_dw, atol=5e-2, rtol=5e-2, name="dw")
+
+    loss_neg, lse_neg = (
+        kernel.linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
+            x,
+            labels,
+            w,
+            b_block_size=1024,
+            h_block_size=512,
+            v_block_size=1024,
+            reduction="mean",
+            num_valid_rows=-(2**40),
+        )
+    )
+    dx_neg, dw_neg = (
+        kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+            1.0,
+            lse_neg,
+            x,
+            labels,
+            w,
+            b_block_size=1024,
+            h_block_size=512,
+            v_block_size=1024,
+            reduction="mean",
+            num_valid_rows=-(2**40),
+        )
+    )
+    self.assertEqual(float(loss_neg), 0.0)
+    self.assertTrue(jnp.all(lse_neg == 0.0))
+    self.assertTrue(jnp.all(dx_neg == 0.0))
+    self.assertTrue(jnp.all(dw_neg == 0.0))
+
+  def test_kernel_num_valid_rows_invalid_shape_raises(self):
+    x, labels, w = numerics.random_initialize(
+        (
+            jax.ShapeDtypeStruct((1024, 512), jnp.float32),
+            numerics.RangedArrayInitializer((1024,), jnp.int32, 0, 1024),
+            jax.ShapeDtypeStruct((512, 1024), jnp.float32),
+        ),
+        seed=42,
+    )
+    lse = jnp.zeros((1024,), dtype=jnp.float32)
+    bad_nv = jnp.array([100, 200], dtype=jnp.int32)
+    with self.assertRaisesRegex(ValueError, "scalar or shape"):
+      kernel.linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
+          x, labels, w, num_valid_rows=bad_nv
+      )
+    with self.assertRaisesRegex(ValueError, "scalar or shape"):
+      kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+          1.0, lse, x, labels, w, num_valid_rows=bad_nv
+      )
+    for bad_dtype_nv in (
+        jnp.array(3.5, dtype=jnp.float32),
+        jnp.array(True),
+        True,
+    ):
+      with self.assertRaisesRegex(ValueError, "integer dtype"):
+        kernel.linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
+            x, labels, w, num_valid_rows=bad_dtype_nv
+        )
+      with self.assertRaisesRegex(ValueError, "integer dtype"):
+        kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+            1.0, lse, x, labels, w, num_valid_rows=bad_dtype_nv
+        )
 
 
 class HeuristicConfigTest(parameterized.TestCase):
@@ -1347,6 +2274,29 @@ class HeuristicConfigTest(parameterized.TestCase):
           f"h_dim={h_dim} at {vmem_mb}MB VMEM yielded exactly 2 H blocks.",
       )
 
+  def test_high_precision_vmem_shrinks_bwd_v_block(self):
+    tpu_7x = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    with mock.patch.object(pltpu, "get_tpu_info", return_value=tpu_7x):
+      cfg_none = kernel.get_heuristic_bwd_config(
+          1024, 512, 2048, dtype=jnp.dtype(jnp.float32)
+      )
+      cfg_default = kernel.get_heuristic_bwd_config(
+          1024,
+          512,
+          2048,
+          dtype=jnp.dtype(jnp.float32),
+          precision=jax.lax.Precision.DEFAULT,
+      )
+      cfg_highest = kernel.get_heuristic_bwd_config(
+          1024,
+          512,
+          2048,
+          dtype=jnp.dtype(jnp.float32),
+          precision=jax.lax.Precision.HIGHEST,
+      )
+    self.assertEqual(cfg_default, cfg_none)
+    self.assertLess(cfg_highest.v_block_size, cfg_default.v_block_size)
+
 
 class CostEstimateTest(parameterized.TestCase):
 
@@ -1401,6 +2351,84 @@ class CostEstimateTest(parameterized.TestCase):
     self.assertEqual(cost.flops, expected_flops)
     self.assertEqual(cost.transcendentals, expected_transcendentals)
     self.assertEqual(cost.bytes_accessed, expected_bytes)
+
+  def test_bwd_cost_estimate_without_w_grad(self):
+    b, h, v = 1024, 512, 2048
+    dout = jax.ShapeDtypeStruct(shape=(b,), dtype=jnp.float32)
+    x = jax.ShapeDtypeStruct(shape=(b, h), dtype=jnp.bfloat16)
+    labels = jax.ShapeDtypeStruct(shape=(b,), dtype=jnp.int32)
+    w = jax.ShapeDtypeStruct(shape=(h, v), dtype=jnp.bfloat16)
+    lse = jax.ShapeDtypeStruct(shape=(b,), dtype=jnp.float32)
+    out_type = [jax.ShapeDtypeStruct(shape=(1, b, h), dtype=jnp.float32)]
+
+    cost = kernel.linear_softmax_cross_entropy_loss_bwd_cost_estimate(
+        dout=dout,
+        x=x,
+        labels=labels,
+        w=w,
+        lse=lse,
+        out_type=out_type,
+        compute_w_grad=False,
+    )
+    cost_default_out = (
+        kernel.linear_softmax_cross_entropy_loss_bwd_cost_estimate(
+            dout=dout,
+            x=x,
+            labels=labels,
+            w=w,
+            lse=lse,
+            compute_w_grad=False,
+        )
+    )
+
+    expected_flops = 2 * (2 * b * h * v) + 3 * b * v
+    expected_bytes = b * 4 + b * h * 2 + b * 4 + h * v * 2 + b * 4 + b * h * 4
+    self.assertEqual(cost.flops, expected_flops)
+    self.assertEqual(cost.transcendentals, b * v)
+    self.assertEqual(cost.bytes_accessed, expected_bytes)
+    self.assertEqual(cost_default_out, cost)
+
+  def test_bwd_vmem_and_heuristic_without_w_grad(self):
+    vmem_with = kernel._calculate_bwd_vmem_bytes(
+        1024, 512, 2048, dtype=jnp.dtype(jnp.bfloat16), compute_w_grad=True
+    )
+    vmem_without = kernel._calculate_bwd_vmem_bytes(
+        1024, 512, 2048, dtype=jnp.dtype(jnp.bfloat16), compute_w_grad=False
+    )
+    self.assertLess(vmem_without, vmem_with)
+
+    mock_tpu_info = _mock_tpu_info()
+    with mock.patch.object(
+        kernel.pltpu, "get_tpu_info", return_value=mock_tpu_info
+    ):
+      vmem_limit = 32 * 1024 * 1024
+      cfg_with = kernel.get_heuristic_bwd_config(
+          4096,
+          512,
+          32768,
+          dtype=jnp.dtype(jnp.bfloat16),
+          vmem_limit_bytes=vmem_limit,
+          compute_w_grad=True,
+      )
+      cfg_without = kernel.get_heuristic_bwd_config(
+          4096,
+          512,
+          32768,
+          dtype=jnp.dtype(jnp.bfloat16),
+          vmem_limit_bytes=vmem_limit,
+          compute_w_grad=False,
+      )
+    self.assertGreater(cfg_without.v_block_size, cfg_with.v_block_size)
+    self.assertLessEqual(
+        kernel._calculate_bwd_vmem_bytes(
+            cfg_without.b_block_size,
+            cfg_without.h_block_size,
+            cfg_without.v_block_size,
+            dtype=jnp.dtype(jnp.bfloat16),
+            compute_w_grad=False,
+        ),
+        vmem_limit,
+    )
 
 
 class SafeInputOutputBufferCountTest(parameterized.TestCase):
