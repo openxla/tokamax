@@ -304,7 +304,7 @@ class GmmPerfTest(parameterized.TestCase):
     group_sizes[touched] = rows_per_group
 
     rhs_q, rhs_scale = gmm_util.quantize_tensor(
-        rhs, jnp.int8, axis=1, block_size=k
+        rhs, jnp.dtype(jnp.int8), axis=1, block_size=k
     )
     rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
 
