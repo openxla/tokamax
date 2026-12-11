@@ -982,32 +982,24 @@ def inner_kernel(
     else:
       tiled_rhs = tiled_rhs_ref.get_weight(transpose_rhs=cfgs.transpose_rhs)
 
-    # This should only be taken in the case where we don't requantize
-    # the scales and thus we need to dequantize inside VMEM to avoid small
-    # contracting dimmensions
+    # Sub-MXU weight quantization (`quant_block_size < mxu_column_size`) is
+    # dequantized per N-strip inside the `start_n` loop below instead of
+    # materializing a full `(tile_k, rhs_tile_n)` BF16 buffer upfront. This
+    # shrinks transient dequant VMEM by `rhs_tile_n / mxu_size` and lets Mosaic
+    # overlap VPU dequant of strip `j+1` with MXU compute of strip `j`.
     rhs_tile_n = tiled_rhs.shape[0 if cfgs.transpose_rhs else 1]
     rhs_qbs = cfgs.rhs_cfgs.quant_block_size
-    if cfgs.rhs_cfgs.should_dequantize_before_matmul:
-      num_blocks = cfgs.num_quant_blocks_per_tile_k
+    dequant_before_matmul = cfgs.rhs_cfgs.should_dequantize_before_matmul
+    tiled_rhs_pre_scale = None
+    if dequant_before_matmul:
       if cfgs.transpose_rhs:
-        tiled_rhs_scale = tiled_rhs_ref.get_scale().astype(cfgs.lhs_cfgs.dtype)
-        tiled_rhs_dequant = tiled_rhs.astype(cfgs.lhs_cfgs.dtype).reshape(
-            rhs_tile_n, num_blocks, rhs_qbs
+        tiled_rhs_pre_scale = jnp.moveaxis(
+            tiled_rhs_ref.get_scale().astype(cfgs.lhs_cfgs.dtype), -1, 0
         )
-        tiled_rhs_dequant = tiled_rhs_dequant * jnp.moveaxis(
-            tiled_rhs_scale, -1, 0
-        )
-        tiled_rhs = tiled_rhs_dequant.reshape(rhs_tile_n, cfgs.tiles.tile_k)
       else:
-        tiled_rhs_scale = tiled_rhs_ref.get_scale(
+        tiled_rhs_pre_scale = tiled_rhs_ref.get_scale(
             replicate_size=rhs_qbs
         ).astype(cfgs.lhs_cfgs.dtype)
-        tiled_rhs_dequant = tiled_rhs.astype(cfgs.lhs_cfgs.dtype).reshape(
-            num_blocks, rhs_qbs, rhs_tile_n
-        )
-        tiled_rhs_dequant = tiled_rhs_dequant * tiled_rhs_scale
-        tiled_rhs = tiled_rhs_dequant.reshape(cfgs.tiles.tile_k, rhs_tile_n)
-      rhs_qbs = cfgs.tiles.tile_k
 
     valid_k = cfgs.dims.size_k % cfgs.tiles.tile_k
     tile_k_end = cfgs.tiles.tile_k
@@ -1026,6 +1018,19 @@ def inner_kernel(
           lax.broadcasted_iota(jnp.int32, tiled_rhs.shape, k_axis) < valid_k
       )
       tiled_rhs = jnp.where(mask_rhs, tiled_rhs, 0)
+      if dequant_before_matmul:
+        assert tiled_rhs_pre_scale is not None
+        # Mask out trailing K-blocks in `tiled_rhs_pre_scale` BEFORE dequant
+        # multiplication so leftover NaNs in VMEM cannot produce `0 * NaN = NaN`.
+        valid_blocks = pl.cdiv(valid_k, rhs_qbs)  # pyrefly: ignore[bad-argument-type]
+        scale_b_axis = 1 if cfgs.transpose_rhs else 0
+        mask_scale = (
+            lax.broadcasted_iota(
+                jnp.int32, tiled_rhs_pre_scale.shape, scale_b_axis
+            )
+            < valid_blocks
+        )
+        tiled_rhs_pre_scale = jnp.where(mask_scale, tiled_rhs_pre_scale, 0)
 
     def rhs_block(
         start_k: int, end_k: int, start_n: int, end_n: int
@@ -1056,16 +1061,33 @@ def inner_kernel(
           jnp.issubdtype(tiled_rhs.dtype, jnp.integer)
       )
       pref_dtype = jnp.int32 if is_int_dot else jnp.float32
+      unquant_k_step = cfgs.tiles.tile_k if dequant_before_matmul else rhs_qbs
+      num_blocks = cfgs.num_quant_blocks_per_tile_k if dequant_before_matmul else 1
       for start_n in range(0, rhs_tile_n, mxu_size):
         end_n = min(rhs_tile_n, start_n + mxu_size)
         col_size = end_n - start_n
 
         acc_n = jnp.zeros((bucket_m, col_size), dtype=acc_ref.dtype)
-        for start_k in range(0, tile_k_end, rhs_qbs):  # pyrefly: ignore[bad-argument-type]
-          end_k = min(cfgs.tiles.tile_k, start_k + rhs_qbs)  # pyrefly: ignore[unsupported-operation]
-
+        for start_k in range(0, tile_k_end, unquant_k_step):  # pyrefly: ignore[bad-argument-type]
+          end_k = min(cfgs.tiles.tile_k, start_k + unquant_k_step)  # pyrefly: ignore[unsupported-operation]
           rhs_b = rhs_block(start_k, end_k, start_n, end_n)
-          if (
+          if dequant_before_matmul:
+            assert tiled_rhs_pre_scale is not None
+            if cfgs.transpose_rhs:
+              rhs_b = (
+                  rhs_b.astype(cfgs.lhs_cfgs.dtype).reshape(
+                      col_size, num_blocks, rhs_qbs
+                  )
+                  * tiled_rhs_pre_scale[start_n:end_n]
+              ).reshape(col_size, end_k - start_k)
+            else:
+              rhs_b = (
+                  rhs_b.astype(cfgs.lhs_cfgs.dtype).reshape(
+                      num_blocks, rhs_qbs, col_size
+                  )
+                  * tiled_rhs_pre_scale[:, :, start_n:end_n]
+              ).reshape(end_k - start_k, col_size)
+          elif (
               jax.dtypes.itemsize_bits(rhs_b.dtype)
               < jax.dtypes.itemsize_bits(tiled_lhs.dtype)
               and not tpu_info.is_matmul_supported(tiled_lhs.dtype, rhs_b.dtype)
@@ -1353,6 +1375,9 @@ def inner_kernel(
       _matmul(is_first_k_step=False, is_last_k_step=True, bucket_m=bucket_m)
 
     num_k = pl.cdiv(cfgs.dims.size_k, cfgs.tiles.tile_k)
+    if num_k == 1:
+      matmul_first_last()
+      return
     k_id = step.index[2]
     is_first_k_step = k_id == 0
     is_last_k_step = k_id == (num_k - 1)
@@ -1782,11 +1807,14 @@ def kernel_main(
 
 def calculate_tiling_from_request(req: TilingRequest) -> TileSizes:
   """Default `TileFn` for `gmm_v2`: calls `calculate_tiling` with `req`."""
+  # Reserve 28% VMEM headroom for Mosaic TPU compiler scratch, VREG spills, and
+  # MXU alignment padding inside `CompilerParams(vmem_limit_bytes=...)`, while
+  # keeping `calculate_tiling()`'s direct analytical budget contract exact.
   return calculate_tiling(
       req.dims,
       req.lhs_cfgs,
       req.rhs_cfgs,
-      req.vmem_limit_bytes,
+      int(req.vmem_limit_bytes * 0.72),
       req.fuse_act,
       req.has_partial_sum,
       req.is_out_fused,
@@ -1907,7 +1935,23 @@ def calculate_tiling(
     out_vmem = 2 * tm * tn * out_dtype_bytes
     partial_sum_vmem = 2 * tm * tn * out_dtype_bytes if has_partial_sum else 0
 
-    return lhs_vmem + rhs_vmem + acc_vmem + out_vmem + partial_sum_vmem
+    # 5. Live multi-K accumulator temporary (coexists with acc_ref when tk < K)
+    # and sub-MXU N-strip dequant buffer.
+    live_acc_vmem = tm * acc_cols * 4 if tk < dims.size_k else 0
+    dequant_strip_vmem = (
+        tk * min(tn, tpu_info.mxu_column_size) * (lhs_bits // 8)
+        if rhs_cfgs.should_dequantize_before_matmul
+        else 0
+    )
+    return (
+        lhs_vmem
+        + rhs_vmem
+        + acc_vmem
+        + live_acc_vmem
+        + out_vmem
+        + partial_sum_vmem
+        + dequant_strip_vmem
+    )
 
   # Multiple k tiles will introduce accumulation overhead. Thus, we first try
   # to fit the tensors into vmem by only adjusting tile_n.
@@ -1941,12 +1985,44 @@ def calculate_tiling(
     if split is not None:
       num_n_tiles, tile_n = split
 
-  # If memory is STILL exceeded after tile_n adjustment, we must decrease
-  # tile_k.
-  if _gmm_vmem_estimate(tile_m, tile_n, tile_k) > vmem_limit_bytes:
+  # Cap the number of unrolled quant sub-blocks per K tile to prevent Mosaic
+  # compile-time blowup and TPU IMEM thrashing on deep K shapes (e.g. K=7168,
+  # bs=128). Pre-matmul N-strip dequant emits ONE fused tile_k dot per strip
+  # (no per-subblock matmul unrolling), so do not artificially split tile_k.
+  is_pre_dequant_only = rhs_cfgs.should_dequantize_before_matmul
+
+  def _exceeds_subblock_cap(tk: int) -> bool:
+    if not rhs_cfgs.has_scale or rhs_cfgs.quant_block_size is None:
+      return False
+    if is_pre_dequant_only:
+      return False
+    # Do not split `tile_k` below an explicit dynamic LHS quant block size
+    # (e.g. `lhs_quant_block_size=0` full-K or a large explicit block size).
+    if (
+        lhs_cfgs.should_quantize
+        and not lhs_cfgs.has_scale
+        and lhs_cfgs.quant_block_size is not None
+        and tk <= lhs_cfgs.quant_block_size
+    ):
+      return False
+    n_sub = pl.cdiv(tk, rhs_cfgs.quant_block_size)
+    fine_lhs_quant = (
+        lhs_cfgs.should_quantize
+        and lhs_cfgs.quant_block_size is not None
+        and lhs_cfgs.quant_block_size <= rhs_cfgs.quant_block_size
+    )
+    limit = 8 if (fine_lhs_quant or tk < dims.size_k) else 32
+    return n_sub > limit
+
+  # If memory is STILL exceeded (or sub-block unroll cap hit), decrease tile_k.
+  if (
+      _gmm_vmem_estimate(tile_m, tile_n, tile_k) > vmem_limit_bytes
+      or _exceeds_subblock_cap(tile_k)
+  ):
     # Decrease tile_k until total memory fits in vmem limit and tile_k is valid.
     while (
         _gmm_vmem_estimate(tile_m, tile_n, tile_k) > vmem_limit_bytes
+        or _exceeds_subblock_cap(tile_k)
         or not _is_tile_k_quant_block_compatible(tile_k)
     ) and tile_k > num_lanes:
       num_k_tiles += 1
@@ -1971,7 +2047,30 @@ def calculate_tiling(
   # Each bucket adds a fully unrolled copy of the matmul body. On TPU8, the
   # larger VMEM allows tiles big enough that 3+ buckets can exceed instruction
   # memory, which can make the kernel >2x slower, so use fewer buckets there.
-  max_num_buckets = 2 if tpu_generation >= 8 else 4
+  num_q_subblocks = (
+      pl.cdiv(tile_k, rhs_cfgs.quant_block_size)
+      if (rhs_cfgs.has_scale and rhs_cfgs.quant_block_size is not None)
+      else 1
+  )
+  # On multi-K or fine-grained dynamic-LHS blockwise kernels (>= 4 post-matmul
+  # sub-blocks per tile), capping to 2 M-buckets prevents TPU IMEM thrashing.
+  is_multi_k = tile_k < dims.size_k
+  has_post_subblocks = (not is_pre_dequant_only) and num_q_subblocks >= 4
+  fine_lhs_quant_final = (
+      lhs_cfgs.should_quantize
+      and lhs_cfgs.quant_block_size is not None
+      and rhs_cfgs.quant_block_size is not None
+      and lhs_cfgs.quant_block_size <= rhs_cfgs.quant_block_size
+  )
+  max_num_buckets = (
+      2
+      if (
+          tpu_generation >= 8
+          or (is_multi_k and has_post_subblocks)
+          or (fine_lhs_quant_final and has_post_subblocks)
+      )
+      else 4
+  )
   bucket_base = tile_m
   # For transposed RHS (dlhs), cap tile_m at the average group size so tiles do
   # not pad and XLU-transpose rows past typical group boundaries. Keep full
@@ -2645,8 +2744,13 @@ def gmm_v2(
   scratch_shapes = [
       # partial_out_ref
       partial_out_shape,
-      # acc_ref
-      pltpu.VMEM((tiles.tile_m, acc_cols), cfgs.acc_dtype),
+      # acc_ref (minimal dummy allocation when num_k == 1 since acc_ref is dead)
+      pltpu.VMEM(
+          (tiles.tile_m, acc_cols)
+          if pl.cdiv(dims.size_k, tiles.tile_k) > 1
+          else (dims.size_lhs_sublane, num_lanes),
+          cfgs.acc_dtype,
+      ),
       # metadata_ref
       MetadataRef(
           gm_id_to_group_id=pltpu.SMEM((max_num_gm,), jnp.int32),
