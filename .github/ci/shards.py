@@ -808,6 +808,8 @@ SHARDS: ShardMap = {
         paths=(
             'tokamax/_src/ad_test.py',
             'tokamax/_src/batching_test.py',
+            'tokamax/_src/bench_diff_lib_test.py',
+            'tokamax/_src/benchmark_numerics_test.py',
             'tokamax/_src/benchmarking_test.py',
             'tokamax/_src/config_test.py',
             'tokamax/_src/gpu_utils_test.py',
