@@ -47,6 +47,7 @@ def _create_arg_spec(
           triangle_type=triangle_type,
       ),
       project=project,
+      name=f'{seq_len}_{channels}_{triangle_type}',
   )
 
 
