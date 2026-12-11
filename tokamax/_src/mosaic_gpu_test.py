@@ -27,6 +27,37 @@ from tokamax._src import gpu_utils
 from tokamax._src import mosaic_gpu as common
 
 
+_LDMATRIX_INT4 = plgpu.Layout.TILED(
+    plgpu.Tiling(((128, 32), (32, 32), (8, 32), (8,))),
+    warp_dims=(-7,),
+    lane_dims=(-3, -2),
+    vector_dim=-1,
+)
+_STMATRIX_FP8 = plgpu.Layout.TILED(
+    plgpu.Tiling(((128, 16), (32, 16), (8, 16), (4,))),
+    warp_dims=(-7,),
+    lane_dims=(-3, -2),
+    vector_dim=-1,
+)
+_SPLIT_LAYOUTS = dict(
+    tmem=(
+        plgpu.Layout.TCGEN05_TMEM_NATIVE(8),
+        plgpu.Layout.TCGEN05_TMEM_NATIVE(4),
+    ),
+    stmatrix=(_LDMATRIX_INT4, _STMATRIX_FP8),
+)
+
+
+def _even_odd_order(size: int, group: int) -> np.ndarray:
+  within = np.concatenate([np.arange(0, group, 2), np.arange(1, group, 2)])
+  return (np.arange(0, size, group)[:, None] + within).ravel()
+
+
+def _random_int4(shape: tuple[int, ...], seed: int) -> jax.Array:
+  x = jax.random.randint(jax.random.key(seed), shape, -8, 8, jnp.int8)
+  return x.astype(jnp.int4)
+
+
 class PallasMosaicGpuUtilsTest(parameterized.TestCase):
 
   def setUp(self):
@@ -127,6 +158,71 @@ class PallasMosaicGpuUtilsTest(parameterized.TestCase):
     actual = kernel(a_f8, b)
     ref = a_f8.astype(jnp.float32) @ b.astype(jnp.float32).T
     np.testing.assert_array_equal(actual, ref)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="tmem", split="tmem", group=8),
+      dict(testcase_name="stmatrix", split="stmatrix", group=32),
+  )
+  def test_encode_i4_as_biased_f8e4m3fn_deinterleaved(self, split, group):
+    in_layout, out_layout = _SPLIT_LAYOUTS[split]
+    shape = (128, 128)
+
+    @functools.partial(
+        plgpu.kernel,
+        out_type=jax.ShapeDtypeStruct(shape, jnp.float8_e4m3fn),
+    )
+    def kernel(x_ref, o_ref):
+      x = plgpu.load(x_ref, layout=in_layout, optimized=False)
+      x = common.int4_as_biased_f8e4m3fn_deinterleaved(x, in_layout, out_layout)
+      plgpu.store(o_ref, x, optimized=False)
+
+    x = _random_int4(shape, seed=2)
+    actual = kernel(x).astype(jnp.float32) * 512 - 8
+    order = _even_odd_order(shape[1], group)
+    np.testing.assert_array_equal(actual, x.astype(jnp.float32)[:, order])
+
+  def test_encode_i4_as_biased_f8e4m3fn_ldmatrix_stmatrix_smem(self):
+    shape = (128, 128)
+
+    @functools.partial(
+        plgpu.kernel,
+        out_type=jax.ShapeDtypeStruct(shape, jnp.float8_e4m3fn),
+        scratch_types=dict(
+            x_smem=common.tiled_swizzled_smem(shape, jnp.int4, swizzle=64),
+            o_smem=common.tiled_swizzled_smem(
+                shape, jnp.float8_e4m3fn, swizzle=64
+            ),
+            barrier=plgpu.Barrier(),
+        ),
+    )
+    def kernel(x_gmem, o_gmem, x_smem, o_smem, barrier):
+      plgpu.copy_gmem_to_smem(x_gmem, x_smem, barrier=barrier)
+      plgpu.barrier_wait(barrier)
+      x = plgpu.load(x_smem, layout=_LDMATRIX_INT4)
+      o_smem[...] = common.int4_as_biased_f8e4m3fn_deinterleaved(
+          x, _LDMATRIX_INT4, _STMATRIX_FP8
+      )
+      plgpu.commit_smem()
+      plgpu.copy_smem_to_gmem(o_smem, o_gmem)
+      plgpu.wait_smem_to_gmem(0)
+
+    x = _random_int4(shape, seed=3)
+    actual = kernel(x).astype(jnp.float32) * 512 - 8
+    order = _even_odd_order(shape[1], 32)
+    np.testing.assert_array_equal(actual, x.astype(jnp.float32)[:, order])
+
+  def test_encode_i4_as_biased_f8e4m3fn_deinterleaved_validation(self):
+    x = _random_int4((128, 128), seed=4)
+    with self.assertRaisesRegex(ValueError, "tile halved"):
+      common.int4_as_biased_f8e4m3fn_deinterleaved(
+          x, _LDMATRIX_INT4, plgpu.Layout.TCGEN05_TMEM_NATIVE(4)
+      )
+    with self.assertRaisesRegex(NotImplementedError, "8 consecutive"):
+      common.int4_as_biased_f8e4m3fn_deinterleaved(
+          x,
+          plgpu.Layout.TCGEN05_TMEM_NATIVE(4),
+          plgpu.Layout.TCGEN05_TMEM_NATIVE(2),
+      )
 
   def test_warp_map_when(self):
     @functools.partial(

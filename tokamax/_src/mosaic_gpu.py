@@ -372,6 +372,73 @@ def int4_as_biased_f8e4m3fn(
   return encode(x)
 
 
+def _validate_halved_out_layout(in_layout: Any, out_layout: Any) -> None:
+  """Validates `out_layout` is `in_layout` with every tile's last dim halved."""
+  in_mgpu = in_layout.to_mgpu()
+  if (
+      not isinstance(in_mgpu, mgpu.TiledLayout)
+      or in_mgpu.vector_dim != -1
+      or in_mgpu.vector_length != 8
+  ):
+    raise NotImplementedError(
+        f"{in_layout=} must hold 8 consecutive elements per register."
+    )
+  halved = tuple((*t[:-1], t[-1] // 2) for t in in_mgpu.tiling.tiles)
+  out_mgpu = out_layout.to_mgpu()
+  if (
+      not isinstance(out_mgpu, mgpu.TiledLayout)
+      or out_mgpu.tiling.tiles != halved
+      or out_mgpu.warp_dims != in_mgpu.warp_dims
+      or out_mgpu.lane_dims != in_mgpu.lane_dims
+      or out_mgpu.vector_dim != in_mgpu.vector_dim
+  ):
+    raise ValueError(
+        f"{out_layout=} must be {in_layout=} with the last dimension of every"
+        " tile halved."
+    )
+
+
+def int4_as_biased_f8e4m3fn_deinterleaved(
+    x: jax.Array, in_layout: Any, out_layout: Any
+) -> jax.Array:
+  """Like `int4_as_biased_f8e4m3fn` above, split to 4-element `out_layout`.
+
+  Calls `int4_as_biased_f8e4m3fn(x, in_layout, offline_permuted=True)` and
+  splits each 8-element register into two 4-element registers.
+
+  Args:
+    x: Packed `int4` array in `in_layout` (8 elements per register).
+    in_layout: Input `plgpu.Layout`.
+    out_layout: Output `plgpu.Layout`, equal to `in_layout` with every tile's
+      last dimension halved (e.g. `ldmatrix` int4 -> `stmatrix` FP8).
+
+  Returns:
+    Biased `f8e4m3fn` array in `out_layout`, with even elements before odd
+    elements within each column tile of `in_layout`.
+  """
+  _validate_halved_out_layout(in_layout, out_layout)
+  unpacked = int4_as_biased_f8e4m3fn(x, in_layout, offline_permuted=True)
+  return_type = plgpu.ShapeDtypeStruct(
+      x.shape, jnp.float8_e4m3fn, out_layout  # pyrefly: ignore[bad-argument-type]
+  )
+
+  @plgpu.inline_mgpu(arg_types=(in_layout,), return_type=return_type)
+  def split_halves(_, fa: mgpu.FragmentedArray):
+    halves = np.empty((*fa.registers.shape, 2), dtype=object)
+    for idx, reg in np.ndenumerate(fa.registers):
+      halves[(*idx, 0)] = mgpu.utils.vector_slice(reg, slice(0, 4))
+      halves[(*idx, 1)] = mgpu.utils.vector_slice(reg, slice(4, 8))
+    out_mgpu = out_layout.to_mgpu()
+    registers = np.moveaxis(halves, -1, x.ndim).reshape(
+        out_mgpu.registers_shape(x.shape)
+    )
+    return mgpu.FragmentedArray(
+        _registers=registers, _layout=out_mgpu, _is_signed=None
+    )
+
+  return split_halves(unpacked)
+
+
 def _get_smem_bytes(x: Any) -> int:
   """Returns the aligned SMEM usage in bytes for a single scratch item."""
   if isinstance(x, (plgpu.Barrier, plgpu.ClusterBarrier)):
