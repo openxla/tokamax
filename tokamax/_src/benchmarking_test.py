@@ -120,6 +120,22 @@ class BenchmarkingTest(parameterized.TestCase):
       )
       chex.assert_trees_all_close(dargs_fwd_vjp[:3], f_vjp(args_vjp)[0][:3])
 
+    with self.subTest('JVP correctness.'):
+      f_jvp, args_jvp = benchmarking.standardize_function(
+          f_orig, kwargs=kwargs, mode='jvp', seed=seed
+      )
+      out_jvp, dout_jvp = f_jvp(args_jvp)
+      chex.assert_trees_all_close(out_jvp, out_orig)
+
+      # The inputs are the tangents. The int32 `z` gets a `float0` tangent.
+      primals = (kwargs_init['x'], kwargs_init['y'])
+      _, expected_dout = jax.jvp(
+          lambda x, y: f_orig(x, y=y, z=kwargs_init['z'], square=square),
+          primals,
+          primals,
+      )
+      chex.assert_trees_all_close(dout_jvp, expected_dout)
+
   def test_standardize_function_with_batching(self):
     seed = 123
 
@@ -157,6 +173,14 @@ class BenchmarkingTest(parameterized.TestCase):
         f_orig(numerics.random_initialize(x_unbatched, seed=seed), y_concrete),
         f_unbatched(args_unbatched),
     )
+
+    with self.subTest('JVP with batching.'):
+      primals = (x_init, y_init)
+      expected = jax.jvp(f_vmap, primals, primals)
+      f_jvp, _ = benchmarking.standardize_function(
+          f_orig, x, y, mode='jvp', seed=None
+      )
+      chex.assert_trees_all_close(f_jvp(args), expected)
 
   @parameterized.parameters(benchmarking._TIMERS.keys())
   def test_compile_benchmark(self, method):
