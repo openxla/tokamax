@@ -1109,6 +1109,28 @@ class SmemBudgetTest(parameterized.TestCase):
     self.assertTrue(_resolve(8, row_group=True).live_group_walk)
     self.assertFalse(_resolve(8, row_group=False).live_group_walk)
 
+  @parameterized.parameters(
+      (None, 511, 512, True),
+      (None, 512, 512, False),
+      (None, 513, 512, False),
+      (gmm_plan.RoutingGmmPlan(live_group_walk=None), 511, 512, True),
+      (gmm_plan.RoutingGmmPlan(live_group_walk=True), 1024, 512, True),
+      (gmm_plan.RoutingGmmPlan(live_group_walk=False), 1, 512, False),
+  )
+  def test_should_use_live_group_walk(
+      self,
+      plan: gmm_plan.RoutingGmmPlan | None,
+      size_out_m: int,
+      num_global_groups: int,
+      expected: bool,
+  ):
+    self.assertEqual(
+        gmm_plan.should_use_live_group_walk(
+            plan, size_out_m=size_out_m, num_global_groups=num_global_groups
+        ),
+        expected,
+    )
+
 
 class SmemEstimateMatchesKernelTest(parameterized.TestCase):
   """Checks that smem_estimate equals the kernel's actual SMEM allocations."""

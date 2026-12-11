@@ -25,8 +25,10 @@ from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel as gmm
+from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import config
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
+from tokamax._src.ops.experimental.routing_moe.layer import routing_sort
 from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
 
@@ -123,16 +125,18 @@ def _routing_moe_local(
   # NOTE: Unlike topk, index sorting has to be done after all-gather to ensure
   # all shards have the same information.
   topk_indices_flat = topk_indices.flatten()
-  # One stable sort gives both the order of the routed rows and, as its sorted
-  # keys, the group of each sorted row (`row_group`), so the latter is free.
-  row_group, topk_argsort_indices = jax.lax.sort_key_val(
-      topk_indices_flat,
-      jnp.arange(topk_indices_flat.size, dtype=jnp.int32),
-      is_stable=True,
+  need_row_group = gmm_plan_lib.should_use_live_group_walk(
+      cfg.plan.gmm_plan,
+      size_out_m=topk_indices_flat.size,
+      num_global_groups=global_num_experts,
   )
-  group_sizes = jax.nn.one_hot(
-      topk_indices_flat, global_num_experts, dtype=jnp.int32
-  ).sum(axis=0)
+  row_group, topk_argsort_indices, group_sizes = (
+      routing_sort.sort_routing_indices(
+          topk_indices_flat,
+          global_num_experts,
+          need_row_group=need_row_group,
+      )
+  )
 
   # Step 5: Invoke GMM Gate and Up.
   gmm_res = gmm.routing_gmm(
