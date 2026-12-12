@@ -58,5 +58,95 @@
       "metadata": {},
       "peak_memory_mb": 4.466688
     }
+  },
+  "{\"x\":\"bf16[81920,4096]\",\"indices\":\"i32[81920]\",\"topk_weights\":\"bf16[81920]\",\"valid_rows_mask\":\"bool[81920]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 623.1362679973245,
+      "lower_time_ms": 13.272634008899331,
+      "evaluation_times_ms": [
+        2.69,
+        2.69,
+        2.69,
+        2.69,
+        2.689
+      ],
+      "metadata": {},
+      "peak_memory_mb": 767.197184
+    }
+  },
+  "{\"x\":\"bf16[48,4096]\",\"indices\":\"i32[40]\",\"topk_weights\":\"bf16[40]\",\"valid_rows_mask\":\"bool[40]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 70.54113699996378,
+      "lower_time_ms": 13.013181000133045,
+      "evaluation_times_ms": [
+        0.003,
+        0.003,
+        0.003,
+        0.003,
+        0.003
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1.28
+    }
+  },
+  "{\"x\":\"bf16[80,4096]\",\"indices\":\"i32[80]\",\"topk_weights\":\"bf16[80]\",\"valid_rows_mask\":\"bool[80]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 119.45747025310993,
+      "lower_time_ms": 16.61561895161867,
+      "evaluation_times_ms": [
+        0.003,
+        0.003,
+        0.003,
+        0.003,
+        0.003
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2.427392
+    }
+  },
+  "{\"x\":\"bf16[320,4096]\",\"indices\":\"i32[320]\",\"topk_weights\":\"bf16[320]\",\"valid_rows_mask\":\"bool[320]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 397.9136999696493,
+      "lower_time_ms": 16.614812426269054,
+      "evaluation_times_ms": [
+        0.009,
+        0.009,
+        0.009,
+        0.009,
+        0.009
+      ],
+      "metadata": {},
+      "peak_memory_mb": 9.704448
+    }
+  },
+  "{\"x\":\"bf16[640,4096]\",\"indices\":\"i32[640]\",\"topk_weights\":\"bf16[640]\",\"valid_rows_mask\":\"bool[640]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 250.77121332287788,
+      "lower_time_ms": 13.71253514662385,
+      "evaluation_times_ms": [
+        0.014,
+        0.014,
+        0.014,
+        0.014,
+        0.014
+      ],
+      "metadata": {},
+      "peak_memory_mb": 19.408896
+    }
+  },
+  "{\"x\":\"bf16[40960,4096]\",\"indices\":\"i32[40960]\",\"topk_weights\":\"bf16[40960]\",\"valid_rows_mask\":\"bool[40960]\",\"reduce_group_size\":10,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 590.6134080141783,
+      "lower_time_ms": 13.377529103308916,
+      "evaluation_times_ms": [
+        1.347,
+        1.346,
+        1.347,
+        1.346,
+        1.346
+      ],
+      "metadata": {},
+      "peak_memory_mb": 397.287424
+    }
   }
 }

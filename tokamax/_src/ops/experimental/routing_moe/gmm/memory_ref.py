@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Module that encapsulates memory references, BlockSpecs, and DMA logic."""
 
 import abc
@@ -326,10 +325,10 @@ class IndexBufferedRef(pltpu.BufferedRef):
   """Streams per-row routing indices from HBM into an SMEM ring buffer.
 
   This class is carefully designed to ensure downstream consumer object does
-  not need to know about implementations details about how indices are buffered.
+  not need to know about implementation details about how indices are buffered.
   To do so, we implement following core ideas.
 
-  1: Beside semaphore management, there is no concrete concept of "slots".
+  1: Besides semaphore management, there is no concrete concept of "slots".
     Each copy_in treats the buffer as a continuous memory space and performs
     write with respect to its global memory space without concerning which step
     that this copy_in is being invoked.
@@ -350,7 +349,7 @@ class IndexBufferedRef(pltpu.BufferedRef):
   Here is more concrete example:
 
   In below example, the maximum DMA transfer size is 2 elements and each
-  number indicate indices needed for each step.
+  number indicates indices needed for each step.
   | 0 1 | 1 2 | 2 3 | 3 4 | 4 5 |
 
   If we implement a naive ring buffer, at step 2, the data in SMEM will be
@@ -361,11 +360,11 @@ class IndexBufferedRef(pltpu.BufferedRef):
   1: When copy_in for the step 3 is being done in parallel, it will attempt
     to overwrite the data in "| 1 2 |" into "| 3 4 |" and cause numeric issues.
   2: To ensure local_row_offset + i does not trigger out-of-bound read, it
-    need to introduce idx[(offset + i) % total_buffer_size]
+    needs to introduce idx[(offset + i) % total_buffer_size]
 
   To combat this, we slightly overallocate the buffer than what is strictly
   necessary. For instance, at step 4, the data will look like this (note:
-  acutal allocation introduces even more padding but it was ultimately choosen
+  actual allocation introduces even more padding but it was ultimately chosen
   as it simplified many of the other core logics.)
   | 0 1 | 1 2 | 2 3 || 3 4 |
 
@@ -476,7 +475,7 @@ class IndexBufferedRef(pltpu.BufferedRef):
     pltpu.make_async_copy(copied, copied, sem_recvs.at[slot]).wait()
 
     if self.fetch_offset < 0:
-      # One of the unfortunate side-effect of piggy-backing on emit_pipeline
+      # One of the unfortunate side effect of piggy-backing on emit_pipeline
       # is that it fails to fetch a data for gm_id step because the last fetch
       # ends at (num_gm - 1) - fetch_offset. Therefore, we have to manually
       # perform fetch for the last gm_id.
@@ -562,13 +561,12 @@ class QuantStash:
         ratio=ratio,
     )
 
-  def _stash_slot(self, gm_id: jax.Array | int) -> jax.Array:
-    count = self.stash.shape[0]
-    # Tiles cycle through the stash slots, and adding count keeps the dividend
-    # non-negative when gm_id is -1.
-    return lax.rem(gm_id + count, count)
+  @property
+  def buffer_count(self) -> int:
+    """Number of VMEM stash ring slots."""
+    return int(self.stash.shape[0])
 
-  def store(self, value: jax.Array, gm_id: jax.Array | int) -> None:
+  def store(self, value: jax.Array, slot: jax.Array | int) -> None:
     """Computes quantization scales and stashes `value` and scales in VMEM."""
     quant = self.act_cfg.spec.quant
     assert isinstance(quant, spec_lib.LaneStridedQuantSpec)
@@ -576,10 +574,12 @@ class QuantStash:
     scale, inv_scale = quant_util.compute_scale(
         value, self.act_cfg.spec.dtype, quant
     )
-    slot = self._stash_slot(gm_id)
-    rows = value.shape[0]
+    rows, cols = value.shape
     stash_dtype = self.stash.dtype
-    chunks = jnp.split(value.astype(stash_dtype), self.stash.shape[1], axis=-1)
+    _, num_chunks, *chunk_shape = map(int, self.stash.shape)
+    total = num_chunks * layout_util.to_large_shape(chunk_shape)[1]
+    padded = jnp.pad(value.astype(stash_dtype), ((0, 0), (0, total - cols)))
+    chunks = jnp.split(padded, num_chunks, axis=-1)
     for chunk, chunk_value in enumerate(chunks):
       layout_util.store_large_to_compact(
           self.stash.at[slot, chunk, :rows], chunk_value
@@ -592,10 +592,9 @@ class QuantStash:
       self.inv_scale[slot, pl.ds(word, rows, stride=self.ratio)] = packed_inv
 
   def load_and_quantize_rows(
-      self, gm_id: jax.Array | int, first_row: int, num_rows: int
+      self, slot: jax.Array | int, first_row: int, num_rows: int
   ) -> tuple[list[jax.Array], jax.Array]:
     """Loads and quantizes `num_rows` stashed rows starting at `first_row`."""
-    slot = self._stash_slot(gm_id)
     lanes = self.scale.shape[-1]
     stash_dtype = self.stash.dtype
     stash_rows = pl.ds(self.ratio * first_row, self.ratio * num_rows)
@@ -670,7 +669,7 @@ class BranchlessBufferedRef(RoutingBufferedRef):
     window = self.cfg.idx_window
     n_id, *_ = self.metadata_ref.resolve(*grid_indices, dtype=jnp.uint32)
     # Buffer is divided into two where only even/odd n_id can use to avoid
-    # first step of n_id oveerwriting value of last step at n_id - 1.
+    # first step of n_id overwriting value of last step at n_id - 1.
     n_offset = lax.rem(n_id, jnp.uint32(window.num_buffers)) * jnp.uint32(
         window.buffer_size
     )
@@ -696,7 +695,10 @@ class BranchlessBufferedRef(RoutingBufferedRef):
     if self.quant_stash is None:
       super().write_vmem(vmem_ref, value, grid_indices)
     else:
-      self.quant_stash.store(value, grid_indices[1])
+      slot = self.metadata_ref.slot(
+          *grid_indices, self.quant_stash.buffer_count
+      )
+      self.quant_stash.store(value, slot)
 
   def _copy_in_row(
       self,
@@ -760,13 +762,19 @@ class BranchlessBufferedRef(RoutingBufferedRef):
       # quant_stash writes vmem_src right before the row DMAs below.
       vmem_src = pltpu.annotate(vmem_src, no_hazard_no_deps=True)
 
+    stash_slot = None
+    if self.quant_stash is not None:
+      stash_slot = self.metadata_ref.slot(
+          *grid_indices, self.quant_stash.buffer_count
+      )
     sublanes = self.cfg.tpu_info.num_sublanes
     for r in range(self.cfg.plan.tile_m):
       if self.quant_stash is not None and r % sublanes == 0:
+        assert stash_slot is not None
         # Quantizing sublanes rows at a time bounds the VREG live range and
         # lets row DMAs start before the full tile is quantized.
         q_chunks, scale = self.quant_stash.load_and_quantize_rows(
-            grid_indices[1], r, sublanes
+            stash_slot, r, sublanes
         )
         layout_util.store_compact_chunk(
             vmem_src, r, len(q_chunks), pltpu.bitcast(scale, jnp.uint32)
@@ -846,9 +854,14 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
   Attributes:
     recv_sem: DMA semaphore counting the rows this device receives from all
       devices.
+    sent_counts: Tuple of per-destination SMEM histograms of size `[size_ep]`
+      that tracks number of rows sent to each peer device.
+    remote_sem: Semaphore for receiving bitpacked counts from each peer device.
   """
 
   recv_sem: hijax.TransformedRef
+  sent_counts: tuple[hijax.TransformedRef, ...]
+  remote_sem: hijax.TransformedRef
 
   @classmethod
   @override
@@ -857,8 +870,20 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
 
   @classmethod
   @override
-  def output(cls, *args: Any, **kwargs: Any) -> Self:
-    return super().output(*args, recv_sem=pltpu.SemaphoreType.DMA(()), **kwargs)
+  def output(
+      cls, *args: Any, cfg: config.RoutingGmmConfig, **kwargs: Any
+  ) -> Self:
+    return super().output(
+        *args,
+        cfg=cfg,
+        recv_sem=pltpu.SemaphoreType.DMA(()),
+        sent_counts=tuple(
+            pltpu.SMEM((cfg.spec.size_ep,), jnp.int32)
+            for _ in range(cfg.plan.num_sent_slots)
+        ),
+        remote_sem=pltpu.SemaphoreType.REGULAR(()),
+        **kwargs,
+    )
 
   @override
   def _copy_out_row(
@@ -883,13 +908,17 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
     row = lax.rem(uidx, rows_per_dev).astype(jnp.int32)
     # Remote DMAs must use priority 0. A dead row may read a stale index, so
     # its empty DMA is aimed at a real device.
+    safe_dev = jnp.where(live, dev, 0)
     pltpu.make_async_remote_copy(
         src_ref=src_ref.at[pl.ds(src_row, size), pl.ds(0, cols_ds.size)],
         dst_ref=dst_ref.at[pl.ds(row, size), cols_ds],
         send_sem=self.sem_sends.at[slot],
         recv_sem=self.recv_sem,
-        device_id={axis: jnp.where(live, dev, 0)},
+        device_id={axis: safe_dev},
     ).start()
+    # Accumulation slot is selected statically to avoid RAW hazard latency.
+    count_ref = self.sent_counts[src_row % self.cfg.plan.num_sent_slots]
+    count_ref[safe_dev] += size
 
   @override
   def prologue(self) -> None:
@@ -898,18 +927,96 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
     axis, ep = self.cfg.spec.scatter.remote_axis, self.cfg.spec.size_ep
     assert axis is not None
 
-    def signal_all(sem):
-      for i in range(ep):
-        pl.semaphore_signal(sem, 1, device_id={axis: jnp.int32(i)})
-      pl.semaphore_wait(sem, ep)
+    barrier_sem = pltpu.get_barrier_semaphore()
+    for i in range(ep):
+      pl.semaphore_signal(barrier_sem, 1, device_id={axis: jnp.int32(i)})
 
-    signal_all(pltpu.get_barrier_semaphore())
-    pl.run_scoped(signal_all, pltpu.SemaphoreType.REGULAR)
+    @pl.loop(0, ep)
+    @jax.named_scope("init_count_ref")
+    def init_count_ref(i: jax.Array) -> None:
+      for count_ref in self.sent_counts:
+        count_ref[i] = jnp.int32(0)
+
+    # TODO: Perform wait just before first copy out and
+    # allow the wait to be overlapped with compute.
+    pl.semaphore_wait(barrier_sem, ep)
 
   @override
   def epilogue(self, dst_ref: hijax.TransformedRef) -> None:
+    assert self.cfg.spec.scatter is not None
+    axis, ep = self.cfg.spec.scatter.remote_axis, self.cfg.spec.size_ep
+    assert axis is not None
+
+    # Following algorithm signals remote devices with the number of rows it
+    # has sent using a single semaphore without needing a separate data buffer
+    # sized [num_devices] - which typically requires padding due DMA granularity
+    # alignment - and also a separate reduce sum operation after DMA wait.
+
+    # For simplicity, assume we have 8-bits semaphore (thus 7-bits for
+    # positive integers) on a system with 4 devices.
+    # Out of 7-bits, upper 3-bits (4 requires 3-bits to represent) are
+    # used for "device bits" while lower 4-bits are used for "num rows bits".
+
+    # bit 7: sign bits
+    # bits 6-4: device bits
+    # bits 0-3: num rows bits
+
+    # Step 1 - Signal: Each devices send signal to increment the destination
+    # semaphore by a following amount - which encodes the number of sent rows:
+    # bits: | 7 | 6 5 4 | 3 2 1 0 |
+    # data: | 0 | 0 0 1 | <rows>  |
+
+    # Step 2 - Wait: Each devices first wait until semaphore value has reached
+    # at least (num_devices << 4) - which is represented as below.
+    # bits: | 7 | 6 5 4 | 3 2 1 0 |
+    # data: | 0 | 1 0 0 | 0 0 0 0 |
+
+    # Because each devices MUST send data with value "0 0 1" for bits 6-4,
+    # those bits can only reach "1 0 0" iff all devices has sent a data.
+
+    # Step 3 - Read: After step 2, bit 6 of semaphore has been substracted and
+    # we are left with the following semaphore. Because it is guaranteed that
+    # all devices has written to this semaphore, we can safely read from this
+    # to get the total number of received rows.
+    # bits: | 7 | 6 5 4 | 3 2 1 0 |
+    # data: | 0 | 0 0 0 | <total> |
+
+    # NOTE: This means number of devices and number of maximum received rows
+    # are coupled. However, 31-bits give us plenty of room to work with. For
+    # instance, 2048 devices translate to 12-bits and thus leave us with
+    # 19-bits for row bits - which translates to 512k rows. And this can be
+    # optimized even further by excluding the signal to itself and only
+    # require 2047 - which translates to having 1024k rows available.
+
+    remote_shift = self.cfg.remote_sem_shift
+    @pl.loop(0, ep)
+    @jax.named_scope("send_remote_signal")
+    def send_remote_signal(i: jax.Array) -> None:
+      num_sent = sum(
+          (count_ref[i] for count_ref in self.sent_counts), jnp.int32(0)
+      )
+
+      # Remove redundant counting when N-tiling is applied.
+      if self.cfg.num_n > 1:
+        num_sent = lax.div(
+            num_sent.astype(jnp.uint32), jnp.uint32(self.cfg.num_n)
+        ).astype(jnp.int32)
+
+      # Step 1: pack the data and signal them.
+      packed = jnp.bitwise_or(jnp.int32(1 << remote_shift), num_sent)
+      pl.semaphore_signal(
+          self.remote_sem, packed, device_id={axis: jnp.int32(i)}
+      )
+
+    # Step 2: Wait until all devices has written to semaphore.
+    pl.semaphore_wait(self.remote_sem, jnp.int32(ep << remote_shift))
+    # Step 3: Read the data to get number of rows in the semaphore.
+    num_recv_rows = pl.semaphore_read(self.remote_sem)
+    # (Almost) No-op. Simply drain the semaphore.
+    pl.semaphore_wait(self.remote_sem, num_recv_rows)
+
     # Wait for every row owned here before the output is read.
-    recv = dst_ref.at[pl.ds(0, self.act_cfg.spec.row_size)]
+    recv = dst_ref.at[pl.ds(0, num_recv_rows)]
     pltpu.make_async_copy(recv, recv, self.recv_sem).wait()
 
 
@@ -1180,7 +1287,7 @@ class PipelineBlockSpecs:
 
   def get_index_spec(self) -> pl.BlockSpec:
     """Returns the BlockSpec for the routing index."""
-    # Single index buffer can houses not just one, but up-to entire
+    # Single index buffer can house not just one, but up-to entire
     # num_xo_buffers amount of data. Despite this, the consumer does not need
     # to know about this kind of additional padded allocation.
     block_shape = (self.cfg.plan.idx_buffer_size,)
@@ -1318,7 +1425,7 @@ def _make_index_bref(
       spec=block_specs.get_index_spec(),
       dtype_or_type=idx_ref.dtype,
       # IndexBufferedRef alternates two buffers by n. This ensures first tile
-      # of n + 1 never overwrites the last tile's n.
+      # of n + 1 never overwrites the last tile of n.
       buffer_count=cfg.plan.num_idx_buffers,
       cfg=cfg,
       metadata_ref=metadata_ref,

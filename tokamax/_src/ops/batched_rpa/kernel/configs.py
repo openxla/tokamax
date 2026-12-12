@@ -67,6 +67,8 @@ class ModelConfigs:
     sm_scale: Softmax scaling factor.
     soft_cap: Soft-capping threshold for attention logits.
     sliding_window: Size of the sliding attention window.
+    causal: If False, every query attends to all of its sequence's KV positions,
+      including later ones in the same step (e.g. DFlash draft blocks).
   """
 
   num_q_heads: int
@@ -76,6 +78,7 @@ class ModelConfigs:
   sm_scale: float = 1.0
   soft_cap: float | None = None
   sliding_window: int | None = None
+  causal: bool = True
 
   @property
   def num_q_heads_per_kv_head(self) -> int:
@@ -197,6 +200,7 @@ class ServingConfigs:
   return_lse: bool = False
   skip_kv_update: bool = False
   quantize_p: bool = False
+  has_page_bitmask: bool = False
 
   @property
   def matmuls_are_8bit(self) -> bool:
@@ -641,6 +645,15 @@ class RpaConfigs:
     return pl.cdiv(self.block.bkv_sz, self.serve.page_size)
 
   @property
+  def page_bitmask_vmem_shape(self) -> tuple[int, int, int]:
+    """VMEM slot shape `[batch, num_sublanes, num_lanes]` for page bitmasks.
+
+    Row 0 of each batch lane's sublane tile holds the `bkv_p <= num_lanes` page
+    words of the lane's current KV tile.
+    """
+    return (self.batch_size, self.layout.num_sublanes, self.layout.num_lanes)
+
+  @property
   def bkv_p_cache(self) -> int:
     if self.mode == RpaCase.PREFILL:
       return 0
@@ -648,6 +661,14 @@ class RpaConfigs:
 
   @property
   def bkv_p_new(self) -> int:
+    """Max new-KV page slots per tile (one `NewKvDma` record each).
+
+    0 when `skip_kv_update`: every token, including this step's, is read from
+    `kv_cache`, so no tile fetches new KV or writes it back, and the schedule
+    carries no `NewKvDma` records.
+    """
+    if self.serve.skip_kv_update:
+      return 0
     if self.mode == RpaCase.DECODE or self.block.bq_sz == 1:
       return min(self.serve.max_decode_bkv_p_new, self.bkv_p)
     return self.bkv_p
@@ -655,6 +676,21 @@ class RpaConfigs:
   @property
   def fuse_accum(self) -> bool:
     return self.mode == RpaCase.DECODE
+
+  @property
+  def use_fp8_p_scaling(self) -> bool:
+    """Whether to scale softmax P and l by 256x before casting P to FP8."""
+    kv_dtype = jnp.dtype(self.serve.dtype_kv)
+    return (
+        self.serve.quantize_p
+        # Per-token scaling multiplies p by v_scale before the FP8 cast in
+        # pv_step, where a 256x factor could overflow.
+        and not self.serve.per_token_scale
+        and jnp.issubdtype(kv_dtype, jnp.floating)
+        and kv_dtype.itemsize == 1
+        # Excludes float8_e4m3fnuz (max 240).
+        and float(jnp.finfo(kv_dtype).max) >= 256.0
+    )
 
   @property
   def use_base2_softmax(self) -> bool:
@@ -673,6 +709,11 @@ class RpaConfigs:
     return math.log2(math.e) if self.use_base2_softmax else 1.0
 
   @property
+  def fp8_p_scale(self) -> float:
+    """Scale factor on softmax P and l (256.0 when scaled, else 1.0)."""
+    return 256.0 if self.use_fp8_p_scaling else 1.0
+
+  @property
   def score_scale(self) -> float:
     """Static QK scale in natural units: sm_scale * scale_q * scale_k.
 
@@ -687,7 +728,13 @@ class RpaConfigs:
 
   @property
   def max_schedule_size_multiplier(self) -> int:
-    return self.serve.max_schedule_size_multiplier
+    multiplier = self.serve.max_schedule_size_multiplier
+    # Without the causal triangle, a prefill visits every KV tile for every Q
+    # tile: about twice the steps. DECODE queries end the sequence, so the
+    # causal bound already covers every KV tile and needs no extra room.
+    if not self.model.causal and self.mode == RpaCase.MIXED:
+      multiplier *= 2
+    return multiplier
 
   # Layout delegates (kept as convenience pass-throughs to self.layout).
 
@@ -774,6 +821,7 @@ class RpaConfigs:
       cu_q_lens: jax.Array,
       distribution: jax.Array,
       attention_sink: jax.Array | None = None,
+      page_bitmask: jax.Array | None = None,
   ):
     """Validate inputs to the RPA kernel statically."""
     layout = self.layout
@@ -881,9 +929,57 @@ class RpaConfigs:
             "Context Parallel does not support sliding window right now"
         )
 
+    # Non-causal attention: these features have no defined non-causal meaning.
+    if not self.model.causal:
+      if self.model.sliding_window is not None:
+        raise NotImplementedError(
+            "Non-causal attention does not support sliding window."
+        )
+      if self.serve.cp_group_size is not None:
+        raise NotImplementedError(
+            "Non-causal attention does not support Context Parallel."
+        )
+      if self.serve.attention_scope != AttentionScope.FULL:
+        raise NotImplementedError(
+            "Non-causal attention only supports AttentionScope.FULL."
+        )
+
     bkv_sz = self.block.bkv_sz
     page_size = self.serve.page_size
+    # Tokens map to pages and page offsets by shifting and masking with
+    # page_size_log2, which is exact only for power-of-2 page sizes.
+    if page_size & (page_size - 1):
+      raise NotImplementedError(
+          f"BatchedRPA expects a power-of-2 page size, got {page_size=}."
+      )
     if bkv_sz % page_size != 0:
       raise NotImplementedError(
           f"BatchedRPA expects {bkv_sz=} to be aligned to {page_size=}."
       )
+
+    if page_bitmask is not None:
+      if not self.serve.has_page_bitmask:
+        raise ValueError("page_bitmask requires has_page_bitmask=True.")
+      if not self.model.causal:
+        raise ValueError("page_bitmask requires use_causal_mask=True.")
+      if (
+          self.model.sliding_window is not None
+          or self.serve.attention_scope != AttentionScope.FULL
+      ):
+        raise NotImplementedError(
+            "page_bitmask only supports AttentionScope.FULL without a sliding"
+            " window."
+        )
+      if page_bitmask.dtype != jnp.int32:
+        raise ValueError(f"Expected {page_bitmask.dtype=} to be int32.")
+      if page_bitmask.shape != page_indices.shape:
+        raise ValueError(
+            f"Expected {page_bitmask.shape=} to equal {page_indices.shape=}."
+        )
+      if self.bkv_p > self.layout.num_lanes:
+        raise NotImplementedError(
+            f"page_bitmask supports at most {self.layout.num_lanes} pages per"
+            f" KV tile, got {self.bkv_p=}."
+        )
+    elif self.serve.has_page_bitmask:
+      raise ValueError("has_page_bitmask=True requires page_bitmask.")

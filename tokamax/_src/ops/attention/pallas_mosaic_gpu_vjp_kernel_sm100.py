@@ -18,7 +18,7 @@
 
 import functools
 import math
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import jax
 from jax import lax
@@ -34,8 +34,11 @@ from tokamax._src.ops import op
 from tokamax._src.ops.attention import base
 from tokamax._src.ops.attention import pallas_mosaic_gpu_common as common
 from tokamax._src.ops.attention import pallas_mosaic_gpu_vjp_common as vjp_common
+from tokamax._src.ops.attention import pallas_mosaic_gpu_vjp_kernel_sm100_cached_ds as cached_ds
 
 _SMEM_SIZE_LIMIT = 227 * 1024
+DEFAULT_MAX_WORKSPACE_BYTES = cached_ds.DEFAULT_MAX_WORKSPACE_BYTES
+Schedule = Literal["split_dq_dkv", "cached_ds"]
 _TCGEN05 = plgpu.Layout.TCGEN05
 _TCGEN05_COL = plgpu.Layout.TCGEN05.reduce(0)
 _TCGEN05_ROW = plgpu.Layout.TCGEN05.reduce(1)
@@ -51,8 +54,47 @@ class Config(vjp_common.Config):
     eltwise_stages: The number of pipeline stages for elementwise ops
       (bias/mask).
     residual_stages: The number of stages for residual data (m, l, delta).
+    schedule: Backward schedule: `split_dq_dkv` computes dQ and dK/dV in
+      separate kernels recomputing dS; `cached_ds` caches dS in HBM between the
+      dK/dV and dQ passes.
+    q_heads_per_chunk: Query heads sharing one cached dS buffer for `cached_ds`
+      (`None` chooses head and sequence macro-tiling within the op's
+      `max_workspace_bytes`).
   """
+
   residual_stages: pydantic.PositiveInt = 2
+  schedule: Schedule = "split_dq_dkv"
+  q_heads_per_chunk: pydantic.PositiveInt | None = None
+
+  def __post_init__(self):
+    blocks = (
+        self.block_q_dkv,
+        self.block_kv_dkv,
+        self.block_q_dq,
+        self.block_kv_dq,
+    )
+    if self.schedule == "split_dq_dkv":
+      if self.q_heads_per_chunk is not None:
+        raise ValueError(
+            "`q_heads_per_chunk` is only valid for `schedule='cached_ds'`."
+        )
+    elif self.schedule == "cached_ds":
+      if blocks != cached_ds.REQUIRED_BLOCKS:
+        raise ValueError(
+            f"`cached_ds` requires block sizes {cached_ds.REQUIRED_BLOCKS},"
+            f" got {blocks}."
+        )
+      if self.num_stages not in (2, 3):
+        raise ValueError(
+            "`cached_ds` requires `num_stages` in (2, 3), got"
+            f" {self.num_stages}."
+        )
+      if self.compute_wgs != 2 or self.residual_stages != 2:
+        raise ValueError(
+            "`cached_ds` requires `compute_wgs=2` and `residual_stages=2`,"
+            f" got compute_wgs={self.compute_wgs},"
+            f" residual_stages={self.residual_stages}."
+        )
 
 
 def _get_dq_scratch_shapes(
@@ -77,7 +119,7 @@ def _get_dq_scratch_shapes(
       k_smem=_tiled_smem((num_stages, block_kv, head_dim), k_dtype),
       v_smem=_tiled_smem((num_stages, block_kv, head_dim_out), v_dtype),
       s_tmem=plgpu.TMEM((block_q, block_kv), jnp.float32),
-      dp_ds_tmems=plgpu.RefUnion(
+      dp_ds_tmems=mgpu_lib.RefUnion(
           plgpu.TMEM((block_q, block_kv), jnp.float32),
           plgpu.TMEM((block_q, block_kv), k_dtype, packed=True),
       ),
@@ -141,11 +183,11 @@ def _get_dkv_scratch_shapes(
       v_smem=_tiled_smem((block_kv, head_dim_out), v_dtype),
       q_smem=_tiled_smem((num_stages, block_q, head_dim), q_dtype),
       do_smem=_tiled_smem((num_stages, block_q, head_dim_out), dout_dtype),
-      s_p_tmems=plgpu.RefUnion(
+      s_p_tmems=mgpu_lib.RefUnion(
           plgpu.TMEM((block_kv, block_q), jnp.float32),
           plgpu.TMEM((block_kv, block_q), dout_dtype, packed=True),
       ),
-      dp_ds_tmems=plgpu.RefUnion(
+      dp_ds_tmems=mgpu_lib.RefUnion(
           plgpu.TMEM((block_kv, block_q), jnp.float32),
           plgpu.TMEM((block_kv, block_q), q_dtype, packed=True),
       ),
@@ -185,7 +227,12 @@ def _get_dkv_scratch_shapes(
   return shapes
 
 
-def get_autotuning_configs(ba: op.BoundArguments) -> set[Config]:
+def get_autotuning_configs(
+    ba: op.BoundArguments,
+    *,
+    max_workspace_bytes: int,
+) -> set[Config]:
+  """Returns the SM100 VJP autotuning config space for `ba`."""
   args_dict = getattr(ba, "arguments", {})
 
   def _get(name, pos):
@@ -213,7 +260,7 @@ def get_autotuning_configs(ba: op.BoundArguments) -> set[Config]:
   q_k_prec = precision[0] if precision is not None and precision != -1 else None
   v_prec = precision[1] if precision is not None and precision != -1 else None
 
-  mask, *_ = jax.eval_shape(
+  mask, _, k_start, _ = jax.eval_shape(
       common.decompose_mask, mask_obj, q, k, q_indices, k_indices
   )
 
@@ -290,6 +337,57 @@ def get_autotuning_configs(ba: op.BoundArguments) -> set[Config]:
         break
     if configs:
       break
+  seq_q, num_q_heads, orig_head_dim = q.shape[-3:]
+  seq_kv, num_kv_heads = k.shape[-3], k.shape[-2]
+  orig_head_dim_out = v.shape[-1]
+  batch_size = max(math.prod(q.shape[:-3]), 1)
+  max_kv_window = (
+      static_kv_window(mask_obj, q_indices, k_indices)
+      if k_start is not None
+      else None
+  )
+
+  if cached_ds.is_supported_shape(
+      seq_q=seq_q,
+      seq_kv=seq_kv,
+      head_dim=orig_head_dim,
+      head_dim_out=orig_head_dim_out,
+      q_dtype=q_dtype,
+      k_dtype=k_dtype,
+      v_dtype=v_dtype,
+      dout_dtype=dout_dtype,
+      bias=bias,
+      mask=mask,
+      ds_dtype=ds_dtype,
+  ) and cached_ds.fits_workspace_budget(
+      batch_size=batch_size,
+      max_workspace_bytes=max_workspace_bytes,
+  ):
+    block_q_dkv, block_kv_dkv, block_q_dq, block_kv_dq = (
+        cached_ds.REQUIRED_BLOCKS
+    )
+    for chunk in cached_ds.autotuning_q_head_chunks(
+        num_q_heads,
+        num_kv_heads,
+        seq_q=seq_q,
+        seq_kv=seq_kv,
+        batch_size=batch_size,
+        max_workspace_bytes=max_workspace_bytes,
+        max_kv_window=max_kv_window,
+    ):
+      for num_stages in (2, 3):
+        configs.add(
+            Config(
+                block_q_dkv=block_q_dkv,
+                block_kv_dkv=block_kv_dkv,
+                block_q_dq=block_q_dq,
+                block_kv_dq=block_kv_dq,
+                num_stages=num_stages,
+                schedule="cached_ds",
+                q_heads_per_chunk=chunk,
+            )
+        )
+
   if not configs:
     raise ValueError(
         "Could not find any SM100 dual kernel configuration that fits in"
@@ -300,14 +398,19 @@ def get_autotuning_configs(ba: op.BoundArguments) -> set[Config]:
   return configs
 
 
-def get_heuristics_config(ba: op.BoundArguments) -> Config:
+def get_heuristics_config(
+    ba: op.BoundArguments,
+    *,
+    max_workspace_bytes: int,
+) -> Config:
   """Returns a heuristic configuration for flash attention VJP on SM100 GPUs."""
-  configs = get_autotuning_configs(ba)
+  configs = get_autotuning_configs(ba, max_workspace_bytes=max_workspace_bytes)
   if len(configs) == 1:
     return next(iter(configs))
 
   def _score(c: Config):
-    return (c.num_stages, c.residual_stages)
+    priority = {"split_dq_dkv": 0, "cached_ds": 1}[c.schedule]
+    return (priority, c.q_heads_per_chunk or 0, c.num_stages, c.residual_stages)
 
   return max(configs, key=_score)
 
@@ -966,6 +1069,20 @@ def _pad_maybe_bcast(x, m, axis):
   return shape_lib.pad_to_next_multiple_of(x, m, axis)
 
 
+def static_kv_window(mask_obj, q_indices, k_indices) -> int | None:
+  """Returns the static sliding-window width if enforced by `mask_obj`."""
+  if (
+      mask_obj is not None
+      and mask_obj.causal_mask is not None
+      and q_indices is None
+      and k_indices is None
+  ):
+    ws = mask_obj.causal_mask.window_size
+    if isinstance(ws, int) and not isinstance(ws, bool) and ws > 0:
+      return ws
+  return None
+
+
 @jaxtyping.jaxtyped
 def flash_attention_vjp_kernel(
     q: Float[Array, "T H D"],
@@ -976,14 +1093,17 @@ def flash_attention_vjp_kernel(
     dout: Float[Array, "T H d"],
     bias: Float[Array, "#H #T #t"] | None,
     mask: Bool[Array, "#H #T #t"] | None,
-    k_start: Int[Array, "#H #T"] | None,
-    k_end: Int[Array, "#H #T"] | None,
+    k_start: Int[Array, "#H #T"] | Int[Array, "#h #T"] | None,
+    k_end: Int[Array, "#H #T"] | Int[Array, "#h #T"] | None,
     *,
     logits_scale: float,
     logits_soft_cap: float | None,
     is_causal: bool,
     ds_dtype: jax.typing.DTypeLike | None,
     config: Config,
+    batch_size: int = 1,
+    max_workspace_bytes: int = DEFAULT_MAX_WORKSPACE_BYTES,
+    max_kv_window: int | None = None,
 ) -> tuple[
     Float[Array, "T H D"],  # dq
     Float[Array, "t h D"],  # dk
@@ -993,6 +1113,52 @@ def flash_attention_vjp_kernel(
   """SM100 Pallas Mosaic GPU Flash Attention VJP."""
   orig_q_seq_len, _, orig_head_dim = q.shape
   orig_kv_seq_len, _, orig_head_dim_out = v.shape
+
+  if config.schedule == "cached_ds":
+    if not cached_ds.is_supported_shape(
+        seq_q=orig_q_seq_len,
+        seq_kv=orig_kv_seq_len,
+        head_dim=orig_head_dim,
+        head_dim_out=orig_head_dim_out,
+        q_dtype=q.dtype,
+        k_dtype=k.dtype,
+        v_dtype=v.dtype,
+        dout_dtype=dout.dtype,
+        bias=bias,
+        mask=mask,
+        ds_dtype=ds_dtype,
+    ):
+      raise NotImplementedError("Inputs are not supported by `cached_ds`.")
+    if k_start is None:
+      # A window bounds the dS buffer only when `k_start` enforces it.
+      max_kv_window = None
+    required_heads = (
+        1 if config.q_heads_per_chunk is None else config.q_heads_per_chunk
+    )
+    if not cached_ds.fits_workspace_budget(
+        q_heads_per_chunk=required_heads,
+        batch_size=batch_size,
+        max_workspace_bytes=max_workspace_bytes,
+    ):
+      raise NotImplementedError("`cached_ds` exceeds `max_workspace_bytes`.")
+    return cached_ds.flash_attention_vjp_kernel(
+        q,
+        k,
+        v,
+        residuals,
+        out,
+        dout,
+        k_start,
+        k_end,
+        logits_scale=logits_scale,
+        logits_soft_cap=logits_soft_cap,
+        is_causal=is_causal,
+        num_stages=config.num_stages,
+        q_heads_per_chunk=config.q_heads_per_chunk,
+        batch_size=batch_size,
+        max_workspace_bytes=max_workspace_bytes,
+        max_kv_window=max_kv_window,
+    )
 
   block_q_dq = config.block_q_dq
   block_kv_dq = config.block_kv_dq
@@ -1009,7 +1175,15 @@ def flash_attention_vjp_kernel(
   v = shape_lib.pad_to_next_multiple_of(v, pad_kv, -3)
 
   # TODO: Avoid broadcast.
-  bcast = lambda x: jnp.broadcast_to(x, (q.shape[-2], orig_q_seq_len))
+  def bcast(x):
+    if (
+        x.shape[0] != 1
+        and x.shape[0] == k.shape[-2]
+        and k.shape[-2] != q.shape[-2]
+    ):
+      x = jnp.repeat(x, q.shape[-2] // k.shape[-2], axis=0)
+    return jnp.broadcast_to(x, (q.shape[-2], orig_q_seq_len))
+
   k_start = None if k_start is None else bcast(k_start)
   k_end = None if k_end is None else bcast(k_end)
   if mask is not None:

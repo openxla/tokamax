@@ -25,6 +25,7 @@ from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_bitcast
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -82,12 +83,12 @@ class GmmCase:
   @property
   def x_compact(self) -> arg.ActivationWrapper[jax.Array]:
     """`x` in the compact layout."""
-    return helper_reference.xla_input_pack(self.x)
+    return helper_reference.reference_input_pack(self.x)
 
   @property
   def x_sorted_compact(self) -> arg.ActivationWrapper[jax.Array]:
     """`x_sorted` in the compact layout."""
-    return helper_reference.xla_input_pack(self.x_sorted)
+    return helper_reference.reference_input_pack(self.x_sorted)
 
   @classmethod
   def make_case(
@@ -100,7 +101,6 @@ class GmmCase:
       num_skipped: int = 0,
       balanced_ep: int | None = None,
       has_bias: bool = False,
-      fused_up_and_down: bool = False,
       weight_only: bool = False,
   ) -> Self:
     """Builds the layer inputs of `case` for the shard at `group_offset`."""
@@ -109,7 +109,6 @@ class GmmCase:
     )
     helper_util.check_gmm_supported(
         case,
-        fused_up_and_down=fused_up_and_down,
         w_dtype=effective_w_dtype,
         weight_only=weight_only,
     )
@@ -157,7 +156,9 @@ class GmmCase:
             layer_inputs.w2,
             quantize=quant_w2 or quant_shape,
             **local,
-            quant_block_size=shape.w_quant_block_size,
+            quant_block_size=helper_inputs.resolve_quant_block_size(
+                shape.w_quant_block_size, shape.intermediate_size
+            ),
             quant_dtype=shape.w_dtype,
             bias=layer_inputs.w2_bias,
         ),
@@ -169,45 +170,64 @@ class GmmCase:
 
 def to_large_layout(out: arg.ActivationWrapper[jax.Array]) -> jax.Array:
   """Reshapes `out` to the `[rows, cols]` layout."""
-  return out.data.reshape(out.spec.large_shape)
+  rows, cols = out.spec.large_shape
+  return out.data.reshape(rows, -1)[:, :cols]
 
 
-def split_scaled_rows(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+def split_scaled_rows(
+    x: jax.Array, *, num_blocks: int = 1
+) -> tuple[jax.Array, jax.Array]:
   """Splits compact quantized output rows into payload values and f32 scales.
 
   Args:
-    x: Compact output array of shape `[m, chunks + 1, 4, lanes]` from
+    x: Compact output array of shape `[m, chunks + num_blocks, 4, lanes]` from
       `routing_gmm`.
+    num_blocks: Number of lane-strided quantization blocks per row (`num_n`).
 
   Returns:
     A `(payload, scales)` pair where `payload` has shape `[m, chunks * 4 *
-    lanes]` with dtype `x.dtype` and `scales` has shape `f32[m, lanes]`.
+    lanes]` with dtype `x.dtype` and `scales` has shape `f32[m, lanes]` when
+    `num_blocks == 1` or `f32[m, num_blocks, lanes]` otherwise.
   """
-  # The scale bytes are not fp8 values: moved as fp8, a NaN-pattern byte may
-  # come back canonicalized, so they are bytes from the start.
-  scale_bytes = jax.lax.bitcast_convert_type(x, jnp.uint8)[:, -1]
-  scales = jax.lax.bitcast_convert_type(
-      jnp.swapaxes(scale_bytes, 1, 2), jnp.float32
+  m, total_chunks, packing, lanes = x.shape
+  block_chunks = total_chunks // num_blocks
+  raw_u = helper_bitcast.bitcast(x, jnp.uint8)
+  blocks = raw_u.reshape(m, num_blocks, block_chunks, packing, lanes)
+  scale_bytes = blocks[:, :, -1]
+  scales = helper_bitcast.bitcast(jnp.swapaxes(scale_bytes, 2, 3), jnp.float32)
+  payload = helper_bitcast.bitcast(
+      blocks[:, :, :-1].reshape(m, -1, packing, lanes), x.dtype
   )
-  payload = x[:, :-1]
+  if num_blocks == 1:
+    scales = scales[:, 0]
   return payload.reshape(layout_util.to_large_shape(payload.shape)), scales
 
 
-def dequantize_rows(x: jax.Array) -> jax.Array:
+def dequantize_rows(
+    x: jax.Array, *, num_blocks: int = 1, col_size: int | None = None
+) -> jax.Array:
   """Dequantizes compact `routing_gmm` output rows to `f32[m, cols]`.
 
   Args:
-    x: Compact output array of shape `[m, chunks + 1, 4, lanes]` from
+    x: Compact output array of shape `[m, chunks + num_blocks, 4, lanes]` from
       `routing_gmm`.
+    num_blocks: Number of lane-strided quantization blocks per row (`num_n`).
+    col_size: Logical column width to slice to, or `None` to keep all padded
+      compact payload columns.
 
   Returns:
-    Dequantized `f32[m, cols]` array where column `c` is scaled by lane
-    `c % lanes`.
+    Dequantized `f32[m, cols]` array where column `c` in block `b` is scaled by
+    lane `c % lanes` of block `b`.
   """
-  payload, scales = split_scaled_rows(x)
-  m, lanes = scales.shape
-  chunks = payload.astype(jnp.float32).reshape(m, -1, lanes)
-  return (chunks * scales[:, None, :]).reshape(m, -1)
+  payload, scales = split_scaled_rows(x, num_blocks=num_blocks)
+  m, lanes = x.shape[0], x.shape[-1]
+  if num_blocks == 1:
+    chunks = payload.astype(jnp.float32).reshape(m, -1, lanes)
+    deq = (chunks * scales[:, None, :]).reshape(m, -1)
+  else:
+    chunks = payload.astype(jnp.float32).reshape(m, num_blocks, -1, lanes)
+    deq = (chunks * scales[:, :, None, :]).reshape(m, -1)
+  return deq if col_size is None else deq[:, :col_size]
 
 
 @jax.jit(
@@ -227,6 +247,8 @@ def sharded_gmm_unpermute(
     scatter_indices: jax.Array,
     *,
     mesh: sharding.Mesh,
+    gather_indices: jax.Array | None = None,
+    row_group: jax.Array | None = None,
     topk: int | None = None,
     remote_scatter: bool = True,
     all_to_all: bool = False,
@@ -245,7 +267,9 @@ def sharded_gmm_unpermute(
       w: jax.Array,
       group_sizes: jax.Array,
       offset: jax.Array,
+      gather_indices: jax.Array | None,
       scatter_indices: jax.Array,
+      row_group: jax.Array | None,
   ) -> jax.Array:
     out_format = None
     if out_dtype is not None:
@@ -255,11 +279,18 @@ def sharded_gmm_unpermute(
           else None
       )
       out_format = out_format_lib.ActivationFormat(dtype=out_dtype, quant=quant)
+    gather = (
+        None
+        if gather_indices is None
+        else arg.RoutingWrapper.create(gather_indices)
+    )
     out = kernel.routing_gmm(
         x,
         arg.SingleWeightWrapper.create(w),
         group_sizes,
+        row_group=row_group,
         group_offset=offset,
+        gather=gather,
         scatter=arg.RoutingWrapper.create(
             scatter_indices, remote_axis=remote_axis
         ),
@@ -279,7 +310,15 @@ def sharded_gmm_unpermute(
   return jax.shard_map(
       unpermute,
       mesh=mesh,
-      in_specs=(P(), P(axis), P(), P(axis), P()),
+      in_specs=(
+          P(),
+          P(axis),
+          P(),
+          P(axis),
+          None if gather_indices is None else P(),
+          P(),
+          None if row_group is None else P(),
+      ),
       out_specs=P(axis),
       check_vma=False,
-  )(x, w, group_sizes, group_offset, scatter_indices)
+  )(x, w, group_sizes, group_offset, gather_indices, scatter_indices, row_group)

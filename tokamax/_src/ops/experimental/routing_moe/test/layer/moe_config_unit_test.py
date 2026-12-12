@@ -21,120 +21,90 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from jax import sharding
 import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.layer import config as moe_config
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan
-
-P = sharding.PartitionSpec
+from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec_lib
 
 
 def _make_config(
     *,
-    ep_axis: str | None = "ep",
-    tp_axis: str | None = "tp",
+    ep_axis: tensor_spec.AxisSpec = "ep",
+    tp_axis: tensor_spec.AxisSpec = "tp",
     use_sp: bool = False,
     reduce_output: bool = True,
     remote_scatter: bool = False,
-    w1_scale_shape: tuple[int, ...] | None = None,
-    w2_scale_shape: tuple[int, ...] | None = None,
+    mesh_shape: tuple[int, ...] | None = None,
     axis_names: tuple[str, ...] = ("ep", "tp"),
+    num_tokens: int = 16,
 ) -> moe_config.RoutingMoEConfig:
-  mesh = sharding.AbstractMesh((2,) * len(axis_names), axis_names)
-  resolved = moe_plan.ResolvedMoEPlan.create(
-      moe_plan.RoutingMoEPlan(remote_scatter=remote_scatter),
-      x_dtype=jnp.bfloat16,
-  )
-  return moe_config.RoutingMoEConfig.create(
-      tp_axis=tp_axis,
+  if mesh_shape is None:
+    mesh_shape = (2,) * len(axis_names)
+  mesh = sharding.AbstractMesh(mesh_shape, axis_names)
+  spec = moe_spec_lib.RoutingMoESpec.create(
+      x=tensor_spec.ActivationSpec(
+          row_size=num_tokens,
+          col_size=512,
+          dtype=jnp.dtype(jnp.bfloat16),
+          quant=None,
+      ),
+      topk=2,
+      w1=tensor_spec.WeightSpec(
+          group_size=4,
+          in_size=512,
+          out_size=256,
+          dtype=jnp.dtype(jnp.bfloat16),
+          quant=None,
+          has_bias=False,
+          fused_gate_up=True,
+      ),
+      w2=tensor_spec.WeightSpec(
+          group_size=4,
+          in_size=128,
+          out_size=512,
+          dtype=jnp.dtype(jnp.bfloat16),
+          quant=None,
+          has_bias=False,
+          fused_gate_up=False,
+      ),
+      activation="silu",
+      mesh=mesh,
       ep_axis=ep_axis,
+      tp_axis=tp_axis,
       use_sp=use_sp,
       reduce_output=reduce_output,
-      activation="silu",
-      plan=resolved,
-      mesh=mesh,
-      w1_scale_shape=w1_scale_shape,
-      w2_scale_shape=w2_scale_shape,
   )
+  resolved = moe_plan.ResolvedMoEPlan.create(
+      moe_plan.RoutingMoEPlan(remote_scatter=remote_scatter),
+      spec=spec,
+  )
+  return moe_config.RoutingMoEConfig(spec=spec, plan=resolved)
 
 
 class RoutingMoEConfigTest(parameterized.TestCase):
 
-  def test_weight_and_bias_pspecs(self):
-    cfg = _make_config()
-    self.assertEqual(cfg.w1_pspec, P("ep", None, "tp"))
-    self.assertEqual(cfg.w2_pspec, P("ep", "tp", None))
-    self.assertEqual(cfg.w1_bias_pspec, P("ep", None, "tp"))
-    self.assertEqual(cfg.w2_bias_pspec, P("ep", None, None))
-    self.assertEqual(cfg.ep_shard_idx_pspec, P("ep"))
-
-  @parameterized.named_parameters(
-      dict(
-          testcase_name="unquantized",
-          w1_scale_shape=None,
-          w2_scale_shape=None,
-          expected_w1=P("ep", None, None, "tp"),
-          expected_w2=P("ep", None, None, None),
-      ),
-      dict(
-          testcase_name="per_channel_4d",
-          w1_scale_shape=(4, 1, 1, 256),
-          w2_scale_shape=(4, 1, 1, 512),
-          expected_w1=P("ep", None, None, "tp"),
-          expected_w2=P("ep", None, None, None),
-      ),
-      dict(
-          testcase_name="subchannel_4d",
-          w1_scale_shape=(4, 2, 1, 256),
-          w2_scale_shape=(4, 2, 1, 512),
-          expected_w1=P("ep", None, None, "tp"),
-          expected_w2=P("ep", "tp", None, None),
-      ),
-      dict(
-          testcase_name="block_scaled_3d",
-          w1_scale_shape=(4, 16, 256),
-          w2_scale_shape=(4, 16, 512),
-          expected_w1=P("ep", None, "tp"),
-          expected_w2=P("ep", "tp", None),
-      ),
-  )
-  def test_scale_pspecs(
-      self,
-      *,
-      w1_scale_shape: tuple[int, ...] | None,
-      w2_scale_shape: tuple[int, ...] | None,
-      expected_w1: sharding.PartitionSpec,
-      expected_w2: sharding.PartitionSpec,
-  ):
+  def test_multi_axis_interleaved_output_collective(self):
     cfg = _make_config(
-        w1_scale_shape=w1_scale_shape, w2_scale_shape=w2_scale_shape
+        ep_axis=("ep0", "ep1"),
+        tp_axis=("tp0", "tp1"),
+        mesh_shape=(2, 2, 2, 2),
+        axis_names=("tp0", "ep0", "tp1", "ep1"),
+        use_sp=True,
     )
-    self.assertEqual(cfg.w1_scale_pspec, expected_w1)
-    self.assertEqual(cfg.w2_scale_pspec, expected_w2)
+    self.assertEqual(
+        cfg.output_collective, moe_config.OutputCollective.REDUCE_SCATTER
+    )
 
-  @parameterized.named_parameters(
-      dict(
-          testcase_name="bad_w1_scale_rank",
-          w1_scale_shape=(4, 256),
-          w2_scale_shape=None,
-          expected_regex="Expected w1_scale to have rank 3 or 4",
-      ),
-      dict(
-          testcase_name="bad_w2_scale_rank",
-          w1_scale_shape=None,
-          w2_scale_shape=(4, 1, 1, 1, 512),
-          expected_regex="Expected w2_scale to have rank 3 or 4",
-      ),
-  )
-  def test_invalid_scale_rank_raises_value_error(
-      self,
-      *,
-      w1_scale_shape: tuple[int, ...] | None,
-      w2_scale_shape: tuple[int, ...] | None,
-      expected_regex: str,
-  ):
-    with self.assertRaisesRegex(ValueError, expected_regex):
-      _make_config(
-          w1_scale_shape=w1_scale_shape, w2_scale_shape=w2_scale_shape
-      )
+  def test_remote_scatter_allows_tuple_ep_and_size_one_tp(self):
+    cfg = _make_config(
+        ep_axis=("ep0", "ep1"),
+        tp_axis=("tp",),
+        mesh_shape=(2, 2, 1),
+        axis_names=("ep0", "ep1", "tp"),
+        use_sp=True,
+        remote_scatter=True,
+    )
+    self.assertEqual(cfg.output_collective, moe_config.OutputCollective.NONE)
 
   def test_output_collective_modes(self):
     self.assertEqual(
@@ -161,54 +131,57 @@ class RoutingMoEConfigTest(parameterized.TestCase):
         ).output_collective,
         moe_config.OutputCollective.NONE,
     )
-
-  def test_tp_before_ep_in_hybrid_mesh_raises_not_implemented(self):
-    with self.assertRaisesRegex(
-        NotImplementedError, "ep_axis comes before tp_axis"
-    ):
-      _make_config(axis_names=("tp", "ep"))
+    self.assertEqual(
+        _make_config(
+            ep_axis=None, tp_axis=None, use_sp=True, reduce_output=True
+        ).output_collective,
+        moe_config.OutputCollective.NONE,
+    )
 
   @parameterized.named_parameters(
       dict(
-          testcase_name="bad_w1_scale_rank",
-          updates=dict(w1_scale_shape=(4, 256)),
-          exc=ValueError,
-          expected_regex="Expected w1_scale to have rank 3 or 4",
-      ),
-      dict(
-          testcase_name="bad_w2_scale_rank",
-          updates=dict(w2_scale_shape=(4, 1, 1, 1, 512)),
-          exc=ValueError,
-          expected_regex="Expected w2_scale to have rank 3 or 4",
-      ),
-      dict(
           testcase_name="remote_scatter_without_ep",
-          updates=dict(ep_axis=None),
+          spec_updates=dict(ep_axis=()),
           exc=ValueError,
           expected_regex="remote_scatter requires ep_axis",
       ),
       dict(
           testcase_name="remote_scatter_with_tp",
-          updates=dict(tp_axis="tp"),
+          spec_updates=dict(tp_axis=("tp",)),
           exc=NotImplementedError,
           expected_regex="remote_scatter with hybrid parallelism",
       ),
       dict(
           testcase_name="remote_scatter_without_reduce_output",
-          updates=dict(reduce_output=False),
+          spec_updates=dict(reduce_output=False),
           exc=ValueError,
           expected_regex="remote_scatter cannot be True when reduce_output",
+      ),
+      dict(
+          testcase_name="remote_scatter_tokens_not_divisible_by_ep",
+          spec_updates=dict(
+              x=tensor_spec.ActivationSpec(
+                  row_size=5,
+                  col_size=512,
+                  dtype=jnp.dtype(jnp.bfloat16),
+                  quant=None,
+              ),
+          ),
+          exc=ValueError,
+          expected_regex="num_tokens .* must divide evenly across ep_size",
       ),
   )
   def test_replace_validates_in_post_init(
       self,
-      updates: dict[str, Any],
+      spec_updates: dict[str, Any],
       exc: type[Exception],
       expected_regex: str,
   ):
     cfg = _make_config(tp_axis=None, remote_scatter=True)
     with self.assertRaisesRegex(exc, expected_regex):
-      dataclasses.replace(cfg, **updates)
+      dataclasses.replace(
+          cfg, spec=dataclasses.replace(cfg.spec, **spec_updates)
+      )
 
 
 if __name__ == "__main__":

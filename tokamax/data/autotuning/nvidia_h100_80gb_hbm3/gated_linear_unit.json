@@ -3149,7 +3149,21 @@
       "peak_memory_mb": 30064.902144
     }
   },
-  "{\"x\":\"bf16[4096,4096,128]\",\"weights\":\"bf16[128,2,512]\",\"activation\":\"jax._src.nn.functions.silu\",\"precision\":\"BF16_BF16_F32\",\"return_residuals\":false}": {},
+  "{\"x\":\"bf16[4096,4096,128]\",\"weights\":\"bf16[128,2,512]\",\"activation\":\"jax._src.nn.functions.silu\",\"precision\":\"BF16_BF16_F32\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 423.27291425317526,
+      "lower_time_ms": 17.073800321668386,
+      "evaluation_times_ms": [
+        33.857071,
+        33.858351,
+        33.85739,
+        33.862733999999996,
+        33.859118
+      ],
+      "metadata": {},
+      "peak_memory_mb": 55868.653568
+    }
+  },
   "{\"x\":\"f32[4096,4096,128]\",\"weights\":\"f32[128,2,256]\",\"activation\":\"jax._src.nn.functions.silu\",\"precision\":\"BF16_BF16_F32\",\"return_residuals\":false}": {},
   "{\"x\":\"f32[5,4096,32,128]\",\"weights\":\"f32[128,2,256]\",\"activation\":\"jax._src.nn.functions.silu\",\"precision\":\"BF16_BF16_F32\",\"return_residuals\":false}": {
     "{}": {
@@ -3836,7 +3850,21 @@
       "peak_memory_mb": 279.969792
     }
   },
-  "{\"x\":\"f32[3840,3840,128]\",\"weights\":\"f32[128,2,256]\",\"activation\":\"jax._src.nn.functions.silu\",\"precision\":\"BF16_BF16_F32\",\"return_residuals\":false}": {},
+  "{\"x\":\"f32[3840,3840,128]\",\"weights\":\"f32[128,2,256]\",\"activation\":\"jax._src.nn.functions.silu\",\"precision\":\"BF16_BF16_F32\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 101.67463899999518,
+      "lower_time_ms": 25.363400000003367,
+      "evaluation_times_ms": [
+        30.886248,
+        30.895468,
+        30.891368999999997,
+        30.884583,
+        30.881126
+      ],
+      "metadata": {},
+      "peak_memory_mb": 52882.178048
+    }
+  },
   "{\"x\":\"bf16[3840,3840,64]\",\"weights\":\"bf16[64,2,128]\",\"activation\":\"jax._src.nn.functions.sigmoid\",\"precision\":\"BF16_BF16_F32\",\"return_residuals\":false}": {
     "{}": {
       "compile_time_ms": 518.9000880000094,

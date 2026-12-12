@@ -31,12 +31,13 @@ from tokamax._src.ops.gmm_v2 import gmm_v2
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class OperandRef[T]:
-  """Bundles an unfused kernel operand (or BlockSpec) with optional per-N scale.
+  """Bundles an unfused operand (or BlockSpec) with optional per-channel scale.
 
   Registered as a pytree so it can be passed as a single 'pl.pallas_call' /
   'emit_pipeline' operand (and in_spec). When 'scale' is None it contributes no
   pytree leaf, so the kernel signature stays fixed-arity regardless of whether a
-  scale is present; the kernel just reads 'rhs_ref.scale' (None or a ref).
+  scale is present; the kernel just reads 'lhs_ref.scale' / 'rhs_ref.scale'
+  (None or a ref).
   """
 
   value: T
@@ -76,8 +77,6 @@ class TgmmTilingRequest:
 
 TileTgmmFn = Callable[[TgmmTilingRequest], gmm_v2.TileSizes]
 
-type PrologueRefs = tuple[jax.Array, ...]
-type PrologueSpecs = tuple[pl.BlockSpec, ...]
 type OperandSpec = OperandRef[pl.BlockSpec]
 type FusedOperandSpec = FusedOperandRef[pl.BlockSpec]
 
@@ -88,16 +87,16 @@ class TgmmSpecTransformFn(Protocol):
   def __call__(
       self,
       *,
-      lhs_ref: jax.Array | PrologueRefs,
+      lhs_ref: OperandRef[jax.Array] | FusedOperandRef[jax.Array],
       rhs_ref: OperandRef[jax.Array] | FusedOperandRef[jax.Array],
-      lhs_spec: pl.BlockSpec,
+      lhs_spec: OperandSpec,
       rhs_spec: OperandSpec,
       out_specs: pl.BlockSpec,
       cfgs: gmm_v2.GmmConfigs,
   ) -> tuple[
-      jax.Array | PrologueRefs,
       OperandRef[jax.Array] | FusedOperandRef[jax.Array],
-      pl.BlockSpec | PrologueSpecs,
+      OperandRef[jax.Array] | FusedOperandRef[jax.Array],
+      OperandSpec | FusedOperandSpec,
       OperandSpec | FusedOperandSpec,
       gmm_v2.OutFusionInputSpecs,
       pl.BlockSpec,
@@ -121,11 +120,12 @@ class TgmmFusionSpecProtocol(Protocol):
       *,
       lhs: jax.Array,
       rhs: jax.Array,
+      lhs_scale: jax.Array | None,
       rhs_scale: jax.Array | None,
       cfgs: gmm_v2.GmmConfigs,
       raw_out_type: jax.ShapeDtypeStruct,
   ) -> tuple[
-      jax.Array | PrologueRefs,
+      OperandRef[jax.Array] | FusedOperandRef[jax.Array],
       OperandRef[jax.Array] | FusedOperandRef[jax.Array],
       gmm_v2.OutFusionInputRefs,
       jax.ShapeDtypeStruct,
@@ -359,10 +359,43 @@ def calculate_tgmm_tiling(
   )
 
 
+def _validate_scale_shape(
+    scale: jax.Array | None,
+    *,
+    name: str,
+    size: int,
+    size_name: str,
+    num_actual_groups: int,
+) -> bool:
+  """Validates pooled or per-group scale shape and returns is_per_group."""
+  if scale is None:
+    return False
+  if scale.ndim != 3 or scale.shape[1:] != (1, size):
+    raise ValueError(
+        f"expecting {name}.shape to be (1, 1, {size_name}) or"
+        f" (num_actual_groups, 1, {size_name}) with {size_name}={size}, but got"
+        f" {scale.shape}"
+    )
+  if scale.shape[0] not in (1, num_actual_groups):
+    raise NotImplementedError(
+        f"tgmm_v2 only supports pooled (1, 1, {size_name}) or per-group"
+        f" (num_actual_groups={num_actual_groups}, 1, {size_name}) {name};"
+        f" got {scale.shape}."
+    )
+  return scale.shape[0] > 1
+
+
+def _prepare_scale(scale: jax.Array, size: int, num_lanes: int) -> jax.Array:
+  """Casts scale to float32 and pads its trailing channel axis when needed."""
+  scale = scale.astype(jnp.float32)
+  pad = 0 if gmm_v2.HAS_PAD_REF else gmm_v2.align_to(size, num_lanes) - size
+  return jnp.pad(scale, ((0, 0), (0, 0), (0, pad))) if pad > 0 else scale
+
+
 def make_tgmm_configs(
     lhs: jax.Array,  # [m, k]
     rhs: jax.Array,  # [m, n]
-    rhs_scale: jax.Array,  # [1, 1, n] (per-N scale)
+    rhs_scale: jax.Array | None,  # [1, 1, n] or [num_actual_groups, 1, n]
     partial_sum: jax.Array | None,  # [num_actual_groups, k, n]
     group_sizes: jax.Array,
     num_actual_groups: int,
@@ -373,6 +406,7 @@ def make_tgmm_configs(
     acc_dtype: jnp.dtype | None,
     target_zero_ref_bytes: int,
     is_out_fused: bool = False,
+    lhs_scale: jax.Array | None = None,  # [1, 1, k] or [G, 1, k]
 ):
   """Fills the GMM config for the TGMM kernel."""
   assert out_dtype, "out_dtype cannot be None"
@@ -382,22 +416,20 @@ def make_tgmm_configs(
   )
   size_m, size_k = lhs.shape
   _, size_n = rhs.shape
-  if rhs_scale is not None:
-    # rhs_scale.shape[0] is the number of quant blocks along the m (reduction)
-    # dimension. tgmm_v2 only implements per-N (per-output-channel) scaling,
-    # i.e. a single m-block: rhs_scale.shape == (1, 1, size_n). A leading dim
-    # > 1 means the caller wants sub-channel (per-m-block) quantization.
-    if rhs_scale.ndim == 3 and rhs_scale.shape[0] > 1:
-      raise NotImplementedError(
-          "tgmm_v2 only supports per-N rhs_scale with shape (1, 1, size_n);"
-          f" got {rhs_scale.shape}, which implies {rhs_scale.shape[0]}"
-          " sub-channel quant blocks along the m (reduction) dimension."
-          " Sub-channel quantization is not implemented."
-      )
-    assert rhs_scale.shape == (1, 1, size_n), (
-        "expecting rhs_scale.shape to be (1, 1, size_n) but got"
-        f" {rhs_scale.shape}"
-    )
+  rhs_is_per_group = _validate_scale_shape(
+      rhs_scale,
+      name="rhs_scale",
+      size=size_n,
+      size_name="size_n",
+      num_actual_groups=num_actual_groups,
+  )
+  lhs_is_per_group = _validate_scale_shape(
+      lhs_scale,
+      name="lhs_scale",
+      size=size_k,
+      size_name="size_k",
+      num_actual_groups=num_actual_groups,
+  )
   if partial_sum is not None:
     assert partial_sum.shape == (num_actual_groups, size_k, size_n), (
         f"partial_sum shape {partial_sum.shape}. Expecting"
@@ -434,11 +466,14 @@ def make_tgmm_configs(
       quant_block_size=rhs_quant_block_size_m,
       dtype=rhs.dtype,
       has_scale=(rhs_scale is not None),
+      is_per_group_scale=rhs_is_per_group,
   )
   lhs_cfgs = gmm_v2.InputConfigs(
       quant_dtype=None,
-      quant_block_size=-1,
+      quant_block_size=size_m if lhs_scale is not None else -1,
       dtype=lhs.dtype,
+      has_scale=(lhs_scale is not None),
+      is_per_group_scale=lhs_is_per_group,
   )
 
   fuse_act = None  # fuse_act has to be None in tgmm.
@@ -484,8 +519,9 @@ def make_tgmm_configs(
 
 def tgmm_inner_kernel(
     step: pltpu.PipelineStep,
-    tiled_lhs_ref: jax.Array | PrologueRefs,
-    # [tile_m // size_lhs_sublane, size_lhs_sublane, tile_k]
+    tiled_lhs_ref: OperandRef[jax.Array] | FusedOperandRef[jax.Array],
+    # .value: [tile_m // size_lhs_sublane, size_lhs_sublane, tile_k]
+    # .scale: [1, 1, tile_k] or None
     tiled_rhs_ref: OperandRef[jax.Array] | FusedOperandRef[jax.Array],
     # .value: [tile_m // size_lhs_sublane, size_lhs_sublane, tile_n]
     # .scale: [1, 1, tile_n] or None
@@ -510,8 +546,8 @@ def tgmm_inner_kernel(
 
   Args:
     step: Current pipeline step.
-    tiled_lhs_ref: Reference to the tiled LHS data (or tuple of fused prologue
-      value references).
+    tiled_lhs_ref: OperandRef (or FusedOperandRef) bundling the tiled LHS data
+      and its optional per-K scale ('.scale', None when there is no scale).
     tiled_rhs_ref: OperandRef (or FusedOperandRef) bundling the tiled RHS data
       and its optional per-N scale ('.scale', None when there is no scale).
     tiled_partial_sum_ref: Reference to the tiled partial sum
@@ -528,6 +564,7 @@ def tgmm_inner_kernel(
     out_fn: Optional pulled epilogue function for fused outputs.
   """
   # NB: grid=(num_n, num_k, num_gm)
+  tiled_lhs_scale_ref = tiled_lhs_ref.scale
   tiled_rhs_scale_ref = tiled_rhs_ref.scale
   gm_id = step.index[2]
 
@@ -542,12 +579,14 @@ def tgmm_inner_kernel(
 
   def _matmul(is_new_group: bool, is_group_changing: bool, bucket_m: int):
     pids = step.index
-    if isinstance(tiled_lhs_ref, tuple):
+    if isinstance(tiled_lhs_ref, FusedOperandRef):
       assert lhs_fn is not None
-      lhs_vals = tuple(r[...] for r in tiled_lhs_ref)
-      tiled_lhs = lhs_fn(pids, (), lhs_vals)[:bucket_m]
+      tiled_lhs = lhs_fn(pids, (), tiled_lhs_ref.get_values())[:bucket_m]
     else:
-      tiled_lhs = tiled_lhs_ref.reshape(-1, tiled_lhs_ref.shape[-1])[:bucket_m]
+      tiled_lhs_val_ref = tiled_lhs_ref.value
+      tiled_lhs = tiled_lhs_val_ref.reshape(-1, tiled_lhs_val_ref.shape[-1])[
+          :bucket_m
+      ]
 
     if isinstance(tiled_rhs_ref, FusedOperandRef):
       assert rhs_fn is not None
@@ -587,6 +626,14 @@ def tgmm_inner_kernel(
       acc += acc_ref[...]
 
     if is_group_changing:
+      if cfgs.lhs_cfgs.has_scale:
+        # pyrefly: ignore[unsupported-operation]
+        lhs_scale_slice = tiled_lhs_scale_ref[0]
+        # Broadcast (1, tile_k) -> (tile_n, tile_k) along lanes before `.T` so
+        # Mosaic TPU keeps a valid VREG layout; keep float32 scale precision.
+        acc *= jnp.broadcast_to(
+            lhs_scale_slice, (acc.shape[1], acc.shape[0])
+        ).T
       if cfgs.rhs_cfgs.has_scale:
         # pyrefly: ignore[unsupported-operation]
         scale_slice = tiled_rhs_scale_ref[0]
@@ -709,9 +756,21 @@ class TgmmIndexMaps:
     row_size = row_end - row_start
     return (pl.ds(row_start, row_size), 0, n_id)
 
+  def lhs_scale_index_map(
+      self, n_id: jax.Array, k_id: jax.Array, gm_id: jax.Array
+  ):
+    del n_id
+    if self.cfgs.lhs_cfgs.is_per_group_scale:
+      group_id = self.metadata_ref.gm_id_to_group_id[gm_id]
+      return (group_id, 0, k_id)
+    return (0, 0, k_id)
+
   def rhs_scale_index_map(
       self, n_id: jax.Array, k_id: jax.Array, gm_id: jax.Array
   ):
+    if self.cfgs.rhs_cfgs.is_per_group_scale:
+      group_id = self.metadata_ref.gm_id_to_group_id[gm_id]
+      return (group_id, 0, n_id)
     return (0, 0, n_id)
 
   def out_index_map(self, n_id: jax.Array, k_id: jax.Array, gm_id: jax.Array):
@@ -721,7 +780,7 @@ class TgmmIndexMaps:
 
 def generate_tgmm_block_specs(
     metadata_ref: gmm_v2.MetadataRef, cfgs: gmm_v2.GmmConfigs
-) -> Tuple[Tuple[pl.BlockSpec, OperandSpec, pl.BlockSpec | None], pl.BlockSpec]:
+) -> Tuple[Tuple[OperandSpec, OperandSpec, pl.BlockSpec | None], pl.BlockSpec]:
   """Generates block specs for the given lhs, rhs, and out refs."""
   index_map = TgmmIndexMaps(metadata_ref, cfgs)
   # NB: in tgmm, LHS is reshaped from (M, K) to (-1, size_lhs_sublane, K) so
@@ -739,6 +798,13 @@ def generate_tgmm_block_specs(
       (bounded_slice_gm, cfgs.dims.size_lhs_sublane, cfgs.tiles.tile_n),
       index_map.rhs_index_map,
   )
+  lhs_scale_block_spec = None
+  if cfgs.lhs_cfgs.has_scale:
+    lhs_scale_block_spec = pl.BlockSpec(
+        (1, 1, cfgs.tiles.tile_k),
+        index_map.lhs_scale_index_map,
+    )
+  lhs_spec = OperandRef(value=lhs_block_spec, scale=lhs_scale_block_spec)
   rhs_scale_block_spec = None
   if cfgs.rhs_cfgs.has_scale:
     rhs_scale_block_spec = pl.BlockSpec(
@@ -757,7 +823,7 @@ def generate_tgmm_block_specs(
         index_map.out_index_map,
     )
 
-  return (lhs_block_spec, rhs_spec, partial_sum_block_spec), out_block_spec
+  return (lhs_spec, rhs_spec, partial_sum_block_spec), out_block_spec
 
 
 def zero_out_start(
@@ -823,7 +889,7 @@ def zero_out_end(
 def tgmm_kernel_main(
     lhs_group_sizes_ref,  # int32[size_lhs_group]
     group_offset_ref,  # int32[1]
-    lhs_ref: jax.Array | PrologueRefs,  # [m, k]
+    lhs_ref: OperandRef[jax.Array] | FusedOperandRef[jax.Array],
     rhs_ref: OperandRef[jax.Array] | FusedOperandRef[jax.Array],
     out_fusion_input_refs: gmm_v2.OutFusionInputRefs,
     out_ref,  # [num_actual_groups, k, n]
@@ -841,10 +907,12 @@ def tgmm_kernel_main(
   Args:
     lhs_group_sizes_ref: Reference to the group sizes of lhs.
     group_offset_ref: Reference to the group offset.
-    lhs_ref: Reference to the LHS array [m, k] (or prologue-fused LHS refs).
+    lhs_ref: OperandRef (or FusedOperandRef) bundling the LHS array ('.value'
+      [m, k]) and its optional per-K scale ('.scale' [1, 1, k] or
+      [num_actual_groups, 1, k], None when there is no scale).
     rhs_ref: OperandRef (or FusedOperandRef) bundling the RHS array ('.value'
-      [m, n]) and its optional per-N scale ('.scale' [1, 1, n], None when there
-      is no scale).
+      [m, n]) and its optional per-N scale ('.scale' [1, 1, n] or
+      [num_actual_groups, 1, n], None when there is no scale).
     out_fusion_input_refs: References to HBM arrays closed over by the output
       fusion, or `()` when unfused.
     out_ref: Reference to the output array [num_groups, k, n].
@@ -857,6 +925,10 @@ def tgmm_kernel_main(
       pulled/pushed fusion functions when running under `@op_fusion.fuse`.
   """
   out_ref = gmm_v2.pad_lanes(out_ref)
+  if lhs_ref.scale is not None:
+    lhs_ref = dataclasses.replace(
+        lhs_ref, scale=gmm_v2.pad_lanes(lhs_ref.scale)
+    )
   if rhs_ref.scale is not None:
     rhs_ref = dataclasses.replace(
         rhs_ref, scale=gmm_v2.pad_lanes(rhs_ref.scale)
@@ -888,7 +960,7 @@ def tgmm_kernel_main(
   )
   if spec_transform_fn is not None:
     (
-        lhs_in,
+        lhs_operand,
         rhs_operand,
         lhs_spec,
         rhs_spec,
@@ -906,11 +978,15 @@ def tgmm_kernel_main(
         cfgs=cfgs,
     )
   else:
-    assert not isinstance(lhs_ref, tuple)
+    assert isinstance(lhs_ref, OperandRef)
     assert isinstance(rhs_ref, OperandRef)
     pulled_lhs_fn = pulled_rhs_fn = pulled_out_fn = None
     out_fusion_input_specs: gmm_v2.OutFusionInputSpecs = ()
-    lhs_in = lhs_ref.reshape(-1, cfgs.dims.size_lhs_sublane, lhs_ref.shape[-1])
+    lhs_value = lhs_ref.value
+    lhs_in = lhs_value.reshape(
+        -1, cfgs.dims.size_lhs_sublane, lhs_value.shape[-1]
+    )
+    lhs_operand = OperandRef(value=lhs_in, scale=lhs_ref.scale)
     rhs_value = rhs_ref.value
     rhs_in = rhs_value.reshape(
         -1, cfgs.dims.size_lhs_sublane, rhs_value.shape[-1]
@@ -948,7 +1024,7 @@ def tgmm_kernel_main(
   scratches = [acc_ref, metadata_ref]
 
   pipeline_fn(
-      lhs_in,
+      lhs_operand,
       rhs_operand,
       partial_sum_in,
       out_fusion_input_refs,
@@ -994,6 +1070,7 @@ def validate_tgmm_inputs(
         "precision",
         "preferred_element_type",
         "acc_dtype",
+        "transpose_out",
     ],
 )
 def tgmm_v2(
@@ -1001,10 +1078,11 @@ def tgmm_v2(
     rhs: jax.Array,  # [size_m, size_n]
     group_sizes: jax.Array,
     num_actual_groups: int,
-    rhs_scale: jax.Array | None = None,  # [1, 1, size_n] (per-N scale)
+    rhs_scale: jax.Array | None = None,  # [1, 1, size_n] or [num_actual_groups, 1, size_n]
     group_offset: jax.Array | int | None = None,
     partial_sum: jax.Array | None = None,  # [num_actual_groups, size_k, size_n]
     *,
+    lhs_scale: jax.Array | None = None,  # [1, 1, size_k] or [G, 1, size_k]
     tile_info: gmm_v2.TileSizes | TileTgmmFn = (
         calculate_tgmm_tiling_from_request
     ),
@@ -1013,26 +1091,34 @@ def tgmm_v2(
     preferred_element_type: jnp.dtype | None = None,
     acc_dtype: jnp.dtype | None = None,
     fusion_spec: TgmmFusionSpecProtocol | None = None,
+    transpose_out: bool = False,
 ):
   """Computes a transposed grouped matrix multiplication.
 
   This kernel computes
   grad_rhs=lhs[sizes[i-1]:sizes[i], :].T @ rhs[sizes[i-1]:sizes[i], :], aka
-  grad_rhs = lhs.T @ grad.
+  grad_rhs = lhs.T @ grad, or its group-wise transpose
+  `[num_actual_groups, size_n, size_k]` directly without an HBM transpose copy
+  when `transpose_out=True`.
 
   Args:
     lhs: The left-hand side array with shape [size_m, size_k].
     rhs: The right-hand side array with shape [size_m, size_n].
     group_sizes: The group sizes of lhs with shape [size_lhs_group].
     num_actual_groups: The actual number of groups: weight.shape[0].
-    rhs_scale: The per-N scale of the rhs.
+    rhs_scale: Optional per-N scale of rhs, with shape [1, 1, size_n] (pooled)
+      or [num_actual_groups, 1, size_n] (per-group).
     group_offset: An optional offset for the group indices.
     partial_sum: Optional. Partial sums of shape [num_actual_groups, size_k,
-      size_n], added to the result inside the kernel (after rhs_scale). This
-      avoids a separate HBM round-trip when a TGMM is accumulated in chunks,
-      e.g. along m. Groups with no rows return their partial sum unchanged.
-      Must have the output dtype; the output is written in place over this
-      buffer.
+      size_n] (or [num_actual_groups, size_n, size_k] when
+      `transpose_out=True`), added to the result inside the kernel (after
+      scaling). This avoids a separate HBM round-trip when a TGMM is accumulated
+      in chunks, e.g. along m. Groups with no rows return their partial sum
+      unchanged. Must have the output dtype; the output is written in place over
+      this buffer.
+    lhs_scale: Optional per-K scale of lhs, `[1, 1, size_k]` (pooled) or
+      `[num_actual_groups, 1, size_k]` (per-group); `out[g] = diag(lhs_scale[g])
+      @ (lhs_g.T @ rhs_g) @ diag(rhs_scale[g])`.
     tile_info: Specifies the tiling strategy. Can be a `TileSizes` object or a
       function that takes a `TgmmTilingRequest` and returns one.
     vmem_limit_bytes: The VMEM limit in bytes for the kernel.
@@ -1041,13 +1127,25 @@ def tgmm_v2(
     acc_dtype: Optional jnp.dtype for the accumulator.
     fusion_spec: Optional `TgmmFusionSpec` describing fused prologue/epilogue
       functions when invoked via `@op_fusion.fuse`.
+    transpose_out: If True, emits `(lhs.T @ rhs).swapaxes(1, 2)` with shape
+      `[num_actual_groups, size_n, size_k]` directly into HBM.
 
   Returns:
     The result of the transposed grouped matrix multiplication, with shape
-    [num_actual_groups, size_k, size_n].
+    [num_actual_groups, size_k, size_n] (or [num_actual_groups, size_n, size_k]
+    when `transpose_out=True`).
   """
   del precision
   group_offset = gmm_v2.normalize_group_offset(group_offset)
+  if transpose_out:
+    lhs, rhs = rhs, lhs
+    lhs_scale, rhs_scale = rhs_scale, lhs_scale
+    if isinstance(tile_info, gmm_v2.TileSizes):
+      tile_info = dataclasses.replace(
+          tile_info,
+          tile_k=tile_info.tile_n,
+          tile_n=tile_info.tile_k,
+      )
   if vmem_limit_bytes is None:
     vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
@@ -1060,7 +1158,6 @@ def tgmm_v2(
   cfgs = make_tgmm_configs(
       lhs,
       rhs,
-      # pyrefly: ignore[bad-argument-type]
       rhs_scale,
       partial_sum,
       group_sizes,
@@ -1072,6 +1169,7 @@ def tgmm_v2(
       acc_dtype=acc_dtype,
       target_zero_ref_bytes=target_zero_ref_bytes,
       is_out_fused=fusion_spec is not None and fusion_spec.is_out_fused,
+      lhs_scale=lhs_scale,
   )
   dims = cfgs.dims
   tiles = cfgs.tiles
@@ -1084,10 +1182,9 @@ def tgmm_v2(
   aligned_k = gmm_v2.align_to(dims.size_k, tiles.tile_k)
 
   if rhs_scale is not None:
-    rhs_scale = rhs_scale.astype(jnp.float32)
-    pad_n = 0 if gmm_v2.HAS_PAD_REF else aligned_n - dims.size_n
-    if pad_n > 0:
-      rhs_scale = jnp.pad(rhs_scale, ((0, 0), (0, 0), (0, pad_n)))
+    rhs_scale = _prepare_scale(rhs_scale, dims.size_n, num_lanes)
+  if lhs_scale is not None:
+    lhs_scale = _prepare_scale(lhs_scale, dims.size_k, num_lanes)
 
   raw_out_type = jax.ShapeDtypeStruct(
       (num_actual_groups, aligned_k, aligned_n), cfgs.out_dtype
@@ -1097,7 +1194,7 @@ def tgmm_v2(
   # `emit_pipeline` prefetches their tiles into VMEM for `out_fn`.
   if fusion_spec is not None:
     (
-        lhs_in,
+        lhs_operand,
         rhs_operand,
         out_fusion_input_values,
         out_init,
@@ -1105,12 +1202,13 @@ def tgmm_v2(
     ) = fusion_spec.prepare(
         lhs=lhs,
         rhs=rhs,
+        lhs_scale=lhs_scale,
         rhs_scale=rhs_scale,
         cfgs=cfgs,
         raw_out_type=raw_out_type,
     )
   else:
-    lhs_in = lhs
+    lhs_operand = OperandRef(value=lhs, scale=lhs_scale)
     rhs_operand = OperandRef(value=rhs, scale=rhs_scale)
     out_fusion_input_values: gmm_v2.OutFusionInputRefs = ()
     out_init = raw_out_type
@@ -1154,7 +1252,7 @@ def tgmm_v2(
   if config.disable_multi_core_mode.value:
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     in_specs = [
-        jax.tree.map(lambda _: hbm_spec, lhs_in),
+        jax.tree.map(lambda _: hbm_spec, lhs_operand),
         # the tree.map build a
         # OperandRef(value=hbm_spec, scale=None if scale is None else hbm_spec.
         jax.tree.map(lambda _: hbm_spec, rhs_operand),
@@ -1183,7 +1281,7 @@ def tgmm_v2(
     )(
         group_sizes,
         group_offset,
-        lhs_in,
+        lhs_operand,
         rhs_operand,
         out_fusion_input_values,
     )
@@ -1220,7 +1318,7 @@ def tgmm_v2(
     out = tgmm_kernel(out_type=out_init)(
         group_sizes,
         group_offset,
-        lhs_in,
+        lhs_operand,
         rhs_operand,
         out_fusion_input_values,
     )
@@ -1233,7 +1331,7 @@ def tgmm_v2(
     tgmm_kernel(out_type=())(
         group_sizes,
         group_offset,
-        lhs_in,
+        lhs_operand,
         rhs_operand,
         out_fusion_input_values,
         out_ref,

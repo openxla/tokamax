@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Tunable parameters and heuristic planner of the routing GMM kernel.
 
 `RoutingGmmPlan` exposes optional overrides where `None` delegates to the
@@ -77,7 +76,7 @@ class RoutingGmmPlan:
   # Keep small x in VMEM outside the kernel so rows gather in VMEM.
   prefetched_x: bool | None = None
 
-  # Meta tuning fields that influences how other tuning fields are choosen.
+  # Meta tuning fields that influence how other tuning fields are chosen.
   # ----------------------------------------------------------------------------
   # These fields bound the heuristic search and are omitted once resolved.
   vmem_usage_fraction: float | None = None
@@ -210,6 +209,7 @@ def _resolve_smem_indices(
       live_group_walk=live_group_walk,
       tile_m=min_tile_m,
       smem_indices=True,
+      num_sent_slots=4,
   )
   return sum(allocs.values()) <= tpu_info.smem_budget_bytes
 
@@ -324,7 +324,7 @@ class ResolvedGmmPlan:
 
   @property
   def idx_buffer_size(self) -> int:
-    # Add tile_m_idx for "runaway" mentioned in IndexBufferedRef docstring.
+    # Add tile_m_idx for "runway" mentioned in IndexBufferedRef docstring.
     return self.idx_ring_size + self.tile_m_idx
 
   @property
@@ -333,6 +333,19 @@ class ResolvedGmmPlan:
     # It is because "2" works correctly for determining a slot index even when
     # a dividend is underflowed uint.
     return 2
+
+  @property
+  def num_sent_slots(self) -> int:
+    """Number of SMEM histogram slots to keep track of sent rows."""
+    # Each per-row remote DMA updates a [size_ep] SMEM histogram via:
+    # 1. dynamically indexed load (indexed by destination device),
+    # 2. increment by 1 (0 if the DMA is a no-op),
+    # 3. dynamically indexed store.
+    # Because the index is dynamic, the compiler cannot prove consecutive rows
+    # target different devices and serializes them due to a potential RAW
+    # hazard. Splitting into 4 separate allocations lets each read-modify-write
+    # latency of the instructions to overlap with work on the other slots.
+    return 4
 
   @classmethod
   def create(
@@ -687,7 +700,7 @@ def preferred_matmul_x_dtype(
     w: tensor_spec.WeightSpec,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
     x_quant: tensor_spec.QuantSpec | None = None,
-) -> jnp.dtype | None:
+) -> jnp.dtype:
   """Returns the MXU LHS dtype `routing_gmm` uses for `(x_dtype, x_quant, w)`.
 
   Args:
@@ -699,10 +712,17 @@ def preferred_matmul_x_dtype(
       `None` if activations are unquantized.
 
   Returns:
-    The MXU activation dtype `routing_gmm` uses, or `None` when `w` uses
-    subchannel quantization without a supported quantized activation dtype on
+    The MXU activation dtype `routing_gmm` uses, falling back to `x_dtype` when
+    no supported quantized MXU activation dtype exists for `w.dtype` on
     `tpu_info`.
+
+  Raises:
+    NotImplementedError: If `w.dtype` is not supported on `tpu_info`.
   """
+  if not tpu_info.is_dtype_supported(w.dtype):
+    raise NotImplementedError(
+        f"{w.dtype} weights are not supported on {tpu_info.chip_version}."
+    )
   resolved_x_dtype = jnp.dtype(x_dtype)
   if plan is not None and plan.matmul_dtype is not None:
     return jnp.dtype(plan.matmul_dtype)
@@ -714,7 +734,10 @@ def preferred_matmul_x_dtype(
     case tensor_spec.SubchannelQuantSpec():
       if _w_has_small_quant_block(w, tpu_info):
         return resolved_x_dtype
-      return tpu_info.preferred_quantized_matmul_dtype(w.dtype)
+      matmul_dtype = tpu_info.preferred_quantized_matmul_dtype(w.dtype)
+      if matmul_dtype is None:
+        return resolved_x_dtype
+      return matmul_dtype
 
 
 def preferred_prequant_x_dtype(
@@ -742,14 +765,14 @@ def preferred_prequant_x_dtype(
       w is None
       or (plan is not None and plan.x_quant_block_size is not None)
       or not isinstance(w.quant, tensor_spec.SubchannelQuantSpec)
+      or not tpu_info.is_dtype_supported(w.dtype)
   ):
     return None
   matmul_dtype = preferred_matmul_x_dtype(
       plan, x_dtype=x_dtype, w=w, tpu_info=tpu_info
   )
   if (
-      matmul_dtype is None
-      or matmul_dtype == jnp.dtype(x_dtype)
+      matmul_dtype == jnp.dtype(x_dtype)
       or jax.dtypes.itemsize_bits(matmul_dtype) != 8
       or tpu_info.preferred_quantized_matmul_dtype(w.dtype) is None
   ):
@@ -823,11 +846,6 @@ def _resolve_dtypes(
   matmul_dtype = preferred_matmul_x_dtype(
       plan, x_dtype=x.dtype, w=w, tpu_info=tpu_info, x_quant=x.quant
   )
-  if matmul_dtype is None:
-    raise NotImplementedError(
-        f"No supported fp8 activation dtype for {w.dtype} weights on"
-        f" {tpu_info.chip_version}"
-    )
   x_quant_block_size = _default_x_quant_block_size(
       x_quant_block_size,
       enabled=x.quant is None,
@@ -1164,8 +1182,8 @@ def _fused_tiling(
 
   # Step 1: Try fusion + largest possible tile_m.
   # tile_m has more impact on performance than fusion based on some experiments.
-  # Heuristic: It may not worth to use fusion with a smaller tile_m vs unfused
-  # with a larger tile_m.
+  # Heuristic: It may not be worth to use fusion with a smaller tile_m vs.
+  # unfused with a larger tile_m.
   for cand_m, cand_bucket_base in _unsliced_fused_tile_candidates(
       plan,
       largest_tile_m=largest_tile_m,
@@ -1209,10 +1227,13 @@ def _estimate_smem_allocations(
     live_group_walk: bool,
     tile_m: int,
     smem_indices: bool,
+    num_sent_slots: int,
     num_idx_buffers: int = 0,
     idx_buffer_size: int = 0,
 ) -> dict[str, int]:
   """Estimates SMEM allocation sizes in bytes for routing GMM."""
+
+  # NOTE: This is EXTREMELY hacky and needs to be refactored.
   allocs = {}
   allocs["group_sizes"] = 4 * spec.num_global_groups
   allocs["group_offset"] = 4
@@ -1235,6 +1256,9 @@ def _estimate_smem_allocations(
         allocs[name] = 4 * routing.num_indices
       else:
         allocs[f"{name}_buffers"] = 4 * num_idx_buffers * idx_buffer_size
+
+  if spec.scatter is not None and spec.scatter.remote_axis is not None:
+    allocs["sent_counts"] = 4 * num_sent_slots * spec.size_ep
 
   return allocs
 
@@ -1265,6 +1289,7 @@ def smem_estimate(
       smem_indices=smem_indices,
       num_idx_buffers=plan.num_idx_buffers,
       idx_buffer_size=plan.idx_buffer_size,
+      num_sent_slots=plan.num_sent_slots,
   )
 
 
@@ -1374,7 +1399,8 @@ def _vmem_estimate(
     out_bits = jax.dtypes.itemsize_bits(out_dtype)
     stash_bits = jax.dtypes.itemsize_bits(stash_dtype)
     stash_ratio = max(stash_bits // out_bits, 1)
-    out_vmem += num_stash_buffers * tile_m * tile_n * stash_bits // 8
+    stash_cols = out_logical_chunks * out_chunk_cols
+    out_vmem += num_stash_buffers * tile_m * stash_cols * stash_bits // 8
     out_vmem += num_stash_buffers * (1 + stash_ratio) * tile_m * chunk_bytes
 
   num_w1_refs = 2 if is_fused_act else 1
@@ -1708,12 +1734,13 @@ def _grow_num_xo_buffers(
     )
     if vmem > vmem_limit_bytes:
       return False
-    # Matches `ResolvedGmmPlan.{num_idx_buffers,idx_buffer_size}`.
+    # Mirrors `ResolvedGmmPlan.{num_idx_buffers,idx_buffer_size,num_sent_slots}`
     smem_allocs = _estimate_smem_allocations(
         spec,
         live_group_walk=live_group_walk,
         tile_m=tiling.tile_m,
         smem_indices=smem_indices,
+        num_sent_slots=4,
         num_idx_buffers=2,
         idx_buffer_size=tile_m_idx * (max(num_xo_buffers, 3) + 1),
     )

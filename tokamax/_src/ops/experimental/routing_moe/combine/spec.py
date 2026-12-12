@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Validated problem specification of the output_reduce kernel."""
 
 import dataclasses
@@ -47,6 +46,11 @@ class OutputReduceSpec:
       raise ValueError(
           f"weights must be [T, K] with T * K == {self.rows.row_size}, got"
           f" {weights_shape}"
+      )
+    if self.rows.col_size <= 0 or self.rows.col_size % 128 != 0:
+      raise ValueError(
+          f"hidden_size ({self.rows.col_size}) must be a positive multiple of"
+          " 128."
       )
     quant = self.rows.quant
     if quant is not None and not isinstance(

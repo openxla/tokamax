@@ -38,10 +38,14 @@ def max_row_bytes(q: Any, v: Any) -> int:
 
 def has_bool_mask(mask: Any) -> bool:
   """Returns whether mask requires boolean mask blocks."""
-  if isinstance(mask, (jax.Array, np.ndarray)):
+  if isinstance(mask, (jax.Array, np.ndarray, base.AbstractArray)):
     return True
   if isinstance(mask, base.Mask):
-    return mask.bool_mask is not None
+    return (
+        mask.bool_mask is not None
+        or mask.window_size is not None
+        or mask.chunk_size is not None
+    )
   if isinstance(mask, mask_lib.Mask):
     return not isinstance(mask, (mask_lib.CausalMask, mask_lib.FullMask))
   return False
@@ -180,3 +184,23 @@ def dropout_block_sizes(
   fwd_bq, _, fwd_bkv_compute = fwd_tiles(q, k, v, mask, dropout_rate)
   vjp_bq, _, vjp_bkv_compute = vjp_compute_tiles(q, k, v, mask, dropout_rate)
   return math.gcd(fwd_bq, vjp_bq), math.gcd(fwd_bkv_compute, vjp_bkv_compute)
+
+
+def is_gen5_dropout(v: Any, dropout_rate: float) -> bool:
+  """Returns whether TPU gen < 6 wide-V dropout compute capping applies."""
+  return (
+      dropout_rate > 0.0
+      and _padded_row_bytes(v) > 256
+      and 0 < tpu_generation() < 6
+  )
+
+
+def autotuning_tile_bounds(
+    q: Any, k: Any, v: Any, mask: Any
+) -> tuple[int, int, int]:
+  """Returns `(min_q_tile, min_kv_tile, max_tile)` for autotuning."""
+  row_bytes = max_row_bytes(q, v)
+  has_bool = has_bool_mask(mask)
+  cap = 1024 if (row_bytes <= 256 and not has_bool) else 512
+  max_tile = 1024 if (row_bytes > 512 or has_bool) else 2048
+  return math.gcd(q.shape[-2], cap), math.gcd(k.shape[-2], cap), max_tile

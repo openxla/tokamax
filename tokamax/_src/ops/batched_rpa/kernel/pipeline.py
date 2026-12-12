@@ -37,6 +37,7 @@ def run_manual_triple_buffer(
     o_bref: memory_ref.BypassRef,
     kv_bref: memory_ref.BypassRef,
     lse_bref: memory_ref.BypassRef | None = None,
+    page_bitmask_bref: memory_ref.BypassRef | None = None,
     *,
     init_slot_fn: Callable[[int], None] | None = None,
     post_init_fn: Callable[[], None] | None = None,
@@ -60,6 +61,8 @@ def run_manual_triple_buffer(
     kv_bref: Input/output ref for KV cache.
     lse_bref: Optional writeback-only ref for log-sum-exp values, or `None` when
       LSE output is disabled.
+    page_bitmask_bref: Optional fetch-only ref for page bitmasks, rotated with
+      the Q and KV input slots, or `None` when page bitmasking is disabled.
     init_slot_fn: Optional callback `init_slot_fn(slot)` invoked right before
       the prologue `copy_in` of input slot `slot` (`slot` in `{0, 1}`), so slot
       1 initialization overlaps with slot 0's prologue DMAs.
@@ -73,7 +76,10 @@ def run_manual_triple_buffer(
   if lse_bref is not None:
     assert lse_bref.out_buffer_count == out_slots
 
-  for bref in (q_bref, kv_bref, o_bref, lse_bref):
+  if page_bitmask_bref is not None:
+    assert page_bitmask_bref.in_buffer_count == in_slots
+
+  for bref in (q_bref, kv_bref, o_bref, lse_bref, page_bitmask_bref):
     if bref is not None:
       bref.open()
 
@@ -83,6 +89,8 @@ def run_manual_triple_buffer(
         init_slot_fn(slot)
       q_bref.copy_in(slot, slot, total_steps)
       kv_bref.copy_in(slot, slot, total_steps)
+      if page_bitmask_bref is not None:
+        page_bitmask_bref.copy_in(slot, slot, total_steps)
     if post_init_fn is not None:
       post_init_fn()
 
@@ -96,6 +104,8 @@ def run_manual_triple_buffer(
     with jax.named_scope("wait_in_q_kv"):
       q_bref.wait_in(step, comp_slot, total_steps)
       kv_bref.wait_in(step, comp_slot, total_steps)
+      if page_bitmask_bref is not None:
+        page_bitmask_bref.wait_in(step, comp_slot, total_steps)
 
     with jax.named_scope("wait_out_o"):
       o_bref.wait_out(step - 2, wait_out_slot, total_steps)
@@ -107,6 +117,8 @@ def run_manual_triple_buffer(
       def start_next_fetch():
         q_bref.copy_in(step + 2, comm_slot, total_steps)
         kv_bref.copy_in(step + 2, comm_slot, total_steps)
+        if page_bitmask_bref is not None:
+          page_bitmask_bref.copy_in(step + 2, comm_slot, total_steps)
 
       def start_kv_writeback():
         kv_bref.copy_out(step, comp_slot, total_steps)
@@ -137,6 +149,6 @@ def run_manual_triple_buffer(
     if lse_bref is not None:
       lse_bref.wait_out(last_one, _rem(last_one, out_slots), total_steps)
 
-  for bref in (q_bref, kv_bref, o_bref, lse_bref):
+  for bref in (q_bref, kv_bref, o_bref, lse_bref, page_bitmask_bref):
     if bref is not None:
       bref.close()

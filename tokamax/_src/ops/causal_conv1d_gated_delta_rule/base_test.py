@@ -14,10 +14,14 @@
 # ==============================================================================
 """Base tests for GDN attention."""
 
+import types
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
+import numpy as np
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import compute_gdn
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import config
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import reference
@@ -192,7 +196,8 @@ class GDNReferenceL2NormTest(parameterized.TestCase):
       dict(testcase_name="ratio_1", n_kq=2, n_v=2, valid_len=16),
       dict(testcase_name="ratio_2", n_kq=2, n_v=4, valid_len=16),
       dict(testcase_name="ratio_4", n_kq=2, n_v=8, valid_len=16),
-      dict(testcase_name="ratio_8", n_kq=2, n_v=16, valid_len=16),
+      dict(testcase_name="even_v_per_kq_paired", n_kq=2, n_v=16, valid_len=16),
+      dict(testcase_name="odd_v_per_kq_unpaired", n_kq=2, n_v=6, valid_len=16),
       dict(
           testcase_name="partial_chunk_zero_trailing_beta",
           n_kq=2,
@@ -253,6 +258,215 @@ class GDNReferenceL2NormTest(parameterized.TestCase):
 
     self.assertLess(float(jnp.max(jnp.abs(out - ref_out.swapaxes(0, 1)))), 1e-4)
     self.assertLess(float(jnp.max(jnp.abs(state - ref_state[0]))), 1e-4)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="kq8_v64", n_kq=8, n_v=64),
+      dict(testcase_name="kq1_v2", n_kq=1, n_v=2),
+  )
+  def test_pack_unpack_v_head_pairs_roundtrip(self, n_kq: int, n_v: int):
+    """Packing pairs sibling V heads per KQ group and unpacks bit-exactly."""
+    d_k, d_v = 128, 128
+    v_per_kq = n_v // n_kq
+    half_v = v_per_kq // 2
+    x = jax.random.normal(jax.random.key(53), (n_v, d_k, d_v))
+    packed = compute_gdn._pack_v_head_pairs(x, v_per_kq)
+    self.assertEqual(packed.shape, (n_v // 2, d_k, 2 * d_v))
+    for group_idx in range(n_kq):
+      for j in range(half_v):
+        pair_idx = group_idx * half_v + j
+        self.assertTrue(
+            bool(
+                jnp.array_equal(
+                    packed[pair_idx, :, :d_v], x[group_idx * v_per_kq + j]
+                )
+            )
+        )
+        self.assertTrue(
+            bool(
+                jnp.array_equal(
+                    packed[pair_idx, :, d_v:],
+                    x[group_idx * v_per_kq + half_v + j],
+                )
+            )
+        )
+    unpacked = compute_gdn._unpack_v_head_pairs(packed, v_per_kq)
+    self.assertEqual(unpacked.shape, x.shape)
+    self.assertEqual(float(jnp.max(jnp.abs(unpacked - x))), 0.0)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="even_d128_mxu256_paired",
+          n_kq=2,
+          n_v=16,
+          d_v=128,
+          mxu_cols=256,
+          expect_paired=True,
+      ),
+      dict(
+          testcase_name="odd_v_per_kq_unpaired",
+          n_kq=2,
+          n_v=6,
+          d_v=128,
+          mxu_cols=256,
+          expect_paired=False,
+      ),
+      dict(
+          testcase_name="unaligned_d64_unpaired",
+          n_kq=2,
+          n_v=4,
+          d_v=64,
+          mxu_cols=256,
+          expect_paired=False,
+      ),
+      dict(
+          testcase_name="wide_d256_mxu256_unpaired",
+          n_kq=2,
+          n_v=4,
+          d_v=256,
+          mxu_cols=256,
+          expect_paired=False,
+      ),
+      dict(
+          testcase_name="narrow_mxu128_unpaired",
+          n_kq=2,
+          n_v=16,
+          d_v=128,
+          mxu_cols=128,
+          expect_paired=False,
+      ),
+  )
+  def test_dot_kq_with_v_heads_pairing_gate_and_jaxpr_shape(
+      self,
+      n_kq: int,
+      n_v: int,
+      d_v: int,
+      mxu_cols: int,
+      expect_paired: bool,
+  ):
+    """`pair_v_heads` controls traced dot RHS width and preserves exact math."""
+    chunk, d_k = 16, 128
+    f32 = jnp.dtype(jnp.float32)
+    cfg = config.GDNConfig(
+        mode=config.GDNMode.PER_SEQ,
+        dtypes=config.Dtypes(f32, f32, f32, f32, f32),
+        batch_size=chunk,
+        dim_size=(2 * n_kq) * d_k + n_v * d_v,
+        kernel_size=4,
+        tile_size=chunk,
+        num_kq_heads=n_kq,
+        num_v_heads=n_v,
+        kq_head_dim=d_k,
+        v_head_dim=d_v,
+    )
+    fake_info = types.SimpleNamespace(num_lanes=128, mxu_column_size=mxu_cols)
+    with mock.patch.object(
+        config.pltpu, "get_tpu_info", return_value=fake_info
+    ):
+      paired = cfg.pair_v_heads
+    self.assertEqual(paired, expect_paired)
+
+    k0, k1 = jax.random.split(jax.random.key(71), 2)
+    kq_op = jax.random.normal(k0, (n_kq, 2 * chunk, d_k))
+    state_prev = jax.random.normal(k1, (n_v, d_k, d_v))
+    dim_nums = (((2,), (1,)), ((0,), (0,)))
+
+    def fn(lhs, rhs):
+      return compute_gdn._dot_kq_with_v_heads(
+          lhs, rhs, dim_nums, pair_v_heads=paired
+      )
+
+    jaxpr = jax.make_jaxpr(fn)(kq_op, state_prev)
+    dot_eqns = [
+        eqn for eqn in jaxpr.eqns if eqn.primitive.name == "dot_general"
+    ]
+    self.assertLen(dot_eqns, 1)
+    expected_rhs_shape = (
+        (n_v // 2, d_k, 2 * d_v) if expect_paired else (n_v, d_k, d_v)
+    )
+    rhs_aval = dot_eqns[0].invars[1].aval
+    self.assertIsInstance(rhs_aval, jax.core.ShapedArray)
+    self.assertEqual(rhs_aval.shape, expected_rhs_shape)
+
+    with jax.default_matmul_precision("float32"):
+      actual = fn(kq_op, state_prev)
+      ref = jax.lax.dot(
+          jnp.repeat(kq_op, n_v // n_kq, axis=0),
+          state_prev,
+          dimension_numbers=dim_nums,
+          preferred_element_type=jnp.float32,
+      )
+    self.assertLess(float(jnp.max(jnp.abs(actual - ref))), 1e-4)
+
+
+class GDNReferencePaddingTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="decode_only",
+          lengths=[1, 1],
+          num_decodes=2,
+          padding_slots=[3, 4],
+      ),
+      dict(
+          testcase_name="prefill",
+          lengths=[3, 2],
+          num_decodes=0,
+          padding_slots=[3, 4],
+      ),
+      dict(
+          testcase_name="prefill_with_padding_on_null_block",
+          lengths=[3, 2],
+          num_decodes=0,
+          padding_slots=[0, 0],
+      ),
+  )
+  def test_padding_sequences_keep_their_state(
+      self, lengths, num_decodes, padding_slots
+  ):
+    n_kq, n_v, d_k, d_v, kernel_size = 1, 2, 8, 8, 4
+    dim = 2 * n_kq * d_k + n_v * d_v
+    num_seqs = len(lengths)
+    num_tokens = sum(lengths)
+    # Slot 0 is the null block; slots 1 and 2 belong to the real sequences.
+    num_blocks = 5
+    keys = iter(jax.random.split(jax.random.key(0), 9))
+    normal = lambda *shape: jax.random.normal(next(keys), shape)
+    conv_state = normal(num_blocks, kernel_size - 1, dim)
+    recurrent_state = normal(num_blocks, n_v, d_k, d_v)
+
+    (new_conv_state, new_recurrent_state), _ = (
+        reference.run_jax_gdn_attention_local_ref(
+            qkv=normal(num_tokens, dim),
+            b=normal(num_tokens, n_v),
+            a=normal(num_tokens, n_v),
+            conv_state=conv_state,
+            recurrent_state=recurrent_state,
+            conv_weight=normal(dim, 1, kernel_size),
+            conv_bias=normal(dim),
+            a_log=normal(n_v),
+            dt_bias=normal(n_v),
+            # Two padding sequences follow the real ones.
+            query_start_loc=jnp.cumsum(jnp.array([0] + lengths + [0, 0])),
+            state_indices=jnp.array([1, 2] + padding_slots),
+            distribution=jnp.array([num_decodes, num_seqs, num_seqs]),
+            # No prior context, so the real sequences start from zero state.
+            seq_lens=jnp.array(lengths + [0, 0]),
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+        )
+    )
+
+    untouched = np.array([0, 3, 4])
+    np.testing.assert_array_equal(
+        new_recurrent_state[untouched], recurrent_state[untouched]
+    )
+    np.testing.assert_array_equal(
+        new_conv_state[untouched], conv_state[untouched]
+    )
+    self.assertFalse(np.array_equal(new_recurrent_state[1], recurrent_state[1]))
 
 
 if __name__ == "__main__":

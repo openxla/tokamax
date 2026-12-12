@@ -1,0 +1,32 @@
+{
+  "{\"x\":\"bf16[16,7168]\",\"residual\":\"bf16[16,28672]\",\"post_layer_mix\":\"f32[16,4]\",\"comb_res_mix\":\"f32[16,4,4]\",\"return_residuals\":false}": {
+    "{\"token_block_size\":16}": {
+      "compile_time_ms": 214.79185484349728,
+      "lower_time_ms": 28.42566929757595,
+      "evaluation_times_ms": [
+        0.005,
+        0.005,
+        0.005,
+        0.005,
+        0.005
+      ],
+      "metadata": {},
+      "peak_memory_mb": 2.0992
+    }
+  },
+  "{\"x\":\"bf16[512,7168]\",\"residual\":\"bf16[512,28672]\",\"post_layer_mix\":\"f32[512,4]\",\"comb_res_mix\":\"f32[512,4,4]\",\"return_residuals\":false}": {
+    "{\"token_block_size\":32}": {
+      "compile_time_ms": 388.68757092859596,
+      "lower_time_ms": 43.98730804678053,
+      "evaluation_times_ms": [
+        0.062,
+        0.062,
+        0.062,
+        0.062,
+        0.062
+      ],
+      "metadata": {},
+      "peak_memory_mb": 66.625536
+    }
+  }
+}

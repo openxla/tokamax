@@ -14,6 +14,15 @@
 # ==============================================================================
 """RWKV-7 (DPLR Delta Rule) argument specifications."""
 
+# Dimensions.
+#   B      batch size
+#   T      sequence length (nt * tt)
+#   H      number of attention heads
+#   K      key head dimension
+#   V      value head dimension
+#   tt     sequence chunk tile extent (chunk_size)
+#   nt     grid extent over T: nt = T // tt
+
 from typing import Any, Final
 
 import jax
@@ -32,6 +41,7 @@ def _rwkv7_workload_spec(
     num_heads: int = 32,
     key_dim: int = 128,
     val_dim: int = 128,
+    chunk_size: int = 64,
     dtype: Any = jnp.bfloat16,
 ) -> arg_spec.ArgSpec:
   """Builds a representative RWKV-7 workload."""
@@ -44,10 +54,10 @@ def _rwkv7_workload_spec(
       "v": ShapeDtype(v_shape, dtype),
       "alpha": ShapeDtype(qk_shape, dtype),
       "beta": ShapeDtype(qk_shape, dtype),
-      "gk": numerics.RangedArrayInitializer(
+      "gk": numerics.FloatRangedArrayInitializer(
           shape=qk_shape, dtype=dtype, minval=-5.0, maxval=0.0
       ),
-      "chunk_size": 64,
+      "chunk_size": chunk_size,
       "scale": key_dim**-0.5,
       "output_final_state": False,
   }
@@ -70,5 +80,23 @@ ARG_SPECS: Final[tuple[arg_spec.ArgSpec, ...]] = (
         name="training_b1_t8192_h32_k128_v128_bf16",
         batch_size=1,
         seq_len=8192,
+    ),
+    _rwkv7_workload_spec(
+        name="training_b4_t4096_h32_k64_v64_c64_bf16",
+        batch_size=4,
+        seq_len=4096,
+        num_heads=32,
+        key_dim=64,
+        val_dim=64,
+        chunk_size=64,
+    ),
+    _rwkv7_workload_spec(
+        name="training_b4_t4096_h32_k64_v64_c128_bf16",
+        batch_size=4,
+        seq_len=4096,
+        num_heads=32,
+        key_dim=64,
+        val_dim=64,
+        chunk_size=128,
     ),
 )

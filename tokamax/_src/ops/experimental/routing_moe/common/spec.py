@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Static specifications of materialized kernel inputs and outputs.
 
 A spec describes the concrete shape, dtype, and layout of a tensor and is
@@ -136,7 +135,8 @@ class ActivationSpec:
   """Static shape, dtype, and quantization spec of a compact activation."""
 
   row_size: int
-  # Logical column size. Physical column size is `col_size + quant_col_size`.
+  # Logical column size. Physical compact storage rounds this up to
+  # `padded_col_size` before appending `quant_col_size`.
   col_size: int
   dtype: jnp.dtype
   quant: QuantSpec | None
@@ -150,6 +150,12 @@ class ActivationSpec:
           raise ValueError(
               f"quant block_col_size ({block_col_size}) must divide col_size"
               f" ({self.col_size})."
+          )
+        chunk_cols = layout_util.get_packing(self.dtype) * 128
+        if block_col_size != self.col_size and block_col_size % chunk_cols != 0:
+          raise ValueError(
+              f"quant block_col_size ({block_col_size}) must be a multiple of"
+              f" compact chunk width ({chunk_cols})."
           )
       case _:
         raise NotImplementedError(f"Not supported QuantSpec {self.quant}.")
@@ -167,11 +173,8 @@ class ActivationSpec:
         num_scale_chunks = _cdiv(num_blocks, lanes)
         return num_scale_chunks * lanes * layout_util.get_packing(self.dtype)
       case LaneStridedQuantSpec(block_col_size=block_col_size):
-        if block_col_size != self.col_size:
-          raise NotImplementedError(
-              "Sub-row LaneStridedQuantSpec is not supported yet."
-          )
-        return lanes * layout_util.get_packing(self.dtype)
+        num_blocks = self.col_size // block_col_size
+        return num_blocks * lanes * layout_util.get_packing(self.dtype)
       case _:
         raise NotImplementedError(f"Not supported QuantSpec {self.quant}.")
 
@@ -188,6 +191,11 @@ class ActivationSpec:
     return self.physical_compact_shape[1]
 
   @property
+  def padded_col_size(self) -> int:
+    """Logical column width padded up to a whole compact chunk."""
+    return layout_util.to_large_shape(self.logical_compact_shape)[1]
+
+  @property
   def logical_compact_shape(self) -> tuple[int, int, int, int]:
     return layout_util.to_compact_shape(
         (self.row_size, self.col_size), self.dtype
@@ -196,7 +204,7 @@ class ActivationSpec:
   @property
   def physical_compact_shape(self) -> tuple[int, int, int, int]:
     return layout_util.to_compact_shape(
-        (self.row_size, self.col_size + self.quant_col_size), self.dtype
+        (self.row_size, self.padded_col_size + self.quant_col_size), self.dtype
     )
 
   @property
@@ -274,11 +282,47 @@ class WeightSpec:
     return (self.group_size, 1, self.out_size)
 
 
+type AxisSpec = str | tuple[str, ...] | None
+
+
+def normalize_axis(axis: AxisSpec) -> tuple[str, ...]:
+  """Normalizes an axis spec to a flat, duplicate-free tuple of axis names."""
+  if axis is None:
+    return ()
+  if isinstance(axis, str):
+    return (axis,)
+  if isinstance(axis, tuple):
+    for ax in axis:
+      if not isinstance(ax, str):
+        raise TypeError(
+            f"Axis tuple elements must be str, got {ax!r} in {axis!r}."
+        )
+    if len(set(axis)) != len(axis):
+      raise ValueError(f"Axis tuple contains duplicate names: {axis!r}.")
+    return axis
+  raise TypeError(
+      f"Axis spec must be str, tuple[str, ...], or None. Got {axis!r}."
+  )
+
+
 @dataclass_util.require_no_default
 @dataclasses.dataclass(frozen=True)
 class RoutingSpec:
   """Static description of a row-index map."""
 
   num_indices: int
-  # Mesh axis across which indices address remote devices via collective DMA.
-  remote_axis: str | None
+  # Mesh axes across which indices address remote devices via collective DMA.
+  # None when routing stays local to the device.
+  remote_axis: tuple[str, ...] | None
+
+  def __post_init__(self) -> None:
+    if self.remote_axis is None:
+      return
+    if not isinstance(self.remote_axis, tuple):
+      raise TypeError(
+          "remote_axis must be tuple[str, ...] or None, got"
+          f" {self.remote_axis!r}."
+      )
+    if not self.remote_axis:
+      raise ValueError("remote_axis must be non-empty or None.")
+    normalize_axis(self.remote_axis)

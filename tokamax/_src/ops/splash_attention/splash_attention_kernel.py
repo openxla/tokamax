@@ -57,6 +57,10 @@ def _unquantized_dtype(x):
   return jnp.bfloat16 if _is_fp8(x) else x.dtype
 
 
+def _downcast_unquantized(x: jax.Array, other: jax.Array) -> jax.Array:
+  return x if _is_fp8(x) else x.astype(_unquantized_dtype(other))
+
+
 LOG2E_INV = 1 / LOG2E
 
 type _QuantizedSplashResidualsType = tuple[
@@ -335,6 +339,22 @@ def _diag_grid_pair(grid: int | tuple[int, int]) -> tuple[int, int]:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class SplashQuantConfig:
+  """Dynamic quantization configuration for SplashAttention kernels."""
+
+  p_fwd: QuantizationStrategy = QuantizationStrategy.UNQUANTIZED
+  p_bwd: QuantizationStrategy = QuantizationStrategy.UNQUANTIZED
+  do_dp: QuantizationStrategy = QuantizationStrategy.UNQUANTIZED
+  do_dv: QuantizationStrategy = QuantizationStrategy.UNQUANTIZED
+  ds_dq: QuantizationStrategy = QuantizationStrategy.UNQUANTIZED
+  ds_dk: QuantizationStrategy = QuantizationStrategy.UNQUANTIZED
+
+  def __post_init__(self):
+    for field in dataclasses.fields(self):
+      _check_quant_strategy(field.name, getattr(self, field.name))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class SplashConfig:
   """Tile sizes parameterizing SplashAttention kernels.
 
@@ -449,11 +469,13 @@ class SplashConfig:
   # The kernel skips its own q scaling and returns dq, dk w.r.t. the
   # pre-scaled input (both divided by LOG2E). Subsumes dkv_reuse_scaled_q.
   q_prescaled_log2e: bool = False
+  # Optional logits scaling factor applied to logits.
+  sm_scale: float = 1.0
   # Set by _make_splash_attention when the static dkv schedule visits every q
   # block in a single contiguous run, allowing dq_reduction_steps=1 to write dq
   # directly from VMEM without HBM read-modify-write aliasing.
   dkv_q_blocks_are_contiguous: bool = False
-  p_fwd_quant_mode: QuantizationStrategy = QuantizationStrategy.UNQUANTIZED
+  quant_config: SplashQuantConfig = SplashQuantConfig()
 
   @property
   def active_dropout_block_q(self) -> int:
@@ -475,8 +497,6 @@ class SplashConfig:
     if self.block_kv_dkv_compute is None:
       object.__setattr__(self, "block_kv_dkv_compute", self.block_kv_dkv)
 
-    _check_quant_strategy("p_fwd_quant_mode", self.p_fwd_quant_mode)
-
     if self.dq_reduction_steps not in (None, 1, 3):
       raise ValueError(
           f"Invalid dq_reduction_steps: {self.dq_reduction_steps}, only 1, 3 or"
@@ -486,6 +506,10 @@ class SplashConfig:
       raise ValueError("Only the fused bwd kernel is supported.")
     if self.q_prescaled_log2e and not self.use_base2_exp:
       raise ValueError("q_prescaled_log2e requires use_base2_exp=True.")
+    if self.q_prescaled_log2e and self.sm_scale != 1.0:
+      raise ValueError(
+          "q_prescaled_log2e cannot be combined with sm_scale != 1.0."
+      )
 
     if self.dropout_rate:
       # The backward regenerates the mask rather than reloading it, so the two
@@ -827,6 +851,11 @@ def flash_attention_kernel(
   float32 = jnp.float32
   HEAD_DIM_MINOR = QKVLayout.HEAD_DIM_MINOR
   dropout_rate = config.dropout_rate
+  sm_scale = config.sm_scale
+  if config.use_base2_exp:
+    logits_scale = sm_scale * LOG2E
+  else:
+    logits_scale = sm_scale
   attn_logits_soft_cap = config.attn_logits_soft_cap
   if attn_logits_soft_cap is not None and config.use_base2_exp:
     attn_logits_soft_cap *= LOG2E
@@ -1070,6 +1099,7 @@ def flash_attention_kernel(
         and not config.q_prescaled_log2e
         and q_scales_ref is None
         and not _is_fp8(q)
+        and sm_scale == 1.0
     ):
       q *= LOG2E
 
@@ -1090,6 +1120,8 @@ def flash_attention_kernel(
       qk *= jnp.tile(q_scales_ref[rows], (1, 1, nk // NUM_LANES))
     if k_scales_ref is not None:
       qk *= k_scales_ref[:1, slice_k]
+    if sm_scale != 1.0:
+      qk = qk * logits_scale
 
     qk = _apply_mask_and_soft_cap(
         qk,
@@ -1183,7 +1215,7 @@ def flash_attention_kernel(
     p_flat, p_scales = base.apply_quantization(
         s_curr_flat,
         quant_dtype=jnp.float8_e4m3fn,
-        strategy=config.p_fwd_quant_mode,
+        strategy=config.quant_config.p_fwd,
         contract_axis=-1,
     )
     o_curr_flat = sv_matmul(
@@ -2566,6 +2598,11 @@ def _flash_attention_dq_kernel(
   del mask_next_ref, active_rows_ref
   float32 = jnp.float32
   HEAD_DIM_MINOR = QKVLayout.HEAD_DIM_MINOR
+  sm_scale = config.sm_scale
+  if config.use_base2_exp:
+    logits_scale = sm_scale * LOG2E
+  else:
+    logits_scale = sm_scale
   attn_logits_soft_cap = config.attn_logits_soft_cap
   if attn_logits_soft_cap is not None and config.use_base2_exp:
     attn_logits_soft_cap *= LOG2E
@@ -2588,7 +2625,12 @@ def _flash_attention_dq_kernel(
 
   def body(has_partial_mask: bool = False):
     q = q_ref[...] if config.q_layout == HEAD_DIM_MINOR else q_ref[...].mT
-    if config.use_base2_exp and not config.q_prescaled_log2e and not _is_fp8(q):
+    if (
+        config.use_base2_exp
+        and not config.q_prescaled_log2e
+        and not _is_fp8(q)
+        and sm_scale == 1.0
+    ):
       q *= LOG2E
     # We keep k and v possibly transposed, since they are RHS of dots.
     k = k_ref[...]
@@ -2601,6 +2643,8 @@ def _flash_attention_dq_kernel(
         NT_DIM_NUMBERS if config.k_layout == HEAD_DIM_MINOR else NN_DIM_NUMBERS
     )
     qk_uncapped = lax.dot_general(q, k, qk_dims, preferred_element_type=float32)
+    if sm_scale != 1.0:
+      qk_uncapped = qk_uncapped * logits_scale
 
     qk = _apply_mask_and_soft_cap(
         qk_uncapped,
@@ -2653,7 +2697,7 @@ def _flash_attention_dq_kernel(
 
   @pl.when(should_write)
   def end():
-    dq_ref[...] = dq_scratch_ref[...].astype(dq_ref.dtype)
+    dq_ref[...] = (dq_scratch_ref[...] * sm_scale).astype(dq_ref.dtype)
 
 
 def _use_transposed_dq_matmul(
@@ -2746,7 +2790,8 @@ def _flash_attention_dkv_kernel(
     q_segment_ids_ref,
     kv_segment_ids_ref,
     logsumexp_ref,
-    do_ref,
+    do_dp_ref,
+    do_dv_ref,
     di_ref,
     mask_ref,
     q_sequence_ref,
@@ -2755,6 +2800,8 @@ def _flash_attention_dkv_kernel(
     v_scales_ref,
     q_dk_scales_ref,
     k_dq_scales_ref,
+    do_dp_scales_ref,
+    do_dv_scales_ref,
     # aliases
     dq_alias,
     dk_alias,
@@ -2785,6 +2832,11 @@ def _flash_attention_dkv_kernel(
   del mask_next_ref
   HEAD_DIM_MINOR = QKVLayout.HEAD_DIM_MINOR
   dropout_rate = config.dropout_rate
+  sm_scale = config.sm_scale
+  if config.use_base2_exp:
+    logits_scale = sm_scale * LOG2E
+  else:
+    logits_scale = sm_scale
   attn_logits_soft_cap = config.attn_logits_soft_cap
   if attn_logits_soft_cap is not None and config.use_base2_exp:
     attn_logits_soft_cap *= LOG2E
@@ -2878,6 +2930,7 @@ def _flash_attention_dkv_kernel(
         and not config.q_prescaled_log2e
         and q_scales_ref is None
         and not _is_fp8(q)
+        and sm_scale == 1.0
     ):
       scaled_q = q * LOG2E
     else:
@@ -2898,7 +2951,8 @@ def _flash_attention_dkv_kernel(
     k_dq = k if k_dq_ref is None else _load_kv(k_dq_ref, config.k_layout)
     v = _load_kv(v_ref, config.v_layout)
     logsumexp = logsumexp_ref[:1, :]
-    do = do_ref[...]
+    do_dp = do_dp_ref[...]
+    do_dv = do_dp if do_dv_ref is None else do_dv_ref[...]
     di = di_ref[:1, :]
 
     qk_dims = (
@@ -2941,11 +2995,12 @@ def _flash_attention_dkv_kernel(
           scaled_q_b, q_dk_b = scaled_q[q0:, :], q_dk[q0:, :]
         else:
           scaled_q_b, q_dk_b = scaled_q[:, q0:], q_dk[:, q0:]
-        k_b, k_dq_b, v_b, do_b = (
+        k_b, k_dq_b, v_b, do_dp_b, do_dv_b = (
             k[k0 : k0 + sk, :],
             k_dq[k0 : k0 + sk, :],
             v[k0 : k0 + sk, :],
-            do[q0:, :],
+            do_dp[q0:, :],
+            do_dv[q0:, :],
         )
         qk_b = lax.dot_general(
             k_b, scaled_q_b, qk_dims, preferred_element_type=jnp.float32
@@ -2956,6 +3011,8 @@ def _flash_attention_dkv_kernel(
           qk_b *= jnp.tile(
               k_scales_ref[kv_rows, :], (1, (bq - q0) // NUM_LANES)
           )
+        if sm_scale != 1.0:
+          qk_b = qk_b * logits_scale
         p_b = exp(
             _apply_mask_and_soft_cap(
                 qk_b,
@@ -2975,39 +3032,79 @@ def _flash_attention_dkv_kernel(
             - logsumexp[:, q0:]
         )
         dp_b = lax.dot_general(
-            v_b, do_b, NT_DIM_NUMBERS, preferred_element_type=jnp.float32
+            v_b, do_dp_b, NT_DIM_NUMBERS, preferred_element_type=jnp.float32
         )
         if v_scales_ref is not None:
           dp_b *= jnp.tile(
               v_scales_ref[kv_rows, :], (1, (bq - q0) // NUM_LANES)
           )
+        if do_dp_scales_ref is not None:
+          dp_b *= do_dp_scales_ref[:1, q0:]
         ds_b = (dp_b - di[:, q0:]) * p_b
         if attn_logits_soft_cap is not None:
           d = jnp.tanh(qk_b / attn_logits_soft_cap)
           ds_b = ds_b * (1 - d * d)
-        dv_scratch_ref[kv_rows, :] += lax.dot(
-            p_b.astype(do.dtype), do_b, preferred_element_type=jnp.float32
-        ).astype(dv_scratch_ref.dtype)
-        ds_b_lo = ds_b.astype(do.dtype)
+        p_b_quant, p_b_scales = base.apply_quantization(
+            p_b,
+            quant_dtype=jnp.float8_e4m3fn,
+            strategy=config.quant_config.p_bwd,
+            contract_axis=-1,
+        )
+        dv_b = lax.dot(
+            _downcast_unquantized(p_b_quant, do_dv_b),
+            do_dv_b,
+            preferred_element_type=jnp.float32,
+        )
+        if p_b_scales is not None:
+          dv_b *= p_b_scales
+        if do_dv_scales_ref is not None:
+          dv_b *= do_dv_scales_ref[:1, :]
+        dv_scratch_ref[kv_rows, :] += dv_b.astype(dv_scratch_ref.dtype)
+        ds_dq_b, ds_dq_b_scales = base.apply_quantization(
+            ds_b,
+            quant_dtype=jnp.float8_e4m3fn,
+            strategy=config.quant_config.ds_dq,
+            contract_axis=-2,
+        )
+        ds_dk_b, ds_dk_b_scales = base.apply_quantization(
+            ds_b,
+            quant_dtype=jnp.float8_e4m3fn,
+            strategy=config.quant_config.ds_dk,
+            contract_axis=-1,
+        )
+        ds_dk_b_arg = _downcast_unquantized(ds_dk_b, q_dk_b)
         dk_b = lax.dot_general(
-            ds_b if _is_fp8(q_dk_b) else ds_b_lo,
+            ds_dk_b_arg,
             q_dk_b,
             dk_dims,
             preferred_element_type=jnp.float32,
         )
         if q_dk_scales_ref is not None:
           dk_b *= q_dk_scales_ref[:1, :]
+        if ds_dk_b_scales is not None:
+          dk_b *= ds_dk_b_scales
         if (
-            config.use_base2_exp
+            sm_scale == 1.0
+            and config.use_base2_exp
             and q_dk_ref is None
             and (config.q_prescaled_log2e or config.dkv_reuse_scaled_q)
         ):
           dk_b = dk_b / LOG2E
         dk_scratch_ref[kv_rows, :] += dk_b.astype(dk_scratch_ref.dtype)
         if dq_scratch_ref is not None or dq_ref is not None:
-          dq_b = _dq_matmul(ds_b, ds_b_lo, k_dq_b)
+          if _is_fp8(ds_dq_b):
+            dq_b = lax.dot_general(
+                ds_dq_b.T,
+                k_dq_b,
+                NN_DIM_NUMBERS,
+                preferred_element_type=jnp.float32,
+            )
+          else:
+            dq_b = _dq_matmul(ds_dq_b, ds_dk_b_arg, k_dq_b)
           if k_dq_scales_ref is not None:
             dq_b *= k_dq_scales_ref[:1, :]
+          if ds_dq_b_scales is not None:
+            dq_b *= ds_dq_b_scales.T
           if config.q_prescaled_log2e:
             dq_b = dq_b / LOG2E
           if dq_scratch_ref is not None:
@@ -3020,7 +3117,7 @@ def _flash_attention_dkv_kernel(
               part = dq_b[(qb - ki) * sq : (qb - ki + 1) * sq]
               prev = dq_acc.get(qb)
               dq_acc[qb] = part if prev is None else prev + part
-            dq_band = dq_acc.pop(ki)
+            dq_band = dq_acc.pop(ki) * sm_scale
             q_band = pl.ds(q0, sq)
             if dq_alias is not None:
               dq_ref[q_band, :] = (
@@ -3071,6 +3168,9 @@ def _flash_attention_dkv_kernel(
       qk_uncapped *= q_scales_ref[:1, :]
     if k_scales_ref is not None:
       qk_uncapped *= jnp.tile(k_scales_ref[slice_k, :], (1, bq // NUM_LANES))
+
+    if sm_scale != 1.0:
+      qk_uncapped = qk_uncapped * logits_scale
 
     qk = _apply_mask_and_soft_cap(
         qk_uncapped,
@@ -3123,18 +3223,34 @@ def _flash_attention_dkv_kernel(
     else:
       pr = p
 
-    dv = lax.dot(pr.astype(do.dtype), do, preferred_element_type=jnp.float32)
+    p_quant, p_scales = base.apply_quantization(
+        pr,
+        quant_dtype=jnp.float8_e4m3fn,
+        strategy=config.quant_config.p_bwd,
+        contract_axis=-1,
+    )
+    dv = lax.dot(
+        _downcast_unquantized(p_quant, do_dv),
+        do_dv,
+        preferred_element_type=jnp.float32,
+    )
+    if p_scales is not None:
+      dv *= p_scales
+    if do_dv_scales_ref is not None:
+      dv *= do_dv_scales_ref[:1, :]
     dv = dv.astype(dv_scratch_ref.dtype) + dv_scratch_ref[slice_k, :]
     dv_scratch_ref[slice_k, :] = dv
 
     dp = lax.dot_general(
         v,
-        do,
+        do_dp,
         NT_DIM_NUMBERS,
         preferred_element_type=jnp.float32,
     )
     if v_scales_ref is not None:
       dp *= jnp.tile(v_scales_ref[slice_k, :], (1, bq // NUM_LANES))
+    if do_dp_scales_ref is not None:
+      dp *= do_dp_scales_ref[:1, :]
     if dropout_rate:
       assert dropout_scale is not None
       dp = dp * dropout_scale
@@ -3145,21 +3261,37 @@ def _flash_attention_dkv_kernel(
       normalized = qk_uncapped / attn_logits_soft_cap
       d = jnp.tanh(normalized)
       ds = ds * (1 - d * d)
+
+    ds_dq, ds_dq_scales = base.apply_quantization(
+        ds,
+        quant_dtype=jnp.float8_e4m3fn,
+        strategy=config.quant_config.ds_dq,
+        contract_axis=-2,
+    )
+    ds_dk, ds_dk_scales = base.apply_quantization(
+        ds,
+        quant_dtype=jnp.float8_e4m3fn,
+        strategy=config.quant_config.ds_dk,
+        contract_axis=-1,
+    )
     dk_dims = (
         NN_DIM_NUMBERS if config.q_layout == HEAD_DIM_MINOR else NT_DIM_NUMBERS
     )
-    ds_lo = ds.astype(do.dtype)
+    ds_dk_arg = _downcast_unquantized(ds_dk, q_dk)
     dk = lax.dot_general(
-        ds if _is_fp8(q_dk) else ds_lo,
+        ds_dk_arg,
         q_dk,
         dk_dims,
         preferred_element_type=jnp.float32,
     )
     if q_dk_scales_ref is not None:
       dk *= q_dk_scales_ref[:1, :]
+    if ds_dk_scales is not None:
+      dk *= ds_dk_scales
     # Post-dK correction to undo the LOG2E scaling.
     if (
-        config.use_base2_exp
+        sm_scale == 1.0
+        and config.use_base2_exp
         and q_dk_ref is None
         and (config.q_prescaled_log2e or config.dkv_reuse_scaled_q)
     ):
@@ -3167,9 +3299,19 @@ def _flash_attention_dkv_kernel(
     dk = dk.astype(dk_scratch_ref.dtype) + dk_scratch_ref[slice_k, :]
     dk_scratch_ref[slice_k, :] = dk
     if dq_scratch_ref is not None or dq_ref is not None:
-      dq = _dq_matmul(ds, ds_lo, k_dq)
+      if _is_fp8(ds_dq):
+        dq = lax.dot_general(
+            ds_dq.T,
+            k_dq,
+            NN_DIM_NUMBERS,
+            preferred_element_type=jnp.float32,
+        )
+      else:
+        dq = _dq_matmul(ds_dq, ds_dk_arg, k_dq)
       if k_dq_scales_ref is not None:
         dq *= k_dq_scales_ref[:1, :]
+      if ds_dq_scales is not None:
+        dq *= ds_dq_scales.T
       if config.q_prescaled_log2e:
         dq = dq / LOG2E
       if dq_scratch_ref is not None:
@@ -3177,12 +3319,13 @@ def _flash_attention_dkv_kernel(
         dq_scratch_ref[...] += dq
       else:
         # Compute block size == memory block size
+        dq_out = dq * sm_scale
         if dq_alias is not None:
-          dq_ref[...] = (dq_alias[...].astype(jnp.float32) + dq).astype(
+          dq_ref[...] = (dq_alias[...].astype(jnp.float32) + dq_out).astype(
               dq_ref.dtype
           )
         else:
-          dq_ref[...] = dq.astype(dq_ref.dtype)
+          dq_ref[...] = dq_out.astype(dq_ref.dtype)
 
   if dq_scratch_ref is not None:
 
@@ -3213,19 +3356,20 @@ def _flash_attention_dkv_kernel(
 
     @pl.when(should_write_dq)
     def _write_dq_scratch():
+      dq_out = dq_scratch_ref[...] * sm_scale
       if dq_alias is not None:
         dq_ref[...] = (
-            dq_alias[...].astype(jnp.float32) + dq_scratch_ref[...]
+            dq_alias[...].astype(jnp.float32) + dq_out
         ).astype(dq_ref.dtype)
       else:
-        dq_ref[...] = dq_scratch_ref[...].astype(dq_ref.dtype)
+        dq_ref[...] = dq_out.astype(dq_ref.dtype)
 
   if dk_alias is None:
     assert dv_alias is None
 
     @pl.when(should_write)
     def _():
-      dk_ref[...] = dk_scratch_ref[...].astype(dk_ref.dtype)
+      dk_ref[...] = (dk_scratch_ref[...] * sm_scale).astype(dk_ref.dtype)
       dv_ref[...] = dv_scratch_ref[...].astype(dv_ref.dtype)
 
   else:
@@ -3234,12 +3378,13 @@ def _flash_attention_dkv_kernel(
 
     @pl.when(jnp.logical_and(should_write, first_q_head_in_kv_group))
     def _():
-      dk_ref[...] = dk_scratch_ref[...].astype(dk_ref.dtype)
+      dk_ref[...] = (dk_scratch_ref[...] * sm_scale).astype(dk_ref.dtype)
       dv_ref[...] = dv_scratch_ref[...].astype(dv_ref.dtype)
 
     @pl.when(jnp.logical_and(should_write, _not(first_q_head_in_kv_group)))
     def _():
-      dk_ref[...] = dk_alias[...] + dk_scratch_ref[...].astype(dk_ref.dtype)
+      dk_out = (dk_scratch_ref[...] * sm_scale).astype(dk_ref.dtype)
+      dk_ref[...] = dk_alias[...] + dk_out
       dv_ref[...] = dv_alias[...] + dv_scratch_ref[...].astype(dv_ref.dtype)
 
 
@@ -3249,7 +3394,8 @@ def _splash_attention_bwd_dkv(
     v,
     segment_ids,
     logsumexp,
-    do,
+    do_dp,
+    do_dv,
     di,
     *,
     bq: int,
@@ -3269,6 +3415,8 @@ def _splash_attention_bwd_dkv(
     v_scales: jax.Array | None = None,
     q_dk_scales: jax.Array | None = None,
     k_dq_scales: jax.Array | None = None,
+    do_dp_scales: jax.Array | None = None,
+    do_dv_scales: jax.Array | None = None,
 ):
   num_q_heads, q_seq_len, _ = q.shape
   kv_seq_len = v.shape[-2]
@@ -3314,13 +3462,21 @@ def _splash_attention_bwd_dkv(
             and q_scales.shape == (num_q_heads, q_seq_len, 1)
             else q_scales
         )
+        if (
+            do_dp_scales is not None
+            and do_dp_scales.shape == (num_q_heads, q_seq_len, 1)
+        ):
+          chunk_do_dp_scales = do_dp_scales[:, q0:q1, :]
+        else:
+          chunk_do_dp_scales = do_dp_scales
         dq_chunk, dk_chunk, dv_chunk = _splash_attention_bwd_dkv_single(
             q[:, q0:q1, :],
             k,
             v,
             base.SegmentIds(segment_ids.q[q0:q1], segment_ids.kv),
             logsumexp[:, q0:q1],
-            do[:, q0:q1, :],
+            do_dp[:, q0:q1, :],
+            None if do_dv is None else do_dv[:, q0:q1, :],
             di[:, q0:q1],
             bq=bq,
             bkv=bkv,
@@ -3344,6 +3500,8 @@ def _splash_attention_bwd_dkv(
             v_scales=v_scales,
             q_dk_scales=q_dk_scales,
             k_dq_scales=k_dq_scales,
+            do_dp_scales=chunk_do_dp_scales,
+            do_dv_scales=do_dv_scales,
         )
         dqs.append(dq_chunk)
         dk_acc = dk_chunk if dk_acc is None else dk_acc + dk_chunk
@@ -3361,7 +3519,8 @@ def _splash_attention_bwd_dkv(
       v,
       segment_ids,
       logsumexp,
-      do,
+      do_dp,
+      do_dv,
       di,
       bq=bq,
       bkv=bkv,
@@ -3380,6 +3539,8 @@ def _splash_attention_bwd_dkv(
       v_scales=v_scales,
       q_dk_scales=q_dk_scales,
       k_dq_scales=k_dq_scales,
+      do_dp_scales=do_dp_scales,
+      do_dv_scales=do_dv_scales,
   )
 
 
@@ -3389,7 +3550,8 @@ def _splash_attention_bwd_dkv_single(
     v,
     segment_ids,
     logsumexp,
-    do,
+    do_dp,
+    do_dv,
     di,
     *,
     bq: int,
@@ -3412,6 +3574,8 @@ def _splash_attention_bwd_dkv_single(
     v_scales: jax.Array | None = None,
     q_dk_scales: jax.Array | None = None,
     k_dq_scales: jax.Array | None = None,
+    do_dp_scales: jax.Array | None = None,
+    do_dv_scales: jax.Array | None = None,
 ):
   """Runs a single backward dKV `pallas_call` for `q` (or one q chunk)."""
   num_q_heads, q_seq_len, head_dim_qk = q.shape
@@ -3595,7 +3759,8 @@ def _splash_attention_bwd_dkv_single(
     q_segment_spec = kv_segment_spec = None
     q_segment_ids = kv_segment_ids = None
 
-  do_spec = o_spec
+  do_dp_spec = o_spec
+  do_dv_spec = None if do_dv is None else o_spec
   q_dk_spec = q_spec if q_dk is not None else None
   k_dq_spec = k_spec if k_dq is not None else None
 
@@ -3622,7 +3787,8 @@ def _splash_attention_bwd_dkv_single(
       q_segment_spec,
       kv_segment_spec,
       logsumexp_spec,
-      do_spec,
+      do_dp_spec,
+      do_dv_spec,
       di_spec,
   ]
   if mask_info.partial_mask_blocks is not None:
@@ -3837,6 +4003,66 @@ def _splash_attention_bwd_dkv_single(
   else:
     in_specs.append(None)
 
+  if do_dp_scales is not None:
+    do_dp_scales_per_axis_shape = (num_q_heads, q_seq_len, 1)
+    do_dp_scales_per_tensor_shape = (num_q_heads, 1, 1)
+    if do_dp_scales.shape == do_dp_scales_per_tensor_shape:
+      do_dp_scales = jnp.broadcast_to(
+          do_dp_scales, shape=do_dp_scales_per_axis_shape
+      )
+    elif do_dp_scales.shape != do_dp_scales_per_axis_shape:
+      raise ValueError(
+          "Invalid shape for do_dp_scales, only per-axis"
+          f" ({do_dp_scales_per_axis_shape}) or per-tensor"
+          f" ({do_dp_scales_per_tensor_shape}) scales are supported. Got scales"
+          f" with shape: {do_dp_scales.shape}"
+      )
+
+    do_dp_scales = jnp.swapaxes(do_dp_scales.astype(jnp.float32), -1, -2)
+    do_dp_scales = jnp.broadcast_to(
+        do_dp_scales, (num_q_heads, NUM_SUBLANES, q_seq_len)
+    )
+    do_dp_scales_block_shape = (None, NUM_SUBLANES, bq)
+    do_dp_scales_index_map = unravel(lambda h, i, j: (h, 0, i))
+    in_specs += [
+        pl.BlockSpec(
+            block_shape=do_dp_scales_block_shape,
+            index_map=do_dp_scales_index_map,
+        )
+    ]
+  else:
+    in_specs.append(None)
+
+  if do_dv_scales is not None:
+    do_dv_scales_per_axis_shape = (num_q_heads, 1, head_dim_v)
+    do_dv_scales_per_tensor_shape = (num_q_heads, 1, 1)
+    if do_dv_scales.shape == do_dv_scales_per_tensor_shape:
+      do_dv_scales = jnp.broadcast_to(
+          do_dv_scales, shape=do_dv_scales_per_axis_shape
+      )
+    elif do_dv_scales.shape != do_dv_scales_per_axis_shape:
+      raise ValueError(
+          "Invalid shape for do_dv_scales, only per-axis"
+          f" ({do_dv_scales_per_axis_shape}) or per-tensor"
+          f" ({do_dv_scales_per_tensor_shape}) scales are supported. Got scales"
+          f" with shape: {do_dv_scales.shape}"
+      )
+
+    do_dv_scales = jnp.broadcast_to(
+        do_dv_scales.astype(jnp.float32),
+        (num_q_heads, NUM_SUBLANES, head_dim_v),
+    )
+    do_dv_scales_block_shape = (None, NUM_SUBLANES, head_dim_v)
+    do_dv_scales_index_map = unravel(lambda h, i, j: (h, 0, 0))
+    in_specs += [
+        pl.BlockSpec(
+            block_shape=do_dv_scales_block_shape,
+            index_map=do_dv_scales_index_map,
+        )
+    ]
+  else:
+    in_specs.append(None)
+
   q_blocks_are_contiguous = segment_ids is None and (
       config.dkv_q_blocks_are_contiguous
       or (
@@ -4031,7 +4257,8 @@ def _splash_attention_bwd_dkv_single(
       q_segment_ids,
       kv_segment_ids,
       logsumexp,
-      do,
+      do_dp,
+      do_dv,
       di,
       mask_info.partial_mask_blocks,
       q_sequence,
@@ -4040,6 +4267,8 @@ def _splash_attention_bwd_dkv_single(
       v_scales,
       q_dk_scales,
       k_dq_scales,
+      do_dp_scales,
+      do_dv_scales,
   ]
   num_args = sum(1 for x in args if x is not None)
   input_output_aliases = {}
@@ -4125,7 +4354,7 @@ def _splash_attention_bwd_dkv_single(
       q_segment_ids,
       kv_segment_ids,
       logsumexp,
-      do,
+      do_dp,
       di,
       mask_info.partial_mask_blocks,  # pyrefly: ignore[bad-argument-type]
       q_sequence,
@@ -4265,15 +4494,42 @@ def _splash_attention_bwd(
         k_dq_scales,
     ) = res
 
+  do_dp, do_dp_scales = base.apply_quantization(
+      do,
+      quant_dtype=jnp.float8_e4m3fn,
+      strategy=config.quant_config.do_dp,
+      contract_axis=-1,
+  )
+  if config.quant_config.do_dv == config.quant_config.do_dp and (
+      config.quant_config.do_dv
+      in (
+          QuantizationStrategy.UNQUANTIZED,
+          QuantizationStrategy.CAST,
+          QuantizationStrategy.PER_TENSOR,
+      )
+  ):
+    do_dv, do_dv_scales = None, do_dp_scales
+  else:
+    do_dv, do_dv_scales = base.apply_quantization(
+        do,
+        quant_dtype=jnp.float8_e4m3fn,
+        strategy=config.quant_config.do_dv,
+        contract_axis=-2,
+    )
+
   # di: [num_heads, q_seq_len]
-  di = jnp.einsum("hsd,hsd->hs", o.astype(jnp.float32), do.astype(jnp.float32))  # pyrefly: ignore[missing-attribute]
+  do_dequant = do_dp.astype(jnp.float32) * (
+      1.0 if do_dp_scales is None else do_dp_scales.astype(jnp.float32)
+  )
+  di = jnp.einsum("hsd,hsd->hs", o.astype(jnp.float32), do_dequant)  # pyrefly: ignore[missing-attribute]
   dq, dk, dv = _splash_attention_bwd_dkv(
       q,
       k,
       v,
       segment_ids,
       logsumexp,
-      do,
+      do_dp,
+      do_dv,
       di,
       bq=bq_dkv,  # pyrefly: ignore[bad-argument-type]
       bkv=bkv_dkv_memory,  # pyrefly: ignore[bad-argument-type]
@@ -4292,6 +4548,8 @@ def _splash_attention_bwd(
       v_scales=v_scales,
       q_dk_scales=q_dk_scales,
       k_dq_scales=k_dq_scales,
+      do_dp_scales=do_dp_scales,
+      do_dv_scales=do_dv_scales,
   )
   dsinks = None
   if sinks is not None:

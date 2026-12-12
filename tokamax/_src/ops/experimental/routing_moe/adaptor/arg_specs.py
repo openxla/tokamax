@@ -285,7 +285,7 @@ def _qwen3_8_specs() -> tuple[arg_spec.ArgSpec, ...]:
       hidden_size=8192,
       intermediate_size=2048,
       top_k=10,
-      tags=("forward_only",),
+      tags=("primary", "forward_only"),
   )
 
 
@@ -297,7 +297,7 @@ def _qwen3_8_flash_next_specs() -> tuple[arg_spec.ArgSpec, ...]:
       hidden_size=2560,
       intermediate_size=640,
       top_k=10,
-      tags=("forward_only",),
+      tags=("primary", "forward_only"),
       token_counts=_QWEN3_8_FLASH_NEXT_NUM_TOKENS,
   )
 

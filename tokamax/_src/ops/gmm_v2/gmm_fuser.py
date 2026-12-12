@@ -138,11 +138,13 @@ class GmmFusionSpec:
     if cfgs.has_partial_sum:
       raise NotImplementedError("Fused gmm_v2 does not support partial_sum.")
     if self.is_rhs_fused and (
-        cfgs.fuse_act is not None or cfgs.rhs_cfgs.should_unpack
+        cfgs.fuse_act is not None
+        or cfgs.rhs_cfgs.should_unpack
+        or cfgs.rhs_contract_dequant
     ):
       raise NotImplementedError(
-          "Fused rhs in gmm_v2 is not supported with fuse_act or packed"
-          " sub-byte weights."
+          "Fused rhs in gmm_v2 is not supported with fuse_act, packed"
+          " sub-byte weights, or rhs_contract_scale."
       )
 
     lhs_in: gmm_v2.LhsRef[jax.Array] | gmm_v2.FusedLhsRef[jax.Array]
@@ -392,11 +394,12 @@ class TgmmFusionSpec:
       *,
       lhs: jax.Array | fuser_adapter.InputFusion,
       rhs: jax.Array | fuser_adapter.InputFusion,
+      lhs_scale: jax.Array | None,
       rhs_scale: jax.Array | None,
       cfgs: gmm_v2.GmmConfigs,
       raw_out_type: jax.ShapeDtypeStruct,
   ) -> tuple[
-      jax.Array | tgmm_v2.PrologueRefs,
+      tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array],
       tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array],
       gmm_v2.OutFusionInputRefs,
       jax.ShapeDtypeStruct,
@@ -407,12 +410,13 @@ class TgmmFusionSpec:
     Args:
       lhs: Left-hand side array or `fuser.Fusion` object.
       rhs: Right-hand side array or `fuser.Fusion` object.
+      lhs_scale: Optional per-channel scale for `lhs`, or None if unscaled.
       rhs_scale: Optional per-channel scale for `rhs`, or None if unscaled.
       cfgs: Resolved `GmmConfigs` for the TGMM kernel invocation.
       raw_out_type: Unfused output shape and dtype before any epilogue fusion.
 
     Returns:
-      A 5-tuple `(lhs_in, rhs_operand, out_fusion_input_values, out_init,
+      A 5-tuple `(lhs_operand, rhs_operand, out_fusion_input_values, out_init,
       spec_transform_fn)`.
 
     Raises:
@@ -441,11 +445,13 @@ class TgmmFusionSpec:
           self.lhs_fusion
       )
       assert lhs_fn is not None and lhs_values_type is not None
-      lhs_in: jax.Array | tgmm_v2.PrologueRefs = lhs_values
+      lhs_operand: (
+          tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array]
+      ) = tgmm_v2.FusedOperandRef(values=lhs_values, scale=lhs_scale)
     else:
       assert not isinstance(lhs, fuser.Fusion)
       lhs_fn = lhs_values_type = None
-      lhs_in = lhs
+      lhs_operand = tgmm_v2.OperandRef(value=lhs, scale=lhs_scale)
 
     if self.rhs_fusion is not None:
       rhs_fn, rhs_values, rhs_values_type = fuser_adapter.unpack_input_fusion(
@@ -493,18 +499,20 @@ class TgmmFusionSpec:
 
     def spec_transform_fn(
         *,
-        lhs_ref: jax.Array | tgmm_v2.PrologueRefs,
+        lhs_ref: (
+            tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array]
+        ),
         rhs_ref: (
             tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array]
         ),
-        lhs_spec: pl.BlockSpec,
+        lhs_spec: tgmm_v2.OperandSpec,
         rhs_spec: tgmm_v2.OperandSpec,
         out_specs: pl.BlockSpec,
         cfgs: gmm_v2.GmmConfigs,
     ) -> tuple[
-        jax.Array | tgmm_v2.PrologueRefs,
         tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array],
-        pl.BlockSpec | tgmm_v2.PrologueSpecs,
+        tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array],
+        tgmm_v2.OperandSpec | tgmm_v2.FusedOperandSpec,
         tgmm_v2.OperandSpec | tgmm_v2.FusedOperandSpec,
         gmm_v2.OutFusionInputSpecs,
         pl.BlockSpec,
@@ -514,18 +522,29 @@ class TgmmFusionSpec:
     ]:
       if lhs_fn is not None:
         assert lhs_values_type is not None
-        assert isinstance(lhs_ref, tuple)
-        pulled_lhs_fn, pulled_lhs_specs = fuser_adapter.pull_input_spec(
-            lhs_fn, _to_2d_bounded_spec(lhs_spec), lhs_values_type, grid_len=3
+        assert isinstance(lhs_ref, tgmm_v2.FusedOperandRef)
+        pulled_lhs_fn, lhs_val_spec = fuser_adapter.pull_input_spec(
+            lhs_fn,
+            _to_2d_bounded_spec(lhs_spec.value),
+            lhs_values_type,
+            grid_len=3,
         )
-        kernel_lhs_spec: pl.BlockSpec | tgmm_v2.PrologueSpecs = pulled_lhs_specs
-        kernel_lhs_in: jax.Array | tgmm_v2.PrologueRefs = lhs_ref
+        kernel_lhs_spec: tgmm_v2.OperandSpec | tgmm_v2.FusedOperandSpec = (
+            tgmm_v2.FusedOperandRef(values=lhs_val_spec, scale=lhs_spec.scale)
+        )
+        kernel_lhs_operand: (
+            tgmm_v2.OperandRef[jax.Array] | tgmm_v2.FusedOperandRef[jax.Array]
+        ) = lhs_ref
       else:
-        assert not isinstance(lhs_ref, tuple)
+        assert isinstance(lhs_ref, tgmm_v2.OperandRef)
         pulled_lhs_fn = None
         kernel_lhs_spec = lhs_spec
-        kernel_lhs_in = lhs_ref.reshape(
-            -1, cfgs.dims.size_lhs_sublane, lhs_ref.shape[-1]
+        lhs_value = lhs_ref.value
+        lhs_in = lhs_value.reshape(
+            -1, cfgs.dims.size_lhs_sublane, lhs_value.shape[-1]
+        )
+        kernel_lhs_operand = tgmm_v2.OperandRef(
+            value=lhs_in, scale=lhs_ref.scale
         )
 
       if rhs_fn is not None:
@@ -571,7 +590,7 @@ class TgmmFusionSpec:
         out_fusion_input_specs: gmm_v2.OutFusionInputSpecs = ()
 
       return (
-          kernel_lhs_in,
+          kernel_lhs_operand,
           kernel_rhs_operand,
           kernel_lhs_spec,
           kernel_rhs_spec,
@@ -583,7 +602,7 @@ class TgmmFusionSpec:
       )
 
     return (
-        lhs_in,
+        lhs_operand,
         rhs_operand,
         out_fusion_input_values,
         out_init,
@@ -614,6 +633,12 @@ def _run_gmm_v2_fusible(
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     transpose_rhs: bool = False,
+    lhs_quant_block_size: int | None = None,
+    lhs_f32_scale: bool = False,
+    lhs_hoist_quant: bool = False,
+    dequant_rhs_in_vmem: bool = False,
+    rhs_contract_scale: jax.Array | None = None,
+    rhs_dequant_dtype: jax.typing.DTypeLike | None = None,
     out_fusions: fuser_adapter.OutputFusion | None = None,
 ) -> jax.Array:
   """Runs unwrapped `gmm_v2` with an optional `GmmFusionSpec`."""
@@ -650,6 +675,12 @@ def _run_gmm_v2_fusible(
       zero_initialize=zero_initialize,
       fuse_act=fuse_act,
       transpose_rhs=transpose_rhs,
+      lhs_quant_block_size=lhs_quant_block_size,
+      lhs_f32_scale=lhs_f32_scale,
+      lhs_hoist_quant=lhs_hoist_quant,
+      dequant_rhs_in_vmem=dequant_rhs_in_vmem,
+      rhs_contract_scale=rhs_contract_scale,
+      rhs_dequant_dtype=rhs_dequant_dtype,
       fusion_spec=fusion_spec,
   )
 
@@ -677,6 +708,12 @@ def gmm_v2_fusible(
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     transpose_rhs: bool = False,
+    lhs_quant_block_size: int | None = None,
+    lhs_f32_scale: bool = False,
+    lhs_hoist_quant: bool = False,
+    dequant_rhs_in_vmem: bool = False,
+    rhs_contract_scale: jax.Array | None = None,
+    rhs_dequant_dtype: jax.typing.DTypeLike | None = None,
     out_fusions: fuser_adapter.OutputFusion | None = None,
 ) -> jax.Array:
   """Fusible GMM v2 entrypoint for `@fuser.fuse` / `@op_fusion.fuse` callers.
@@ -706,6 +743,17 @@ def gmm_v2_fusible(
     zero_initialize: Whether to zero-initialize unvisited output rows.
     fuse_act: Optional activation name fused with gate/up projection.
     transpose_rhs: Whether `rhs` is transposed in-core.
+    lhs_quant_block_size: Optional K block size for dynamic `lhs` quantization;
+      if `None`, uses the kernel default (`512`).
+    lhs_f32_scale: Whether to compute dynamic `lhs` block scales in `float32`.
+    lhs_hoist_quant: Whether to hoist dynamic `lhs` quantization outside N loop.
+    dequant_rhs_in_vmem: Whether to dequantize `rhs` in VMEM before MXU matmul,
+      feeding the MXU the same weights as HBM pre-dequantization; slower than
+      post-matmul scaling (`maybe_quantize_lhs=False`). See `gmm_v2`.
+    rhs_contract_scale: Optional `[size_group, 1, size_k]` contraction scale; if
+      `None`, contraction-axis VMEM dequantization is disabled.
+    rhs_dequant_dtype: Optional target dtype for VMEM weight dequantization; if
+      `None`, defaults to `lhs.dtype` when VMEM weight dequantization is active.
     out_fusions: Optional output epilogue fusion from `pallas.fuser`, or None.
 
   Returns:
@@ -736,6 +784,12 @@ def gmm_v2_fusible(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         transpose_rhs=transpose_rhs,
+        lhs_quant_block_size=lhs_quant_block_size,
+        lhs_f32_scale=lhs_f32_scale,
+        lhs_hoist_quant=lhs_hoist_quant,
+        dequant_rhs_in_vmem=dequant_rhs_in_vmem,
+        rhs_contract_scale=rhs_contract_scale,
+        rhs_dequant_dtype=rhs_dequant_dtype,
         out_fusions=out_fusions,
     )
 
@@ -748,6 +802,7 @@ def gmm_v2_fusible(
       group_offset_f,
       lhs_scale_f,
       partial_sum_f,
+      rhs_contract_scale_f,
       out_fusions_f,
   ):
     return _run_gmm_v2_fusible(
@@ -770,6 +825,12 @@ def gmm_v2_fusible(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         transpose_rhs=transpose_rhs,
+        lhs_quant_block_size=lhs_quant_block_size,
+        lhs_f32_scale=lhs_f32_scale,
+        lhs_hoist_quant=lhs_hoist_quant,
+        dequant_rhs_in_vmem=dequant_rhs_in_vmem,
+        rhs_contract_scale=fuser_adapter.materialize(rhs_contract_scale_f),
+        rhs_dequant_dtype=rhs_dequant_dtype,
         out_fusions=out_fusions_f,
     )
 
@@ -782,6 +843,7 @@ def gmm_v2_fusible(
       group_offset,
       lhs_scale,
       partial_sum,
+      rhs_contract_scale,
   )
 
 
@@ -794,6 +856,7 @@ def _run_tgmm_v2_fusible(
     group_offset: jax.Array | None = None,
     partial_sum: jax.Array | None = None,
     *,
+    lhs_scale: jax.Array | None = None,
     tile_info: gmm_v2.TileSizes | tgmm_v2.TileTgmmFn = (
         tgmm_v2.calculate_tgmm_tiling_from_request
     ),
@@ -802,6 +865,7 @@ def _run_tgmm_v2_fusible(
     preferred_element_type: jax.typing.DTypeLike | None = None,
     acc_dtype: jax.typing.DTypeLike | None = None,
     out_fusions: fuser_adapter.OutputFusion | None = None,
+    transpose_out: bool = False,
 ) -> jax.Array:
   """Runs unwrapped `tgmm_v2` with an optional `TgmmFusionSpec`."""
   lhs = _unwrap_trivial_input_fusion(lhs)
@@ -812,9 +876,13 @@ def _run_tgmm_v2_fusible(
       or isinstance(rhs, fuser.Fusion)
       or out_fusions is not None
   ):
+    lhs_fusion = lhs if isinstance(lhs, fuser.Fusion) else None
+    rhs_fusion = rhs if isinstance(rhs, fuser.Fusion) else None
+    if transpose_out:
+      lhs_fusion, rhs_fusion = rhs_fusion, lhs_fusion
     fusion_spec = TgmmFusionSpec(
-        lhs_fusion=lhs if isinstance(lhs, fuser.Fusion) else None,
-        rhs_fusion=rhs if isinstance(rhs, fuser.Fusion) else None,
+        lhs_fusion=lhs_fusion,
+        rhs_fusion=rhs_fusion,
         out_fusions=out_fusions,
     )
   return inspect.unwrap(tgmm_v2.tgmm_v2)(
@@ -825,12 +893,14 @@ def _run_tgmm_v2_fusible(
       rhs_scale,
       group_offset,
       partial_sum,
+      lhs_scale=lhs_scale,
       tile_info=tile_info,
       vmem_limit_bytes=vmem_limit_bytes,
       precision=precision,
       preferred_element_type=preferred_element_type,
       acc_dtype=acc_dtype,
       fusion_spec=fusion_spec,
+      transpose_out=transpose_out,
   )
 
 
@@ -843,6 +913,7 @@ def tgmm_v2_fusible(
     group_offset: jax.Array | None = None,
     partial_sum: jax.Array | None = None,
     *,
+    lhs_scale: jax.Array | None = None,
     tile_info: gmm_v2.TileSizes | tgmm_v2.TileTgmmFn = (
         tgmm_v2.calculate_tgmm_tiling_from_request
     ),
@@ -851,6 +922,7 @@ def tgmm_v2_fusible(
     preferred_element_type: jax.typing.DTypeLike | None = None,
     acc_dtype: jax.typing.DTypeLike | None = None,
     out_fusions: fuser_adapter.OutputFusion | None = None,
+    transpose_out: bool = False,
 ) -> jax.Array:
   """Fusible TGMM v2 entrypoint for `@fuser.fuse` / `@op_fusion.fuse` callers.
 
@@ -866,12 +938,16 @@ def tgmm_v2_fusible(
     rhs_scale: Optional per-N scale for `rhs`.
     group_offset: Optional starting group index offset.
     partial_sum: Optional partial sum buffer (unsupported when fused).
+    lhs_scale: Optional per-K scale of lhs, `[1, 1, size_k]` (pooled) or
+      `[num_actual_groups, 1, size_k]` (per-group);
+      `out[g] = diag(lhs_scale[g]) @ (lhs_g.T @ rhs_g) @ diag(rhs_scale[g])`.
     tile_info: Tile sizes or TGMM tiling callback.
     vmem_limit_bytes: Optional VMEM capacity limit in bytes.
     precision: Unused LAX precision parameter for signature compatibility.
     preferred_element_type: Optional output element dtype.
     acc_dtype: Optional accumulator dtype.
     out_fusions: Optional output epilogue fusion from `pallas.fuser`, or None.
+    transpose_out: Whether to emit `(lhs.T @ rhs).swapaxes(1, 2)` directly.
 
   Returns:
     The TGMM output `jax.Array` (with any prologue/epilogue fusions applied).
@@ -889,12 +965,14 @@ def tgmm_v2_fusible(
         rhs_scale,
         group_offset,
         partial_sum,
+        lhs_scale=lhs_scale,
         tile_info=tile_info,
         vmem_limit_bytes=vmem_limit_bytes,
         precision=precision,
         preferred_element_type=preferred_element_type,
         acc_dtype=acc_dtype,
         out_fusions=out_fusions,
+        transpose_out=transpose_out,
     )
 
   def _fusible(
@@ -904,6 +982,7 @@ def tgmm_v2_fusible(
       rhs_scale_f,
       group_offset_f,
       partial_sum_f,
+      lhs_scale_f,
       out_fusions_f,
   ):
     return _run_tgmm_v2_fusible(
@@ -914,16 +993,18 @@ def tgmm_v2_fusible(
         fuser_adapter.materialize(rhs_scale_f),
         fuser_adapter.materialize(group_offset_f),
         fuser_adapter.materialize(partial_sum_f),
+        lhs_scale=fuser_adapter.materialize(lhs_scale_f),
         tile_info=tile_info,
         vmem_limit_bytes=vmem_limit_bytes,
         precision=precision,
         preferred_element_type=preferred_element_type,
         acc_dtype=acc_dtype,
         out_fusions=out_fusions_f,
+        transpose_out=transpose_out,
     )
 
   return fuser.fusible(_fusible)(
-      lhs, rhs, group_sizes, rhs_scale, group_offset, partial_sum
+      lhs, rhs, group_sizes, rhs_scale, group_offset, partial_sum, lhs_scale
   )
 
 

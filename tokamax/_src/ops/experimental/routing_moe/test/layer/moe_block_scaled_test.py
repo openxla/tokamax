@@ -67,21 +67,19 @@ class MoEBlockScaledTest(parameterized.TestCase):
       layout: moe_test_lib.WeightLayout = moe_test_lib.WeightLayout(),
       num_tokens: int = 32,
       reduce_output: bool = True,
-      moe_plan: moe_plan_lib.RoutingMoEPlan | None = None,
-      gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
+      plan: moe_plan_lib.RoutingMoEPlan | None = None,
   ) -> None:
     helper_util.skip_unless_block_scaled_supported(
         self, min_devices=layout.sharding.num_cores
     )
     case = helper_cases.Case(shape.name, shape, num_tokens, layout.sharding)
-    moe_case = moe_test_lib.MoECase.make_case(case, layout, moe_plan=moe_plan)
+    moe_case = moe_test_lib.MoECase.make_case(case, layout, plan=plan)
     actual = moe_case.run(
         mode,
         reduce_output=reduce_output,
-        moe_plan=moe_plan,
-        gmm_plan=gmm_plan,
+        plan=plan,
     )
-    moe_case.assert_close(actual, moe_plan=moe_plan)
+    moe_case.assert_close(actual, plan=plan)
 
   @parameterized.product(
       mode=["modular", "monolithic"],
@@ -106,17 +104,13 @@ class MoEBlockScaledTest(parameterized.TestCase):
           testcase_name="fp8_scatter_modular",
           mode="modular",
           shape=_BLOCK_SCALED_BASIC,
-          moe_plan=moe_plan_lib.RoutingMoEPlan(
-              scatter_format=_FP8_SCATTER_FORMAT
-          ),
+          plan=moe_plan_lib.RoutingMoEPlan(scatter_format=_FP8_SCATTER_FORMAT),
       ),
       dict(
           testcase_name="fp8_scatter_monolithic",
           mode="monolithic",
           shape=_BLOCK_SCALED_BASIC,
-          moe_plan=moe_plan_lib.RoutingMoEPlan(
-              scatter_format=_FP8_SCATTER_FORMAT
-          ),
+          plan=moe_plan_lib.RoutingMoEPlan(scatter_format=_FP8_SCATTER_FORMAT),
       ),
       dict(
           testcase_name="swigluoai",
@@ -151,7 +145,9 @@ class MoEBlockScaledTest(parameterized.TestCase):
           testcase_name="unfused_gmm_plan",
           mode="monolithic",
           shape=dataclasses.replace(_BLOCK_SCALED_BASIC, hidden_size=1024),
-          gmm_plan=gmm_plan_lib.RoutingGmmPlan(fuse_up_and_down=False),
+          plan=moe_plan_lib.RoutingMoEPlan(
+              gmm_plan=gmm_plan_lib.RoutingGmmPlan(fuse_up_and_down=False)
+          ),
       ),
       dict(
           testcase_name="qwen_38_flash_next_decode",
@@ -167,16 +163,14 @@ class MoEBlockScaledTest(parameterized.TestCase):
       shape: helper_shapes.MoEShape,
       layout: moe_test_lib.WeightLayout = moe_test_lib.WeightLayout(),
       num_tokens: int = 32,
-      moe_plan: moe_plan_lib.RoutingMoEPlan | None = None,
-      gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
+      plan: moe_plan_lib.RoutingMoEPlan | None = None,
   ):
     self._check_layer(
         shape,
         mode=mode,
         layout=layout,
         num_tokens=num_tokens,
-        moe_plan=moe_plan,
-        gmm_plan=gmm_plan,
+        plan=plan,
     )
 
   @parameterized.product(
@@ -210,12 +204,10 @@ class MoEBlockScaledTest(parameterized.TestCase):
     layout = moe_test_lib.WeightLayout(
         helper_cases.MoESharding(ep=2), use_sp=use_sp
     )
-    moe_plan = moe_plan_lib.RoutingMoEPlan(
+    plan = moe_plan_lib.RoutingMoEPlan(
         remote_scatter=True, scatter_format=scatter_format
     )
-    self._check_layer(
-        _BLOCK_SCALED_BASIC, mode=mode, layout=layout, moe_plan=moe_plan
-    )
+    self._check_layer(_BLOCK_SCALED_BASIC, mode=mode, layout=layout, plan=plan)
 
   @parameterized.named_parameters(
       dict(

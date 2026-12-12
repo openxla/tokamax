@@ -1,0 +1,62 @@
+{
+  "{\"x\":\"bf16[128,128,512]\",\"positions\":\"i32[128]\",\"cos_sin_cache\":\"f32[65536,64]\",\"mode\":\"qnorm_rope\",\"inverse\":false,\"eps\":1e-6,\"quant_dtype\":null,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 260.2566409999554,
+      "lower_time_ms": 56.52094199990643,
+      "evaluation_times_ms": [
+        0.015424,
+        0.015487,
+        0.015552,
+        0.015488,
+        0.015393
+      ],
+      "metadata": {},
+      "peak_memory_mb": 71.30368
+    }
+  },
+  "{\"x\":\"bf16[4096,128,512]\",\"positions\":\"i32[4096]\",\"cos_sin_cache\":\"f32[65536,64]\",\"mode\":\"qnorm_rope\",\"inverse\":false,\"eps\":1e-6,\"quant_dtype\":null,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 257.65052500003094,
+      "lower_time_ms": 58.5947730000953,
+      "evaluation_times_ms": [
+        0.500208,
+        0.499375,
+        0.499473,
+        0.499376,
+        0.49918300000000004
+      ],
+      "metadata": {},
+      "peak_memory_mb": 1761.624064
+    }
+  },
+  "{\"x\":\"bf16[4096,512]\",\"positions\":\"i32[4096]\",\"cos_sin_cache\":\"f32[65536,64]\",\"mode\":\"rope\",\"inverse\":false,\"eps\":1e-6,\"quant_dtype\":null,\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 245.71963900007177,
+      "lower_time_ms": 51.67620600002465,
+      "evaluation_times_ms": [
+        0.002912,
+        0.002912,
+        0.002912,
+        0.002977,
+        0.002976
+      ],
+      "metadata": {},
+      "peak_memory_mb": 25.182208
+    }
+  },
+  "{\"x\":\"bf16[4096,64,128]\",\"positions\":\"i32[4096]\",\"cos_sin_cache\":\"f32[65536,64]\",\"mode\":\"rope_quant\",\"inverse\":false,\"eps\":1e-6,\"quant_dtype\":\"float8_e4m3fn\",\"return_residuals\":false}": {
+    "{}": {
+      "compile_time_ms": 315.689010999904,
+      "lower_time_ms": 62.09215799992762,
+      "evaluation_times_ms": [
+        0.106714,
+        0.106747,
+        0.107419,
+        0.10678,
+        0.106587
+      ],
+      "metadata": {},
+      "peak_memory_mb": 186.662928
+    }
+  }
+}

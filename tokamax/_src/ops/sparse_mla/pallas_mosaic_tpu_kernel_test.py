@@ -234,7 +234,7 @@ class CorrectnessTest(parameterized.TestCase):
   @parameterized.parameters(False, True)
   def test_correctness(self, use_tc_gather: bool):
     if not use_tc_gather and (
-        pltpu.get_tpu_info().generation >= 8
+        pltpu.get_tpu_info().chip_version == pltpu.ChipVersion.TPU_8I
         or pltpu.get_tpu_info().sparse_core is None
     ):
       self.skipTest("SparseCore kernel requires a SparseCore.")
@@ -359,7 +359,7 @@ class CorrectnessTest(parameterized.TestCase):
   @parameterized.parameters(False, True)
   def test_correctness_with_padding(self, use_tc_gather: bool):
     if not use_tc_gather and (
-        pltpu.get_tpu_info().generation >= 8
+        pltpu.get_tpu_info().chip_version == pltpu.ChipVersion.TPU_8I
         or pltpu.get_tpu_info().sparse_core is None
     ):
       self.skipTest("SparseCore kernel requires a SparseCore.")

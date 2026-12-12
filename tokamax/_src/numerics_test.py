@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+import dataclasses
 from unittest import mock
 
 from absl.testing import absltest
@@ -131,6 +132,31 @@ class NumericsTest(parameterized.TestCase):
     self.assertEqual(summary_diff.max_absolute_diff_values, (2.0, -2.0))
     self.assertEqual(summary_diff.max_absolute_diff, 4.0)
     self.assertEqual(summary_diff.l2_diff, 5.0)
+
+  @parameterized.product(
+      equal_nan=(True, False), chunk_size=(1, 2, 4), use_jax=(True, False)
+  )
+  def test_array_diff_summary_chunked_matches_unchunked(
+      self, equal_nan, chunk_size, use_jax
+  ):
+    # Small chunks put NaNs and infs on both sides of chunk boundaries, and with
+    # chunks of 1 or 2 the first chunk is all NaN.
+    x = np.array(
+        [[np.nan, np.nan, 1.0], [10.0, np.inf, 2.0], [3.0, np.nan, 4.0]],
+        dtype=np.float32,
+    )
+    y = np.array(
+        [[np.nan, np.nan, 1.0], [7.0, 0.0, 6.0], [3.0, 1.0, 4.0]],
+        dtype=np.float32,
+    )
+    if use_jax:
+      x, y = jnp.asarray(x), jnp.asarray(y)
+    unchunked = numerics.array_diff_summary(x, y, equal_nan=equal_nan)
+    with mock.patch.object(numerics, '_DIFF_CHUNK_SIZE', chunk_size):
+      chunked = numerics.array_diff_summary(x, y, equal_nan=equal_nan)
+    chex.assert_trees_all_close(
+        dataclasses.asdict(chunked), dataclasses.asdict(unchunked)
+    )
 
   def test_random_initialize_consistency(self):
     # To allow numerics comparisons over time, the random initializer should

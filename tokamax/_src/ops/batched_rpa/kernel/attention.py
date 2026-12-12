@@ -38,9 +38,169 @@ def init_softmax_values(
   else:
     m = jnp.concat([sink * cfgs.softmax_log_scale] * cfgs.bq_sz, axis=1)
     m = m.astype(dtype)
-    l = jnp.ones(cfgs.lm_scratch_shape, dtype=dtype)
+    l = jnp.full(cfgs.lm_scratch_shape, cfgs.fp8_p_scale, dtype=dtype)
   acc = jnp.zeros(cfgs.acc_scratch_shape, dtype=dtype)
   return m, l, acc
+
+
+def _lane_gather(operand: jax.Array, indices: jax.Array) -> jax.Array:
+  """Gathers elements along the minor axis: `operand[..., indices[i]]`."""
+  rank = operand.ndim
+  lanes = indices.shape[0]
+  coords = jnp.broadcast_to(indices, (*operand.shape[:-1], lanes))[..., None]
+  batching = tuple(range(rank - 1))
+  dimension_numbers = jax.lax.GatherDimensionNumbers(
+      offset_dims=(),
+      collapsed_slice_dims=(rank - 1,),
+      start_index_map=(rank - 1,),
+      operand_batching_dims=batching,
+      start_indices_batching_dims=batching,
+  )
+  return lax.gather(
+      operand,
+      coords,
+      dimension_numbers=dimension_numbers,
+      slice_sizes=(1,) * rank,
+      unique_indices=False,
+      mode=jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS,
+  )
+
+
+def expand_page_bitmask(
+    page_bitmask_vref: jax.Ref | jax.Array,
+    *,
+    cfgs: configs.RpaConfigs,
+) -> list[jax.Array]:
+  """Expands each lane's page bitmask words from pages to KV tokens.
+
+  Hoist this once per KV tile (before iterating over query subchunks) so the
+  per-lane `page_words -> kv_words` gathers are not repeated per subchunk.
+
+  Args:
+    page_bitmask_vref: `[batch, num_sublanes, num_lanes]` page words; row 0 of
+      each lane holds the `bkv_p` page words of the lane's KV tile.
+    cfgs: Configuration of the kernel.
+
+  Returns:
+    Per-lane `int32[num_sublanes, bkv_sz]` arrays of KV-token bitmask words.
+  """
+  assert cfgs.bkv_p <= cfgs.layout.num_lanes
+  b = cfgs.batch_size
+  s = cfgs.bkv_sz
+  num_lanes = cfgs.layout.num_lanes
+  num_sublanes = cfgs.layout.num_sublanes
+  page_size = cfgs.serve.page_size
+  page_shift = cfgs.serve.page_size_log2
+
+  # Map each 128-lane chunk of KV tokens to its page index (pos // page_size).
+  page_idx_chunks = []
+  if page_size > 1:
+    lanes = jnp.arange(num_lanes, dtype=jnp.int32)
+    for chunk in range(pl.cdiv(s, num_lanes)):
+      kv_pos = chunk * num_lanes + lanes
+      page_idx_chunks.append(lax.shift_right_logical(kv_pos, page_shift))
+
+  kv_words_per_lane = []
+  for b_idx in range(b):
+    # Row 0 holds this lane's page bitmasks; broadcast to a full TPU sublane
+    # tile `(num_sublanes, num_lanes)` before gathering across lanes.
+    page_words = jnp.broadcast_to(
+        page_bitmask_vref[b_idx, 0:1, :], (num_sublanes, num_lanes)
+    )
+    if page_size == 1:
+      kv_words = page_words[:, :s]
+    else:
+      kv_words = jnp.concatenate(
+          [_lane_gather(page_words, idx) for idx in page_idx_chunks], axis=1
+      )[:, :s]
+    kv_words_per_lane.append(kv_words)
+  return kv_words_per_lane
+
+
+def _build_page_bitmask_qk_mask(
+    *,
+    b: int,
+    bq_start: int,
+    tq: int,
+    s: int,
+    causal_offset: Sequence[jax.Array],
+    q_idx_base: Sequence[jax.Array],
+    page_bitmask_kv_words: Sequence[jax.Array],
+    cfgs: configs.RpaConfigs,
+) -> list[jax.Array]:
+  """Intersects the causal mask with pre-expanded per-query page bitmasks.
+
+  Bit `t` of a page word lets query `t` of its sequence attend that page; the
+  causal mask trims the page each query is still filling. Both masks are built
+  once per query token and then repeated across the token's query heads.
+
+  Shape flow (e.g. 8 tokens x 12 heads = 96 rows, 128 pages x 4 = 512 keys):
+
+                   K^T (512 keys = 128 pages x 4 tokens)
+                 +---------+---------+-----+---------+
+                 | Page 0  | Page 1  | ... | Page127 |
+                 +---------+---------+-----+---------+
+   page_bitmask: | word 0  | word 1  | ... | word127 | (bit t = Tok t)
+                 +---------+---------+-----+---------+
+                      |         |               |  stretch x4 tokens/page
+   Q (96 rows)        v         v               v
+  +------------+ +---------+---------+-----+---------+
+  | Tok 0 (12h)| | bit 0 & | bit 0 & | ... | bit 0 & |
+  |   H0..H11  | | causal  | causal  |     | causal  |  1) build (8, 512)
+  +------------+ +---------+---------+-----+---------+     once per token
+  | Tok 1 (12h)| | bit 1 & | bit 1 & | ... | bit 1 & |  2) repeat x12 heads
+  |   H0..H11  | | causal  | causal  |     | causal  |     -> bool[1, 96, 512]
+  +------------+ +---------+---------+-----+---------+
+
+  Args:
+    b: Number of batch lanes.
+    bq_start: Offset of this query subchunk within its Q block.
+    tq: Query rows in this subchunk (query tokens times aligned q heads).
+    s: KV tile size in tokens.
+    causal_offset: Per-lane `k_pos - q_pos` of the KV tile and Q block.
+    q_idx_base: Per-lane index of the Q block's first query in its sequence.
+    page_bitmask_kv_words: Per-lane `int32[num_sublanes, s]` arrays from
+      `expand_page_bitmask`.
+    cfgs: Configuration of the kernel.
+
+  Returns:
+    Per-lane `bool[1, tq, s]` masks.
+  """
+  num_sublanes = cfgs.layout.num_sublanes
+  aligned_g = cfgs.aligned_num_q_heads_per_kv_head
+  assert tq % aligned_g == 0
+  bq_c = tq // aligned_g
+
+  q_iota = lax.broadcasted_iota(jnp.int32, (bq_c, 1), 0)
+  kv_iota = lax.broadcasted_iota(jnp.int32, (1, s), 1)
+
+  masks = []
+  for b_idx in range(b):
+    kv_words = page_bitmask_kv_words[b_idx]
+    assert kv_words.shape == (num_sublanes, s)
+    if bq_c <= num_sublanes:
+      kv_words = kv_words[:bq_c, :]
+    else:
+      kv_words = jnp.tile(kv_words, (pl.cdiv(bq_c, num_sublanes), 1))[:bq_c, :]
+
+    q_idx = q_idx_base[b_idx] + bq_start + q_iota
+    q_bits = jnp.where(
+        (q_idx >= 0) & (q_idx < 32),
+        jnp.int32(1) << jnp.clip(q_idx, 0, 31),
+        0,
+    )
+    picked = jnp.bitwise_and(kv_words, q_bits) != 0
+    causal = q_iota >= kv_iota + (causal_offset[b_idx] - bq_start)
+    mask_q = picked & causal
+    if aligned_g > 1:
+      # Cast through int32: Mosaic TPU rejects non-noop i1 reshapes from repeat.
+      mask_b = (jnp.repeat(mask_q.astype(jnp.int32), aligned_g, axis=0) != 0)[
+          None, :, :
+      ]
+    else:
+      mask_b = mask_q[None, :, :]
+    masks.append(mask_b)
+  return masks
 
 
 def build_qk_mask(
@@ -50,14 +210,68 @@ def build_qk_mask(
     causal_offset: Sequence[jax.Array],
     k_min: Sequence[jax.Array] | None = None,
     k_max: Sequence[jax.Array] | None = None,
+    q_idx_base: Sequence[jax.Array] | None = None,
+    page_bitmask_kv_words: Sequence[jax.Array] | None = None,
     cfgs: configs.RpaConfigs,
 ) -> list[jax.Array]:
-  """Builds causal, sliding-window, and `[k_min, k_max)` masks per batch lane."""
+  """Builds the per-batch-lane QK masks.
+
+  Causal attention combines the causal, sliding-window, and `[k_min, k_max)`
+  masks. With `has_page_bitmask`, the causal mask is also intersected with
+  per-query page bitmasks. Non-causal attention bounds keys by `k_max` only.
+
+  Args:
+    shape: `(batch, k_heads, tq, s)` attention tile shape.
+    bq_start: Offset of this query subchunk within its Q block.
+    causal_offset: Per-lane `k_pos - q_pos` of the KV tile and Q block.
+    k_min: Optional per-lane lower KV bound; `None` leaves the start unbounded.
+    k_max: Optional per-lane upper KV bound; required for non-causal attention,
+      `None` leaves the end unbounded in causal attention.
+    q_idx_base: Per-lane index of the Q block's first query in its sequence.
+      Required when `cfgs.serve.has_page_bitmask` is `True`; ignored otherwise.
+    page_bitmask_kv_words: Per-lane `int32[num_sublanes, s]` KV-token bitmask
+      words from `expand_page_bitmask`. Required when
+      `cfgs.serve.has_page_bitmask` is `True`; ignored otherwise.
+    cfgs: Configuration of the kernel.
+
+  Returns:
+    Per-lane `bool[1, tq, s]` masks.
+  """
   b, _, tq, s = shape
+
+  if cfgs.serve.has_page_bitmask:
+    # `validate_inputs` limits page bitmasks to causal AttentionScope.FULL
+    # without a sliding window, where `k_min` and `k_max` are unset.
+    assert cfgs.model.causal and cfgs.model.sliding_window is None
+    assert cfgs.bkv_p <= cfgs.layout.num_lanes
+    assert k_min is None and k_max is None
+    assert q_idx_base is not None and page_bitmask_kv_words is not None
+    assert len(page_bitmask_kv_words) == b
+    return _build_page_bitmask_qk_mask(
+        b=b,
+        bq_start=bq_start,
+        tq=tq,
+        s=s,
+        causal_offset=causal_offset,
+        q_idx_base=q_idx_base,
+        page_bitmask_kv_words=page_bitmask_kv_words,
+        cfgs=cfgs,
+    )
 
   # Keep iotas as rank-3 tensors with singleton dims to avoid allocating a
   # (k_heads, tq, s) integer tensor for q_iota - kv_iota.
   kv_iota = lax.broadcasted_iota(jnp.int32, (1, 1, s), 2)
+
+  if not cfgs.model.causal:
+    # Every query sees its sequence's whole KV range: the scheduler sets `k_max`
+    # to the sequence's KV length minus this tile's start. Sliding window and
+    # attention scopes are rejected for non-causal in `validate_inputs`.
+    assert k_max is not None
+    return [
+        jnp.broadcast_to(kv_iota < k_max[b_idx], (1, tq, s))
+        for b_idx in range(b)
+    ]
+
   q_iota = lax.broadcasted_iota(jnp.int32, (1, tq, 1), 1)
   q_iota //= cfgs.aligned_num_q_heads_per_kv_head
 
@@ -127,7 +341,8 @@ def qk_softmax_step(
   softmax_dtype = cfgs.layout.softmax_dtype
 
   if cfgs.serve.scale_q is not None:
-    q = q / cfgs.serve.scale_q
+    if float(cfgs.serve.scale_q) != 1.0:
+      q = q / cfgs.serve.scale_q
     if jnp.issubdtype(k.dtype, jnp.floating):
       dtype_info = jnp.finfo(k.dtype)
       q = jnp.clip(q, min=float(dtype_info.min), max=float(dtype_info.max))
@@ -154,11 +369,20 @@ def qk_softmax_step(
   qk = _scale_scores(qk, k_scale, cfgs=cfgs)
   exp = jnp.exp2 if cfgs.use_base2_softmax else jnp.exp
 
-  qk_masked = [
-      jnp.where(custom_mask[b_idx], qk[b_idx], cfgs.model.mask_value)
-      for b_idx in range(cfgs.block.batch_size)
-  ]
-  qk = jnp.stack(qk_masked, axis=0)
+  if cfgs.serve.has_page_bitmask:
+    # A sparse page bitmask can mask every key in a KV tile (or every tile of a
+    # sequence). Using -inf prevents finite `mask_value` from giving p = 1.0 on
+    # all-masked rows, while guarding the `exp` inputs avoids `(-inf) - (-inf)`
+    # NaNs and keeps `exp` inputs finite on TPU.
+    mask_stacked = jnp.stack(custom_mask, axis=0)
+    qk = jnp.where(mask_stacked, qk, -jnp.inf)
+  else:
+    mask_stacked = None
+    qk_masked = [
+        jnp.where(custom_mask[b_idx], qk[b_idx], cfgs.model.mask_value)
+        for b_idx in range(cfgs.block.batch_size)
+    ]
+    qk = jnp.stack(qk_masked, axis=0)
 
   m_curr = jnp.max(qk, axis=-1, keepdims=True)
   alpha_list = []
@@ -172,17 +396,40 @@ def qk_softmax_step(
   for b_idx in range(cfgs.block.batch_size):
     m_curr_b = m_curr[b_idx]
     m_next_b = jnp.maximum(m_prev, m_curr_b)
-    alpha_b = exp(m_prev - m_next_b)
+    if cfgs.serve.has_page_bitmask:
+      valid_alpha = (m_prev > -jnp.inf) & (m_next_b > -jnp.inf)
+      alpha_b = jnp.where(
+          valid_alpha,
+          exp(jnp.where(valid_alpha, m_prev - m_next_b, 0.0)),
+          0.0,
+      )
+    else:
+      alpha_b = exp(m_prev - m_next_b)
     alpha_list.append(alpha_b)
     m_next_list.append(m_next_b)
     m_prev = jnp.where(is_last_k[b_idx], m_reset, m_next_b)
 
   m_next = jnp.stack(m_next_list, axis=0)
-  p = exp(qk - utils.broadcast_minor(m_next, qk.shape))
+  if cfgs.serve.has_page_bitmask:
+    assert mask_stacked is not None
+    p = jnp.where(
+        mask_stacked,
+        exp(
+            jnp.where(
+                mask_stacked, qk - utils.broadcast_minor(m_next, qk.shape), 0.0
+            )
+        ),
+        0.0,
+    )
+  else:
+    p = exp(qk - utils.broadcast_minor(m_next, qk.shape))
+  if cfgs.use_fp8_p_scaling:
+    # Scales P and l by 256x to avoid FP8 underflow; cancels in o / l.
+    p = p * jnp.asarray(cfgs.fp8_p_scale, dtype=p.dtype)
   p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=softmax_dtype)
 
   l_next_list = []
-  l_reset = 0.0 if attention_sink is None else 1.0
+  l_reset = 0.0 if attention_sink is None else cfgs.fp8_p_scale
   for b_idx in range(cfgs.block.batch_size):
     l_next_b = alpha_list[b_idx] * l_prev + p_rowsum[b_idx]
     l_next_list.append(l_next_b)
@@ -260,6 +507,10 @@ def normalize_out(
 ) -> jax.Array:
   """Divides accumulated `PV` sum `batch_acc` by softmax denominator `batch_l`."""
   batch_l_bcast = utils.broadcast_minor(batch_l, batch_acc.shape)
+  if cfgs.serve.has_page_bitmask:
+    # A query with zero selected pages across all KV tiles has `batch_acc == 0`
+    # and `batch_l == 0`; divide by 1 so it returns finite zeros instead of NaN.
+    batch_l_bcast = jnp.where(batch_l_bcast > 0.0, batch_l_bcast, 1.0)
   if (
       cfgs.serve.dtype_out == jnp.float32
       or cfgs.serve.dtype_out == batch_l_bcast.dtype == jnp.bfloat16
@@ -277,4 +528,5 @@ def compute_lse(
   m = batch_m
   if cfgs.use_base2_softmax:
     m = m / cfgs.softmax_log_scale
-  return m + jnp.log(jnp.maximum(batch_l, 1e-9))
+  l = batch_l * (1.0 / cfgs.fp8_p_scale) if cfgs.use_fp8_p_scaling else batch_l
+  return m + jnp.log(jnp.maximum(l, 1e-9))

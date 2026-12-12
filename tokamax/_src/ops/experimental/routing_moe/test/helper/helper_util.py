@@ -16,6 +16,7 @@
 
 from collections.abc import Callable, Sequence
 import dataclasses
+import datetime
 from typing import Any, Self
 
 from absl import logging
@@ -107,7 +108,12 @@ def _check_weight_dtype_supported(
       block_size is not None and block_size < tpu_info.mxu_column_size
   ):
     return
-  if tpu_info.preferred_quantized_matmul_dtype(w_dtype) is None:
+  # TODO: Remove this skip once quantized-FP8 activation tests skip
+  # directly.
+  if (
+      not jnp.issubdtype(w_dtype, jnp.integer)
+      and tpu_info.preferred_quantized_matmul_dtype(w_dtype) is None
+  ):
     raise absltest.SkipTest(
         f"{w_dtype} matmul is not supported on {tpu_info.chip_version}."
     )
@@ -116,7 +122,6 @@ def _check_weight_dtype_supported(
 def check_gmm_supported(
     case: helper_cases.Case,
     *,
-    fused_up_and_down: bool = False,
     w_dtype: jax.typing.DTypeLike | None = None,
     weight_only: bool = False,
 ) -> None:
@@ -124,15 +129,13 @@ def check_gmm_supported(
 
   Args:
     case: The test case.
-    fused_up_and_down: Whether the test only runs gate/up and down fused, which
-      supports intermediate sizes that aren't a multiple of 256.
     w_dtype: Effective weight dtype when quantized, overriding `case.shape`.
     weight_only: Whether activations stay unquantized (`matmul_dtype=x.dtype`).
   """
-  if case.local_intermediate_size % 256 != 0 and not fused_up_and_down:
-    raise absltest.SkipTest(
-        "TODO: Fix gmm/plan.py raising error if intermediate is not"
-        " multiple of 256 even when up & down can be fused."
+  if case.local_intermediate_size % 128 != 0:
+    raise ValueError(
+        "Intermediate must be multiple of 128. Got"
+        f" {case.local_intermediate_size}"
     )
   tpu_info = extended_tpu_info.get_extended_tpu_info()
   if case.shape.w_block_scaled:
@@ -149,9 +152,17 @@ def check_gmm_supported(
 
 
 def check_moe_supported(
-    case: helper_cases.Case, *, remote_scatter: bool = False
+    case: helper_cases.Case,
+    *,
+    remote_scatter: bool = False,
 ) -> None:
-  """Skips the test if `case` or the mesh layout is unsupported."""
+  """Skips the test if `case` or the mesh layout is unsupported.
+
+  Args:
+    case: The test case.
+    remote_scatter: Whether the test uses remote scatter, which is not yet
+      supported with hybrid EP+TP sharding.
+  """
   check_gmm_supported(case)
   check_reference_hbm(case)
   if remote_scatter and case.sharding.ep > 1 and case.sharding.tp > 1:
@@ -221,6 +232,21 @@ class Timed:
     """Benchmarks `fn(args)` and returns the median latency in microseconds."""
     result = benchmarking.benchmark(self.fn, self.args, method="hermetic_xprof")
     return 1e3 * result.median_evaluation_time_ms
+
+  def profile(self, *, trace: bool = True) -> tuple[Any, float]:
+    """Runs `fn(args)` once under XProf for both numerics and latency.
+
+    Args:
+      trace: Whether to upload the XProf session and log its links.
+
+    Returns:
+      The output of `fn(args)`, to check numerics on, and its device time in
+      microseconds.
+    """
+    compiled = jax.jit(self.fn).lower(self.args).compile()
+    with benchmarking.XprofProfileSession(hermetic=not trace) as profile:
+      out = jax.block_until_ready(compiled(self.args))
+    return out, profile.total_op_time / datetime.timedelta(microseconds=1)
 
   def trace(self) -> str:
     """Runs `fn(args)` once under XProf and returns the trace links."""

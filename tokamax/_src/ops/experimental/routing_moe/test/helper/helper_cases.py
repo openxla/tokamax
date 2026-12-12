@@ -19,6 +19,7 @@ import itertools
 import math
 from typing import NamedTuple
 
+import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
 
 DP_AXIS = "data"
@@ -90,6 +91,22 @@ class Case:
   def num_rows(self) -> int:
     """Routed rows, i.e. `(token, pick)` pairs."""
     return self.num_tokens * self.shape.top_k
+
+
+def _with_weight_quant(
+    shape: helper_shapes.MoEShape,
+    *,
+    tag: str,
+    w_dtype: jnp.dtype,
+    block_size: int,
+) -> helper_shapes.MoEShape:
+  """Returns a copy of `shape` with sub-channel weight quantization."""
+  return dataclasses.replace(
+      shape,
+      name=f"{shape.name}_{tag}_b{block_size}",
+      w_dtype=w_dtype,
+      w_quant_block_size=block_size,
+  )
 
 
 def _prod_sweep(
@@ -213,10 +230,45 @@ PROD_CASES = (
         (4, 8, 12, 16384),
         shardings=(MoESharding(tp=4),),
     ),
-    # Dual-core MoE-TP=2 serving (all 512 experts, 384-wide intermediate
-    # slice): 16 = decode at 16 sequences, 4096 = one 2 x 2K prefill step.
+    # Dual-core MoE-TP=2 serving (all 512 experts, 320->384 padded intermediate
+    # slice): decode (4, 16, 64) and prefill (2048, 4096).
     *_prod_sweep(
         helper_shapes.QWEN_38_FLASH_NEXT,
+        (4, 16, 64, 2048, 4096),
+        shardings=(MoESharding(tp=2),),
+    ),
+    # Dual-core EP=2 serving (256 experts/core, 640-wide intermediate) across
+    # decode, prefill, and skewed prefill loads.
+    *_prod_sweep(
+        helper_shapes.QWEN_38_FLASH_NEXT,
+        (4, 16, 64, 2048, 4096),
+        shardings=(MoESharding(ep=2),),
+    ),
+    *_prod_sweep(
+        helper_shapes.QWEN_38_FLASH_NEXT,
+        (4096,),
+        shardings=(MoESharding(ep=2),),
+        max_to_mean_loads=(2.0, 4.0),
+    ),
+    # Dual-core MoE-TP=2 W4A8 (FP4 / INT4, b=512) serving on Qwen 3.8 Flash
+    # Next (320->384 padded intermediate slice).
+    *_prod_sweep(
+        _with_weight_quant(
+            helper_shapes.QWEN_38_FLASH_NEXT,
+            tag="fp4",
+            w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+            block_size=512,
+        ),
+        (16, 4096),
+        shardings=(MoESharding(tp=2),),
+    ),
+    *_prod_sweep(
+        _with_weight_quant(
+            helper_shapes.QWEN_38_FLASH_NEXT,
+            tag="int4",
+            w_dtype=jnp.dtype(jnp.int4),
+            block_size=512,
+        ),
         (16, 4096),
         shardings=(MoESharding(tp=2),),
     ),

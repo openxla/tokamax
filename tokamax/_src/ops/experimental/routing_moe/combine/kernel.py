@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Output relayout and top-k reduction helper from compact to large layout."""
 
 import dataclasses
@@ -56,6 +55,48 @@ class TokenWeights:
     return self.smem[self.pos + 2 + k]
 
 
+def _unpack_quant_scale(
+    scale_u32: jax.Array, acc_chunks: int, *, cfg: config.Config
+) -> jax.Array:
+  """Packs a single `f32[1, lanes]` scale chunk to `u32[acc_chunks, lanes]`."""
+  scale_f32 = pltpu.bitcast(scale_u32, jnp.float32)
+  packed_u32 = pltpu.pack_elementwise(
+      [scale_f32, scale_f32], packed_dtype=jnp.bfloat16
+  )
+  return jnp.broadcast_to(packed_u32, (acc_chunks, cfg.lanes))
+
+
+def _unpack_quantized_row(
+    row_u32: jax.Array, *, cfg: config.Config
+) -> tuple[jax.Array, jax.Array]:
+  """Splits interleaved payload and scale chunks into `(payload_u32, scale)`."""
+  if cfg.num_quant_blocks == 1:
+    payload_u32, scale_u32 = jnp.split(
+        row_u32, [cfg.quant_block_in_chunks], axis=0
+    )
+    scale = pltpu.bitcast(
+        _unpack_quant_scale(scale_u32, cfg.acc_chunks, cfg=cfg),
+        cfg.plan.acc_dtype,
+    )
+    return payload_u32, scale
+
+  payload_blocks = []
+  scale_blocks = []
+  for block_u32 in jnp.split(row_u32, cfg.num_quant_blocks, axis=0):
+    payload_b, scale_b_u32 = jnp.split(
+        block_u32, [cfg.quant_block_in_chunks], axis=0
+    )
+    payload_blocks.append(payload_b)
+    scale_blocks.append(
+        _unpack_quant_scale(scale_b_u32, cfg.quant_block_acc_chunks, cfg=cfg)
+    )
+  payload_u32 = jnp.concatenate(payload_blocks, axis=0)
+  scale = pltpu.bitcast(
+      jnp.concatenate(scale_blocks, axis=0), cfg.plan.acc_dtype
+  )
+  return payload_u32, scale
+
+
 def _reduce_token(
     input_rows: hijax.TransformedRef,
     token_weights: TokenWeights,
@@ -75,15 +116,7 @@ def _reduce_token(
     )
     weight = pltpu.bitcast(weight, cfg.plan.acc_dtype)
     if cfg.spec.is_quantized:
-      row_u32, scale_u32 = jnp.split(row_u32, [cfg.quant_scale_offset], axis=0)
-      scale_f32 = pltpu.bitcast(scale_u32, jnp.float32)
-      scale_u32 = pltpu.pack_elementwise(
-          [scale_f32, scale_f32], packed_dtype=jnp.bfloat16
-      )
-      scale = pltpu.bitcast(
-          jnp.broadcast_to(scale_u32, (cfg.acc_chunks, cfg.lanes)),
-          cfg.plan.acc_dtype,
-      )
+      row_u32, scale = _unpack_quantized_row(row_u32, cfg=cfg)
       weight = jnp.where(weight != 0, weight * scale, 0)
     input_row = pltpu.bitcast(row_u32, cfg.spec.in_dtype).astype(
         cfg.plan.acc_dtype

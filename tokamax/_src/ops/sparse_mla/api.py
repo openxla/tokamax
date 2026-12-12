@@ -15,14 +15,17 @@
 """Sparse Multi-Head Latent Attention (SparseMLA) API."""
 
 from collections.abc import Callable, Sequence
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, overload
 
 import immutabledict
 import jax
 from jaxtyping import Array, Float, Int  # pylint: disable=g-multiple-import,g-importing-member
 from tokamax._src.ops.sparse_mla import base
+from tokamax._src.ops.sparse_mla import training_base
 
 type Implementation = Literal["xla", "mosaic_tpu"]
+type TrainingImplementation = Literal["xla", "mosaic_tpu"]
+type TrainingResiduals = training_base.TrainingResiduals
 
 _IMPLEMENTATIONS = dict(xla=base.SparseMla())
 _DEFAULT_IMPLEMENTATIONS = ("xla",)
@@ -39,6 +42,36 @@ IMPLEMENTATIONS: Final[immutabledict.immutabledict[str, Callable[..., Any]]] = (
     immutabledict.immutabledict(_IMPLEMENTATIONS)
 )
 del _IMPLEMENTATIONS
+
+
+def _normalize_implementations(
+    implementation: (
+        str | Callable[..., Any] | Sequence[str | Callable[..., Any]] | None
+    ),
+    default: tuple[str, ...],
+) -> tuple[str | Callable[..., Any], ...]:
+  """Normalizes an implementation specification into a non-empty tuple."""
+  if implementation is None:
+    return default
+  if isinstance(implementation, str) or callable(implementation):
+    return (implementation,)
+  if not implementation:
+    raise ValueError("implementation must not be an empty sequence.")
+  return tuple(implementation)
+
+
+def _lookup_implementation(
+    impl: str | Callable[..., Any],
+    registry: immutabledict.immutabledict[str, Callable[..., Any]],
+) -> Callable[..., Any]:
+  if isinstance(impl, str):
+    if impl not in registry:
+      raise ValueError(
+          f"Unknown implementation: {impl}. You may need to add a dependency"
+          " on the corresponding backend."
+      )
+    return registry[impl]
+  return impl
 
 
 def sparse_mla(
@@ -85,23 +118,12 @@ def sparse_mla(
     ExceptionGroup: If multiple implementations are provided and all of them
       raise NotImplementedError
   """
-  if implementation is None:
-    implementation = _DEFAULT_IMPLEMENTATIONS
-  elif isinstance(implementation, str) or callable(implementation):
-    implementation = (implementation,)
-  elif not implementation:
-    raise ValueError("implementation must not be an empty sequence.")
-
+  impl_specs = _normalize_implementations(
+      implementation, _DEFAULT_IMPLEMENTATIONS
+  )
   errors = []
-  for impl in implementation:
-    if isinstance(impl, str):
-      if impl not in IMPLEMENTATIONS:
-        raise ValueError(
-            f"Unknown implementation: {impl}. You may need to add a dependency"
-            " on the corresponding backend."
-        )
-      impl = IMPLEMENTATIONS[impl]
-
+  for impl_spec in impl_specs:
+    impl = _lookup_implementation(impl_spec, IMPLEMENTATIONS)
     try:
       return impl(
           q,
@@ -118,7 +140,170 @@ def sparse_mla(
           sm_scale=sm_scale,
       )
     except NotImplementedError as e:
-      if len(implementation) == 1:
+      if len(impl_specs) == 1:
+        raise
+      errors.append(e)
+
+  raise ExceptionGroup("All implementations failed", errors)
+
+
+_TRAINING_IMPLEMENTATIONS: dict[str, Callable[..., Any]] = dict(
+    xla=training_base.SparseMlaTraining()
+)
+_default_training_implementations: tuple[str, ...] = ("xla",)
+
+try:
+  from tokamax._src.ops.sparse_mla import training_pallas_mosaic_tpu  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-module-attribute]
+
+  _TRAINING_IMPLEMENTATIONS["mosaic_tpu"] = (
+      training_pallas_mosaic_tpu.PallasMosaicTpuSparseMlaTraining()
+  )
+  _default_training_implementations = (
+      "mosaic_tpu",
+  ) + _default_training_implementations
+except ImportError:
+  pass
+
+_DEFAULT_TRAINING_IMPLEMENTATIONS: Final[tuple[str, ...]] = (
+    _default_training_implementations
+)
+del _default_training_implementations
+
+TRAINING_IMPLEMENTATIONS: Final[
+    immutabledict.immutabledict[str, Callable[..., Any]]
+] = immutabledict.immutabledict(_TRAINING_IMPLEMENTATIONS)
+del _TRAINING_IMPLEMENTATIONS
+
+
+@overload
+def sparse_mla_training(
+    q: Float[Array, "B T H D_q"],
+    k_nope: Float[Array, "B S D_nope"],
+    topk_indices: Int[Array, "B T K"],
+    *,
+    q_rope: Float[Array, "B T H D_rope"] | None = ...,
+    k_rope: Float[Array, "B S D_rope"] | None = ...,
+    attention_sinks: Float[Array, "H"] | None = ...,
+    sm_scale: float = ...,
+    topk_is_sorted: bool = ...,
+    q_chunk_size: int | None = ...,
+    return_residuals: Literal[False] = ...,
+    implementation: (
+        TrainingImplementation
+        | Callable[..., Any]
+        | Sequence[TrainingImplementation | Callable[..., Any]]
+        | None
+    ) = ...,
+) -> Float[Array, "B T H D_nope"]:
+  ...
+
+
+@overload
+def sparse_mla_training(
+    q: Float[Array, "B T H D_q"],
+    k_nope: Float[Array, "B S D_nope"],
+    topk_indices: Int[Array, "B T K"],
+    *,
+    q_rope: Float[Array, "B T H D_rope"] | None = ...,
+    k_rope: Float[Array, "B S D_rope"] | None = ...,
+    attention_sinks: Float[Array, "H"] | None = ...,
+    sm_scale: float = ...,
+    topk_is_sorted: bool = ...,
+    q_chunk_size: int | None = ...,
+    return_residuals: Literal[True],
+    implementation: (
+        TrainingImplementation
+        | Callable[..., Any]
+        | Sequence[TrainingImplementation | Callable[..., Any]]
+        | None
+    ) = ...,
+) -> tuple[Float[Array, "B T H D_nope"], TrainingResiduals]:
+  ...
+
+
+def sparse_mla_training(
+    q: Float[Array, "B T H D_q"],
+    k_nope: Float[Array, "B S D_nope"],
+    topk_indices: Int[Array, "B T K"],
+    *,
+    q_rope: Float[Array, "B T H D_rope"] | None = None,
+    k_rope: Float[Array, "B S D_rope"] | None = None,
+    attention_sinks: Float[Array, "H"] | None = None,
+    sm_scale: float = 1.0,
+    topk_is_sorted: bool = False,
+    q_chunk_size: int | None = None,
+    return_residuals: bool = False,
+    implementation: (
+        TrainingImplementation
+        | Callable[..., Any]
+        | Sequence[TrainingImplementation | Callable[..., Any]]
+        | None
+    ) = None,
+) -> (
+    Float[Array, "B T H D_nope"]
+    | tuple[Float[Array, "B T H D_nope"], TrainingResiduals]
+):
+  """Unpaged differentiable SparseMLA for training.
+
+  Computes attention over the `topk_indices` keys selected per query, using
+  absorbed latent KV `k_nope` as both latent keys and values. Supports unified
+  `q [B, T, H, D_nope + D_rope]` (`q_rope=None`) or split
+  `(q [B, T, H, D_nope], q_rope [B, T, H, D_rope])`.
+
+  Args:
+    q: Unified `[B, T, H, D_nope + D_rope]` query, or latent `[B, T, H, D_nope]`
+      query when `q_rope` is provided or `k_rope` is `None`.
+    k_nope: `[B, S, D_nope]` latent KV (also values).
+    topk_indices: `[B, T, K]` int32 selected key indices. Valid indices
+      (`0 <= idx < S`) must be distinct within each query row; entries `< 0` or
+      `>= S` are masked out (encoding causal and packed-document boundaries
+      produced by the upstream indexer/top-k).
+    q_rope: Optional `[B, T, H, D_rope]` split RoPE query; `None` expects
+      unified `q`.
+    k_rope: Optional `[B, S, D_rope]` RoPE keys; `None` sets `D_rope = 0`.
+    attention_sinks: Optional `[H]` per-head sink logits entering only the
+      softmax denominator; `None` disables sinks.
+    sm_scale: Scale applied to `Q @ K^T` logits.
+    topk_is_sorted: If True, caller guarantees each query row's valid
+      `topk_indices` are ascending with invalid entries at the tail.
+    q_chunk_size: Optional query chunk size dividing `T` for the XLA reference;
+      `None` runs unchunked.
+    return_residuals: If True, also returns `(lse, max_logit)` float32 tensors
+      of shape `[B, T, H]`. `lse` is differentiable (for online-softmax / SWA
+      merging); `max_logit` is non-differentiable.
+    implementation: Backend(s) to try (`"xla"`, `"mosaic_tpu"`), or `None` to
+      select the best available backend.
+
+  Returns:
+    Attention output `[B, T, H, D_nope]`, or `(out, (lse, max_logit))` when
+    `return_residuals=True`.
+
+  Raises:
+    ValueError: If `implementation` is empty or names an unknown backend.
+    ExceptionGroup: If multiple implementations are provided and all raise
+      `NotImplementedError`.
+  """
+  impl_specs = _normalize_implementations(
+      implementation, _DEFAULT_TRAINING_IMPLEMENTATIONS
+  )
+  errors = []
+  for impl_spec in impl_specs:
+    impl_fn = _lookup_implementation(impl_spec, TRAINING_IMPLEMENTATIONS)
+    try:
+      return impl_fn(
+          q,
+          k_nope,
+          topk_indices,
+          q_rope=q_rope,
+          k_rope=k_rope,
+          attention_sinks=attention_sinks,
+          sm_scale=sm_scale,
+          topk_is_sorted=topk_is_sorted,
+          q_chunk_size=q_chunk_size,
+          return_residuals=return_residuals,
+      )
+    except NotImplementedError as e:
+      if len(impl_specs) == 1:
         raise
       errors.append(e)
 

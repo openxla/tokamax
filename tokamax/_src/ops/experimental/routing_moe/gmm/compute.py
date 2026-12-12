@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Functions required to perform matrix multiplication."""
 
 import jax
@@ -30,7 +29,7 @@ def _swigluoai(
   """Activation used in some models such as GPT-OSS."""
 
   # Use the limit value provided in GPT-OSS config.
-  # TODO: Add ability configure limit values.
+  # TODO: Add ability to configure limit values.
   gate = jnp.clip(gate, max=limit)
   up = jnp.clip(up, min=-limit, max=limit)
   glu = gate * jax.nn.sigmoid(alpha * gate)
@@ -40,7 +39,7 @@ def _swigluoai(
 def _silu_and_mul_with_clamp(
     gate: jax.Array, up: jax.Array, limit: float = 10.0
 ) -> jax.Array:
-  """Activation used in some models DeepSeek V4."""
+  """Activation used in some models such as DeepSeek V4."""
   # Use the limit value provided in DSV4's config.
   # TODO: Add ability configure limit values.
   gate = jnp.clip(gate, max=limit)
@@ -107,7 +106,7 @@ def _quantized_block_matmul(
   # q_block_size // w_q_block_size times. Otherwise it runs once over the
   # whole x block (end_w is clipped to block_k), and consecutive
   # x blocks share one weight scale.
-  # Don't initialize block_acc to jnp.zero because jnp.zeros causes zero
+  # Don't initialize block_acc to jnp.zeros because jnp.zeros causes zero
   # initialization values to materialize.
   block_acc = None
   for w_idx, start_w in enumerate(range(0, block_k, w_q_block_size)):
@@ -151,7 +150,7 @@ def _quantized_matmul(
     assert x.dtype == x_q_dtype and x_scale is not None
     assert len(x_scale) == (tile_k + x_q_block_size - 1) // x_q_block_size
   # TODO: I think current code assumes x_q_block_size is always
-  # smaller than w_q_block_size? Revist this later.
+  # smaller than w_q_block_size? Revisit this later.
   if num_w_blocks > 1:
     # With a single weight block (per-channel), every x block lies within it,
     # so the block sizes need not divide one another.
@@ -180,7 +179,7 @@ def _quantized_matmul(
       block_x = x[:, start_k:end_k]
       if cfg.dynamic_quant is not None:
         # Perform lhs quantization. Note that for every block_lhs,
-        # same computation will be performed tiles_n//mxu_size times.
+        # same computation will be performed tile_n//mxu_size times.
         # But we can let compiler perform CSE and avoid recomputation.
         block_x_scale, block_x_scale_inv = quant_util.compute_scale(
             block_x, x_q_dtype, cfg.dynamic_quant
@@ -217,7 +216,7 @@ def _scale_after_matmul(
     cfg: Compute config. `cfg.dynamic_quant` must be None.
     x: Activation tile of shape (tile_m, tile_k), not quantized.
     w: Quantized weight tile of shape (tile_k, tile_n).
-    w_scale: Weight scale of shape (num_q_blocks, 1, tile_n), where
+    w_scale: Weight scale of shape (num_w_blocks, 1, tile_n), where
       `num_w_blocks` is 1 for per-channel quantization.
 
   Returns:

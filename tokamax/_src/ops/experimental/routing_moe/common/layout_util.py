@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Functions relevant to layouts. See https://openxla.org/xla/tiled_layout."""
 
 from collections.abc import Sequence
@@ -46,11 +45,12 @@ def to_compact_shape(
   assert len(large_shape) == 2
   rows, cols = large_shape
   packing = 4 // jnp.dtype(dtype).itemsize
-  assert cols % (packing * lanes) == 0, (
-      f"cols ({cols}) must be a positive multiple of packing * lanes"
-      f" ({packing * lanes})."
-  )
-  return (rows, cols // (packing * lanes), packing, lanes)
+  assert (
+      cols % lanes == 0
+  ), f"cols ({cols}) must be a multiple of lanes ({lanes})."
+  chunk_cols = packing * lanes
+  chunks = (cols + chunk_cols - 1) // chunk_cols
+  return (rows, chunks, packing, lanes)
 
 
 def to_large_shape(compact_shape: Sequence[int]) -> tuple[int, int]:
@@ -76,7 +76,7 @@ def to_bank_conflict_aware_stride(
   # If the last log(threshold) bits of the stride contains the threshold value,
   # it is guaranteed that there will not be any conflict for num_steps.
   threshold = bank_size // num_steps
-  # To check if last log(threshold) bits of the stride contains thereshold
+  # To check if last log(threshold) bits of the stride contains threshold
   # value, we create bitmask (1 << threshold) - 1 and check against stride. This
   # is equivalent to performing stride % (2 * threshold). If this value is zero,
   # we simply add 1 to ensure the condition is satisfied.
@@ -88,15 +88,15 @@ def load_compact_to_large(
     vmem: hijax.TransformedRef, real_cols: int
 ) -> jax.Array:
   """Strided load a compact layout VMEM into large layout VREG."""
-
   dtype = vmem.dtype
   itemsize = dtype.itemsize
   uint_dtype = get_uint_dtype(itemsize)
-  stride, packing, lanes = vmem.shape[1:]
+  stride, packing, lanes = map(int, vmem.shape[1:])
+  num_chunks = to_compact_shape((1, real_cols), dtype, lanes=lanes)[1]
   words = vmem.bitcast(jnp.uint32).reshape(-1, lanes)
 
   chunks = []
-  for c in range(real_cols // (packing * lanes)):
+  for c in range(num_chunks):
     packed = words[c::stride]
     if packing > 1:
       unpacked_list = []
@@ -111,20 +111,21 @@ def load_compact_to_large(
         unpacked_list.append(unpacked_shifted.astype(uint_dtype))
       packed = jnp.concat(unpacked_list, axis=-1)
     chunks.append(pltpu.bitcast(packed, dtype))
-  return jnp.concat(chunks, axis=-1)
+  return jnp.concat(chunks, axis=-1)[:, :real_cols]
 
 
 def store_large_to_compact(vmem: hijax.TransformedRef, vreg: jax.Array) -> None:
   """Strided store a large layout VREG into compact layout VMEM."""
-
   dtype = vmem.dtype
   # TODO: Support use case where VREG is in different bitwidth.
   assert vmem.dtype == vreg.dtype
   itemsize = dtype.itemsize
   uint_dtype = get_uint_dtype(itemsize)
-  stride, packing, lanes = vmem.shape[1:]
+  stride, packing, lanes = map(int, vmem.shape[1:])
+  blocks = to_compact_shape(vreg.shape, dtype, lanes=lanes)[1]
+  pad_cols = blocks * packing * lanes - vreg.shape[-1]
+  vreg = jnp.pad(vreg, ((0, 0), (0, pad_cols)))
   words = vmem.bitcast(jnp.uint32).reshape(-1, lanes)
-  blocks = vreg.shape[-1] // (lanes * packing)
 
   chunks = jnp.split(vreg, blocks, axis=-1)
   for i in range(blocks):

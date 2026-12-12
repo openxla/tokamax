@@ -425,6 +425,7 @@ class ConvertTorchToJaxViaMetaTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ("float32", torch.float32, jnp.float32),
       ("bfloat16", torch.bfloat16, jnp.bfloat16),
+      ("float8_e4m3fn", torch.float8_e4m3fn, jnp.float8_e4m3fn),
       ("int32", torch.int32, jnp.int32),
   )
   def test_torch_to_jax_and_jax_to_torch_roundtrip(

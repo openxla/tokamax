@@ -55,6 +55,29 @@ def align_to(x: int, alignment: int) -> int:
   return pl.cdiv(x, alignment) * alignment
 
 
+def can_use_2d_bf16(
+    act_in_dtype: jnp.dtype,
+    batch_size: int,
+    dim: int,
+    d_k: int,
+    d_v: int,
+    *,
+    num_sublanes: int,
+    num_lanes: int,
+) -> bool:
+  """Returns whether activations can stream through 2D bf16 VMEM windows."""
+  dtype = jnp.dtype(act_in_dtype)
+  if dtype != jnp.bfloat16:
+    return False
+  packing = 4 // dtype.itemsize
+  return (
+      batch_size >= num_sublanes * packing
+      and dim % num_lanes == 0
+      and d_k % num_lanes == 0
+      and d_v % num_lanes == 0
+  )
+
+
 def get_vmem_declared_bytes(
     tile_b: int,
     chunk_sz: int,
@@ -71,6 +94,9 @@ def get_vmem_declared_bytes(
     carry_scratch_bytes: int = 4,
     window_size: int = 1,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
+    is_2d_bf16: bool = False,
+    is_2d_bf16_out: bool = False,
+    num_sublanes: int = 8,
 ) -> int:
   """Declared VMEM footprint in bytes (create_allocs + scratch + weights)."""
   aligned_num_v_heads = align_to(n_v, num_lanes)
@@ -78,11 +104,17 @@ def get_vmem_declared_bytes(
   aligned_out_dim = align_to(n_v * d_v, num_lanes)
   is_kda = attention_mode == config.AttentionMode.KDA
   aligned_gate_dim = align_to(n_v * d_k if is_kda else n_v, num_lanes)
+  sub_align = num_sublanes * 2
 
-  # 1. Double-buffered input activation buffers (QKV, A, B), upcast to float32.
-  qkv_bytes = 2 * (tile_b * chunk_sz * dim_size * carry_scratch_bytes)
-  b_bytes = 2 * (tile_b * chunk_sz * aligned_num_v_heads * carry_scratch_bytes)
-  a_bytes = 2 * (tile_b * chunk_sz * aligned_gate_dim * carry_scratch_bytes)
+  # 1. Double-buffered input activation buffers (QKV, A, B).
+  if is_2d_bf16:
+    vmem_rows = align_to(chunk_sz + sub_align - 1, sub_align)
+    act_in_row_bytes = vmem_rows * 2
+  else:
+    act_in_row_bytes = chunk_sz * carry_scratch_bytes
+  qkv_bytes = 2 * (tile_b * dim_size * act_in_row_bytes)
+  b_bytes = 2 * (tile_b * aligned_num_v_heads * act_in_row_bytes)
+  a_bytes = 2 * (tile_b * aligned_gate_dim * act_in_row_bytes)
 
   # 2. Double-buffered state cache buffers (convolution and recurrent states).
   # Input state windows hold 1 state per sequence; output state windows hold
@@ -101,7 +133,11 @@ def get_vmem_declared_bytes(
   )
 
   # 3. Double-buffered output activation buffer.
-  out_bytes = 2 * (tile_b * chunk_sz * aligned_out_dim * act_out_bytes)
+  if is_2d_bf16_out:
+    vmem_rows_out = align_to(chunk_sz, sub_align)
+    out_bytes = 2 * (tile_b * vmem_rows_out * n_v * d_v * 2)
+  else:
+    out_bytes = 2 * (tile_b * chunk_sz * aligned_out_dim * act_out_bytes)
 
   # 4. Working state. Prefill keeps f32 copies of convolution and recurrent
   # carries for inter-tile chunking; decode mode is batched with no carries.
@@ -149,6 +185,9 @@ def get_vmem_estimate_bytes(
     carry_scratch_bytes: int = 4,
     window_size: int = 1,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
+    is_2d_bf16: bool = False,
+    is_2d_bf16_out: bool = False,
+    num_sublanes: int = 8,
 ) -> int:
   """Estimates total on-chip VMEM footprint in bytes for a GDN tile."""
   aligned_d_k = align_to(d_k, num_lanes)
@@ -169,6 +208,9 @@ def get_vmem_estimate_bytes(
       carry_scratch_bytes=carry_scratch_bytes,
       window_size=window_size,
       attention_mode=attention_mode,
+      is_2d_bf16=is_2d_bf16,
+      is_2d_bf16_out=is_2d_bf16_out,
+      num_sublanes=num_sublanes,
   )
 
   # Working state during decode: one f32 copy of the recurrent state
@@ -176,6 +218,21 @@ def get_vmem_estimate_bytes(
   decode_working_recurrent_bytes = (
       tile_b * n_v * d_v * d_k * carry_scratch_bytes if is_decode else 0
   )
+
+  # 2D bf16 input windows are upcast to fp32 working buffers during compute.
+  if is_2d_bf16:
+    aligned_num_v_heads = align_to(n_v, num_lanes)
+    dim_size = align_to(2 * n_kq * d_k + n_v * d_v, num_lanes)
+    is_kda = attention_mode == config.AttentionMode.KDA
+    aligned_gate_dim = align_to(n_v * d_k if is_kda else n_v, num_lanes)
+    bf16_upcast_bytes = (
+        tile_b
+        * chunk_sz
+        * (dim_size + aligned_num_v_heads + aligned_gate_dim)
+        * carry_scratch_bytes
+    )
+  else:
+    bf16_upcast_bytes = 0
 
   # 6. Working memory for intra-chunk recurrence and per-head projections
   # (chunk_sz is the verify window in decode) plus per-slot vector
@@ -199,7 +256,12 @@ def get_vmem_estimate_bytes(
       * carry_scratch_bytes
   )
 
-  return declared_bytes + decode_working_recurrent_bytes + intermediate_bytes
+  return (
+      declared_bytes
+      + decode_working_recurrent_bytes
+      + bf16_upcast_bytes
+      + intermediate_bytes
+  )
 
 
 def calculate_decode_tile_size(
@@ -217,6 +279,9 @@ def calculate_decode_tile_size(
     window_size: int = 1,
     tile_sizes: tuple[int, ...] = GDNConfig.DECODE_TILE_SIZES,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
+    is_2d_bf16: bool = False,
+    is_2d_bf16_out: bool = False,
+    num_sublanes: int = 8,
 ) -> int:
   """Largest decode tile whose VMEM estimate fits the limit.
 
@@ -237,6 +302,9 @@ def calculate_decode_tile_size(
     window_size: Number of state checkpoints per sequence in decode.
     tile_sizes: Candidate sequence tile sizes in descending order.
     attention_mode: Attention mode (GDN or KDA).
+    is_2d_bf16: Whether input activation windows use 2D bf16 VMEM buffers.
+    is_2d_bf16_out: Whether output activation windows use 2D bf16 VMEM buffers.
+    num_sublanes: Number of sublanes for TPU vector layout alignment.
 
   Returns:
     Derived batch tile size fitting within VMEM capacity limits.
@@ -272,6 +340,9 @@ def calculate_decode_tile_size(
         is_decode=True,
         window_size=window_size,
         attention_mode=attention_mode,
+        is_2d_bf16=is_2d_bf16,
+        is_2d_bf16_out=is_2d_bf16_out,
+        num_sublanes=num_sublanes,
     )
     if vmem_est <= vmem_capacity_limit_bytes:
       return cand
@@ -294,6 +365,9 @@ def calculate_mixed_tile_size(
     tile_sizes: tuple[int, ...] = GDNConfig.MIXED_TILE_SIZES,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
     max_tile_size: int | None = None,
+    is_2d_bf16: bool = False,
+    is_2d_bf16_out: bool = False,
+    num_sublanes: int = 8,
 ) -> int:
   """Largest prefill chunk whose VMEM estimate fits the limit.
 
@@ -315,6 +389,9 @@ def calculate_mixed_tile_size(
     attention_mode: Attention mode (GDN or KDA).
     max_tile_size: Optional upper bound on candidate chunk size (e.g. to align
       prefill chunks with prefix-cache block boundaries).
+    is_2d_bf16: Whether input activation windows use 2D bf16 VMEM buffers.
+    is_2d_bf16_out: Whether output activation windows use 2D bf16 VMEM buffers.
+    num_sublanes: Number of sublanes for TPU vector layout alignment.
 
   Returns:
     Derived chunk tile size fitting within VMEM capacity limits.
@@ -348,6 +425,9 @@ def calculate_mixed_tile_size(
         conv_state_dim_size=conv_state_dim_size,
         is_decode=False,
         attention_mode=attention_mode,
+        is_2d_bf16=is_2d_bf16,
+        is_2d_bf16_out=is_2d_bf16_out,
+        num_sublanes=num_sublanes,
     )
     if vmem_est <= vmem_capacity_limit_bytes:
       return candidate
@@ -375,6 +455,9 @@ def get_tile_sizes(
     mixed_tile_size: int | None = None,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
     max_mixed_tile_size: int | None = None,
+    is_2d_bf16: bool = False,
+    is_2d_bf16_out: bool = False,
+    num_sublanes: int = 8,
 ) -> tuple[int, int]:
   """Derives decode and mixed tile sizes within each kernel's VMEM limit.
 
@@ -403,6 +486,9 @@ def get_tile_sizes(
     attention_mode: Attention mode (GDN or KDA).
     max_mixed_tile_size: Optional upper bound on derived prefill/mixed chunk
       size when mixed_tile_size is not explicitly set.
+    is_2d_bf16: Whether input activation windows use 2D bf16 VMEM buffers.
+    is_2d_bf16_out: Whether output activation windows use 2D bf16 VMEM buffers.
+    num_sublanes: Number of sublanes for TPU vector layout alignment.
 
   Returns:
     Tuple of (decode_tile_size, mixed_tile_size).
@@ -425,6 +511,9 @@ def get_tile_sizes(
         kernel_size=kernel_size,
         window_size=window_size,
         attention_mode=attention_mode,
+        is_2d_bf16=is_2d_bf16,
+        is_2d_bf16_out=is_2d_bf16_out,
+        num_sublanes=num_sublanes,
     )
     decode_tile_size = min(decode_tile_target(active_num_seqs, n_v), vmem_fit)
 
@@ -446,6 +535,9 @@ def get_tile_sizes(
         kernel_size=kernel_size,
         attention_mode=attention_mode,
         max_tile_size=max_mixed_tile_size,
+        is_2d_bf16=is_2d_bf16,
+        is_2d_bf16_out=is_2d_bf16_out,
+        num_sublanes=num_sublanes,
     )
   elif mixed_tile_size & (mixed_tile_size - 1):
     raise ValueError(

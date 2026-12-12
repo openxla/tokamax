@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Decorators enforcing invariants on unresolved and companion dataclasses."""
 
 from collections.abc import Callable, Sequence

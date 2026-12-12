@@ -179,21 +179,25 @@ def rpa_metadata_schedule_kernel(
       extra_refs=extra_scalars_ref,
       cfgs=cfgs,
   )
+  count = (
+      carry.step
+      if cfgs.batch_size == 1
+      else carry.step * cfgs.batch_size + carry.lane
+  )
   schedule_ref.actual_steps[0] = (
-      pl.cdiv(carry.count, cfgs.batch_size) + carry.hbm_offset
+      pl.cdiv(count, cfgs.batch_size) + carry.hbm_offset
   )
-  schedule_ref.flush_to_hbm(
-      carry.count, schedule_hbm_ref, carry.hbm_offset, dma_sem
-  )
+  schedule_ref.flush_to_hbm(count, schedule_hbm_ref, carry.hbm_offset, dma_sem)
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class LoopCarry:
-  """Planner loop state tracking HBM step offset and current SMEM slot count."""
+  """Planner loop state tracking HBM step offset and current SMEM `(step, lane)`."""
 
   hbm_offset: jax.Array | int
-  count: jax.Array | int
+  step: jax.Array | int
+  lane: jax.Array | int
 
 
 def _build_schedule(
@@ -240,7 +244,8 @@ def _build_schedule(
 
       @jax.named_scope("k_loop")
       def for_each_k_tile(k_idx, k_carry: LoopCarry) -> LoopCarry:
-        step, lane = divmod(k_carry.count, cfgs.batch_size)
+        step = k_carry.step
+        lane = 0 if cfgs.batch_size == 1 else k_carry.lane
         q_seq_pos = scheduler.get_q_start(q_idx, q_offset, cfgs)
         k_seq_pos = scheduler.get_kv_start(k_idx, cfgs, extra_refs)
 
@@ -265,7 +270,17 @@ def _build_schedule(
         meta.do_writeback = jnp.where(do_writeback, 1, 0)
         meta.causal_offset = k_seq_pos - q_seq_pos
         meta.k_min = q_offset - k_seq_pos
-        meta.k_max = kv_cache_len - k_seq_pos
+        # CACHE_ONLY attends to the cached prefix. Non-causal attention (FULL
+        # scope only) attends to the whole sequence, so its bound also keeps
+        # queries off the stale tail of a partial last tile.
+        kv_end = kv_cache_len if cfgs.model.causal else kv_len
+        meta.k_max = kv_end - k_seq_pos
+        if cfgs.serve.has_page_bitmask:
+          typing.cast(
+              schedule.PageBitmaskTileMeta
+              | schedule.SeqAlongLanePageBitmaskTileMeta,
+              meta,
+          ).k_idx = k_idx
 
         q_dma = schedule_ref.dma_q[step, lane]
         q_dma.src_hbm = q_hbm_src
@@ -299,7 +314,10 @@ def _build_schedule(
     return jax.lax.fori_loop(0, num_q, for_each_q_tile, seq_carry)
 
   return jax.lax.fori_loop(
-      start_seq_idx, end_seq_idx, for_each_seq, LoopCarry(0, 0)
+      start_seq_idx,
+      end_seq_idx,
+      for_each_seq,
+      LoopCarry(jnp.int32(0), jnp.int32(0), jnp.int32(0)),
   )
 
 
@@ -318,15 +336,39 @@ def _k_tile_range(
     sw_start_idx = q_offset + q_idx * cfgs.bq_sz - sliding_window + 1
     start_k_idx = jnp.maximum(0, sw_start_idx) // cfgs.bkv_sz
 
-  end_k_idx_causal = (
-      q_offset + q_idx * cfgs.bq_sz + q_tokens - 1
-  ) // cfgs.bkv_sz + 1
-  end_k_idx = jnp.minimum(num_k, end_k_idx_causal)
+  end_k_idx = get_end_k_idx(
+      q_offset=q_offset,
+      q_idx=q_idx,
+      q_tokens=q_tokens,
+      num_k=num_k,
+      cfgs=cfgs,
+  )
 
   if cfgs.serve.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
     start_k_idx = jnp.maximum(start_k_idx, kv_cache_len // cfgs.bkv_sz)
 
   return start_k_idx, end_k_idx
+
+
+def get_end_k_idx(
+    *,
+    q_offset: jax.Array | int,
+    q_idx: jax.Array | int,
+    q_tokens: jax.Array | int,
+    num_k: jax.Array | int,
+    cfgs: configs.RpaConfigs,
+) -> jax.Array:
+  """Returns one past the last KV block a Q block attends to.
+
+  Causal attention stops at the block holding the Q block's last query
+  position. Non-causal attention reads all of the sequence's KV blocks.
+  """
+  if not cfgs.model.causal:
+    return jnp.asarray(num_k)
+  end_k_idx_causal = (
+      q_offset + q_idx * cfgs.bq_sz + q_tokens - 1
+  ) // cfgs.bkv_sz + 1
+  return jnp.minimum(num_k, end_k_idx_causal)
 
 
 def _advance_carry(
@@ -337,23 +379,31 @@ def _advance_carry(
     *,
     cfgs: configs.RpaConfigs,
 ) -> LoopCarry:
-  """Increments the slot counter and flushes SMEM schedule to HBM when full."""
-  new_count = carry.count + 1
+  """Increments `(step, lane)` and flushes SMEM schedule to HBM when full."""
+  max_steps_ub = schedule.RpaSchedule.max_steps_ub(cfgs)
+  if cfgs.batch_size == 1:
+    next_step = carry.step + 1
+    next_lane = jnp.int32(0)
+  else:
+    raw_lane = carry.lane + 1
+    wrap = raw_lane == cfgs.batch_size
+    next_step = jnp.where(wrap, carry.step + 1, carry.step)
+    next_lane = jnp.where(wrap, jnp.int32(0), raw_lane)
 
   def _flush(c: LoopCarry) -> LoopCarry:
     new_hbm_offset, _ = schedule_ref.flush_to_hbm(
-        c.count,
+        max_steps_ub * cfgs.batch_size,
         schedule_hbm_ref,
         c.hbm_offset,
         dma_sem,
     )
-    return LoopCarry(new_hbm_offset, 0)
+    return LoopCarry(new_hbm_offset, jnp.int32(0), jnp.int32(0))
 
   return jax.lax.cond(
-      new_count < schedule.RpaSchedule.max_steps_ub(cfgs) * cfgs.batch_size,
+      next_step < max_steps_ub,
       lambda c: c,
       _flush,
-      LoopCarry(carry.hbm_offset, new_count),
+      LoopCarry(carry.hbm_offset, next_step, next_lane),
   )
 
 

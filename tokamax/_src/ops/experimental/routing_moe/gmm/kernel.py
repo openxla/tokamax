@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Module that handles XLA side preprocessing and invokes routing gmm kernel.
 
 Many of the tensor manipulation logic is intentionally placed here instead of
@@ -249,7 +248,7 @@ def routing_gmm(
 
   # Step 3: Call kernel.
   num_cores = cfg.tpu_info.num_cores
-  # NOTE: On megacore hardware, this will incur redundant compute. Furture work
+  # NOTE: On megacore hardware, this will incur redundant compute. Frture work
   # is needed to enable parallelism in such hardware.
   out_data = pl.kernel(
       functools.partial(pipeline.outer_pipeline, cfg=cfg),
@@ -261,7 +260,7 @@ def routing_gmm(
           disable_bounds_checks=True,
           # Remote DMA barriers use the collective barrier semaphore.
           collective_id=0 if remote else None,
-          # NOTE: This is critical to ensure DMA instruction are correctly
+          # NOTE: This is critical to ensure DMA instructions are correctly
           # scheduled to avoid resource contention.
           flags={"XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True},
       ),

@@ -290,6 +290,72 @@ class BatchedRpaBaseTest(parameterized.TestCase):
         jnp.allclose(out_sink, out_no_sink * expected_scale, atol=0.1, rtol=0.1)
     )
 
+  def test_reference_non_causal_attends_to_later_tokens(self):
+    # Non-causal attention (e.g. DFlash draft blocks): each query attends to
+    # every KV position of its own sequence, including later new tokens.
+    seq_len = 4
+    num_seqs = 2
+    total_q_tokens = seq_len * num_seqs
+    page_size = 8
+    num_q_heads = 4
+    num_kv_heads = 2
+    head_dim = 64
+    head_dim_aligned = 128
+
+    k1, k2, k3 = jax.random.split(jax.random.key(4), 3)
+    queries = jax.random.normal(
+        k1, (total_q_tokens, num_q_heads, head_dim), dtype=jnp.float32
+    )
+    keys = jax.random.normal(
+        k2, (total_q_tokens, num_kv_heads, head_dim), dtype=jnp.float32
+    )
+    values = jax.random.normal(
+        k3, (total_q_tokens, num_kv_heads, head_dim), dtype=jnp.float32
+    )
+    kwargs = dict(
+        queries=queries,
+        keys=keys,
+        values=values,
+        kv_cache=jnp.zeros(
+            (num_seqs, page_size, num_kv_heads, 2, head_dim_aligned),
+            dtype=jnp.float32,
+        ),
+        kv_lens=jnp.full((num_seqs,), seq_len, dtype=jnp.int32),
+        page_indices=jnp.arange(num_seqs, dtype=jnp.int32),
+        cu_q_lens=jnp.arange(0, total_q_tokens + 1, seq_len, dtype=jnp.int32),
+        distribution=jnp.array([0, 0, num_seqs], dtype=jnp.int32),
+    )
+    # Exact float32 matmuls, so the comparison holds on TPU as well as CPU.
+    with jax.default_matmul_precision("float32"):
+      out, _ = (  # pyrefly: ignore[bad-unpacking]
+          api.batched_ragged_paged_attention(
+              **kwargs, use_causal_mask=False, implementation="reference"
+          )
+      )
+      causal_out, _ = (  # pyrefly: ignore[bad-unpacking]
+          api.batched_ragged_paged_attention(
+              **kwargs, implementation="reference"
+          )
+      )
+
+      group = num_q_heads // num_kv_heads
+      for s in range(num_seqs):
+        tokens = slice(s * seq_len, (s + 1) * seq_len)
+        k = jnp.repeat(keys[tokens], group, axis=1)
+        v = jnp.repeat(values[tokens], group, axis=1)
+        probs = jax.nn.softmax(
+            jnp.einsum("qhd,khd->hqk", queries[tokens], k), axis=-1
+        )
+        expected = jnp.einsum("hqk,khd->qhd", probs, v)
+        self.assertTrue(
+            jnp.allclose(out[tokens], expected, atol=1e-4, rtol=1e-4),
+            msg=f"max abs error {jnp.max(jnp.abs(out[tokens] - expected))}",
+        )
+        # With the causal mask, a sequence's first query sees only its own key.
+        self.assertFalse(
+            jnp.allclose(causal_out[tokens][0], expected[0], atol=1e-2)
+        )
+
   def test_quantize_p_bf16_close_to_unquantized(self):
     total_q_tokens = 4
     page_size = 8
@@ -641,6 +707,30 @@ class BatchedRpaBaseTest(parameterized.TestCase):
         )
     )
     self.assertTrue(jnp.all(jnp.isfinite(out_skip)))
+
+  def test_quantize_p_fp8_preserves_small_weights_with_sink(self):
+    # Sink logit +7.0 puts token probs at exp(-7) = 9.1e-4, below unscaled E4M3
+    # min subnormal (1.95e-3) but normal under 256x scaling.
+    common = dict(
+        queries=jnp.zeros((4, 4, 64), dtype=jnp.bfloat16),
+        keys=jnp.zeros((4, 2, 64), dtype=jnp.float8_e4m3fn),
+        values=jnp.ones((4, 2, 64), dtype=jnp.float8_e4m3fn),
+        kv_cache=jnp.zeros((8, 8, 2, 2, 128), dtype=jnp.float8_e4m3fn),
+        kv_lens=jnp.array([2, 2], dtype=jnp.int32),
+        page_indices=jnp.array([0, 1, 2, 3], dtype=jnp.int32),
+        cu_q_lens=jnp.array([0, 2, 4], dtype=jnp.int32),
+        distribution=jnp.array([0, 0, 2], dtype=jnp.int32),
+        attention_sink=jnp.full((4,), 7.0, dtype=jnp.float32),
+        out_dtype=jnp.float32,
+    )
+    out_unquant, _ = reference.batched_ragged_paged_attention_reference(
+        **common, quantize_p=False
+    )
+    out_quant, _ = reference.batched_ragged_paged_attention_reference(
+        **common, quantize_p=True
+    )
+    self.assertTrue(jnp.all(out_quant > 0.0))
+    self.assertTrue(jnp.allclose(out_quant, out_unquant, rtol=0.1, atol=1e-4))
 
 
 if __name__ == "__main__":

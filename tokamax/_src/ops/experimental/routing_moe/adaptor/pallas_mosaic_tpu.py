@@ -26,6 +26,7 @@ from tokamax._src import jaxtyping
 from tokamax._src.ops import op
 from tokamax._src.ops.experimental.routing_moe.adaptor import base
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
+from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import modular
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
@@ -68,8 +69,8 @@ class PallasMosaicTpuRoutingMoe(base.RoutingMoe[Config]):
       w2_bias: Array | None = None,
       mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None,
       activation: str = "silu",
-      tp_axis: str | None = None,
-      ep_axis: str | None = None,
+      tp_axis: tensor_spec.AxisSpec = None,
+      ep_axis: tensor_spec.AxisSpec = None,
       use_sp: bool = False,
       reduce_output: bool = True,
       *,
@@ -97,7 +98,10 @@ class PallasMosaicTpuRoutingMoe(base.RoutingMoe[Config]):
         num_xo_buffers=config.num_xo_buffers,
         num_w_buffers=config.num_w_buffers,
     )
-    moe_plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=config.remote_scatter)
+    plan = moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=config.remote_scatter,
+        gmm_plan=gmm_plan,
+    )
 
     out = modular.routing_moe(
         hidden_states=hidden_states,
@@ -115,8 +119,7 @@ class PallasMosaicTpuRoutingMoe(base.RoutingMoe[Config]):
         ep_axis=ep_axis,
         use_sp=use_sp,
         reduce_output=reduce_output,
-        moe_plan=moe_plan,
-        gmm_plan=gmm_plan,
+        plan=plan,
     )
     return out, None
 
@@ -131,8 +134,8 @@ class PallasMosaicTpuRoutingMoe(base.RoutingMoe[Config]):
     buffer_candidates = ((3, 2), (3, 3), (4, 2), (4, 3))
     args = ba.arguments
     allow_remote_scatter = (
-        args.get("ep_axis") is not None
-        and args.get("tp_axis") is None
+        bool(tensor_spec.normalize_axis(args.get("ep_axis")))
+        and not tensor_spec.normalize_axis(args.get("tp_axis"))
         and args.get("reduce_output", True)
     )
     remote_scatter_candidates = (

@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Main kernel module for orchestrating DMA and computation pipeline."""
 
 import dataclasses
@@ -221,8 +220,8 @@ def _prologue(
       gather_idx.copy_in(in_hbm_ref.gather_idx, (0, gm_id - offset, 0, 0))
     # NOTE: Even if number of gather idx buffers is smaller than
     # num_xo_buffers - 1, it does not cause any race condition as semaphores
-    # merely counts the size of the total data transfer without concerning
-    # each individual DMA instructions.
+    # merely count the size of the total data transfer without concerning
+    # each individual DMA instruction.
     for gm_id in range(cfg.plan.num_xo_buffers - 1):
       gather_idx.wait_in(in_hbm_ref.gather_idx, (0, gm_id - offset, 0, 0))
 
@@ -252,7 +251,7 @@ def _epilogue(
   # Issue DMA for final compute tile and drain all output buffers.
   # NOTE: If output is written into VMEM at step i, output DMA is performed
   # at step i + 1. Therefore, output from last compute step had no
-  # crresponding copy_out dma performed. Below code ensures that the output
+  # corresponding copy_out dma performed. Below code ensures that the output
   # from the last step is correctly issued.
   final_allocs.out.branchless_copy_out(out_hbm_ref, (last_n, num_gm - 1, 0, 0))
   for buf_idx in range(cfg.plan.num_xo_buffers):

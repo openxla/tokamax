@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Resolved static configuration of the routing GMM kernel.
 
 Config is the single source of truth that kernel modules read. It assembles
@@ -320,12 +319,13 @@ class ActivationConfig:
   """Resolved spec, routing mode, and memory space of an activation.
 
   When `spec.quant` is `LaneStridedQuantSpec`, each row in compact layout
-  `[m, n // (packing * lanes) + 1, packing, lanes]` stores its logical chunks
-  followed by one trailing chunk of `f32` per-lane scales (`absmax /
-  dtype_max`, with lane `l` covering columns `l, l + lanes, ...`). Because the
-  trailing chunk stores `f32` bit patterns inside a narrow-dtype buffer,
-  consumers must reinterpret that chunk as raw bytes rather than narrow-float
-  values.
+  `[m, n // (packing * lanes) + num_blocks, packing, lanes]` interleaves
+  `num_blocks = n // block_col_size` blocks, each holding `block_col_size //
+  (packing * lanes)` payload chunks followed by one chunk of `f32` per-lane
+  scales (`absmax / dtype_max`, with lane `l` covering columns `l, l + lanes,
+  ...` within that block). Because scale chunks store `f32` bit patterns inside
+  a narrow-dtype buffer, consumers must reinterpret them as raw bytes rather
+  than narrow-float values.
   """
 
   spec: tensor_spec.ActivationSpec
@@ -536,8 +536,25 @@ class RoutingGmmConfig:
     out_spec = self.out.spec
     if out_spec.quant is None:
       self._validate_unquantized_out(out_spec)
-      return
+    else:
+      self._validate_quantized_out(out_spec)
 
+    if self.out.mode == RoutingMode.REMOTE:
+      # Ensure a single positive integer (31-bits) can house both
+      # 1. number of devices.
+      # 2. number of maximum possible received rows.
+      if self.remote_sem_shift <= 0 or out_spec.row_size >= (
+          1 << self.remote_sem_shift
+      ):
+        raise ValueError(
+            "Remote scatter semaphore (31 bits) cannot pack"
+            f" size_ep={self.spec.size_ep} and row_size={out_spec.row_size}."
+        )
+
+  def _validate_quantized_out(
+      self, out_spec: tensor_spec.ActivationSpec
+  ) -> None:
+    """Validates quantized output dtype and stash overrides."""
     if self.spec.scatter is None:
       raise NotImplementedError("Quantized output needs a scatter.")
     if not isinstance(out_spec.quant, tensor_spec.LaneStridedQuantSpec):
@@ -557,19 +574,6 @@ class RoutingGmmConfig:
       raise NotImplementedError(
           "stash_dtype other than bfloat16 is not supported yet. Got"
           f" {self.plan.stash_dtype}."
-      )
-    chunk_cols = (
-        layout_util.get_packing(out_spec.dtype) * self.tpu_info.num_lanes
-    )
-    if self.spec.size_out_n % chunk_cols:
-      raise ValueError(
-          f"Output cols {self.spec.size_out_n} must fill whole"
-          f" {out_spec.dtype} chunks."
-      )
-    if self.num_n != 1:
-      # The per-lane scale is taken over the whole output row.
-      raise NotImplementedError(
-          "A quantized output does not support N dim tiling yet."
       )
     if out_spec.quant.block_col_size != self.plan.tile_n:
       raise ValueError(
@@ -594,13 +598,10 @@ class RoutingGmmConfig:
       )
     if is_k_tiled:
       raise NotImplementedError("K dim tiling is not supported yet.")
-    x_chunk_cols = (
-        layout_util.get_packing(self.x.spec.dtype) * self.tpu_info.num_lanes
-    )
-    if self.plan.tile_k % x_chunk_cols != 0:
+    if self.plan.tile_k % self.tpu_info.num_lanes != 0:
       raise ValueError(
-          f"tile_k ({self.plan.tile_k}) must be a multiple of the input's"
-          f" compact chunk width ({x_chunk_cols})."
+          f"tile_k ({self.plan.tile_k}) must be a multiple of"
+          f" {self.tpu_info.num_lanes}."
       )
 
   def _validate_w2_tiling(self) -> None:
@@ -649,10 +650,18 @@ class RoutingGmmConfig:
           f"tile_n ({self.plan.tile_n}) must divide the output width"
           f" ({self.spec.size_out_n})."
       )
-    if self.out.spec.num_logical_chunks % self.num_n != 0:
+    if self.plan.tile_n % self.tpu_info.num_lanes != 0:
+      raise ValueError(
+          f"tile_n ({self.plan.tile_n}) must be a multiple of"
+          f" {self.tpu_info.num_lanes}."
+      )
+    out_chunk_cols = (
+        layout_util.get_packing(self.out.spec.dtype) * self.tpu_info.num_lanes
+    )
+    if self.num_n > 1 and self.plan.tile_n % out_chunk_cols != 0:
       raise ValueError(
           f"tile_n ({self.plan.tile_n}) must be a multiple of the output's"
-          " compact chunk width."
+          f" compact chunk width ({out_chunk_cols})."
       )
 
   def _validate_m_tiling(self) -> None:
@@ -759,6 +768,15 @@ class RoutingGmmConfig:
       name += f"-tk2{self.plan.tile_k2}"
     name += f"-tn{self.plan.tile_n}"
     return name
+
+  @property
+  def remote_sem_shift(self) -> int:
+    """Bit shift separating peer arrival count and received row count."""
+    # Following upper bits are used to keep track of number of devices that has
+    # sent semaphore to the current device.
+    # TODO: Optimize further so that only (size_ep - 1).bit_length()
+    # number of bits are needed.
+    return 31 - self.spec.size_ep.bit_length()
 
   @property
   def kernel_metadata(self) -> dict[str, str]:

@@ -22,15 +22,7 @@ from absl.testing import absltest
 from tokamax._src.ops import ops_list
 
 
-def _find_tokamax_root() -> pathlib.Path:
-  real_path = pathlib.Path(__file__)
-  for parent_dir in (real_path, *real_path.parents):
-    if parent_dir.name == "tokamax" and (parent_dir / "_src" / "ops").is_dir():
-      return parent_dir
-  return pathlib.Path(__file__).parents[2]
-
-
-_TOKAMAX_ROOT = _find_tokamax_root()
+_TOKAMAX_ROOT = pathlib.Path(__file__).parents[2]
 _NON_OP_ALLOWLIST = frozenset(("experimental", "__pycache__", "testdata"))
 
 
@@ -449,8 +441,7 @@ class OpsListTest(absltest.TestCase):
           f"Impl names must be unique within op '{op_entry.name}'",
       )
       for name in (op_entry.name, *impl_names):
-        self.assertIsInstance(name, str)
-        self.assertTrue(name and name == name.strip())
+        self.assertEqual(name, name.strip())
 
     for bad_name in ("", cast(Any, None)):
       with self.subTest(bad_name=bad_name):

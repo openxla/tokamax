@@ -14,6 +14,7 @@
 # ==============================================================================
 """Tests for the Pallas/Mosaic TPU KDA adapter and public support checks."""
 
+import functools
 import types
 from unittest import mock
 
@@ -27,6 +28,7 @@ from tokamax._src import jaxtyping
 from tokamax._src.ops.kda import api
 from tokamax._src.ops.kda import common
 from tokamax._src.ops.kda import pallas_mosaic_tpu
+from tokamax._src.ops.kda import pallas_mosaic_tpu_fwd_kernel
 from tokamax._src.ops.kda import utils
 from tokamax._src.ops.kda.cp_utils import ContextParallelMetadata
 
@@ -83,6 +85,88 @@ class PallasMosaicTpuKimiDeltaAttentionTest(parameterized.TestCase):
     )
     self.assertEqual(limits.block_align_minor, tpu_info.num_sublanes)
     self.assertEqual(limits.block_align_major, tpu_info.num_lanes)
+
+  def test_selective_checkpoint_vjp_propagates_bypass_device_check(self):
+    q = jnp.ones((1, 2, 1, 4), dtype=jnp.float32)
+    k = jnp.ones((1, 2, 1, 4), dtype=jnp.float32)
+    v = jnp.ones((1, 2, 1, 4), dtype=jnp.float32)
+    g = jnp.zeros((1, 2, 1, 4), dtype=jnp.float32)
+    beta = jnp.ones((1, 2, 1), dtype=jnp.float32)
+
+    seen_bypass = []
+
+    @functools.wraps(pallas_mosaic_tpu.PallasMosaicTpuKimiDeltaAttention._fwd)
+    def fake_fwd(
+        self_op,
+        query,
+        key,
+        value,
+        gate,
+        beta,
+        *,
+        return_residuals,
+        config,
+        **kwargs,
+    ):
+      del self_op, key, value, gate, beta, config, kwargs
+      seen_bypass.append(
+          ("fwd", pallas_mosaic_tpu.op.is_bypass_device_check_enabled())
+      )
+      out = (query, None)
+      return out, (query if return_residuals else None)
+
+    def fake_vjp(res, out, dout, *args, **kwargs):
+      del res, out, args, kwargs
+      seen_bypass.append(
+          ("bwd", pallas_mosaic_tpu.op.is_bypass_device_check_enabled())
+      )
+      return {"query": dout[0]}
+
+    base_op = pallas_mosaic_tpu.PallasMosaicTpuKimiDeltaAttention(
+        config=pallas_mosaic_tpu.Config(),
+        vjp=fake_vjp,
+    )
+    with mock.patch.object(
+        pallas_mosaic_tpu.PallasMosaicTpuKimiDeltaAttention,
+        "supported_on",
+        return_value=False,
+    ), mock.patch.object(
+        pallas_mosaic_tpu.PallasMosaicTpuKimiDeltaAttention,
+        "_fwd",
+        fake_fwd,
+    ):
+      with self.assertRaises(NotImplementedError):
+        pallas_mosaic_tpu._call_with_selective_checkpoint_vjp(
+            base_op, q, k, v, g, beta
+        )
+
+      bypass_op = base_op.replace(bypass_device_check=True)
+      dq = jax.grad(
+          lambda q_: jnp.sum(
+              pallas_mosaic_tpu._call_with_selective_checkpoint_vjp(
+                  bypass_op, q_, k, v, g, beta
+              )[0]
+          )
+      )(q)
+      self.assertTrue(jnp.array_equal(dq, jnp.ones_like(q)))
+      self.assertIn(("fwd", True), seen_bypass)
+      self.assertIn(("bwd", True), seen_bypass)
+      self.assertFalse(pallas_mosaic_tpu.op.is_bypass_device_check_enabled())
+
+      # Transitive / deferred jax.vjp via bypass_device_check_context().
+      seen_bypass.clear()
+      with pallas_mosaic_tpu.op.bypass_device_check_context():
+        out, vjp_fn = jax.vjp(
+            lambda q_: pallas_mosaic_tpu._call_with_selective_checkpoint_vjp(
+                base_op, q_, k, v, g, beta
+            )[0],
+            q,
+        )
+      self.assertFalse(pallas_mosaic_tpu.op.is_bypass_device_check_enabled())
+      (dq_def,) = vjp_fn(jnp.ones_like(out))
+      self.assertTrue(jnp.array_equal(dq_def, jnp.ones_like(q)))
+      self.assertEqual(seen_bypass, [("fwd", True), ("bwd", True)])
+      self.assertFalse(pallas_mosaic_tpu.op.is_bypass_device_check_enabled())
 
   def test_default_execution_config(self):
     attention = pallas_mosaic_tpu.PallasMosaicTpuKimiDeltaAttention()
@@ -2142,6 +2226,224 @@ class GatedDeltaNetMosaicTest(parameterized.TestCase):
       self.assertLess(
           float(jnp.max(jnp.abs(gm.astype(jnp.float32) - gr))), 1e-3
       )
+
+
+def _gdn_inputs(dtype, h_qk=2, h_v=4, b=2, t=128, d=128):
+  keys = jax.random.split(jax.random.PRNGKey(0), 6)
+  q = jax.random.normal(keys[0], (b, t, h_qk, d), dtype)
+  k = jax.random.normal(keys[1], (b, t, h_qk, d), dtype)
+  v = (0.5 * jax.random.normal(keys[2], (b, t, h_v, d))).astype(dtype)
+  gate = -jax.nn.softplus(jax.random.normal(keys[3], (b, t, h_v)))
+  beta = jax.random.normal(keys[4], (b, t, h_v)).astype(dtype)
+  do = jax.random.normal(keys[5], (b, t, h_v, d), dtype)
+  return (q, k, v, gate, beta), do
+
+
+def _rel(a, b):
+  a, b = a.astype(jnp.float32), b.astype(jnp.float32)
+  return float(jnp.linalg.norm(a - b) / jnp.linalg.norm(b))
+
+
+class GdnSingleKernelForwardTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    if jax.default_backend() == "gpu":
+      self.skipTest("Pallas Mosaic TPU kernel is not supported on GPU.")
+    if jax.default_backend() == "cpu":
+      self.enterContext(
+          mock.patch.object(
+              pallas_mosaic_tpu.PallasMosaicTpuGatedDeltaNet,
+              "supported_on",
+              return_value=True,
+          )
+      )
+
+  def _spy(self, **kwargs):
+    return mock.patch.object(
+        pallas_mosaic_tpu_fwd_kernel, "_chunk_gdn_fwd_single_kernel", **kwargs
+    )
+
+  @parameterized.product(
+      h_qk=(2, 4),
+      rematerialize=(False, True),
+      chain_precision=("highest", "default"),
+  )
+  def test_matches_xla(self, h_qk, rematerialize, chain_precision):
+    self.enterContext(
+        mock.patch.object(
+            pallas_mosaic_tpu_fwd_kernel,
+            "get_chain_precision",
+            return_value=jax.lax.Precision[chain_precision.upper()],
+        )
+    )
+    args, do = _gdn_inputs(jnp.bfloat16, h_qk=h_qk)
+    remat_op = pallas_mosaic_tpu.PallasMosaicTpuGatedDeltaNet(
+        config=pallas_mosaic_tpu.Config(rematerialize_for_backward=True)
+    )
+
+    def run(implementation):
+      def f(*a):
+        kwargs = dict(use_beta_sigmoid_in_kernel=True, chunk_size=64)
+        if implementation == "remat":
+          out, _ = remat_op(*a, **kwargs)
+        else:
+          out, _ = api.gated_delta_net(
+              *a, implementation=implementation, **kwargs
+          )
+        return out
+
+      out, vjp = jax.vjp(f, *args)
+      return out, vjp(do)
+
+    with self._spy(
+        wraps=pallas_mosaic_tpu_fwd_kernel._chunk_gdn_fwd_single_kernel
+    ) as single:
+      out, grads = run("remat" if rematerialize else "mosaic")
+    self.assertTrue(single.called)
+    out_ref, grads_ref = run("xla")
+    self.assertLess(_rel(out, out_ref), 2e-2)
+    for name, g, g_ref in zip(("q", "k", "v", "g", "beta"), grads, grads_ref):
+      self.assertLess(_rel(g, g_ref), 2e-2, name)
+
+  def test_mini_batch_sets_heads_per_step(self):
+    args, do = _gdn_inputs(jnp.bfloat16, h_qk=2, h_v=8)
+    op = pallas_mosaic_tpu.PallasMosaicTpuGatedDeltaNet(
+        config=pallas_mosaic_tpu.Config(chunk_size=64, mini_batch=4)
+    )
+
+    def run(f):
+      out, vjp = jax.vjp(lambda *a: f(*a)[0], *args)
+      return out, vjp(do)
+
+    with self._spy(
+        wraps=pallas_mosaic_tpu_fwd_kernel._chunk_gdn_fwd_single_kernel
+    ) as single:
+      out, grads = run(op)
+    self.assertEqual(single.call_args.kwargs["heads_per_step"], 4)
+    out_ref, grads_ref = run(
+        lambda *a: api.gated_delta_net(*a, chunk_size=64, implementation="xla")
+    )
+    self.assertLess(_rel(out, out_ref), 2e-2)
+    for name, g, g_ref in zip(("q", "k", "v", "g", "beta"), grads, grads_ref):
+      self.assertLess(_rel(g, g_ref), 2e-2, name)
+
+  @parameterized.parameters(False, True)
+  def test_config_single_kernel_fwd(self, single_kernel_fwd):
+    args, do = _gdn_inputs(jnp.bfloat16)
+    op = pallas_mosaic_tpu.PallasMosaicTpuGatedDeltaNet(
+        config=pallas_mosaic_tpu.Config(single_kernel_fwd=single_kernel_fwd)
+    )
+
+    def run(f):
+      out, vjp = jax.vjp(lambda *a: f(*a)[0], *args)
+      return out, vjp(do)
+
+    with self._spy(
+        wraps=pallas_mosaic_tpu_fwd_kernel._chunk_gdn_fwd_single_kernel
+    ) as single:
+      out, grads = run(op)
+    self.assertEqual(single.called, single_kernel_fwd)
+    out_ref, grads_ref = run(
+        lambda *a: api.gated_delta_net(*a, chunk_size=64, implementation="xla")
+    )
+    self.assertLess(_rel(out, out_ref), 2e-2)
+    for name, g, g_ref in zip(("q", "k", "v", "g", "beta"), grads, grads_ref):
+      self.assertLess(_rel(g, g_ref), 2e-2, name)
+
+  def test_config_single_kernel_fwd_raises_when_unsupported(self):
+    (q, k, v, gate, beta), _ = _gdn_inputs(jnp.float32)
+    op = pallas_mosaic_tpu.PallasMosaicTpuGatedDeltaNet(
+        config=pallas_mosaic_tpu.Config(single_kernel_fwd=True)
+    )
+    with self.assertRaisesRegex(NotImplementedError, "single_kernel_fwd"):
+      op(q, k, v, gate, beta)
+
+  def test_autotuning_configs_try_two_kernel_fwd(self):
+    (q, k, v, gate, beta), _ = _gdn_inputs(jnp.bfloat16)
+    op = pallas_mosaic_tpu.PallasMosaicTpuGatedDeltaNet()
+    configs = op._get_autotuning_configs(op.bind(q, k, v, gate, beta))  # pylint: disable=protected-access
+    two_kernel = {c for c in configs if c.single_kernel_fwd is False}
+    self.assertNotEmpty(two_kernel)
+    self.assertTrue(all(c.chunk_size == 64 for c in two_kernel))
+    packed = op._get_autotuning_configs(  # pylint: disable=protected-access
+        op.bind(
+            q, k, v, gate, beta, segment_ids=jnp.ones(q.shape[:2], jnp.int32)
+        )
+    )
+    self.assertTrue(all(c.single_kernel_fwd is None for c in packed))
+
+  @parameterized.parameters(
+      (16, 32, 128, None, 32),
+      (16, 128, 128, None, 64),
+      (16, 64, 256, None, 32),
+      (16, 32, 128, 8, 8),
+      (16, 32, 128, 3, None),
+      (16, 32, 128, 1, None),
+      (16, 8, 128, None, None),
+  )
+  def test_heads_per_step_on_64_mib_vmem(
+      self, h_qk, h_v, d, mini_batch, expected
+  ):
+    self.assertEqual(
+        pallas_mosaic_tpu_fwd_kernel._single_kernel_heads(
+            h_qk,
+            h_v,
+            d,
+            d,
+            jnp.bfloat16,
+            mini_batch,
+            vmem_limit_bytes=int(0.9 * 64 * 2**20),
+        ),
+        expected,
+    )
+
+  @parameterized.named_parameters(
+      ("float32", jnp.float32, False, False),
+      ("initial_state", jnp.bfloat16, True, False),
+      ("vmem", jnp.bfloat16, False, True),
+  )
+  def test_not_used(self, dtype, with_initial_state, over_vmem):
+    if over_vmem:
+      self.enterContext(
+          mock.patch.object(
+              pallas_mosaic_tpu_fwd_kernel,
+              "_single_kernel_vmem_bytes",
+              return_value=2**40,
+          )
+      )
+    (q, k, v, gate, beta), _ = _gdn_inputs(dtype)
+    h0 = (
+        jnp.zeros((q.shape[0], v.shape[2], q.shape[-1], v.shape[-1]))
+        if with_initial_state
+        else None
+    )
+    with self._spy() as single:
+      api.gated_delta_net(
+          q,
+          k,
+          v,
+          gate,
+          beta,
+          initial_state=h0,
+          chunk_size=64,
+          implementation="mosaic",
+      )
+    single.assert_not_called()
+
+  @parameterized.parameters((16, 128, 128), (16, 64, 256))
+  def test_many_heads_compile_on_tpu(self, h_qk, h_v, d):
+    if jax.default_backend() != "tpu":
+      self.skipTest("Checks Mosaic VMEM limits on TPU.")
+    args, do = _gdn_inputs(jnp.bfloat16, h_qk=h_qk, h_v=h_v, b=1, t=128, d=d)
+
+    def loss(*a):
+      out, _ = api.gated_delta_net(*a, chunk_size=64, implementation="mosaic")
+      return jnp.sum(out.astype(jnp.float32) * do)
+
+    grads = jax.grad(loss, argnums=tuple(range(5)))(*args)
+    for g in grads:
+      self.assertTrue(bool(jnp.all(jnp.isfinite(g))))
 
 
 if __name__ == "__main__":

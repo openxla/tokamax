@@ -14,13 +14,13 @@
 # ==============================================================================
 """Shared test base classes for the MoE layer entries."""
 
+import contextlib
 import dataclasses
 
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import out_format
-from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
@@ -60,35 +60,48 @@ class MoETestCase(parameterized.TestCase):
       *,
       reduce_output: bool = True,
       capture_xprof: bool = False,
-      moe_plan: moe_plan_lib.RoutingMoEPlan | None = None,
-      gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
-  ) -> None:
+      plan: moe_plan_lib.RoutingMoEPlan | None = None,
+      padded_ratio: float = 0.0,
+      padded_prefix: bool = False,
+      poison_padded: bool = False,
+  ) -> moe_test_lib.MoECase:
     """Checks that the execution mode matches numerics on `case`."""
     sharding = case.sharding if layout is None else layout.sharding
     helper_util.skip_unless_supported(self, min_devices=sharding.num_cores)
-    moe_case = moe_test_lib.MoECase.make_case(case, layout, moe_plan=moe_plan)
-    actual = moe_case.run(
-        self.mode,
-        reduce_output=reduce_output,
-        moe_plan=moe_plan,
-        gmm_plan=gmm_plan,
-    )
-    moe_case.assert_close(actual, moe_plan=moe_plan)
+    moe_case = moe_test_lib.MoECase.make_case(case, layout, plan=plan)
     if capture_xprof:
-      _, topk_indices = helper_reference.compute_topk(moe_case.raw, case.shape)
+      _, topk_indices = helper_reference.compute_topk(
+          moe_case.raw,
+          case.shape,
+          padded_ratio=padded_ratio,
+          padded_prefix=padded_prefix,
+      )
       routing = helper_inputs.Routing.make_routing(
           topk_indices, case.shape.num_experts
       )
       helper_util.log_expert_load(
           case.name, routing.group_sizes, ep=sharding.ep
       )
-      with helper_util.XprofTrace():
-        moe_case.run(
-            self.mode,
-            reduce_output=reduce_output,
-            moe_plan=moe_plan,
-            gmm_plan=gmm_plan,
-        )
+    # The numerics check uses the same run as the XProf trace.
+    xprof = (
+        helper_util.XprofTrace() if capture_xprof else contextlib.nullcontext()
+    )
+    with xprof:
+      actual = moe_case.run(
+          self.mode,
+          reduce_output=reduce_output,
+          plan=plan,
+          padded_ratio=padded_ratio,
+          padded_prefix=padded_prefix,
+          poison_padded=poison_padded,
+      )
+    moe_case.assert_close(
+        actual,
+        plan=plan,
+        padded_ratio=padded_ratio,
+        padded_prefix=padded_prefix,
+    )
+    return moe_case
 
   def check_matches_reference(
       self,
@@ -97,14 +110,20 @@ class MoETestCase(parameterized.TestCase):
       *,
       num_tokens: int = 256,
       reduce_output: bool = True,
-      moe_plan: moe_plan_lib.RoutingMoEPlan | None = None,
-  ) -> None:
+      plan: moe_plan_lib.RoutingMoEPlan | None = None,
+      padded_ratio: float = 0.0,
+      padded_prefix: bool = False,
+      poison_padded: bool = False,
+  ) -> moe_test_lib.MoECase:
     """Checks that the execution mode matches numerics on `shape`."""
-    self.check_case(
+    return self.check_case(
         helper_cases.Case(shape.name, shape, num_tokens),
         layout,
         reduce_output=reduce_output,
-        moe_plan=moe_plan,
+        plan=plan,
+        padded_ratio=padded_ratio,
+        padded_prefix=padded_prefix,
+        poison_padded=poison_padded,
     )
 
 
@@ -137,8 +156,8 @@ class MoEUnitTest(MoETestCase):
     layout = moe_test_lib.WeightLayout(
         helper_cases.MoESharding(ep=2, tp=2), use_sp=use_sp
     )
-    moe_plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter)
-    self.check_matches_reference(shape, layout, moe_plan=moe_plan)
+    plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter)
+    self.check_matches_reference(shape, layout, plan=plan)
 
   @parameterized.product(
       use_sp=[True, False],
@@ -151,10 +170,10 @@ class MoEUnitTest(MoETestCase):
     layout = moe_test_lib.WeightLayout(
         helper_cases.MoESharding(ep=2), use_sp=use_sp
     )
-    moe_plan = moe_plan_lib.RoutingMoEPlan(
+    plan = moe_plan_lib.RoutingMoEPlan(
         remote_scatter=True, scatter_format=scatter_format
     )
-    self.check_matches_reference(helper_shapes.BASIC, layout, moe_plan=moe_plan)
+    self.check_matches_reference(helper_shapes.BASIC, layout, plan=plan)
 
   @parameterized.product(sharding=_UNIT_SHARDINGS, use_sp=[True, False])
   def test_fp8_gather(self, sharding: helper_cases.MoESharding, use_sp: bool):
@@ -162,14 +181,14 @@ class MoEUnitTest(MoETestCase):
         helper_shapes.BASIC, w_dtype=jnp.dtype(jnp.float8_e4m3fn)
     )
     layout = moe_test_lib.WeightLayout(sharding, use_sp=use_sp)
-    moe_plan = moe_plan_lib.RoutingMoEPlan(gather_format=_FP8_GATHER_FORMAT)
-    self.check_matches_reference(shape, layout, moe_plan=moe_plan)
+    plan = moe_plan_lib.RoutingMoEPlan(gather_format=_FP8_GATHER_FORMAT)
+    self.check_matches_reference(shape, layout, plan=plan)
 
   @parameterized.product(sharding=_UNIT_SHARDINGS, use_sp=[True, False])
   def test_fp8_scatter(self, sharding: helper_cases.MoESharding, use_sp: bool):
     layout = moe_test_lib.WeightLayout(sharding, use_sp=use_sp)
-    moe_plan = moe_plan_lib.RoutingMoEPlan(scatter_format=_FP8_SCATTER_FORMAT)
-    self.check_matches_reference(helper_shapes.BASIC, layout, moe_plan=moe_plan)
+    plan = moe_plan_lib.RoutingMoEPlan(scatter_format=_FP8_SCATTER_FORMAT)
+    self.check_matches_reference(helper_shapes.BASIC, layout, plan=plan)
 
   @parameterized.product(sharding=_UNIT_SHARDINGS, use_sp=[True, False])
   def test_unreduced_output(
@@ -203,8 +222,8 @@ class MoEUnitTest(MoETestCase):
     layout = moe_test_lib.WeightLayout(
         helper_cases.MoESharding(ep=2), use_sp=use_sp
     )
-    moe_plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=True)
-    self.check_matches_reference(shape, layout, moe_plan=moe_plan)
+    plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=True)
+    self.check_matches_reference(shape, layout, plan=plan)
 
   def test_unreduced_output_with_remote_scatter_raises(self):
     with self.assertRaisesRegex(
@@ -214,14 +233,14 @@ class MoEUnitTest(MoETestCase):
           helper_shapes.BASIC,
           moe_test_lib.WeightLayout(helper_cases.MoESharding(ep=2)),
           reduce_output=False,
-          moe_plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=True),
+          plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=True),
       )
 
   def test_remote_scatter_without_ep_raises(self):
     with self.assertRaisesRegex(ValueError, "remote_scatter requires ep_axis"):
       self.check_matches_reference(
           helper_shapes.BASIC,
-          moe_plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=True),
+          plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=True),
       )
 
   @parameterized.product(activation=["silu", "swigluoai"])
@@ -230,7 +249,7 @@ class MoEUnitTest(MoETestCase):
     self.check_matches_reference(shape)
 
   @parameterized.product(
-      w_dtype=[jnp.int8, jnp.float8_e5m2, jnp.float4_e2m1fn],
+      w_dtype=[jnp.int8, jnp.int4, jnp.float8_e5m2, jnp.float4_e2m1fn],
   )
   def test_sub_channel_quantization(self, w_dtype: jax.typing.DTypeLike):
     """Test weight sub-channel quantization."""
@@ -240,6 +259,39 @@ class MoEUnitTest(MoETestCase):
         w_quant_block_size=256,
     )
     self.check_matches_reference(shape)
+
+  @parameterized.product(
+      w_dtype=[jnp.int4, jnp.float4_e2m1fn],
+      case_cfg=[
+          # tp=2 pads 640->768 (384/shard) -> derives 384/shard (2 blocks).
+          (640, helper_cases.MoESharding(tp=2), 2),
+          # Unsharded 768 -> gcd(768, 512)=256 -> derives 256/shard (3 blocks).
+          (768, helper_cases.MoESharding(), 3),
+      ],
+  )
+  def test_sub_channel_quantization_resolved_w2_block_size(
+      self,
+      w_dtype: jax.typing.DTypeLike,
+      case_cfg: tuple[int, helper_cases.MoESharding, int],
+  ):
+    """Checks TPU execution when `w2` derives its quantization block size."""
+    intermediate_size, sharding, expected_w2_blocks = case_cfg
+    shape = dataclasses.replace(
+        helper_shapes.BASIC,
+        intermediate_size=intermediate_size,
+        w_dtype=jnp.dtype(w_dtype),
+        w_quant_block_size=512,
+        has_shared_expert=sharding.tp > 1,
+    )
+    layout = moe_test_lib.WeightLayout(sharding)
+    moe_case = self.check_matches_reference(shape, layout)
+    self.assertIsNotNone(moe_case.raw.w2_scale)
+    self.assertEqual(moe_case.raw.w2_scale.shape[1], expected_w2_blocks)
+    if shape.has_shared_expert:
+      self.assertIsNotNone(moe_case.raw.w2_shared_scale)
+      self.assertEqual(
+          moe_case.raw.w2_shared_scale.shape[1], expected_w2_blocks
+      )
 
   def test_bias(self):
     shape = dataclasses.replace(
@@ -260,5 +312,5 @@ class MoEUnitTest(MoETestCase):
         helper_shapes.BASIC, renormalize=False, has_bias=True
     )
     layout = moe_test_lib.WeightLayout(helper_cases.MoESharding(ep=2))
-    moe_plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=True)
-    self.check_matches_reference(shape, layout, moe_plan=moe_plan)
+    plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=True)
+    self.check_matches_reference(shape, layout, plan=plan)

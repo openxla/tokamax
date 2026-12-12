@@ -92,7 +92,9 @@ THEMES = (
 )
 
 # Test files intentionally run by no shard.
-EXCLUDED_TESTS = ()
+EXCLUDED_TESTS = (
+    'tokamax/_src/ops/experimental/sorting/hbm_sample_sort_large_test.py',
+)
 
 # JAX versions tested in CI: `latest_jax()` for the shard jobs, `older_jaxs()`
 # for compat-tests. The oldest must match the floor in pyproject.toml.
@@ -193,6 +195,7 @@ SHARDS: ShardMap = {
         paths=(
             'tokamax/_src/ops/attention/api_sharding_test.py',
             'tokamax/_src/ops/attention/pallas_mosaic_gpu_test.py',
+            'tokamax/_src/ops/attention/pallas_mosaic_gpu_vjp_kernel_sm100_test.py',
             'tokamax/_src/ops/attention/pallas_mosaic_tpu_test.py',
         ),
         minutes=1,
@@ -273,7 +276,6 @@ SHARDS: ShardMap = {
         paths=(
             'tokamax/_src/ops/linear_softmax_cross_entropy_loss/api_test.py',
             'tokamax/_src/ops/linear_softmax_cross_entropy_loss/base_test.py',
-            'tokamax/_src/ops/linear_softmax_cross_entropy_loss/chunked_xla_test.py',
             'tokamax/_src/ops/linear_softmax_cross_entropy_loss/pallas_mosaic_tpu_kernel_test.py',
             'tokamax/_src/ops/linear_softmax_cross_entropy_loss/pallas_mosaic_tpu_test.py',
             'tokamax/_src/ops/linear_softmax_cross_entropy_loss/reference_test.py',
@@ -376,13 +378,16 @@ SHARDS: ShardMap = {
             'tokamax/_src/ops/experimental/routing_moe/test/common/layout_util_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/common/out_format_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/common/quant_util_unit_test.py',
-            'tokamax/_src/ops/experimental/routing_moe/test/gmm/config_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_aot_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_block_scaled_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_config_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_memory_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_metadata_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_plan_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_spec_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_unit_test.py',
-            'tokamax/_src/ops/experimental/routing_moe/test/gmm/metadata_unit_test.py',
-            'tokamax/_src/ops/experimental/routing_moe/test/gmm/plan_unit_test.py',
-            'tokamax/_src/ops/experimental/routing_moe/test/gmm/spec_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/helper/helper_assert_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/helper/helper_bitcast_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/helper/helper_hlo_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/helper/helper_inputs_unit_test.py',
         ),
@@ -414,6 +419,8 @@ SHARDS: ShardMap = {
     ),
     'experimental-routing-moe-layer-unit': Spec(
         paths=(
+            'tokamax/_src/ops/experimental/routing_moe/test/collective/packed_gather_aot_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/collective/packed_gather_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/modular_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/moe_aot_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/moe_block_scaled_test.py',
@@ -640,24 +647,30 @@ SHARDS: ShardMap = {
             'tokamax/_src/ops/sparse_mla/base_test.py',
             'tokamax/_src/ops/sparse_mla/pallas_mosaic_tpu_kernel_test.py',
             'tokamax/_src/ops/sparse_mla/pallas_mosaic_tpu_test.py',
+            'tokamax/_src/ops/sparse_mla/training_pallas_mosaic_tpu_integration_test.py',
+            'tokamax/_src/ops/sparse_mla/training_pallas_mosaic_tpu_test.py',
+            'tokamax/_src/ops/sparse_mla/training_pallas_mosaic_tpu_vjp_test.py',
+            'tokamax/_src/ops/sparse_mla/training_test.py',
         ),
-        minutes=2,
-        compat_minutes=2,
+        minutes=7,
+        compat_minutes=4,
     ),
     'experimental-fused-moe': Spec(
         paths=(
             'tokamax/_src/ops/experimental/fused_moe/api_test.py',
             'tokamax/_src/ops/experimental/fused_moe/base_test.py',
             'tokamax/_src/ops/experimental/fused_moe/pallas_mosaic_tpu_test.py',
+            'tokamax/_src/ops/experimental/fused_moe/sc_routing_test.py',
             'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2.py',
             'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2_router.py',
+            'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2_sc.py',
             'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2_tables.py',
             'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2_tp_tokens.py',
             'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2_weight_slots.py',
             'tokamax/_src/ops/experimental/fused_moe/test_tp_token_layout.py',
         ),
-        minutes=1,
-        compat_minutes=1,
+        minutes=2,
+        compat_minutes=2,
     ),
     'experimental-fused-moe-decode': Spec(
         paths=(
@@ -724,15 +737,38 @@ SHARDS: ShardMap = {
     'experimental-rwkv7': Spec(
         paths=(
             'tokamax/_src/ops/experimental/rwkv7/base_test.py',
+            'tokamax/_src/ops/experimental/rwkv7/cp_utils_test.py',
+            'tokamax/_src/ops/experimental/rwkv7/pallas_mosaic_gpu_test.py',
             'tokamax/_src/ops/experimental/rwkv7/pallas_mosaic_tpu_test.py',
         ),
-        minutes=1,
+        minutes=2,
         compat_minutes=1,
     ),
     'experimental-ssd-scan': Spec(
         paths=('tokamax/_src/ops/experimental/ssd_scan/ssd_scan_test.py',),
         minutes=1,
         compat_minutes=1,
+    ),
+    'experimental-sorting-vmem': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/sorting/all_pairs_sort_test.py',
+            'tokamax/_src/ops/experimental/sorting/base_test.py',
+            'tokamax/_src/ops/experimental/sorting/bitonic_sort_test.py',
+            'tokamax/_src/ops/experimental/sorting/radix_sort_test.py',
+            'tokamax/_src/ops/experimental/sorting/transpose_planar_sort_test.py',
+            'tokamax/_src/ops/experimental/sorting/vmem_utils_test.py',
+        ),
+        minutes=4,
+        compat_minutes=2,
+    ),
+    'experimental-sorting-hbm': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/sorting/api_test.py',
+            'tokamax/_src/ops/experimental/sorting/hbm_pivots_test.py',
+            'tokamax/_src/ops/experimental/sorting/hbm_sample_sort_test.py',
+        ),
+        minutes=8,
+        compat_minutes=2,
     ),
     # Separated from experimental-topk-kernel to isolate TPU-only tests.
     'experimental-topk': Spec(
@@ -755,6 +791,7 @@ SHARDS: ShardMap = {
     'core-autotuning': Spec(
         paths=(
             'tokamax/_src/autotuning/api_test.py',
+            'tokamax/_src/autotuning/arg_spec_test.py',
             'tokamax/_src/autotuning/cache_test.py',
         ),
         minutes=2,
@@ -1434,7 +1471,7 @@ def _literal_spec(node: ast.expr) -> Spec:
       raise ValueError(f'not a literal shard spec: {ast.unparse(node)}')
   except TypeError as exc:
     raise ValueError(f'not a literal shard spec: {ast.unparse(node)}') from exc
-  if not isinstance(spec, dict) or 'paths' not in spec:
+  if 'paths' not in spec:
     raise ValueError(f'shard spec has no paths: {ast.unparse(node)}')
   paths = spec['paths']
   if paths is not None and not (
@@ -1559,7 +1596,7 @@ def shards_from_table_diff(
   try:
     base, *_ = resolve_shards(test_files, base_table)
     head, _, excluded, ignored = resolve_shards(test_files, head_table)
-  except (KeyError, TypeError, ValueError) as exc:
+  except ValueError as exc:
     return None, f'shards.py: could not resolve the SHARDS table ({exc})'
   if errors := check_consistency(
       head, test_files, excluded, ignored, class_reader, pyproject=None
@@ -1691,7 +1728,6 @@ def explain(
 
   edited = set(changed)
   tests_edited = {f for f in edited if deps.is_test_file(f)}
-  affected = set(affected)
   names = shards_for_tests(shards, test_files, affected) | table_names
   noun = 'a test file' if len(tests_edited) == 1 else 'test files'
   out = [f'{len(changed)} changed file(s), {len(tests_edited)} of them {noun}:']

@@ -108,7 +108,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
       reduction: Literal["sum", "mean", "none"] = "sum",
       config: Config,
       return_residuals: bool,
-  ) -> tuple[jax.Array, base.Residuals]:
+  ) -> tuple[jax.Array, base.Residuals | None]:
     loss, lse = kernel.linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
         x,
         labels,
@@ -118,7 +118,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
         v_block_size=config.v_block_size,
         reduction=reduction,
     )
-    return loss, (lse,)
+    return loss, (lse,) if return_residuals else None
 
   @override
   def _get_heuristics_config(self, ba: op.BoundArguments) -> Config:
@@ -128,7 +128,9 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
     b_dim, h_dim = x.shape
     v_dim = w.shape[1]
 
-    return kernel.get_heuristic_fwd_config(b_dim, h_dim, v_dim, dtype=x.dtype)
+    return kernel.get_heuristic_fwd_config(
+        b_dim, h_dim, v_dim, dtype=x.dtype, w_dtype=w.dtype
+    )
 
   @staticmethod
   def get_heuristic_fwd_config(
@@ -137,9 +139,16 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
       v_dim: int,
       dtype: jnp.dtype = jnp.float32,  # pyrefly: ignore[bad-function-definition]
       vmem_limit_bytes: int | None = None,
+      *,
+      w_dtype: jax.typing.DTypeLike | None = None,
   ) -> Config:
     return kernel.get_heuristic_fwd_config(
-        b_dim, h_dim, v_dim, dtype=dtype, vmem_limit_bytes=vmem_limit_bytes
+        b_dim,
+        h_dim,
+        v_dim,
+        dtype=dtype,
+        vmem_limit_bytes=vmem_limit_bytes,
+        w_dtype=w_dtype,
     )
 
   @staticmethod
@@ -150,6 +159,8 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
       dtype: jnp.dtype = jnp.float32,  # pyrefly: ignore[bad-function-definition]
       vmem_limit_bytes: int | None = None,
       buffer_count: tuple[int, int] | int = (2, 2),
+      *,
+      w_dtype: jax.typing.DTypeLike | None = None,
   ) -> Config:
     return kernel.get_heuristic_bwd_config(
         b_dim,
@@ -158,6 +169,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
         dtype=dtype,
         vmem_limit_bytes=vmem_limit_bytes,
         buffer_count=buffer_count,
+        w_dtype=w_dtype,
     )
 
   @override
@@ -172,23 +184,19 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
         _get_autotuning_block_size_ranges(b_dim, h_dim, v_dim)
     )
 
-    vmem_limit_bytes = kernel._get_vmem_limit_bytes()
-    max_cores = pltpu.get_tpu_info().num_cores
+    vmem_limit_bytes = kernel._get_vmem_limit_bytes(fraction=0.95)  # pylint: disable=protected-access
 
     configs = set()
     for b_block_size, h_block_size, v_block_size in itertools.product(
         b_block_size_range, h_block_size_range, v_block_size_range
     ):
-      num_v_blocks = math.ceil(v_dim / v_block_size)
-      if (
-          max_cores > 1
-          and num_v_blocks >= max_cores
-          and num_v_blocks % max_cores != 0
-      ):
-        continue
       if (
           kernel._calculate_fwd_vmem_bytes(
-              b_block_size, h_block_size, v_block_size, dtype=x.dtype
+              b_block_size,
+              h_block_size,
+              v_block_size,
+              dtype=x.dtype,
+              w_dtype=w.dtype,
           )
           > vmem_limit_bytes
       ):
@@ -208,7 +216,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
               h_dim,
               v_dim,
               dtype=x.dtype,
-              vmem_limit_bytes=vmem_limit_bytes,
+              w_dtype=w.dtype,
           )
       )
     return configs
@@ -257,7 +265,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
         )
     )
     labels_grad = jnp.zeros_like(labels)
-    return (x_grad, labels_grad, w_grad), None
+    return (x_grad.astype(x.dtype), labels_grad, w_grad.astype(w.dtype)), None
 
   @override
   def _get_heuristics_config(self, ba: op.BoundArguments) -> Config:
@@ -267,7 +275,9 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
     b_dim, h_dim = x.shape
     v_dim = w.shape[1]
 
-    return kernel.get_heuristic_bwd_config(b_dim, h_dim, v_dim, dtype=x.dtype)
+    return kernel.get_heuristic_bwd_config(
+        b_dim, h_dim, v_dim, dtype=x.dtype, w_dtype=w.dtype
+    )
 
   @staticmethod
   def get_heuristic_bwd_config(
@@ -277,6 +287,8 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
       dtype: jnp.dtype = jnp.float32,  # pyrefly: ignore[bad-function-definition]
       vmem_limit_bytes: int | None = None,
       buffer_count: tuple[int, int] | int = (2, 2),
+      *,
+      w_dtype: jax.typing.DTypeLike | None = None,
   ) -> Config:
     return kernel.get_heuristic_bwd_config(
         b_dim,
@@ -285,6 +297,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
         dtype=dtype,
         vmem_limit_bytes=vmem_limit_bytes,
         buffer_count=buffer_count,
+        w_dtype=w_dtype,
     )
 
   @override
@@ -301,8 +314,9 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
 
     buffer_count_range = [(2, 2), (2, 3), (3, 2), (3, 3)]
 
-    vmem_limit_bytes = kernel._get_vmem_limit_bytes()
-    max_cores = pltpu.get_tpu_info().num_cores
+    vmem_limit_bytes = kernel._get_vmem_limit_bytes(fraction=0.95)  # pylint: disable=protected-access
+    tpu_info = pltpu.get_tpu_info()
+    max_cores = tpu_info.num_cores
 
     configs = set()
     for (
@@ -331,7 +345,11 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
               h_block_size,
               v_block_size,
               dtype=x.dtype,
+              w_dtype=w.dtype,
               buffer_count=buffer_count,
+              single_w_h1=kernel._is_single_w_h1(  # pylint: disable=protected-access
+                  h_dim, h_block_size, tpu_info.generation
+              ),
           )
           > vmem_limit_bytes
       ):
@@ -352,7 +370,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
               h_dim,
               v_dim,
               dtype=x.dtype,
-              vmem_limit_bytes=vmem_limit_bytes,
+              w_dtype=w.dtype,
               buffer_count=(2, 2),
           )
       )

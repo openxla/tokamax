@@ -20,6 +20,7 @@ import jax
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel
+from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 from tokamax._src.ops.experimental.routing_moe.test.pack import pack_test_lib
 
@@ -236,9 +237,9 @@ class InputPackUnitTest(parameterized.TestCase):
           dtype=jnp.float32,
       ),
       dict(
-          testcase_name="non_pow2_dim_768_bf16",
+          testcase_name="non_pow2_dim_384_bf16",
           batch_size=333,
-          dim_size=768,
+          dim_size=384,
           tile_size=None,
           dtype=jnp.bfloat16,
       ),
@@ -261,7 +262,7 @@ class InputPackUnitTest(parameterized.TestCase):
         batch_size, dim_size, dtype=dtype, seed=1
     )
     actual = kernel.input_pack(
-        case.x, plan=kernel.InputPackPlan(tile_rows=tile_size)
+        case.x, plan=pack_plan.InputPackPlan(tile_rows=tile_size)
     )
     case.assert_close(actual)
 
@@ -277,13 +278,13 @@ class InputPackUnitTest(parameterized.TestCase):
     )
     for _ in range(2):
       actual = kernel.input_pack(
-          case.x, plan=kernel.InputPackPlan(tile_rows=256)
+          case.x, plan=pack_plan.InputPackPlan(tile_rows=256)
       )
       case.assert_close(actual)
 
   @parameterized.product(
       batch_size=[1, 3, 5, 7, 17, 32, 100, 257, 512, 1000, 1024, 4128],
-      dim_size=[512, 2048],
+      dim_size=[128, 2048],
       tile_size=[None, 128],
       dtype=[jnp.int8, jnp.float8_e4m3fn],
   )
@@ -300,13 +301,13 @@ class InputPackUnitTest(parameterized.TestCase):
         batch_size, dim_size, dtype=dtype, seed=11
     )
     actual = kernel.input_pack(
-        case.x, plan=kernel.InputPackPlan(tile_rows=tile_size)
+        case.x, plan=pack_plan.InputPackPlan(tile_rows=tile_size)
     )
     case.assert_close(actual)
 
   @parameterized.product(
       batch_size=[8, 16, 32, 64],
-      dim_size=[1536, 2048],
+      dim_size=[1408, 2048],
       block_size=[128, 256, 512, 1024, 2048],
   )
   def test_input_pack_quantized_block_out(
@@ -344,7 +345,7 @@ class InputPackUnitTest(parameterized.TestCase):
 
   @parameterized.product(
       batch_size=[8, 16, 32, 64],
-      dim_size=[512, 2048],
+      dim_size=[384, 2048],
   )
   def test_input_pack_quantized_out(self, batch_size: int, dim_size: int):
     case = pack_test_lib.PackCase.make_case(
@@ -383,7 +384,7 @@ class InputPackUnitTest(parameterized.TestCase):
     actual = kernel.input_pack(
         case.x,
         pack_test_lib.QUANT_OUT_FORMAT,
-        plan=kernel.InputPackPlan(tile_rows=tile_size),
+        plan=pack_plan.InputPackPlan(tile_rows=tile_size),
     )
 
     case.assert_close(actual)

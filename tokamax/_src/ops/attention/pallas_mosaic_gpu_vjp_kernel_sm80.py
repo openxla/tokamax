@@ -612,11 +612,11 @@ def flash_attention_vjp_kernel(
           (stages_dq, dq_wgs, block_q_dq, block_kv_dq), jnp.int8, "mask_dq"
       )
     if q_in_regs_dq:
-      main_union = plgpu.RefUnion(
+      main_union = mgpu_lib.RefUnion(
           (q_sc, do_sc), (k_sc, v_sc, extras), (epi_sc,)
       )
     else:
-      main_union = plgpu.RefUnion(
+      main_union = mgpu_lib.RefUnion(
           (q_sc, do_sc, k_sc, v_sc, extras), (epi_sc,)
       )
 
@@ -1171,19 +1171,19 @@ def flash_attention_vjp_kernel(
     if dkv_split_mode:
       pt_sc = tiled_smem((block_kv_dkv, block_q_dkv), dtype, "pt_dkv")
       dpt_sc = tiled_smem((block_kv_dkv, block_q_dkv), jnp.float32, "dpt_dkv")
-      main_union = plgpu.RefUnion(
+      main_union = mgpu_lib.RefUnion(
           (k_sc, v_sc),
           (q_sc, do_sc, pt_sc, dpt_sc, extras),
           (epi_k_sc, epi_v_sc),
       )
     elif kv_in_regs_dkv:
-      main_union = plgpu.RefUnion(
+      main_union = mgpu_lib.RefUnion(
           (k_sc, v_sc),
           (q_sc, do_sc, extras),
           (epi_k_sc, epi_v_sc),
       )
     else:
-      main_union = plgpu.RefUnion(
+      main_union = mgpu_lib.RefUnion(
           (k_sc, v_sc, q_sc, do_sc, extras),
           (epi_k_sc, epi_v_sc),
       )

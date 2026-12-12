@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 """Resolved static configuration of the output_reduce kernel.
 
 Config is the single source of truth that the kernel reads. It assembles the
@@ -55,12 +54,28 @@ class Config:
     return layout_util.get_packing(self.plan.acc_dtype)
 
   @property
-  def quant_scale_offset(self) -> int:
-    return self.spec.hidden_size // (self.in_packing * self.lanes)
+  def num_quant_blocks(self) -> int:
+    return self.spec.rows.num_scale_chunks
+
+  @property
+  def quant_block_in_chunks(self) -> int:
+    assert self.spec.is_quantized
+    return self.spec.rows.num_logical_chunks // self.num_quant_blocks
+
+  @property
+  def quant_block_acc_chunks(self) -> int:
+    assert self.spec.is_quantized
+    return self.acc_chunks // self.num_quant_blocks
 
   @property
   def acc_chunks(self) -> int:
-    return self.spec.hidden_size // (self.acc_packing * self.lanes)
+    # Unpacking physical input chunks yields `padded_col_size` elements, so size
+    # the accumulator to match until `load_compact_to_large` slices it back.
+    return layout_util.to_compact_shape(
+        (1, self.spec.rows.padded_col_size),
+        self.plan.acc_dtype,
+        lanes=self.lanes,
+    )[1]
 
   @property
   def lanes(self) -> int:
@@ -88,11 +103,7 @@ class Config:
   def vmem_allocation(self) -> int:
     """Bytes of VMEM scratch the kernel allocates."""
     return self.plan.tokens_per_batch * plan_lib.vmem_bytes_per_token(
-        topk=self.spec.topk,
-        chunks=self.spec.chunks,
-        hidden_size=self.spec.hidden_size,
-        in_dtype=self.spec.in_dtype,
-        out_dtype=self.spec.out_dtype,
+        self.spec,
         acc_dtype=self.plan.acc_dtype,
         num_input_buffers=self.plan.num_input_buffers,
         tpu_info=self.tpu_info,

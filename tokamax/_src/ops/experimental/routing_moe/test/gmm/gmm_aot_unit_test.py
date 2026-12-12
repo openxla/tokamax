@@ -220,7 +220,7 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
   ) -> None:
     """AOT-compiles one `routing_gmm` kernel and validates its VMEM estimate."""
     ep = case.sharding.ep
-    remote_axis = helper_cases.EP_AXIS if remote_scatter else None
+    remote_axis = (helper_cases.EP_AXIS,) if remote_scatter else None
     gather_spec = None
     if gather:
       gather_spec = tensor_spec.RoutingSpec(
@@ -749,6 +749,36 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         topology="tpu8t=2x2x1",
         out_format=out_format,
         remote_scatter=remote_scatter,
+    )
+
+  @parameterized.product(
+      tile_n=[512, 1024],
+      remote_scatter=[False, True],
+  )
+  def test_n_tiled_quantized_scatter(
+      self,
+      tile_n: int,
+      remote_scatter: bool,
+  ):
+    case = helper_cases.Case(
+        "n_tiled_quant_scatter",
+        dataclasses.replace(
+            helper_shapes.BASIC,
+            name="n_tiled_quant_scatter",
+            hidden_size=2048,
+            intermediate_size=2048,
+        ),
+        256,
+        helper_cases.MoESharding(ep=4 if remote_scatter else 1),
+    )
+    self._check_unfused(
+        case,
+        topology="tpu7x=2x2x1",
+        out_format=out_format_lib.ActivationFormat(
+            dtype=jnp.float8_e4m3fn, quant=out_format_lib.LaneStrided()
+        ),
+        remote_scatter=remote_scatter,
+        custom_plan=gmm_plan.RoutingGmmPlan(tile_n=tile_n),
     )
 
 

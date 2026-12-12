@@ -58,7 +58,7 @@ BASIC = MoEShape("basic", 128, 8, 1024, 1024)
 
 GMM_PREFILL = MoEShape("gmm_prefill", 512, 10, 4096, 1024)
 GMM_TOP1 = MoEShape("gmm_top1", 1, 1, 4096, 1024)
-GMM_DECODE = MoEShape("gmm_decode", 512, 10, 512, 512)
+GMM_DECODE = MoEShape("gmm_decode", 512, 10, 384, 512)
 GMM_FEW_EXPERTS = MoEShape("gmm_few_experts", 16, 8, 512, 512)
 # EP=4 layer used to compare local and remote scatter.
 REMOTE_SCATTER = MoEShape("remote_scatter", 256, 8, 4096, 1024)
@@ -100,14 +100,12 @@ QWEN_35_397B = MoEShape(
     w_dtype=jnp.dtype(jnp.float8_e4m3fn),
     has_shared_expert=True,
 )
-# The intermediate size is 640, padded to the next multiple of 256 until
-# `helper_util.check_moe_supported` allows it.
 QWEN_38_FLASH_NEXT = MoEShape(
     "qwen_38_flash_next",
     512,
     10,
     2560,
-    768,
+    640,
     w_dtype=jnp.dtype(jnp.float8_e4m3fn),
     has_shared_expert=True,
 )

@@ -156,7 +156,9 @@ def _get_scratch_types(
   if config.persistent:
     qkvo_scratch = ((q_scratch, k_scratch, v_scratch), o_scratch)
   else:
-    qkvo_scratch = plgpu.RefUnion((q_scratch, k_scratch, v_scratch), o_scratch)
+    qkvo_scratch = mgpu_lib.RefUnion(
+        (q_scratch, k_scratch, v_scratch), o_scratch
+    )
 
   scratch = dict(
       qkvo_smems=qkvo_scratch,

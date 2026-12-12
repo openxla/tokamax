@@ -188,6 +188,9 @@ def call_fusible_op[_T, _C](
     op_instance: _FusibleOp[_T, _C],
     bound_args: _BoundArgs[_C],
     return_residuals: bool = False,
+    extra_context: (
+        Callable[[], contextlib.AbstractContextManager[None]] | None
+    ) = None,
 ) -> _T:
   """Executes `op_instance` as a `@fuser.fusible` primitive.
 
@@ -195,6 +198,8 @@ def call_fusible_op[_T, _C](
     op_instance: The Tokamax `Op` instance invoked inside `@op_fusion.fuse`.
     bound_args: `BoundArguments` capturing the op's positional/keyword inputs.
     return_residuals: Whether residuals were requested by the caller.
+    extra_context: Optional zero-arg context manager factory entered inside
+      `raw_fusible_call` (covers both synchronous and deferred fusion tracing).
 
   Returns:
     The result of tracing `op_instance._fusible_fwd` through `fuser.fusible`.
@@ -229,8 +234,13 @@ def call_fusible_op[_T, _C](
             sig_ba.arguments[arg_name] = materialize(arg_val)
         f_args, f_kwargs = sig_ba.args, sig_ba.kwargs
       f_kwargs.pop("return_residuals", None)
+      extra_cm = (
+          extra_context()
+          if extra_context is not None
+          else contextlib.nullcontext()
+      )
       # pylint: disable-next=protected-access
-      with bound_args._tokamax_metadata(config):
+      with bound_args._tokamax_metadata(config), extra_cm:
         return op_instance._fusible_fwd(  # pylint: disable=protected-access
             *f_args, out_fusions=out_fusions, config=config, **f_kwargs
         )

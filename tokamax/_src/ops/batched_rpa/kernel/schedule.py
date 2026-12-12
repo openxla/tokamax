@@ -92,7 +92,7 @@ class TileMeta(StructView):
   do_writeback = FieldOffset(2)  # 0 / 1: scatter new KV tokens into kv_cache
   causal_offset = FieldOffset(3)  # k_global - q_global (mask: q - k >= offset)
   k_min = FieldOffset(4)  # lower KV tile token bound (NEW_TOKENS_ONLY)
-  k_max = FieldOffset(5)  # upper KV tile token bound (CACHE_ONLY)
+  k_max = FieldOffset(5)  # upper KV tile token bound (CACHE_ONLY, non-causal)
 
   @property
   def has_writeback(self) -> Any:
@@ -112,6 +112,30 @@ class SeqAlongLaneTileMeta(TileMeta):
   stitch_dst = FieldOffset(6)  # cache prefix length in VMEM [0, bkv_sz]
   stitch_src = FieldOffset(7)  # staged new-KV start offset in VMEM
   stitch_len = FieldOffset(8)  # valid new-KV token count to stitch
+
+
+class PageBitmaskTileMeta(TileMeta):
+  """`TileMeta` extended with logical KV tile index `k_idx`."""
+
+  NUM_WORDS = 7
+  k_idx = FieldOffset(6)  # logical KV tile index within the sequence
+
+
+class SeqAlongLanePageBitmaskTileMeta(SeqAlongLaneTileMeta):
+  """`SeqAlongLaneTileMeta` extended with `k_idx` (10 words)."""
+
+  NUM_WORDS = 10
+  k_idx = FieldOffset(9)  # logical KV tile index within the sequence
+
+
+def _tile_meta_cls(cfgs: configs.RpaConfigs) -> type[TileMeta]:
+  if cfgs.is_seq_along_lane and cfgs.serve.has_page_bitmask:
+    return SeqAlongLanePageBitmaskTileMeta
+  if cfgs.serve.has_page_bitmask:
+    return PageBitmaskTileMeta
+  if cfgs.is_seq_along_lane:
+    return SeqAlongLaneTileMeta
+  return TileMeta
 
 
 class QFetchDma(StructView):
@@ -217,19 +241,34 @@ class RpaSchedule:
   `waits`) are packed row-major by step into one flat `int32` buffer `data`, so
   each chunk transfer is one contiguous DMA and empty tables (`bkv_p_cache == 0`
   or `bkv_p_new == 0`) add zero words without creating zero-size buffers.
+
+  Attributes:
+    DMA_STEP_ALIGN: Step-offset alignment of HBM <-> SMEM chunk DMAs.
+    READ_WORD_ALIGN: `int32` word padding of SMEM chunk reads.
+    SMEM_RESERVED_BYTES: Per-core SMEM held back from the schedule budget for
+      compiler-managed scalars.
+    data: Flat `int32[steps * words_per_step]` buffer of all per-step tables.
+    actual_steps: `int32[1]` number of populated steps.
+    cfgs: Static kernel configuration that sizes every table.
+    tile_meta: `[steps, batch]` view of `TileMeta` (`SeqAlongLaneTileMeta` for
+      `SEQ_ALONG_LANE`).
+    dma_q: `[steps, batch]` view of `QFetchDma`.
+    dma_kv_cache: `[steps, batch, bkv_p_cache]` view of `CacheFetchDma`.
+    dma_kv_new: `[steps, batch, bkv_p_new]` view of `NewKvDma`.
+    waits: `[steps]` view of `StepWaits`.
+    words_per_step: `int32` words per step summed over all tables.
   """
 
   # HBM <-> SMEM schedule chunk DMAs align step offsets to 128 and pad SMEM
   # chunk reads to 1024 int32 words.
   DMA_STEP_ALIGN: ClassVar[int] = 128
   READ_WORD_ALIGN: ClassVar[int] = 1024
+  SMEM_RESERVED_BYTES: ClassVar[int] = 32 * 1024
 
   data: Any  # int32[steps * words_per_step]
   actual_steps: Any  # int32[1]
   cfgs: configs.RpaConfigs
-  tile_meta: (
-      SmemStructArray  # [steps, batch] -> TileMeta | SeqAlongLaneTileMeta
-  )
+  tile_meta: SmemStructArray  # [steps, batch] -> _tile_meta_cls(cfgs)
   dma_q: SmemStructArray  # [steps, batch] -> QFetchDma
   dma_kv_cache: SmemStructArray  # [steps, batch, bkv_p_cache] -> CacheFetchDma
   dma_kv_new: SmemStructArray  # [steps, batch, bkv_p_new] -> NewKvDma
@@ -260,15 +299,15 @@ class RpaSchedule:
       cls, cfgs: configs.RpaConfigs, children: tuple[Any, Any]
   ) -> Self:
     data, actual_steps = children
-    return cls._from_buffers(data, actual_steps, cfgs)
+    return cls.from_buffers(data, actual_steps, cfgs)
 
   @classmethod
-  def _from_buffers(
+  def from_buffers(
       cls, data: Any, actual_steps: Any, cfgs: configs.RpaConfigs
   ) -> Self:
     """Builds `RpaSchedule` and its step-strided views over `data`."""
     batch = cfgs.batch_size
-    meta_cls = SeqAlongLaneTileMeta if cfgs.is_seq_along_lane else TileMeta
+    meta_cls = _tile_meta_cls(cfgs)
     words_per_step = cls.bytes_per_step(cfgs) // 4
     offset = 0
 
@@ -301,7 +340,7 @@ class RpaSchedule:
   @classmethod
   def bytes_per_step(cls, cfgs: configs.RpaConfigs) -> int:
     """Returns exact SMEM bytes per step summed from struct `NUM_WORDS`."""
-    meta_cls = SeqAlongLaneTileMeta if cfgs.is_seq_along_lane else TileMeta
+    meta_cls = _tile_meta_cls(cfgs)
     lane_words = (
         meta_cls.NUM_WORDS
         + QFetchDma.NUM_WORDS
@@ -311,8 +350,8 @@ class RpaSchedule:
     return 4 * (lane_words * cfgs.batch_size + StepWaits.NUM_WORDS)
 
   @classmethod
-  def max_steps_ub(cls, cfgs: configs.RpaConfigs) -> int:
-    """Returns maximum SMEM schedule steps per chunk under the SMEM budget."""
+  def fixed_smem_bytes(cls, cfgs: configs.RpaConfigs) -> int:
+    """Returns SMEM bytes of the step-independent schedule planner operands."""
     fixed_words = (
         cfgs.serve.num_seqs  # kv_lens
         + (cfgs.serve.num_seqs + 1)  # cu_q_lens
@@ -321,14 +360,39 @@ class RpaSchedule:
         + cfgs.batch_size  # lane_lengths
         + 1  # actual_steps
     )
-    fixed_bytes = fixed_words * 4
+    return fixed_words * 4
+
+  @classmethod
+  def smem_budget_bytes(cls) -> int:
+    """Returns per-core SMEM bytes available to the schedule."""
+    return pltpu.get_tpu_info().smem_capacity_bytes - cls.SMEM_RESERVED_BYTES
+
+  @classmethod
+  def max_steps_ub(cls, cfgs: configs.RpaConfigs) -> int:
+    """Returns maximum SMEM schedule steps per chunk under the SMEM budget."""
     smem_limit_bytes = (
-        pltpu.get_tpu_info().smem_capacity_bytes - 32 * 1024
-    ) * cfgs.serve.smem_fraction_limit_for_schedule_generation
-    available_bytes = smem_limit_bytes - fixed_bytes
+        cls.smem_budget_bytes()
+        * cfgs.serve.smem_fraction_limit_for_schedule_generation
+    )
+    available_bytes = smem_limit_bytes - cls.fixed_smem_bytes(cfgs)
     max_steps = available_bytes // cls.bytes_per_step(cfgs)
     num_lanes = cfgs.layout.num_lanes
     return int(max(1, max_steps // num_lanes) * num_lanes)
+
+  @classmethod
+  def smem_bytes(cls, cfgs: configs.RpaConfigs) -> int:
+    """Returns peak SMEM bytes of one schedule chunk plus fixed operands."""
+    # XLA holds the chunk twice: as the planner's scoped SMEM scratch and as the
+    # `smem_prefetch_start` SMEM output that the RPA kernel reads in place.
+    # `max_steps_ub` floors at `num_lanes` steps, so large `bytes_per_step` can
+    # exceed the budget even though `max_steps_ub` targets a fraction of it.
+    chunk_bytes = cls.max_steps_ub(cfgs) * cls.bytes_per_step(cfgs)
+    return 2 * chunk_bytes + cls.fixed_smem_bytes(cfgs)
+
+  @classmethod
+  def fits_in_smem(cls, cfgs: configs.RpaConfigs) -> bool:
+    """Returns whether `smem_bytes(cfgs)` fits within `smem_budget_bytes()`."""
+    return cls.smem_bytes(cfgs) <= cls.smem_budget_bytes()
 
   @classmethod
   def create_shape_dtype(
@@ -337,7 +401,7 @@ class RpaSchedule:
     """Creates the `ShapeDtypeStruct` PyTree for SMEM (`1`) or HBM (`>1`)."""
     steps = cls.max_steps_ub(cfgs) * multiplier
     words_per_step = cls.bytes_per_step(cfgs) // 4
-    return cls._from_buffers(
+    return cls.from_buffers(
         jax.ShapeDtypeStruct((steps * words_per_step,), jnp.int32),
         jax.ShapeDtypeStruct((1,), jnp.int32),
         cfgs,
@@ -349,7 +413,7 @@ class RpaSchedule:
 
   def in_specs(self) -> Any:
     """Returns input `BlockSpec`s (`HBM` for step tape, `SMEM` for count)."""
-    return self._from_buffers(
+    return self.from_buffers(
         pl.BlockSpec(memory_space=pltpu.HBM),
         pl.BlockSpec(memory_space=pltpu.SMEM),
         self.cfgs,

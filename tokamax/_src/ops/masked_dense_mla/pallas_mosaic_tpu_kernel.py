@@ -56,6 +56,10 @@ DEFAULT_MASK_VALUE = -0.7 * float(jnp.finfo(jnp.dtype("float32")).max)
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 
+# Remove this guard and the fallback once the minimum JAX version is bumped
+# to >= 0.12.1 (`pl.pad_ref` landed in JAX 0.12.1).
+HAS_PAD_REF: bool = hasattr(pl, "pad_ref")
+
 
 class MlaCase(enum.Enum):
   """Represents the different cases for MLA.
@@ -116,7 +120,14 @@ def _mla_ragged_paged_attention_kernel(
   """Pallas kernel for masked-dense MLA ragged paged attention."""
   assert q_hbm_ref.shape == o_hbm_ref.shape
 
-  _, num_q_heads, head_dim = q_hbm_ref.shape
+  _, _, num_q_heads, head_dim = bq_x2_ref.shape
+  actual_head_dim = q_hbm_ref.shape[-1]
+  padded_q_shape = (q_hbm_ref.shape[0], num_q_heads, head_dim)
+  if q_hbm_ref.shape != padded_q_shape:
+    assert HAS_PAD_REF
+    q_hbm_ref = pl.pad_ref(q_hbm_ref, padded_q_shape)
+    o_hbm_ref = pl.pad_ref(o_hbm_ref, padded_q_shape)
+
   total_num_pages, page_size = cache_kv_nope_hbm_ref.shape[:2]
   kv_packing = 1
   max_num_seqs = kv_lens_ref.shape[0]
@@ -361,12 +372,15 @@ def _mla_ragged_paged_attention_kernel(
     def _():
       _send_bo(old_seq_idx, old_bo_idx, bo_sem_idx, wait=True)
 
-  def load_bq(bq_sem_idx):
-    q_ref = (
+  def _bq_u32_ref(bq_sem_idx):
+    return (
         bq_x2_ref.bitcast(jnp.uint32)
         .at[bq_sem_idx]
         .reshape(bq_sz * num_q_heads_per_q_packing, head_dim)
     )
+
+  def load_bq(bq_sem_idx):
+    q_ref = _bq_u32_ref(bq_sem_idx)
     q = pltpu.bitcast(
         q_ref[: bq_sz * num_q_heads_per_q_packing],
         q_dtype,
@@ -492,6 +506,15 @@ def _mla_ragged_paged_attention_kernel(
 
       # Wait for cur bq if not ready yet
       wait_fetch_bq(seq_idx, bq_idx, bq_sem_idx)
+
+      if actual_head_dim != head_dim:
+        tail_start = head_dim - 128
+        tail_ref = _bq_u32_ref(bq_sem_idx).at[:, pl.ds(tail_start, 128)]
+        tail_mask = (
+            lax.broadcasted_iota(jnp.int32, tail_ref.shape, 1)
+            < actual_head_dim - tail_start
+        )
+        tail_ref[...] = jnp.where(tail_mask, tail_ref[...], jnp.uint32(0))
 
       jax.lax.fori_loop(
           0,
@@ -690,9 +713,10 @@ def masked_dense_ragged_paged_attention(
   cache_kv_rope = cache_kv_rope.reshape(total_pages, page_size, 128)
 
   _, actual_num_q_heads, actual_head_dim = q.shape
-
-  q = prepare_q_inputs(q)  # [max_num_tokens, num_q_heads, head_dim]
-  head_dim = q.shape[-1]
+  num_q_heads = align_to(actual_num_q_heads, get_dtype_packing(q.dtype))
+  head_dim = align_to(actual_head_dim, 128)
+  if not HAS_PAD_REF:
+    q = prepare_q_inputs(q)  # [max_num_tokens, num_q_heads, head_dim]
 
   max_num_seqs = cu_q_lens.shape[0] - 1
   # `kv_lens` is per sequence here, unlike the sparse kernel's per-token
@@ -722,8 +746,6 @@ def masked_dense_ragged_paged_attention(
     mask_hbm = jnp.zeros((1, 1, 1), jnp.int32)
   else:
     mask_hbm = csa_mask.generate_mask_sc(topk_indices, max_kv_len)[:, None, :]
-
-  _, num_q_heads, _ = q.shape
 
   def run_mla_kernel(
       q: jax.Array,
@@ -935,4 +957,8 @@ def masked_dense_ragged_paged_attention(
       case=MlaCase.MIXED,
   )
   # [max_num_tokens, actual_num_q_heads, actual_head_dim]
-  return prepare_outputs(q, actual_num_q_heads, actual_head_dim)
+  return (
+      q
+      if HAS_PAD_REF
+      else prepare_outputs(q, actual_num_q_heads, actual_head_dim)
+  )
