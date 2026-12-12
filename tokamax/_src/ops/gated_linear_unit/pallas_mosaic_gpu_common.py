@@ -22,6 +22,7 @@ import jax
 import jax.numpy as jnp
 import pydantic
 from tokamax._src import precision as precision_lib
+from tokamax._src.ops.gated_linear_unit import base
 
 DotAlgorithmPreset = jax.lax.DotAlgorithmPreset
 
@@ -31,24 +32,7 @@ SUPPORTED_DTYPES: Final[frozenset[jnp.dtype]] = frozenset({
     jnp.dtype(jnp.float32),
 })
 
-
-def unbatched_weights_x_shape(x: Any, weights: Any) -> tuple[Any, ...]:
-  """Returns effective `x` shape after collapsing unbatched-weights vmap axes."""
-  x_vmap_axes = getattr(x, "vmap_axes", ())
-  if not x_vmap_axes:
-    return x.shape
-  w_leaves = jax.tree.leaves(weights)
-  shape = list(x.shape)
-  for i in range(len(x_vmap_axes) - 1, -1, -1):
-    x_axis = x_vmap_axes[i]
-    w_batched = any(
-        i < len(w_axes := getattr(w, "vmap_axes", ()))
-        and w_axes[i] is not None
-        for w in w_leaves
-    )
-    if x_axis is not None and not w_batched:
-      shape.insert(*x_axis)
-  return tuple(shape)
+unbatched_weights_x_shape = base.unbatched_weights_x_shape
 
 
 def get_mnk(ba: Any) -> tuple[int, int, int]:

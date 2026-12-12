@@ -217,25 +217,6 @@ class Config:
   num_stages: pydantic.PositiveInt
 
 
-def _unbatched_weights_x_shape(x, weights) -> tuple[int, ...]:
-  """Returns effective `x` shape after collapsing unbatched-weights vmap axes."""
-  x_vmap_axes = getattr(x, 'vmap_axes', ())
-  if not x_vmap_axes:
-    return x.shape
-  w_leaves = jax.tree.leaves(weights)
-  shape = list(x.shape)
-  for i in range(len(x_vmap_axes) - 1, -1, -1):
-    x_axis = x_vmap_axes[i]
-    w_batched = any(
-        i < len(w_axes := getattr(w, 'vmap_axes', ()))
-        and w_axes[i] is not None
-        for w in w_leaves
-    )
-    if x_axis is not None and not w_batched:
-      shape.insert(*x_axis)
-  return tuple(shape)
-
-
 def _max_smem_bytes() -> int:
   if gpu_utils.is_sm90() or gpu_utils.is_sm100():
     return 224 * 1024
@@ -297,7 +278,7 @@ def _extract_problem_info(
   """Extracts `(m, n, k, x_itemsize, w_pair_itemsize, input_precision)`."""
   x = ba.arguments['x']
   weights = ba.arguments['weights']
-  x_shape = _unbatched_weights_x_shape(x, weights)
+  x_shape = base.unbatched_weights_x_shape(x, weights)
   m = math.prod(x_shape[:-1])
   k = x_shape[-1]
   w_leaves = jax.tree.leaves(weights)

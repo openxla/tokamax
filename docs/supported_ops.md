@@ -310,7 +310,7 @@ table.ops-table code {
     </tr>
     <tr>
       <td><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/gated_linear_unit"><code>gated_linear_unit</code></a></td>
-      <td>GPU</td>
+      <td>GPU, TPU</td>
       <td align="center" style="text-align: center;"></td>
       <td align="center" style="text-align: center;">✅</td>
       <td>Computes a fused <a href="https://arxiv.org/abs/2002.05202">Gated Linear Unit</a> (e.g., SwiGLU, GeGLU) for Transformer feed-forward networks.</td>

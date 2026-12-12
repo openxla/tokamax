@@ -18,6 +18,7 @@ from collections.abc import Callable, Hashable
 from typing import Any, ClassVar, override
 
 import jax
+from jax.extend import backend
 import jax.numpy as jnp
 from jaxtyping import Array, Float  # pylint: disable=g-importing-member,g-multiple-import
 from tokamax._src import ad
@@ -30,6 +31,25 @@ type FusedWeights = Float[Array, 'K 2 N']
 type UnfusedWeights = tuple[Float[Array, 'K N'], Float[Array, 'K N']]
 type Residuals = Float[Array, '*B M 2 N']
 CanonicalPrecision = precision_lib.CanonicalPrecision
+
+
+def unbatched_weights_x_shape(x: Any, weights: Any) -> tuple[Any, ...]:
+  """Returns effective `x` shape after collapsing unbatched-weights vmap axes."""
+  x_vmap_axes = getattr(x, 'vmap_axes', ())
+  if not x_vmap_axes:
+    return x.shape
+  w_leaves = jax.tree.leaves(weights)
+  shape = list(x.shape)
+  for i in range(len(x_vmap_axes) - 1, -1, -1):
+    x_axis = x_vmap_axes[i]
+    w_batched = any(
+        i < len(w_axes := getattr(w, 'vmap_axes', ()))
+        and w_axes[i] is not None
+        for w in w_leaves
+    )
+    if x_axis is not None and not w_batched:
+      shape.insert(*x_axis)
+  return tuple(shape)
 
 
 class GatedLinearUnit[C, K: Hashable](op.Op[Any, jax.Array, Residuals, C, K]):
@@ -96,31 +116,13 @@ class GatedLinearUnit[C, K: Hashable](op.Op[Any, jax.Array, Residuals, C, K]):
       The output array.
     """
     del config  # Unused.
-    if isinstance(weights, tuple):
-      gate_weights, projection_weights = weights
-      projection = jnp.matmul(x, projection_weights, precision=precision)
-      gate = jnp.matmul(x, gate_weights, precision=precision)
-      if not return_residuals:
-        dtype = jnp.promote_types(x.dtype, jnp.float32)
-        gate = gate.astype(dtype)
-        projection = projection.astype(dtype)
-        if activation is not None:
-          gate = activation(gate)
-        return (gate * projection).astype(x.dtype), None
-      y = jnp.stack([gate, projection], axis=-2)
-    else:
-      y = jnp.einsum('...k,kjn->...jn', x, weights, precision=precision)
-    # Apply activation and compute product of FP8/FP16/BF16 in FP32.
-    dtype = jnp.promote_types(x.dtype, jnp.float32)
-    gate, projection = jnp.split(
-        jax.lax.collapse(y, -2).astype(dtype),
-        2,
-        axis=-1,
+    return _glu_fwd(
+        x,
+        weights,
+        activation=activation,
+        precision=precision,
+        return_residuals=return_residuals,
     )
-    if activation is not None:
-      gate = activation(gate)
-    out = (gate * projection).astype(x.dtype)
-    return out, (y if return_residuals else None)
 
   def _with_vmap[W, T](
       self,
@@ -149,6 +151,84 @@ class GatedLinearUnit[C, K: Hashable](op.Op[Any, jax.Array, Residuals, C, K]):
 
     fwd_vmap.def_vmap(vmap_rule)
     return fwd_vmap
+
+
+def _is_tpu_target(x: jax.Array) -> bool:
+  """Returns whether `x` targets a TPU device (including AOT abstract meshes)."""
+  sharding = getattr(jax.typeof(x), 'sharding', None)
+  mesh = getattr(sharding, 'mesh', None)
+  abstract_device = getattr(mesh, 'abstract_device', None)
+  if abstract_device is None:
+    abstract_device = jax.sharding.get_abstract_mesh().abstract_device
+  if abstract_device is not None:
+    return abstract_device.platform == 'tpu'
+  if (
+      isinstance(x, jax.Array)
+      and not isinstance(x, jax.core.Tracer)
+      and (devices := x.devices())
+  ):
+    return all(d.platform == 'tpu' for d in devices)
+  return backend.get_default_device().platform == 'tpu'
+
+
+@jaxtyping.jaxtyped
+def _glu_fwd(
+    x: Float[Array, '*B M K'],
+    weights: FusedWeights | UnfusedWeights,
+    *,
+    activation: Callable[[jax.Array], jax.Array] | None,
+    precision: CanonicalPrecision,
+    return_residuals: bool,
+) -> tuple[Float[Array, '*B M N'], Residuals | None]:
+  """Computes `activation(x @ weights[:, 0]) * (x @ weights[:, 1])`.
+
+  Args:
+    x: The input array.
+    weights: Fused `(K, 2, N)` weights or a `(gate, projection)` tuple.
+    activation: Optional activation applied to the gate; if `None`, no
+      activation is applied.
+    precision: The matrix multiplication precision.
+    return_residuals: Whether to return the pre-activation `(..., 2, N)`
+      residuals alongside the output.
+
+  Returns:
+    A `(out, residuals)` tuple, where `residuals` is `None` when
+    `return_residuals` is `False`.
+  """
+  if isinstance(weights, tuple):
+    gate_weights, projection_weights = weights
+    projection = jnp.matmul(x, projection_weights, precision=precision)
+    gate = jnp.matmul(x, gate_weights, precision=precision)
+    if not return_residuals:
+      dtype = jnp.promote_types(x.dtype, jnp.float32)
+      gate = gate.astype(dtype)
+      projection = projection.astype(dtype)
+      if activation is not None:
+        gate = activation(gate)
+      return (gate * projection).astype(x.dtype), None
+    # Flow `out` through stacked `y` so `ad.get_vjp_taking_residuals` can
+    # substitute incoming residuals instead of recomputing the matmuls.
+    y = jnp.stack([gate, projection], axis=-2)
+  else:
+    y = jnp.einsum('...k,kjn->...jn', x, weights, precision=precision)
+  # Apply activation and compute product of FP8/FP16/BF16 in FP32.
+  dtype = jnp.promote_types(x.dtype, jnp.float32)
+  if _is_tpu_target(x):
+    # On TPU, `y` has layout {1,3,2,0}; `collapse(y, -2)` forces a full HBM
+    # relayout copy. `unstack` avoids the copy and differentiates to `stack`.
+    gate, projection = jnp.unstack(y, axis=-2)
+    gate = gate.astype(dtype)
+    projection = projection.astype(dtype)
+  else:
+    gate, projection = jnp.split(
+        jax.lax.collapse(y, -2).astype(dtype),
+        2,
+        axis=-1,
+    )
+  if activation is not None:
+    gate = activation(gate)
+  out = (gate * projection).astype(x.dtype)
+  return out, (y if return_residuals else None)
 
 
 type Grads = tuple[Float[Array, '*B M K'], FusedWeights | UnfusedWeights]
@@ -180,7 +260,7 @@ class GatedLinearUnitVjp[C, K](op.Op[Any, Grads, Any, C, K]):
 
     def vjp_core(residuals, dout, x, weights):
       def fn(x_in, w_in):
-        out_in, res_in = GatedLinearUnit()(
+        out_in, res_in = _glu_fwd(
             x_in,
             w_in,
             activation=activation,

@@ -16,6 +16,7 @@ import functools
 import re
 import typing
 from typing import Final
+from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
@@ -26,6 +27,7 @@ from tokamax._src import hlo_utils
 from tokamax._src import hlo_utils_common
 from tokamax._src import jaxtyping
 from tokamax._src.ops.gated_linear_unit import api
+from tokamax._src.ops.gated_linear_unit import base
 from tokamax._src.ops.gated_linear_unit import test_base
 
 _IMPLEMENTATIONS: Final[tuple[str | None, ...]] = typing.get_args(
@@ -69,7 +71,7 @@ def _assert_no_xla_slices_or_joins(
 
   kernels = hlo_utils.get_kernel_info(lowered, include_xla_kernels=True)
   testcase.assertLen(kernels, 1)
-  if implementation == "mosaic":
+  if implementation in ("mosaic", "mosaic_gpu"):
     testcase.assertIsInstance(kernels[0], hlo_utils_common.MosaicGpuKernelInfo)
   elif implementation == "triton":
     testcase.assertIsInstance(kernels[0], hlo_utils_common.TritonKernelInfo)
@@ -85,25 +87,62 @@ def _assert_no_xla_slices_or_joins(
   testcase.assertLen(kernels[0].inputs, expected_num_inputs)
 
 
+def _has_mosaic_tpu_support() -> bool:
+  tpu_op = api.IMPLEMENTATIONS.get("mosaic_tpu")
+  return isinstance(tpu_op, base.GatedLinearUnit) and tpu_op.supported_on(
+      jax.devices()[0]
+  )
+
+
 class GatedLinearUnitTest(parameterized.TestCase):
+
+  def _skip_if_unsupported(self, implementation: str | None) -> None:
+    if implementation == "mosaic":
+      implementation = (
+          "mosaic_tpu" if jax.default_backend() == "tpu" else "mosaic_gpu"
+      )
+    if implementation == "triton" and not gpu_utils.has_triton_support():
+      self.skipTest("Triton not supported on this platform.")
+    elif (
+        implementation == "mosaic_gpu"
+        and not gpu_utils.has_mosaic_gpu_support()
+    ):
+      self.skipTest("Mosaic GPU not supported on this platform.")
+    elif implementation == "mosaic_tpu" and not _has_mosaic_tpu_support():
+      self.skipTest("Mosaic TPU not supported on this platform.")
+    elif implementation == "cutedsl":
+      if not gpu_utils.is_sm100():
+        self.skipTest("CuteDSL requires SM100+ GPU.")
+      if "cutedsl" not in api.IMPLEMENTATIONS:
+        self.skipTest("CuteDSL requires nvidia-cudnn-frontend (cudnn).")
+
+  def _assert_expected_op(self, op, implementation: str | None) -> None:
+    if implementation is not None:
+      impl_key = (
+          f"mosaic_{jax.default_backend()}"
+          if implementation == "mosaic"
+          else implementation
+      )
+      self.assertIsInstance(op, api.IMPLEMENTATIONS[impl_key].__class__)
+      return
+    if jax.default_backend() == "gpu":
+      # Ensure either a Triton or Mosaic kernel is used.
+      self.assertIsInstance(
+          op,
+          (
+              api.IMPLEMENTATIONS["triton"].__class__,
+              api.IMPLEMENTATIONS["mosaic_gpu"].__class__,
+          ),
+      )
+    elif _has_mosaic_tpu_support():
+      self.assertIsInstance(op, api.IMPLEMENTATIONS["mosaic_tpu"].__class__)
 
   @parameterized.product(
       implementation=_IMPLEMENTATIONS,
       use_tuple_weights=[True, False],
   )
   def test_basic_api(self, implementation, use_tuple_weights):
-    if implementation == "triton" and not gpu_utils.has_triton_support():
-      self.skipTest("Triton not supported on this platform.")
-
-    if not gpu_utils.has_mosaic_gpu_support() and implementation is not None:
-      if "mosaic" in implementation:
-        self.skipTest("Mosaic not supported on this platform.")
-
-    if implementation == "cutedsl":
-      if not gpu_utils.is_sm100():
-        self.skipTest("CuteDSL requires SM100+ GPU.")
-      if "cutedsl" not in api.IMPLEMENTATIONS:
-        self.skipTest("CuteDSL requires nvidia-cudnn-frontend (cudnn).")
+    self._skip_if_unsupported(implementation)
 
     lhs, rhs = _get_input_data(m=128, k=64, n=128)
     activation = jax.nn.silu
@@ -140,19 +179,13 @@ class GatedLinearUnitTest(parameterized.TestCase):
     )
 
     with self.subTest("correct_implementation_used"):
-      op = args[0].op
-      if implementation is None:
-        if jax.default_backend() == "gpu":
-          # Ensure either a Triton or Mosaic kernel is used.
-          self.assertTrue(
-              isinstance(op, api.IMPLEMENTATIONS["triton"].__class__)
-              or isinstance(op, api.IMPLEMENTATIONS["mosaic"].__class__)
-          )
-      else:
-        self.assertIsInstance(op, api.IMPLEMENTATIONS[implementation].__class__)
+      self._assert_expected_op(args[0].op, implementation)
 
-    if implementation in ("mosaic", "triton") or (
-        implementation is None and jax.default_backend() == "gpu"
+    if jax.default_backend() == "gpu" and implementation in (
+        "mosaic",
+        "mosaic_gpu",
+        "triton",
+        None,
     ):
       with self.subTest("no_xla_slices_or_joins"):
         _assert_no_xla_slices_or_joins(
@@ -312,16 +345,13 @@ class GatedLinearUnitTest(parameterized.TestCase):
       )
 
   @parameterized.product(
-      implementation=("mosaic", "triton"),
+      implementation=("mosaic", "mosaic_tpu", "triton"),
       disable_jaxtyping_check=(False, True),
   )
   def test_mismatched_unfused_weights_raises(
       self, implementation, disable_jaxtyping_check
   ):
-    if implementation == "triton" and not gpu_utils.has_triton_support():
-      self.skipTest("Triton not supported on this platform.")
-    if implementation == "mosaic" and not gpu_utils.has_mosaic_gpu_support():
-      self.skipTest("Mosaic not supported on this platform.")
+    self._skip_if_unsupported(implementation)
 
     x = jnp.zeros((128, 64), dtype=jnp.bfloat16)
     w_bad = (
@@ -331,6 +361,56 @@ class GatedLinearUnitTest(parameterized.TestCase):
     with jaxtyping.disable_jaxtyping(disable_jaxtyping_check):
       with self.assertRaises(Exception):
         api.gated_linear_unit(x, w_bad, implementation=implementation)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="nvidia_gpu",
+          device_kind="NVIDIA H100 80GB HBM3",
+          expected_impl="mosaic_gpu",
+      ),
+      dict(
+          testcase_name="tpu",
+          device_kind="TPU v5",
+          expected_impl="mosaic_tpu",
+      ),
+      dict(
+          testcase_name="cpu",
+          device_kind="cpu",
+          expected_impl="mosaic_tpu",
+      ),
+  )
+  def test_mosaic_alias_dispatch_and_unlinked_fallback(
+      self, device_kind: str, expected_impl: str
+  ):
+    lhs, rhs = _get_input_data(m=32, k=64, n=64)
+    fake_device = mock.MagicMock(device_kind=device_kind)
+    xla_only = {"xla": api.IMPLEMENTATIONS["xla"]}
+    out_ref = api.gated_linear_unit(
+        lhs, rhs, activation=jax.nn.silu, implementation="xla"
+    )
+    with (
+        mock.patch.object(
+            api.backend, "get_default_device", return_value=fake_device
+        ),
+        mock.patch.object(api, "IMPLEMENTATIONS", xla_only),
+        mock.patch.object(api, "_DEFAULT_IMPLEMENTATIONS", ("mosaic", "xla")),
+    ):
+      out_seq = api.gated_linear_unit(
+          lhs, rhs, activation=jax.nn.silu, implementation=("mosaic", "xla")
+      )
+      chex.assert_trees_all_close(out_seq, out_ref)
+
+      out_default = api.gated_linear_unit(
+          lhs, rhs, activation=jax.nn.silu, implementation=None
+      )
+      chex.assert_trees_all_close(out_default, out_ref)
+
+      with self.assertRaisesRegex(
+          ValueError, f"Unknown implementation: {expected_impl}"
+      ):
+        api.gated_linear_unit(
+            lhs, rhs, activation=jax.nn.silu, implementation="mosaic"
+        )
 
 
 class GatedLinearUnitTritonTest(test_base.GatedLinearUnitTestBase):
@@ -352,6 +432,19 @@ class GatedLinearUnitMosaicGpuTest(test_base.GatedLinearUnitTestBase):
   def __init__(self, *args):
     fn = functools.partial(api.gated_linear_unit, implementation="mosaic")
     super().__init__(*args, glu_fn=fn)
+
+
+class GatedLinearUnitMosaicTpuTest(test_base.GatedLinearUnitTestBase):
+
+  def __init__(self, *args):
+    super().__init__(*args, glu_fn=self._run_mosaic_tpu)
+
+  def _run_mosaic_tpu(self, x, weights, **kwargs):
+    if not _has_mosaic_tpu_support():
+      self.skipTest("Mosaic TPU not supported on this platform.")
+    return api.gated_linear_unit(
+        x, weights, implementation="mosaic_tpu", **kwargs
+    )
 
 
 if __name__ == "__main__":
