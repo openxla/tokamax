@@ -16,6 +16,9 @@
 
 from collections.abc import Callable, Sequence
 import dataclasses
+import pathlib
+import tempfile
+import types
 from typing import Any, ClassVar
 import uuid
 
@@ -1257,6 +1260,59 @@ class TorchCompileTest(parameterized.TestCase):
     compiled = torch.compile(op, fullgraph=True)
     compiled(x, y)
     self.assertEqual(last_config, _HEURISTICS_CONFIG)
+
+  def test_hashed_op_name_is_content_and_extra_sensitive(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      root = pathlib.Path(tmpdir) / "pkg"
+      root.mkdir()
+      src = root / "kernel.py"
+      src.write_text("x = 1\n", encoding="utf-8")
+
+      name_a = torch_utils.hashed_op_name("tokamax::op", root, extra="cfg_a")
+      name_a_again = torch_utils.hashed_op_name(
+          "tokamax::op", root, extra="cfg_a"
+      )
+      name_b = torch_utils.hashed_op_name("tokamax::op", root, extra="cfg_b")
+      self.assertEqual(name_a, name_a_again)
+      self.assertNotEqual(name_a, name_b)
+
+      src.write_text("x = 2\n", encoding="utf-8")
+      name_modified = torch_utils.hashed_op_name(
+          "tokamax::op", root, extra="cfg_a"
+      )
+      self.assertNotEqual(name_a, name_modified)
+
+      mod_name = torch_utils.hashed_op_name("tokamax::op", torch_utils)
+      self.assertTrue(mod_name.startswith("tokamax::op_"))
+
+      pkg_init = root / "__init__.py"
+      pkg_init.write_text("", encoding="utf-8")
+      pkg = types.ModuleType("fake_pkg")
+      pkg.__file__ = str(pkg_init)
+      pkg.__path__ = [str(root)]
+      pkg_name_before = torch_utils.hashed_op_name("tokamax::op", pkg)
+      src.write_text("x = 3\n", encoding="utf-8")
+      pkg_name_after = torch_utils.hashed_op_name("tokamax::op", pkg)
+      self.assertNotEqual(pkg_name_before, pkg_name_after)
+
+      extra_dir = pathlib.Path(tmpdir) / "extra_ns"
+      extra_dir.mkdir()
+      extra_src = extra_dir / "extra.py"
+      extra_src.write_text("y = 1\n", encoding="utf-8")
+      ns_pkg = types.ModuleType("ns_pkg")
+      ns_pkg.__file__ = None
+      ns_pkg.__path__ = [str(root), str(extra_dir)]
+      ns_before = torch_utils.hashed_op_name("tokamax::op", ns_pkg)
+      extra_src.write_text("y = 2\n", encoding="utf-8")
+      ns_after = torch_utils.hashed_op_name("tokamax::op", ns_pkg)
+      self.assertNotEqual(ns_before, ns_after)
+
+      empty_mod = types.ModuleType("empty_mod")
+      with self.assertRaisesRegex(ValueError, "has no __file__"):
+        torch_utils.hashed_op_name("tokamax::op", empty_mod)
+
+      with self.assertRaises(FileNotFoundError):
+        torch_utils.hashed_op_name("tokamax::op", root / "missing.py")
 
 
 if __name__ == "__main__":
