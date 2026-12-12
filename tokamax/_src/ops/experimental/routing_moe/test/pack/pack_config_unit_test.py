@@ -84,15 +84,23 @@ class InputPackConfigTest(absltest.TestCase):
         cfg.kernel_name, "input_pack_b64_d1024_t32_qfloat8_e4m3fn_bs256"
     )
 
+  def test_accepts_128_aligned_dim_size(self):
+    cfg_bf16 = _make_config(32, 128, in_dtype=jnp.bfloat16)
+    self.assertEqual(cfg_bf16.spec.out_spec.padded_col_size, 256)
+    self.assertEqual(
+        cfg_bf16.spec.out_spec.physical_compact_shape, (32, 1, 2, 128)
+    )
+    cfg_fp8 = _make_config(32, 256, in_dtype=jnp.float8_e4m3fn)
+    self.assertEqual(cfg_fp8.spec.out_spec.padded_col_size, 512)
+    self.assertEqual(
+        cfg_fp8.spec.out_spec.physical_compact_shape, (32, 1, 4, 128)
+    )
+
   def test_rejects_unaligned_dim_size(self):
-    with self.assertRaisesRegex(
-        ValueError, r"must be divisible by packing \* num_lanes"
-    ):
-      _make_config(32, 128, in_dtype=jnp.bfloat16)
-    with self.assertRaisesRegex(
-        ValueError, r"must be divisible by packing \* num_lanes"
-    ):
-      _make_config(32, 256, in_dtype=jnp.float8_e4m3fn)
+    with self.assertRaisesRegex(ValueError, r"must be divisible by num_lanes"):
+      _make_config(32, 64, in_dtype=jnp.bfloat16)
+    with self.assertRaisesRegex(ValueError, r"must be divisible by num_lanes"):
+      _make_config(32, 192, in_dtype=jnp.float8_e4m3fn)
 
   def test_rejects_unaligned_quant_block_size(self):
     bad_fmt = out_format_lib.ActivationFormat(
@@ -106,12 +114,10 @@ class InputPackConfigTest(absltest.TestCase):
     cfg = _make_config(512, 2048)
     bad_dim_spec = dataclasses.replace(
         cfg.spec,
-        dim_size=128,
-        out_spec=dataclasses.replace(cfg.spec.out_spec, col_size=128),
+        dim_size=64,
+        out_spec=dataclasses.replace(cfg.spec.out_spec, col_size=64),
     )
-    with self.assertRaisesRegex(
-        ValueError, r"must be divisible by packing \* num_lanes"
-    ):
+    with self.assertRaisesRegex(ValueError, r"must be divisible by num_lanes"):
       dataclasses.replace(cfg, spec=bad_dim_spec)
 
     fmt = out_format_lib.ActivationFormat(

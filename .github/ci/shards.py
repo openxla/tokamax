@@ -427,6 +427,7 @@ SHARDS: ShardMap = {
             'tokamax/_src/ops/experimental/routing_moe/test/layer/moe_config_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/moe_plan_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/monolithic_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/layer/routing_sort_unit_test.py',
         ),
         minutes=9,
     ),

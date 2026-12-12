@@ -113,6 +113,8 @@ class RoutingGmmMemoryUnitTest(parameterized.TestCase):
           routed_out=False,
           group_offset=4,
           tile_n=None,
+          hidden_size=384,
+          out_size=128,
       ),
       dict(
           testcase_name="gather_multi_tile_n",
@@ -163,6 +165,8 @@ class RoutingGmmMemoryUnitTest(parameterized.TestCase):
       group_offset: int | None,
       tile_n: int | None,
       num_tokens: int = 64,
+      hidden_size: int = 1024,
+      out_size: int = 512,
       tile_m: int | None = None,
       num_skipped: int = 0,
       prefetched_x: bool | None = None,
@@ -171,7 +175,6 @@ class RoutingGmmMemoryUnitTest(parameterized.TestCase):
   ):
     num_experts, topk = 16, 4
     num_local = 8 if group_offset is not None else num_experts
-    hidden_size, out_size = 1024, 512
     routing = _make_routing(
         num_tokens=num_tokens,
         num_experts=num_experts,
@@ -219,7 +222,12 @@ class RoutingGmmMemoryUnitTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       dict(testcase_name="fused", fuse_up_and_down=True, tile_n=None),
-      dict(testcase_name="unfused", fuse_up_and_down=False, tile_n=None),
+      dict(
+          testcase_name="unfused_inter_128",
+          fuse_up_and_down=False,
+          tile_n=None,
+          inter_size=128,
+      ),
       dict(
           testcase_name="unfused_multi_tile_n",
           fuse_up_and_down=False,
@@ -227,10 +235,13 @@ class RoutingGmmMemoryUnitTest(parameterized.TestCase):
       ),
   )
   def test_two_projection_saturated_silu_bit_exact(
-      self, fuse_up_and_down: bool, tile_n: int | None
+      self,
+      fuse_up_and_down: bool,
+      tile_n: int | None,
+      inter_size: int = 512,
   ):
     num_tokens, num_experts, topk = 64, 16, 4
-    hidden_size, inter_size = 512, 512
+    hidden_size = 512
     routing = _make_routing(
         num_tokens=num_tokens, num_experts=num_experts, topk=topk, seed=3
     )
@@ -353,9 +364,9 @@ class RoutingGmmMemoryUnitTest(parameterized.TestCase):
     w_raw = _exact_ints(
         kw, (num_experts, hidden_size, out_size), w_dtype, bound=2
     )
-    if prequant_x and w_dtype == jnp.float8_e4m3fn:
-      # Zero out `448`/`224` anchor columns in `w` so FP8 MXU contractions
-      # avoid wide exponent gaps and internal alignment truncation.
+    if prequant_x:
+      # Zero out the scale-anchor columns in `w` so all nonzero dot-product
+      # terms stay small integers.
       w_raw = w_raw.at[:, 0, :].set(0).at[:, 512, :].set(0)
     w_scale = _pow2_scales(ks, (num_experts, num_w_blocks, 1, out_size))
     bias = _exact_ints(kb, (num_experts, 1, out_size), jnp.bfloat16, bound=2)

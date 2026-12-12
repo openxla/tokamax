@@ -57,7 +57,8 @@ def split_data_and_scales(
   payload = helper_bitcast.bitcast(
       raw_u[:, :num_logical_chunks], actual.data.dtype
   )
-  data = payload.reshape(layout_util.to_large_shape(payload.shape))
+  rows, cols = actual.spec.large_shape
+  data = payload.reshape(rows, -1)[:, :cols]
   scale_chunks = raw_u[:, num_logical_chunks:]
   # Each lane across the trailing scale chunks stores one block's f32 scale,
   # packed along the `packing` axis.

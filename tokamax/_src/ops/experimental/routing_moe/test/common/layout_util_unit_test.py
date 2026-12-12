@@ -92,6 +92,28 @@ class CompactLayoutTest(parameterized.TestCase):
     helper_assert.assert_bit_exact(np.asarray(compact)[:, :blocks], expected)
     helper_assert.assert_bit_exact(large, x)
 
+  @parameterized.named_parameters(
+      dict(testcase_name="bf16_384", dtype=jnp.bfloat16, cols=384),
+      dict(testcase_name="fp8_128", dtype=jnp.float8_e4m3fn, cols=128),
+  )
+  def test_store_and_load_padded_compact_round_trips(
+      self, dtype: jax.typing.DTypeLike, cols: int
+  ):
+    dtype = jnp.dtype(dtype)
+    rows = 8
+    packing = layout_util.get_packing(dtype)
+    chunk_cols = packing * _LANES
+    blocks = (cols + chunk_cols - 1) // chunk_cols
+    x = _random_bits((rows, cols), dtype)
+
+    compact, large = jax.jit(_store_and_load, static_argnums=1)(x, blocks + 1)
+
+    pad_cols = blocks * chunk_cols - cols
+    padded = np.pad(np.asarray(x), ((0, 0), (0, pad_cols)))
+    expected = padded.reshape(rows, blocks, packing, _LANES)
+    helper_assert.assert_bit_exact(np.asarray(compact)[:, :blocks], expected)
+    helper_assert.assert_bit_exact(large, x)
+
 
 class LanePackingTest(parameterized.TestCase):
 

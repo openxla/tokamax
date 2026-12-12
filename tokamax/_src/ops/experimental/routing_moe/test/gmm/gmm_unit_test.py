@@ -776,7 +776,6 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     )
     case = gmm_test_lib.GmmCase.make_case(
         helper_cases.Case("w4a8_resolved_w2_256", shape, 256, sharding),
-        fused_up_and_down=True,
     )
     self.assertIsNotNone(case.w2.scale)
     self.assertEqual(case.w2.scale.shape[1], expected_w2_blocks)
@@ -917,7 +916,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
       out_dtype: jax.typing.DTypeLike | None,
   ):
     case = gmm_test_lib.GmmCase.make_case(
-        case_spec, quant_w1=True, quant_w2=True, fused_up_and_down=True
+        case_spec, quant_w1=True, quant_w2=True
     )
     routing = case.routing
     kwargs = dict(
@@ -946,7 +945,11 @@ class RoutingGmmUnitTest(parameterized.TestCase):
           atol=6e-2,
       )
     else:
-      deq = np.asarray(gmm_test_lib.dequantize_rows(actual.data))[rows]
+      deq = np.asarray(
+          gmm_test_lib.dequantize_rows(
+              actual.data, col_size=actual.spec.col_size
+          )
+      )[rows]
       _assert_close_to_max(deq, np.asarray(expected_large, np.float32), 2**-3)
 
   @parameterized.parameters(
@@ -1054,13 +1057,15 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         out_format=_FP8_OUT_FORMAT,
         custom_plan=gmm_plan.RoutingGmmPlan(fuse_up_and_down=fuse_up_and_down),
         **kwargs,
-    ).data
-    self.assertEqual(actual.dtype, jnp.float8_e4m3fn)
+    )
+    self.assertEqual(actual.data.dtype, jnp.float8_e4m3fn)
     expected = helper_reference.reference_routing_gmm(
         case.x_compact, case.w1, **kwargs
     )
     rows = np.asarray(routing.scattered_rows)
-    deq = np.asarray(gmm_test_lib.dequantize_rows(actual))[rows]
+    deq = np.asarray(
+        gmm_test_lib.dequantize_rows(actual.data, col_size=actual.spec.col_size)
+    )[rows]
     expected = np.asarray(
         gmm_test_lib.to_large_layout(expected)[rows], np.float32
     )
@@ -1073,7 +1078,9 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     case_spec = helper_cases.DECODE_16
     if w_q_block_size is not None:
       shape = dataclasses.replace(
-          case_spec.shape, w_quant_block_size=w_q_block_size
+          case_spec.shape,
+          hidden_size=512,
+          w_quant_block_size=w_q_block_size,
       )
       case_spec = dataclasses.replace(case_spec, shape=shape)
     case = gmm_test_lib.GmmCase.make_case(
