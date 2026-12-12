@@ -575,14 +575,6 @@ class RoutingGmmConfig:
           "stash_dtype other than bfloat16 is not supported yet. Got"
           f" {self.plan.stash_dtype}."
       )
-    chunk_cols = (
-        layout_util.get_packing(out_spec.dtype) * self.tpu_info.num_lanes
-    )
-    if self.spec.size_out_n % chunk_cols:
-      raise ValueError(
-          f"Output cols {self.spec.size_out_n} must fill whole"
-          f" {out_spec.dtype} chunks."
-      )
     if out_spec.quant.block_col_size != self.plan.tile_n:
       raise ValueError(
           "Output quantization block_col_size"
@@ -606,13 +598,10 @@ class RoutingGmmConfig:
       )
     if is_k_tiled:
       raise NotImplementedError("K dim tiling is not supported yet.")
-    x_chunk_cols = (
-        layout_util.get_packing(self.x.spec.dtype) * self.tpu_info.num_lanes
-    )
-    if self.plan.tile_k % x_chunk_cols != 0:
+    if self.plan.tile_k % self.tpu_info.num_lanes != 0:
       raise ValueError(
-          f"tile_k ({self.plan.tile_k}) must be a multiple of the input's"
-          f" compact chunk width ({x_chunk_cols})."
+          f"tile_k ({self.plan.tile_k}) must be a multiple of"
+          f" {self.tpu_info.num_lanes}."
       )
 
   def _validate_w2_tiling(self) -> None:
@@ -661,10 +650,18 @@ class RoutingGmmConfig:
           f"tile_n ({self.plan.tile_n}) must divide the output width"
           f" ({self.spec.size_out_n})."
       )
-    if self.out.spec.num_logical_chunks % self.num_n != 0:
+    if self.plan.tile_n % self.tpu_info.num_lanes != 0:
+      raise ValueError(
+          f"tile_n ({self.plan.tile_n}) must be a multiple of"
+          f" {self.tpu_info.num_lanes}."
+      )
+    out_chunk_cols = (
+        layout_util.get_packing(self.out.spec.dtype) * self.tpu_info.num_lanes
+    )
+    if self.num_n > 1 and self.plan.tile_n % out_chunk_cols != 0:
       raise ValueError(
           f"tile_n ({self.plan.tile_n}) must be a multiple of the output's"
-          " compact chunk width."
+          f" compact chunk width ({out_chunk_cols})."
       )
 
   def _validate_m_tiling(self) -> None:

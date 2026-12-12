@@ -1399,7 +1399,8 @@ def _vmem_estimate(
     out_bits = jax.dtypes.itemsize_bits(out_dtype)
     stash_bits = jax.dtypes.itemsize_bits(stash_dtype)
     stash_ratio = max(stash_bits // out_bits, 1)
-    out_vmem += num_stash_buffers * tile_m * tile_n * stash_bits // 8
+    stash_cols = out_logical_chunks * out_chunk_cols
+    out_vmem += num_stash_buffers * tile_m * stash_cols * stash_bits // 8
     out_vmem += num_stash_buffers * (1 + stash_ratio) * tile_m * chunk_bytes
 
   num_w1_refs = 2 if is_fused_act else 1

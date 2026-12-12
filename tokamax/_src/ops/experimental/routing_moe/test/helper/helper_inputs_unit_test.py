@@ -562,7 +562,8 @@ def _unpack_scales(
   raw = np.asarray(packed.data)
   n_logical = packed.spec.num_logical_chunks
   payload = raw[:, :n_logical]
-  data = payload.reshape(layout_util.to_large_shape(payload.shape))
+  rows, cols = packed.spec.large_shape
+  data = payload.reshape(rows, -1)[:, :cols]
   scale_chunks = raw[:, n_logical:]
   scales = np.ascontiguousarray(scale_chunks.transpose(0, 1, 3, 2)).view(
       np.float32

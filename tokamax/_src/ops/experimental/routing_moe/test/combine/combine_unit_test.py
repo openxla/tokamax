@@ -142,7 +142,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
     """Each shard reduces only its picks, so the shard outputs sum to all."""
     in_dtype = jnp.dtype(in_dtype)
     ep_size = 8
-    shape = helper_shapes.MoEShape("ep", 512, 10, 2048, 1024)
+    shape = helper_shapes.MoEShape("ep", 512, 10, 128, 1024)
     case = combine_test_lib.ReduceCase.make_case(
         helper_cases.Case(
             "ep",

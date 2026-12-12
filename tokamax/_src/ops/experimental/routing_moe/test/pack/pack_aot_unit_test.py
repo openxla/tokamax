@@ -265,10 +265,10 @@ class InputPackAotTest(parameterized.TestCase):
             _tpu_shape_dtype_struct((16, 16, 256), jnp.bfloat16, device)
         )
       with self.assertRaisesRegex(
-          ValueError, "must be divisible by packing \\* num_lanes"
+          ValueError, "must be divisible by num_lanes"
       ):
         kernel.input_pack.lower(
-            _tpu_shape_dtype_struct((32, 128), jnp.bfloat16, device)
+            _tpu_shape_dtype_struct((32, 64), jnp.bfloat16, device)
         )
       with self.assertRaisesRegex(
           ValueError, "must be a positive multiple of sublane_size"
