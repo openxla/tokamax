@@ -75,9 +75,10 @@ def linear_softmax_cross_entropy_loss(
       projection and gradient calculation.
     implementation: By default `None` will be used to pick the best available
       backend. Can be set to `"mosaic_tpu"` or `"xla"` explicitly, or a sequence
-      of implementations/callables to try in order. Both implementations chunk
-      over batch and vocabulary dimensions to avoid materializing the full `(B,
-      V)` logits matrix.
+      of implementations/callables to try in order. `mosaic_tpu` always chunks
+      over batch and vocabulary dimensions, while `xla` skips chunking when
+      native logits fit in its memory budget and otherwise uses 2D vocab-outer
+      tiling on TPU or 1D batch-only chunking (with 2D fallback) on GPU/CPU.
 
   Returns:
     The Cross-Entropy loss. If reduction is "none", returns loss of shape (B,).
