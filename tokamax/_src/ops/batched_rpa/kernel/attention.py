@@ -369,11 +369,20 @@ def qk_softmax_step(
   qk = _scale_scores(qk, k_scale, cfgs=cfgs)
   exp = jnp.exp2 if cfgs.use_base2_softmax else jnp.exp
 
-  qk_masked = [
-      jnp.where(custom_mask[b_idx], qk[b_idx], cfgs.model.mask_value)
-      for b_idx in range(cfgs.block.batch_size)
-  ]
-  qk = jnp.stack(qk_masked, axis=0)
+  if cfgs.serve.has_page_bitmask:
+    # A sparse page bitmask can mask every key in a KV tile (or every tile of a
+    # sequence). Using -inf prevents finite `mask_value` from giving p = 1.0 on
+    # all-masked rows, while guarding the `exp` inputs avoids `(-inf) - (-inf)`
+    # NaNs and keeps `exp` inputs finite on TPU.
+    mask_stacked = jnp.stack(custom_mask, axis=0)
+    qk = jnp.where(mask_stacked, qk, -jnp.inf)
+  else:
+    mask_stacked = None
+    qk_masked = [
+        jnp.where(custom_mask[b_idx], qk[b_idx], cfgs.model.mask_value)
+        for b_idx in range(cfgs.block.batch_size)
+    ]
+    qk = jnp.stack(qk_masked, axis=0)
 
   m_curr = jnp.max(qk, axis=-1, keepdims=True)
   alpha_list = []
@@ -387,13 +396,33 @@ def qk_softmax_step(
   for b_idx in range(cfgs.block.batch_size):
     m_curr_b = m_curr[b_idx]
     m_next_b = jnp.maximum(m_prev, m_curr_b)
-    alpha_b = exp(m_prev - m_next_b)
+    if cfgs.serve.has_page_bitmask:
+      valid_alpha = (m_prev > -jnp.inf) & (m_next_b > -jnp.inf)
+      alpha_b = jnp.where(
+          valid_alpha,
+          exp(jnp.where(valid_alpha, m_prev - m_next_b, 0.0)),
+          0.0,
+      )
+    else:
+      alpha_b = exp(m_prev - m_next_b)
     alpha_list.append(alpha_b)
     m_next_list.append(m_next_b)
     m_prev = jnp.where(is_last_k[b_idx], m_reset, m_next_b)
 
   m_next = jnp.stack(m_next_list, axis=0)
-  p = exp(qk - utils.broadcast_minor(m_next, qk.shape))
+  if cfgs.serve.has_page_bitmask:
+    assert mask_stacked is not None
+    p = jnp.where(
+        mask_stacked,
+        exp(
+            jnp.where(
+                mask_stacked, qk - utils.broadcast_minor(m_next, qk.shape), 0.0
+            )
+        ),
+        0.0,
+    )
+  else:
+    p = exp(qk - utils.broadcast_minor(m_next, qk.shape))
   if cfgs.use_fp8_p_scaling:
     # Scales P and l by 256x to avoid FP8 underflow; cancels in o / l.
     p = p * jnp.asarray(cfgs.fp8_p_scale, dtype=p.dtype)
@@ -478,6 +507,10 @@ def normalize_out(
 ) -> jax.Array:
   """Divides accumulated `PV` sum `batch_acc` by softmax denominator `batch_l`."""
   batch_l_bcast = utils.broadcast_minor(batch_l, batch_acc.shape)
+  if cfgs.serve.has_page_bitmask:
+    # A query with zero selected pages across all KV tiles has `batch_acc == 0`
+    # and `batch_l == 0`; divide by 1 so it returns finite zeros instead of NaN.
+    batch_l_bcast = jnp.where(batch_l_bcast > 0.0, batch_l_bcast, 1.0)
   if (
       cfgs.serve.dtype_out == jnp.float32
       or cfgs.serve.dtype_out == batch_l_bcast.dtype == jnp.bfloat16

@@ -15,6 +15,7 @@
 """Public host entry point and HBM tensor packing for Batched RPA."""
 
 from collections.abc import Sequence
+import dataclasses
 
 import jax
 from jax.experimental.pallas import tpu as pltpu
@@ -100,6 +101,7 @@ def ragged_paged_attention(
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
     decode_only: bool = False,
+    page_bitmask: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
   """Perform batched ragged paged attention.
 
@@ -168,6 +170,15 @@ def ragged_paged_attention(
     return_raw_output: If True, return the kernel's output in its packed
       [kv_heads, max_tokens, q_per_kv // q_packing, q_packing, d] layout.
     decode_only: If True, skip the RpaCase.MIXED kernel call.
+    page_bitmask: Optional int32[max_num_seqs * pages_per_seq] bitmask laid
+      out like `page_indices`, for grouped sparse queries. Bit `t` of a page
+      entry lets query `t` of that sequence (at most 32 queries per sequence)
+      attend the page. Skipped for the `RpaCase.DECODE` pass when
+      `decode_query_size == 1` (single-token decode queries do not share a
+      union page table). Requires `use_causal_mask=True`: the causal mask still
+      applies, with query `t` at KV position `kv_len - q_len + t`, so it trims
+      the page each query is still filling. If `None` (default), page
+      bitmasking is disabled and all causally valid pages are attended.
 
   Returns:
     out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -251,6 +262,10 @@ def ragged_paged_attention(
       return_lse=return_lse,
       skip_kv_update=skip_kv_update,
       quantize_p=quantize_p,
+      has_page_bitmask=(
+          page_bitmask is not None
+          and (not decode_only or decode_query_size > 1)
+      ),
   )
   layout = configs.LayoutConfig.from_configs(model_cfgs, serve_cfgs)
 
@@ -275,6 +290,12 @@ def ragged_paged_attention(
         attention_sink=attention_sink,
     )
 
+  if page_bitmask is not None and decode_query_size > 32:
+    raise ValueError(
+        "page_bitmask supports at most 32 queries per sequence, got"
+        f" {decode_query_size=}."
+    )
+
   lse_hbm_init: jax.Array | None = None
   if return_lse:
     lse_hbm_init = jnp.full(
@@ -294,6 +315,18 @@ def ragged_paged_attention(
       kv_cache: jax.Array,
       lse_hbm_in: jax.Array | None,
   ):
+    if mode == configs.RpaCase.DECODE and decode_query_size == 1:
+      mode_page_bitmask = None
+    else:
+      mode_page_bitmask = page_bitmask
+    mode_has_page_bitmask = mode_page_bitmask is not None
+    if mode_has_page_bitmask == serve_cfgs.has_page_bitmask:
+      mode_serve_cfgs = serve_cfgs
+    else:
+      mode_serve_cfgs = dataclasses.replace(
+          serve_cfgs, has_page_bitmask=mode_has_page_bitmask
+      )
+
     # Tune only passes that run without explicit block sizes, so an unused
     # pass's search cannot fail the call.
     effective_blocks = (
@@ -304,16 +337,15 @@ def ragged_paged_attention(
     if effective_blocks is None:
       effective_blocks = tuning.select_block_sizes(
           model_cfgs,
-          serve_cfgs,
+          mode_serve_cfgs,
           vmem_limit_bytes,
           mode=mode,
           decode_query_size=decode_query_size,
       )
-
     cfgs = configs.RpaConfigs(
         block=effective_blocks,
         model=model_cfgs,
-        serve=serve_cfgs,
+        serve=mode_serve_cfgs,
         vmem_limit_bytes=vmem_limit_bytes,
         mode=mode,
     )
@@ -327,6 +359,13 @@ def ragged_paged_attention(
         cu_q_lens=cu_q_lens,
         distribution=distribution,
         attention_sink=attention_sink,
+        page_bitmask=mode_page_bitmask,
+    )
+
+    page_bitmask_hbm = (
+        _prepare_page_bitmask(mode_page_bitmask, cfgs=cfgs)
+        if mode_page_bitmask is not None
+        else None
     )
 
     schedule_hbm = scheduler_lib.generate_rpa_metadata(
@@ -359,6 +398,7 @@ def ragged_paged_attention(
         attention_sink_hbm,
         cfgs=cfgs,
         smem_prefetch=smem_prefetch,
+        page_bitmask_hbm=page_bitmask_hbm,
     )
     if return_lse:
       o_out, kv_out, lse_out = result
@@ -686,3 +726,28 @@ def prepare_inputs(
 def prepare_outputs(out: jax.Array) -> jax.Array:
   kv_heads, max_tokens, q_per_kv_packed, q_packing, d = out.shape
   return out.reshape(kv_heads, max_tokens, q_per_kv_packed * q_packing, d)
+
+
+def _prepare_page_bitmask(
+    page_bitmask: jax.Array, *, cfgs: configs.RpaConfigs
+) -> jax.Array:
+  """Lays out page bitmasks as one `num_lanes` row per KV tile.
+
+  Args:
+    page_bitmask: `int32[max_num_seqs * pages_per_seq]` page bitmasks.
+    cfgs: Configuration of the kernel, with `bkv_p <= num_lanes`.
+
+  Returns:
+    `int32[max_num_seqs, max_k_tiles, num_lanes]` where lanes `[0, bkv_p)` of
+    row `[s, k]` hold the page words of KV tile `k` of sequence `s`. Padding is
+    only added when `pages_per_seq % bkv_p != 0` or `bkv_p < num_lanes`.
+  """
+  max_num_seqs = cfgs.serve.num_seqs
+  pages_per_seq = cfgs.serve.pages_per_seq
+  bkv_p = cfgs.bkv_p
+  max_k_tiles = (pages_per_seq + bkv_p - 1) // bkv_p
+
+  pm = page_bitmask.reshape(max_num_seqs, pages_per_seq)
+  pm = jnp.pad(pm, ((0, 0), (0, max_k_tiles * bkv_p - pages_per_seq)))
+  pm = pm.reshape(max_num_seqs, max_k_tiles, bkv_p)
+  return jnp.pad(pm, ((0, 0), (0, 0), (0, cfgs.layout.num_lanes - bkv_p)))

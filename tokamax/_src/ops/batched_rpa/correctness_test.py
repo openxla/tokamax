@@ -211,6 +211,80 @@ def ref_ragged_paged_attention(
   return result, kv_cache
 
 
+def _fold_raw_kv_for_rpa(
+    kv_raw: jax.Array,
+    num_kv_heads: int,
+    head_dim: int,
+) -> jax.Array:
+  """Packs `[pages, page_size, H_kv, 2 * D]` raw KV into folded cache layout."""
+  num_pages, page_size, _, _ = kv_raw.shape
+  kv_packing = utils.get_dtype_packing(kv_raw.dtype)
+  num_kv_x2_aligned = utils.align_to(num_kv_heads * 2, kv_packing)
+  kv_padded = jnp.pad(
+      kv_raw.reshape(num_pages, page_size, num_kv_heads * 2, head_dim),
+      ((0, 0), (0, 0), (0, num_kv_x2_aligned - num_kv_heads * 2), (0, 0)),
+  ).reshape(
+      num_pages,
+      page_size,
+      num_kv_x2_aligned // kv_packing,
+      kv_packing,
+      head_dim,
+  )
+  return wrapper.fold_kv_cache_head_dim(kv_padded, num_kv_heads, head_dim)
+
+
+def _page_bitmask_reference_attention(
+    q_raw: jax.Array,
+    kv_raw: jax.Array,
+    page_table: np.ndarray,
+    cu_q_lens: jax.Array,
+    kv_lens: list[int],
+    pm_table: np.ndarray,
+    *,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    pages_per_seq: int,
+    sm_scale: float,
+) -> tuple[jax.Array, jax.Array]:
+  """Returns float32 `(out, lse)` references for page-bitmasked sequences."""
+  ref_outs = []
+  ref_lses = []
+  q_per_kv = num_q_heads // num_kv_heads
+  pm_bits = pm_table.view(np.uint32)
+  for s, kvl in enumerate(kv_lens):
+    qs, qe = int(cu_q_lens[s]), int(cu_q_lens[s + 1])
+    ql = qe - qs
+    phys = page_table[
+        s * pages_per_seq : s * pages_per_seq + cdiv(kvl, page_size)
+    ]
+    kv_s = kv_raw[phys].reshape(-1, num_kv_heads, 2 * head_dim)[:kvl]
+    k_s = jnp.repeat(kv_s[:, :, :head_dim].astype(jnp.float32), q_per_kv, 1)
+    v_s = jnp.repeat(kv_s[:, :, head_dim:].astype(jnp.float32), q_per_kv, 1)
+    q_s = q_raw[qs:qe].astype(jnp.float32)
+    scores = jnp.einsum("qhd,khd->hqk", q_s, k_s) * sm_scale
+    # Query `t` sits at KV position `kv_len - q_len + t` and also needs bit `t`
+    # of the page word.
+    q_idx = np.arange(ql)[:, None]
+    pos = np.arange(kvl)[None, :]
+    page_words = pm_bits[s, pos // page_size]
+    mask = (pos <= kvl - ql + q_idx) & (
+        ((page_words >> q_idx.astype(np.uint32)) & 1) == 1
+    )
+    mask_arr = jnp.asarray(mask)[None, :, :]
+    has_any = mask_arr.any(axis=-1, keepdims=True)
+    scores = jnp.where(mask_arr, scores, -jnp.inf)
+    safe_scores = jnp.where(has_any, scores, 0.0)
+    probs = jnp.where(has_any, jax.nn.softmax(safe_scores, axis=-1), 0.0)
+    ref_outs.append(jnp.einsum("hqk,khd->qhd", probs, v_s))
+    ref_lse = jnp.where(
+        has_any[:, :, 0], jax.nn.logsumexp(safe_scores, axis=-1), -jnp.inf
+    ).T
+    ref_lses.append(ref_lse)
+  return jnp.concatenate(ref_outs, axis=0), jnp.concatenate(ref_lses, axis=0)
+
+
 @jtu.with_config(jax_numpy_dtype_promotion="standard")
 class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
 
@@ -1480,6 +1554,311 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
     )
     self.assertLess(rel_l2, rel_l2_bound)
     self.assertLess(lse_err, lse_bound)
+
+  @parameterized.product(
+      heads_and_dim=[
+          ((12, 1), 256, jnp.bfloat16, 4),
+          ((12, 1), 256, jnp.bfloat16, 8),
+          ((12, 1), 256, jnp.bfloat16, 16),
+          ((4, 2), 128, jnp.bfloat16, 8),
+          ((12, 1), 256, jnp.float8_e4m3fn, 8),
+      ],
+  )
+  def test_ragged_paged_attention_page_bitmask(self, heads_and_dim):
+    if not jtu.is_device_tpu_at_least(version=5):
+      self.skipTest("Expect TPUv5+")
+    num_heads, head_dim, kv_dtype, bq_c_sz = heads_and_dim
+    num_q_heads, num_kv_heads = num_heads
+    page_size = 4
+    bkv_sz = 512
+    bq_sz = 16
+    batch_size = 2
+    sm_scale = head_dim**-0.5
+
+    # Seq 0 spans 3 KV tiles; Seq 1 is a remainder group (q_len 7 < bq_sz);
+    # Seq 2 sets every bit, which is plain causal attention; Seq 3 spans 2 Q
+    # blocks (q_len 20 > bq_sz), so its second block uses page bits 16..19.
+    q_lens = [16, 7, 16, 20]
+    kv_lens_list = [1100, 520, 32, 300]
+    num_seqs = len(q_lens)
+    max_num_seqs = 5
+    pages_per_seq = cdiv(max(kv_lens_list), page_size) + 4  # 279
+
+    rng = np.random.default_rng(42)
+    kv_cache_pages = max_num_seqs * pages_per_seq
+    page_table = rng.permutation(kv_cache_pages).astype(np.int32)
+    page_indices = jnp.asarray(page_table, dtype=jnp.int32)
+
+    q_raw = jnp.asarray(
+        rng.normal(scale=0.5, size=(sum(q_lens), num_q_heads, head_dim)),
+        jnp.bfloat16,
+    )
+    kv_raw = jnp.asarray(
+        rng.normal(
+            scale=0.5,
+            size=(kv_cache_pages, page_size, num_kv_heads, 2 * head_dim),
+        ),
+        kv_dtype,
+    )
+    rpa_kv_cache = _fold_raw_kv_for_rpa(kv_raw, num_kv_heads, head_dim)
+
+    # Query `t` of a sequence sits at KV position `kv_len - q_len + t`. Every
+    # query sets the bit of the page it is still filling (the causal mask trims
+    # it) plus the bits of its picked pages.
+    pm_table = np.zeros((max_num_seqs, pages_per_seq), dtype=np.int32)
+    for s, (ql, kvl) in enumerate(zip(q_lens, kv_lens_list)):
+      for t in range(ql):
+        own_page = (kvl - ql + t) // page_size
+        if s == 0 and t < 4:
+          # Dense-style queries see every early page.
+          pages = list(range(16))
+        elif s == 0 and t == 14:
+          # KV tile 0 (pages 0..127) completely masked; only later tiles picked.
+          pages = [129, 256]
+        elif s == 0 and t == 15:
+          # Completely masked query (zero selected pages across all KV tiles).
+          continue
+        elif s == 0:
+          # Sparse picks across all 3 KV tiles leave page 3 as a gap page.
+          # Page 271 is being filled by q0..3 and is picked only by q4..9.
+          pages = [
+              p for p in (2, 17, 64, 129, 190, 256, 270) if (p + t) % 2 == 0
+          ]
+          if t < 10:
+            pages.append(271)
+        elif s == 1:
+          pages = list(range(0, 128, 5))
+        elif s == 2:
+          pages = list(range(cdiv(kvl, page_size)))
+        else:
+          pages = list(range(t % 2, 70, 3))
+        for p in pages + [own_page]:
+          pm_table[s, p] |= np.int32(1 << t)
+
+    cu_q_lens = jnp.asarray(
+        np.concatenate([[0], np.cumsum(q_lens), [sum(q_lens)]]), jnp.int32
+    )
+    kv_lens = jnp.asarray(kv_lens_list + [0], dtype=jnp.int32)
+    distribution = jnp.asarray([0, 0, num_seqs], dtype=jnp.int32)
+
+    nan_kv = jnp.full((sum(q_lens), num_kv_heads, head_dim), jnp.nan, kv_dtype)
+    blocks = configs.BlockSizes(
+        bq_sz=bq_sz, bq_c_sz=bq_c_sz, bkv_sz=bkv_sz, batch_size=batch_size
+    )
+    decode_blocks = configs.BlockSizes(
+        bq_sz=1, bq_c_sz=1, bkv_sz=bkv_sz, batch_size=batch_size
+    )
+    out, _, lse = wrapper.ragged_paged_attention(
+        q_raw,
+        nan_kv,
+        nan_kv,
+        rpa_kv_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        sm_scale=sm_scale,
+        skip_kv_update=True,
+        decode_block_sizes=decode_blocks,
+        prefill_block_sizes=blocks,
+        out_dtype=jnp.bfloat16,
+        return_lse=True,
+        page_bitmask=jnp.asarray(pm_table.reshape(-1)),
+    )
+
+    ref_out, ref_lse = _page_bitmask_reference_attention(
+        q_raw,
+        kv_raw,
+        page_table,
+        cu_q_lens,
+        kv_lens_list,
+        pm_table,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+        sm_scale=sm_scale,
+    )
+    out_f32 = out.astype(jnp.float32)
+    lse_f32 = lse.astype(jnp.float32)
+    self.assertTrue(jnp.isfinite(out_f32).all())
+    np.testing.assert_array_equal(np.asarray(out_f32[15]), 0.0)
+    np.testing.assert_array_equal(np.asarray(lse_f32[15]), -np.inf)
+    tol = 0.08 if kv_dtype == jnp.float8_e4m3fn else 0.03
+    self.assertAllClose(out_f32, ref_out, atol=tol, rtol=tol)
+    finite = np.isfinite(np.asarray(ref_lse))
+    self.assertAllClose(lse_f32[finite], ref_lse[finite], atol=0.1, rtol=0.1)
+
+  def test_ragged_paged_attention_page_bitmask_mixed_decode_and_prefill(self):
+    if not jtu.is_device_tpu_at_least(version=5):
+      self.skipTest("Expect TPUv5+")
+    num_q_heads, num_kv_heads, head_dim = 8, 2, 128
+    page_size = 4
+    bkv_sz = 512
+    bq_sz = 16
+    sm_scale = head_dim**-0.5
+    rng = np.random.default_rng(7)
+
+    # Seq 0: single-token DECODE (q_len=1, skips page_bitmask even when its
+    # mask words are zero); Seq 1..2: MIXED sparse groups using page_bitmask.
+    q_lens = [1, 16, 5]
+    kv_lens_list = [40, 128, 25]
+    num_seqs = 3
+    pages_per_seq = cdiv(max(kv_lens_list), page_size) + 2  # 34
+    total_pages = num_seqs * pages_per_seq
+    page_table = rng.permutation(total_pages).astype(np.int32)
+
+    q_raw = jnp.asarray(
+        rng.normal(scale=0.5, size=(sum(q_lens), num_q_heads, head_dim)),
+        jnp.bfloat16,
+    )
+    kv_raw = jnp.asarray(
+        rng.normal(
+            scale=0.5, size=(total_pages, page_size, num_kv_heads, 2 * head_dim)
+        ),
+        jnp.bfloat16,
+    )
+    kv_cache = _fold_raw_kv_for_rpa(kv_raw, num_kv_heads, head_dim)
+
+    pm_table = np.zeros((num_seqs, pages_per_seq), dtype=np.int32)
+    for s in range(1, num_seqs):
+      ql, kvl = q_lens[s], kv_lens_list[s]
+      for t in range(ql):
+        own_page = (kvl - ql + t) // page_size
+        pages = (
+            list(range(0, 28, 2 if t % 2 == 0 else 3)) if s == 1 else [0, 2]
+        )
+        for p in pages + [own_page]:
+          pm_table[s, p] |= np.int32(1 << t)
+
+    cu_q_lens = jnp.asarray([0, 1, 17, 22], dtype=jnp.int32)
+    kv_lens = jnp.asarray(kv_lens_list, dtype=jnp.int32)
+    distribution = jnp.asarray([1, 1, 3], dtype=jnp.int32)
+    nan_kv = jnp.full(
+        (sum(q_lens), num_kv_heads, head_dim), jnp.nan, jnp.bfloat16
+    )
+
+    out, _ = wrapper.ragged_paged_attention(
+        q_raw,
+        nan_kv,
+        nan_kv,
+        kv_cache,
+        kv_lens,
+        jnp.asarray(page_table),
+        cu_q_lens,
+        distribution,
+        sm_scale=sm_scale,
+        skip_kv_update=True,
+        decode_block_sizes=configs.BlockSizes(1, 1, bkv_sz, 2),
+        prefill_block_sizes=configs.BlockSizes(bq_sz, 8, bkv_sz, 2),
+        page_bitmask=jnp.asarray(pm_table.reshape(-1)),
+    )
+
+    ref_pm_table = pm_table.copy()
+    ref_pm_table[0, :] = 1
+    ref_out, _ = _page_bitmask_reference_attention(
+        q_raw,
+        kv_raw,
+        page_table,
+        cu_q_lens,
+        kv_lens_list,
+        ref_pm_table,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+        sm_scale=sm_scale,
+    )
+    self.assertAllClose(out.astype(jnp.float32), ref_out, atol=0.03, rtol=0.03)
+
+  @parameterized.product(
+      heads_and_dtype=[
+          ((12, 1), 256, jnp.bfloat16),
+          ((4, 2), 128, jnp.bfloat16),
+      ],
+  )
+  def test_ragged_paged_attention_page_bitmask_spec_decode(
+      self, heads_and_dtype
+  ):
+    if not jtu.is_device_tpu_at_least(version=5):
+      self.skipTest("Expect TPUv5+")
+    num_heads, head_dim, dtype = heads_and_dtype
+    num_q_heads, num_kv_heads = num_heads
+    decode_query_size = 4
+    page_size = 4
+    bkv_sz = 512
+    sm_scale = head_dim**-0.5
+    rng = np.random.default_rng(11)
+
+    q_lens = [decode_query_size] * 4
+    kv_lens_list = [600, 128, 32, 520]
+    num_seqs = len(q_lens)
+    pages_per_seq = cdiv(max(kv_lens_list), page_size) + 2
+    total_pages = num_seqs * pages_per_seq
+    page_table = rng.permutation(total_pages).astype(np.int32)
+
+    q_raw = jnp.asarray(
+        rng.normal(scale=0.5, size=(sum(q_lens), num_q_heads, head_dim)),
+        dtype,
+    )
+    kv_raw = jnp.asarray(
+        rng.normal(
+            scale=0.5, size=(total_pages, page_size, num_kv_heads, 2 * head_dim)
+        ),
+        dtype,
+    )
+    kv_cache = _fold_raw_kv_for_rpa(kv_raw, num_kv_heads, head_dim)
+
+    pm_table = np.zeros((num_seqs, pages_per_seq), dtype=np.int32)
+    for s, (ql, kvl) in enumerate(zip(q_lens, kv_lens_list)):
+      for t in range(ql):
+        own_page = (kvl - ql + t) // page_size
+        pages = list(range(t % 2, own_page, 3))
+        for p in pages + [own_page]:
+          pm_table[s, p] |= np.int32(1 << t)
+
+    cu_q_lens = jnp.asarray(
+        np.concatenate([[0], np.cumsum(q_lens)]), dtype=jnp.int32
+    )
+    kv_lens = jnp.asarray(kv_lens_list, dtype=jnp.int32)
+    distribution = jnp.asarray([num_seqs, num_seqs, num_seqs], dtype=jnp.int32)
+    nan_kv = jnp.full((sum(q_lens), num_kv_heads, head_dim), jnp.nan, dtype)
+
+    out, _ = wrapper.ragged_paged_attention(
+        q_raw,
+        nan_kv,
+        nan_kv,
+        kv_cache,
+        kv_lens,
+        jnp.asarray(page_table),
+        cu_q_lens,
+        distribution,
+        sm_scale=sm_scale,
+        skip_kv_update=True,
+        decode_query_size=decode_query_size,
+        decode_block_sizes=configs.BlockSizes(
+            decode_query_size, decode_query_size, bkv_sz, 2
+        ),
+        page_bitmask=jnp.asarray(pm_table.reshape(-1)),
+    )
+
+    ref_out, _ = _page_bitmask_reference_attention(
+        q_raw,
+        kv_raw,
+        page_table,
+        cu_q_lens,
+        kv_lens_list,
+        pm_table,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+        sm_scale=sm_scale,
+    )
+    self.assertAllClose(out.astype(jnp.float32), ref_out, atol=0.03, rtol=0.03)
 
 
 if __name__ == "__main__":
