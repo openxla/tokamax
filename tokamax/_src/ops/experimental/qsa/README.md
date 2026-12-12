@@ -18,8 +18,9 @@
   `batched_rpa` path), pure-JAX `select_blocks` placeholder, XLA scatter
   writebacks, bfloat16 and FP8 main pools, float32 reference.
 - **Next:** swap `select_blocks` to fused `lightning_indexer` once
-  QSA-compatible, cross-layer schedule reuse, and v2 grouped query blocks
-  (`BQ = 16` prefill / `BQ = 4` verify) with a 2D query-by-page mask.
+  QSA-compatible, cross-layer schedule reuse, and wiring v2 grouped query blocks
+  (`BQ = 16` prefill / `BQ = 4` verify) via `group_union/` and `batched_rpa`
+  `page_bitmask`.
 
 ## Folder Structure
 
@@ -28,6 +29,8 @@ qsa/
 ├── common/
 │   ├── batch.py: Ragged batch -> per-token request IDs and positions.
 │   └── config.py: `QsaConfig`, main-pool row layout, and input validation.
+├── group_union/
+│   └── spec.py: `GroupUnionSpec`, `GroupUnionOutput`, and metadata helpers.
 ├── index_cache/
 │   └── update.py: RoPE, RMSNorm, block pooling, and paged index pool updates.
 ├── layer/
@@ -36,6 +39,10 @@ qsa/
 │   └── virtual_pages.py: Dense + sparse virtual page table construction.
 ├── reference.py: Float32 pure-JAX reference implementation.
 └── test/
+    ├── group_union/
+    │   ├── reference.py: NumPy test oracle for grouped block union and bitmasks.
+    │   ├── spec_test.py: Unit tests for spec validation, metadata, and oracle.
+    │   └── test_utils.py: Shared generators, causal oracle, and assertions.
     ├── index_cache_test.py: Index cache, block selection, and reference.
     ├── kv_write_test.py: Main-pool layout parity and token chunking.
     ├── page_table_test.py: Config, batch metadata, and virtual page tables.
