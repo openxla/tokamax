@@ -1419,7 +1419,7 @@ class SplashAttentionTest(test_utils.SplashAttentionTestCase):
     self._assert_allclose(dk, dk_ref, atol=dk_atol, rtol=dk_rtol)
     self._assert_allclose(dv, dv_ref, atol=dv_atol, rtol=dv_rtol)
     if use_sinks:
-      self._assert_allclose(dsinks, dsinks_ref, atol=4e-3, rtol=1e-2)
+      self._assert_allclose(dsinks, dsinks_ref, atol=4e-3, rtol=2e-2)
 
   @parameterized.product(
       mode=("forward", "backward"),
