@@ -77,12 +77,19 @@ def _make_inputs(
   q_nope = jnp.asarray(
       rng.standard_normal((b, t, h, d_nope)) * 0.25, dtype=dtype
   )
-  q_rope = jnp.asarray(
-      rng.standard_normal((b, t, h, d_rope)) * 0.25, dtype=dtype
-  )
-  q = jnp.concatenate([q_nope, q_rope], axis=-1)
   k_nope = jnp.asarray(rng.standard_normal((b, s, d_nope)) * 0.25, dtype=dtype)
-  k_rope = jnp.asarray(rng.standard_normal((b, s, d_rope)) * 0.25, dtype=dtype)
+  if d_rope > 0:
+    q_rope = jnp.asarray(
+        rng.standard_normal((b, t, h, d_rope)) * 0.25, dtype=dtype
+    )
+    k_rope = jnp.asarray(
+        rng.standard_normal((b, s, d_rope)) * 0.25, dtype=dtype
+    )
+    q = jnp.concatenate([q_nope, q_rope], axis=-1)
+  else:
+    q_rope = None
+    k_rope = None
+    q = q_nope
   topk = jnp.stack(
       [
           _make_distinct_topk(
@@ -108,37 +115,93 @@ def _make_inputs(
 class PackedLatentAndTailHelpersTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
-      ("d256_r64", 256, 64, 160, 256),
-      ("d512_r64", 512, 64, 288, 384),
+      ("d256_r64_s16", 256, 64, 16, 160, 256),
+      ("d256_r256_s16_unpadded", 256, 256, 16, 256, 256),
+      ("d512_r64_s1024", 512, 64, 1024, 288, 384),
+      ("d512_r64_s523_unaligned", 512, 64, 523, 288, 384),
+      ("d256_r0_s16", 256, 0, 16, 128, 128),
+      ("d512_r0_s1024", 512, 0, 1024, 256, 256),
+      ("d512_r0_s523_unaligned", 512, 0, 523, 256, 256),
   )
   def test_pack_and_unpack_roundtrip(
-      self, d_nope: int, d_rope: int, expected_w_used: int, expected_w_pad: int
+      self,
+      d_nope: int,
+      d_rope: int,
+      s: int,
+      expected_w_used: int,
+      expected_w_pad: int,
   ):
     w_used, w_pad = kernel_lib.packed_row_width(d_nope, d_rope)
     self.assertEqual((w_used, w_pad), (expected_w_used, expected_w_pad))
 
-    rng = np.random.default_rng(11)
-    s = 16
+    rng = np.random.default_rng(11 + d_nope + d_rope + s)
     k_nope = jnp.asarray(
         rng.standard_normal((s, d_nope)), dtype=jnp.bfloat16
     )
-    k_rope = jnp.asarray(
-        rng.standard_normal((s, d_rope)), dtype=jnp.bfloat16
+    k_rope = (
+        jnp.asarray(rng.standard_normal((s, d_rope)), dtype=jnp.bfloat16)
+        if d_rope > 0
+        else None
     )
-    packed = kernel_lib.pack_latent_padded(k_nope, k_rope)
+    pack_jit = jax.jit(kernel_lib.pack_latent_padded)
+    if not _interpret():
+      hlo = pack_jit.lower(k_nope, k_rope).as_text("stablehlo")
+      if s % 8 == 0:
+        self.assertIn("sparse_mla_pack_latent_u32", hlo)
+      else:
+        self.assertNotIn("sparse_mla_pack_latent_u32", hlo)
+    packed = pack_jit(k_nope, k_rope)
+    packed_xla = kernel_lib._pack_latent_padded_xla(k_nope, k_rope)
     self.assertEqual(packed.shape, (s, w_pad))
     self.assertEqual(packed.dtype, jnp.uint32)
-    np.testing.assert_array_equal(
-        np.asarray(packed[:, w_used:]),
-        np.zeros((s, w_pad - w_used), dtype=np.uint32),
-    )
+    np.testing.assert_array_equal(np.asarray(packed), np.asarray(packed_xla))
+    if w_pad > w_used:
+      np.testing.assert_array_equal(
+          np.asarray(packed[:, w_used:]),
+          np.zeros((s, w_pad - w_used), dtype=np.uint32),
+      )
 
     unpacked = kernel_lib.unpack_latent_tile(packed, d_nope, d_rope)
-    expected = jnp.concatenate([k_nope, k_rope], axis=1)
+    expected = (
+        k_nope if k_rope is None else jnp.concatenate([k_nope, k_rope], axis=1)
+    )
     np.testing.assert_array_equal(
         np.asarray(unpacked.astype(jnp.float32)),
         np.asarray(expected.astype(jnp.float32)),
     )
+
+  def test_pack_latent_padded_validates_shapes(self):
+    k_nope = jnp.zeros((16, 256), dtype=jnp.bfloat16)
+    with self.assertRaisesRegex(ValueError, "2D k_nope"):
+      kernel_lib.pack_latent_padded(jnp.zeros((1, 16, 256), dtype=jnp.bfloat16))
+    with self.assertRaisesRegex(ValueError, "k_rope shape"):
+      kernel_lib.pack_latent_padded(
+          k_nope, jnp.zeros((32, 64), dtype=jnp.bfloat16)
+      )
+    with self.assertRaisesRegex(ValueError, "k_rope shape"):
+      kernel_lib.pack_latent_padded(
+          k_nope, jnp.zeros((16, 0), dtype=jnp.bfloat16)
+      )
+    with self.assertRaisesRegex(ValueError, "k_rope shape"):
+      kernel_lib.pack_latent_padded(
+          k_nope, jnp.zeros((1, 16, 64), dtype=jnp.bfloat16)
+      )
+    empty = kernel_lib.pack_latent_padded(
+        jnp.zeros((0, 256), dtype=jnp.bfloat16),
+        jnp.zeros((0, 64), dtype=jnp.bfloat16),
+    )
+    self.assertEqual(empty.shape, (0, 256))
+    with self.assertRaisesRegex(ValueError, "q_rope requires k_rope"):
+      kernel_lib.sparse_mla_fwd_single(
+          jnp.zeros((8, 8, 256), dtype=jnp.bfloat16),
+          k_nope,
+          None,
+          jnp.zeros((8, 16), dtype=jnp.int32),
+          q_rope=jnp.zeros((8, 8, 64), dtype=jnp.bfloat16),
+          qb=4,
+          seg=128,
+          interpret=_interpret(),
+      )
 
   @parameterized.named_parameters(
       ("aligned_interior", 128, 32, 16, 80, 8),
@@ -200,9 +263,7 @@ class ChunkMetaFwdTest(absltest.TestCase):
     rng = np.random.default_rng(7)
     t, s, k, qb, seg = 16, 256, 32, 4, 128
     topk = _make_distinct_topk(rng, t, s, k, invalid_frac=0.1)
-    ukey_ref, umem_ref, usize_ref = training_meta.union_core(
-        topk, s, qb, seg
-    )
+    ukey_ref, umem_ref, _ = training_meta.union_core(topk, s, qb, seg)
 
     for num_chunks in (1, 2):
       metas, overflow, max_needed = kernel_lib.build_chunk_metas_fwd(
@@ -221,24 +282,26 @@ class ChunkMetaFwdTest(absltest.TestCase):
       for ci, meta in enumerate(metas):
         b0 = ci * nb_c
         np.testing.assert_array_equal(
-            np.asarray(meta.usize), np.asarray(usize_ref[b0 : b0 + nb_c])
-        )
-        np.testing.assert_array_equal(
             np.asarray(meta.ukey), np.asarray(ukey_ref[b0 : b0 + nb_c])
         )
+        n_seg = int(meta.num_seg)
+        grp = np.asarray(meta.seg_group)[:n_seg]
+        starts = np.asarray(meta.seg_start)[:n_seg] // seg
+        expected_mem = np.asarray(umem_ref[b0 : b0 + nb_c])[grp, starts]
         np.testing.assert_array_equal(
-            np.asarray(meta.umem), np.asarray(umem_ref[b0 : b0 + nb_c])
+            np.asarray(meta.x_mem)[:n_seg], expected_mem
         )
-        self.assertIsNotNone(meta.x_rows)
-        self.assertIsNotNone(meta.x_mem)
-        assert meta.x_rows is not None
         self.assertTrue(bool(jnp.all((meta.x_rows >= 0) & (meta.x_rows < s))))
 
-  def test_keep_every_block_overflow_preserves_first_segment(self):
+  def test_overflow_preserves_first_segment_per_block(self):
     # Each block of qb=4 queries selects 4 * 48 = 192 distinct keys (> seg=128),
     # needing 2 segments per block (4 segments per chunk), while cap=2.
     t, s, k, qb, seg = 16, 1024, 48, 4, 128
     topk = jnp.arange(t * k, dtype=jnp.int32).reshape(t, k) % s
+    with self.assertRaisesRegex(ValueError, "blocks per chunk"):
+      kernel_lib.build_chunk_metas_fwd(
+          topk, s, qb=qb, seg=seg, num_chunks=2, cap=1, interpret=_interpret()
+      )
     metas, overflow, max_needed = kernel_lib.build_chunk_metas_fwd(
         topk,
         s,
@@ -246,7 +309,6 @@ class ChunkMetaFwdTest(absltest.TestCase):
         seg=seg,
         num_chunks=2,
         cap=2,
-        keep_every_block=True,
         use_bitonic=False,
         interpret=_interpret(),
     )
@@ -261,39 +323,6 @@ class ChunkMetaFwdTest(absltest.TestCase):
           np.asarray(meta.seg_start), np.array([0, 0], dtype=np.int32)
       )
 
-  def test_keep_every_block_false_overflow_clamps_per_chunk(self):
-    # Chunk 0 needs 6 segments, chunk 1 needs 2 segments, cap=2.
-    # Clamping per chunk keeps chunk 1 aligned at its own segments.
-    s, k, qb, seg = 1024, 64, 4, 128
-    chunk0_keys = jnp.arange(8 * k, dtype=jnp.int32).reshape(8, k)
-    chunk1_keys = jnp.broadcast_to(
-        jnp.arange(512, 512 + k, dtype=jnp.int32)[None, :], (8, k)
-    )
-    topk = jnp.concatenate([chunk0_keys, chunk1_keys], axis=0)
-    metas, overflow, _ = kernel_lib.build_chunk_metas_fwd(
-        topk,
-        s,
-        qb=qb,
-        seg=seg,
-        num_chunks=2,
-        cap=2,
-        keep_every_block=False,
-        use_bitonic=False,
-        interpret=_interpret(),
-    )
-    np.testing.assert_array_equal(
-        np.asarray(overflow), np.array([True, False], dtype=bool)
-    )
-    # Chunk 1 should still have its own keys in [512, 512 + k).
-    meta1 = metas[1]
-    self.assertEqual(int(meta1.num_seg), 2)
-    assert meta1.x_rows is not None
-    rows1 = np.asarray(meta1.x_rows.reshape(2, seg))
-    for blk in range(2):
-      np.testing.assert_array_equal(
-          rows1[blk, :k], np.arange(512, 512 + k, dtype=np.int32)
-      )
-
 
 class FwdStagedKernelTest(parameterized.TestCase):
 
@@ -302,12 +331,14 @@ class FwdStagedKernelTest(parameterized.TestCase):
       ("d256_r64_sinks", 256, 64, True),
       ("d512_r64_no_sinks", 512, 64, False),
       ("d512_r64_sinks", 512, 64, True),
+      ("d256_r0_no_sinks", 256, 0, False),
+      ("d512_r0_sinks", 512, 0, True),
   )
   def test_matches_reference_dims_and_sinks(
       self, d_nope: int, d_rope: int, with_sinks: bool
   ):
     q, _, _, k_nope, k_rope, topk, sinks = _make_inputs(
-        seed=101 + d_nope + int(with_sinks),
+        seed=101 + d_nope + d_rope + int(with_sinks),
         b=1,
         t=8,
         s=64,
@@ -325,7 +356,7 @@ class FwdStagedKernelTest(parameterized.TestCase):
     out, (lse, mx) = kernel_lib.sparse_mla_fwd_single(
         q[0],
         k_nope[0],
-        k_rope[0],
+        None if k_rope is None else k_rope[0],
         topk[0],
         attention_sinks=sinks,
         qb=4,
@@ -424,10 +455,10 @@ class FwdStagedKernelTest(parameterized.TestCase):
         np.asarray(metas_bt[0].ukey), np.asarray(metas_xla[0].ukey)
     )
     np.testing.assert_array_equal(
-        np.asarray(metas_bt[0].umem), np.asarray(metas_xla[0].umem)
+        np.asarray(metas_bt[0].x_rows), np.asarray(metas_xla[0].x_rows)
     )
     np.testing.assert_array_equal(
-        np.asarray(metas_bt[0].usize), np.asarray(metas_xla[0].usize)
+        np.asarray(metas_bt[0].x_mem), np.asarray(metas_xla[0].x_mem)
     )
 
     out_bt, (lse_bt, mx_bt) = kernel_lib.sparse_mla_fwd_single(
@@ -460,7 +491,7 @@ class FwdStagedKernelTest(parameterized.TestCase):
     meta = metas[0]
     packed = kernel_lib.pack_latent_padded(k_nope[0], k_rope[0])
     staged = kernel_lib.stage_latent_rows(
-        packed, kernel_lib.staged_indices(meta, 64), meta.num_seg * 128
+        packed, meta.x_rows, meta.num_seg * 128
     )
 
     out_u2, stats_u2 = kernel_lib.fwd_staged(
@@ -471,8 +502,6 @@ class FwdStagedKernelTest(parameterized.TestCase):
         d_rope=64,
         attention_sinks=sinks,
         row_split=2,
-        with_max=True,
-        own_max=True,
         interpret=_interpret(),
     )
     out_s2, stats_s2 = kernel_lib.fwd_staged(
@@ -484,8 +513,6 @@ class FwdStagedKernelTest(parameterized.TestCase):
         q_rope=q_rope[0],
         attention_sinks=sinks,
         row_split=2,
-        with_max=True,
-        own_max=True,
         interpret=_interpret(),
     )
     out_u1, stats_u1 = kernel_lib.fwd_staged(
@@ -496,8 +523,6 @@ class FwdStagedKernelTest(parameterized.TestCase):
         d_rope=64,
         attention_sinks=sinks,
         row_split=1,
-        with_max=True,
-        own_max=True,
         interpret=_interpret(),
     )
     np.testing.assert_array_equal(
@@ -557,7 +582,7 @@ class FwdStagedKernelTest(parameterized.TestCase):
     meta = metas[0]
     packed = kernel_lib.pack_latent_padded(k_nope[0], k_rope[0])
     staged = kernel_lib.stage_latent_rows(
-        packed, kernel_lib.staged_indices(meta, 64), meta.num_seg * 128
+        packed, meta.x_rows, meta.num_seg * 128
     )
     out, stats = kernel_lib.fwd_staged(
         q[0],
@@ -567,8 +592,7 @@ class FwdStagedKernelTest(parameterized.TestCase):
         d_rope=64,
         attention_sinks=sinks,
         row_split=2,
-        with_max=True,
-        own_max=True,
+        with_lse_ns=True,
         interpret=_interpret(),
     )
     lse, mx, lse_ns = stats[..., 0], stats[..., 1], stats[..., 2]
@@ -617,7 +641,7 @@ class FwdStagedKernelTest(parameterized.TestCase):
         np.asarray(mx[2:]), np.asarray(mx_ref[0, 2:]), rtol=2e-2, atol=2e-2
     )
 
-  def test_dominant_sink_own_max_prevents_lse_ns_underflow(self):
+  def test_dominant_sink_prevents_lse_ns_underflow(self):
     q, _, _, k_nope, k_rope, topk, _ = _make_inputs(
         seed=404, b=1, t=8, s=64, h=8, k=16, d_nope=256, d_rope=64
     )
@@ -633,7 +657,7 @@ class FwdStagedKernelTest(parameterized.TestCase):
     meta = metas[0]
     packed = kernel_lib.pack_latent_padded(k_nope[0], k_rope[0])
     staged = kernel_lib.stage_latent_rows(
-        packed, kernel_lib.staged_indices(meta, 64), meta.num_seg * 128
+        packed, meta.x_rows, meta.num_seg * 128
     )
 
     _, stats_own = kernel_lib.fwd_staged(
@@ -643,31 +667,17 @@ class FwdStagedKernelTest(parameterized.TestCase):
         d_nope=256,
         d_rope=64,
         attention_sinks=dominant_sinks,
-        with_max=True,
-        own_max=True,
+        with_lse_ns=True,
         interpret=_interpret(),
     )
-    _, stats_naive = kernel_lib.fwd_staged(
-        q[0],
-        staged,
-        meta,
-        d_nope=256,
-        d_rope=64,
-        attention_sinks=dominant_sinks,
-        with_max=True,
-        own_max=False,
-        interpret=_interpret(),
-    )
-    # own_max=True stays accurate; own_max=False underflows to -inf.
     np.testing.assert_allclose(
         np.asarray(stats_own[..., 2]),
         np.asarray(lse_ns_ref[0]),
         rtol=2e-2,
         atol=2e-2,
     )
-    self.assertTrue(bool(jnp.all(stats_naive[..., 2] == float("-inf"))))
 
-  def test_sm_scale_multi_chunk_pass_staged_and_lane_stats(self):
+  def test_sm_scale_multi_chunk_and_pass_staged(self):
     q, _, _, k_nope, k_rope, topk, sinks = _make_inputs(
         seed=505,
         b=1,
@@ -717,14 +727,13 @@ class FwdStagedKernelTest(parameterized.TestCase):
         np.asarray(mx_mc), np.asarray(mx_ref[0]), rtol=2e-2, atol=2e-2
     )
 
-    # Also verify pass_staged=True and lane_stats=True on blocked layout.
     metas, _, _ = kernel_lib.build_chunk_metas_fwd(
         topk[0], 64, qb=4, seg=128, use_bitonic=False, interpret=_interpret()
     )
     meta = metas[0]
     packed = kernel_lib.pack_latent_padded(k_nope[0], k_rope[0])
     staged = kernel_lib.stage_latent_rows(
-        packed, kernel_lib.staged_indices(meta, 64), meta.num_seg * 128
+        packed, meta.x_rows, meta.num_seg * 128
     )
     q_blk = q[0].reshape(4, 32, 320)
     out_a, stats_a, staged_out = kernel_lib.fwd_staged(
@@ -737,7 +746,6 @@ class FwdStagedKernelTest(parameterized.TestCase):
         sm_scale=sm_scale,
         blocked=True,
         pass_staged=True,
-        lane_stats=False,
         interpret=_interpret(),
     )
     out_b, stats_b = kernel_lib.fwd_staged(
@@ -750,9 +758,9 @@ class FwdStagedKernelTest(parameterized.TestCase):
         sm_scale=sm_scale,
         blocked=True,
         pass_staged=False,
-        lane_stats=True,
         interpret=_interpret(),
     )
+    self.assertEqual(stats_a.shape[-1], 2)
     np.testing.assert_array_equal(
         np.asarray(staged_out), np.asarray(staged)
     )
@@ -762,9 +770,9 @@ class FwdStagedKernelTest(parameterized.TestCase):
     )
     np.testing.assert_array_equal(np.asarray(stats_a), np.asarray(stats_b))
 
-  def test_f32_split_q_out_f32_with_max_false_and_qb32(self):
-    # Exercises float32 inputs + split q_rope (d_rope=64), out_f32=True,
-    # with_max=False (NL=1), and qb=32 (sign bit 31 in mask_bias).
+  def test_f32_split_q_and_qb32(self):
+    # Exercises float32 inputs + split q_rope (d_rope=64) and qb=32 (sign bit
+    # 31 in mask_bias).
     q, q_nope, q_rope, k_nope, k_rope, topk, sinks = _make_inputs(
         seed=555,
         b=1,
@@ -777,8 +785,10 @@ class FwdStagedKernelTest(parameterized.TestCase):
         dtype=jnp.float32,
         with_sinks=True,
     )
-    out_ref, (lse_ref, _) = training_reference.sparse_mla_training_reference(
-        q, k_nope, topk, k_rope=k_rope, attention_sinks=sinks
+    out_ref, (lse_ref, mx_ref) = (
+        training_reference.sparse_mla_training_reference(
+            q, k_nope, topk, k_rope=k_rope, attention_sinks=sinks
+        )
     )
     metas, _, _ = kernel_lib.build_chunk_metas_fwd(
         topk[0], 128, qb=32, seg=128, use_bitonic=False, interpret=_interpret()
@@ -786,9 +796,9 @@ class FwdStagedKernelTest(parameterized.TestCase):
     meta = metas[0]
     packed = kernel_lib.pack_latent_padded(k_nope[0], k_rope[0])
     staged = kernel_lib.stage_latent_rows(
-        packed, kernel_lib.staged_indices(meta, 128), meta.num_seg * 128
+        packed, meta.x_rows, meta.num_seg * 128
     )
-    out, lse_only = kernel_lib.fwd_staged(
+    out, stats = kernel_lib.fwd_staged(
         q_nope[0],
         staged,
         meta,
@@ -797,44 +807,34 @@ class FwdStagedKernelTest(parameterized.TestCase):
         q_rope=q_rope[0],
         attention_sinks=sinks,
         row_split=2,
-        with_max=False,
-        out_f32=True,
         interpret=_interpret(),
     )
     self.assertEqual(out.dtype, jnp.float32)
-    self.assertEqual(lse_only.shape, (32, 4))
+    self.assertEqual(stats.shape, (32, 4, 2))
     np.testing.assert_allclose(
         np.asarray(out), np.asarray(out_ref[0]), rtol=3e-2, atol=3e-2
     )
     np.testing.assert_allclose(
-        np.asarray(lse_only), np.asarray(lse_ref[0]), rtol=2e-2, atol=2e-2
+        np.asarray(stats[..., 0]), np.asarray(lse_ref[0]), rtol=2e-2, atol=2e-2
+    )
+    np.testing.assert_allclose(
+        np.asarray(stats[..., 1]), np.asarray(mx_ref[0]), rtol=2e-2, atol=2e-2
     )
 
-  def test_kernel_guardrails_num_parts_blk_off_and_cap(self):
+  def test_kernel_guardrails_blk_off_meta_and_cap(self):
     q, _, _, k_nope, k_rope, topk, _ = _make_inputs(
         seed=556, b=1, t=8, s=64, h=8, k=16, d_nope=256, d_rope=64
     )
-    with self.assertRaisesRegex(ValueError, "must be positive"):
-      kernel_lib.build_chunk_metas_fwd(
-          topk[0], 64, qb=4, seg=128, cap=0, keep_every_block=False
-      )
+    with self.assertRaisesRegex(ValueError, "blocks per chunk"):
+      kernel_lib.build_chunk_metas_fwd(topk[0], 64, qb=4, seg=128, cap=0)
     metas, _, _ = kernel_lib.build_chunk_metas_fwd(
         topk[0], 64, qb=4, seg=128, interpret=_interpret()
     )
     meta = metas[0]
-    meta_2p = dataclasses.replace(meta, num_parts=2)
-    with self.assertRaisesRegex(ValueError, "num_parts == 1"):
-      kernel_lib.staged_indices(meta_2p, 64)
-    with self.assertRaisesRegex(ValueError, "num_parts == 1"):
-      kernel_lib.segment_mem(meta_2p)
     packed = kernel_lib.pack_latent_padded(k_nope[0], k_rope[0])
     staged = kernel_lib.stage_latent_rows(
-        packed, kernel_lib.staged_indices(meta, 64), meta.num_seg * 128
+        packed, meta.x_rows, meta.num_seg * 128
     )
-    with self.assertRaisesRegex(ValueError, "num_parts == 1"):
-      kernel_lib.fwd_staged(
-          q[0], staged, meta_2p, d_nope=256, d_rope=64, interpret=_interpret()
-      )
     with self.assertRaisesRegex(ValueError, "blk_off"):
       kernel_lib.fwd_staged(
           q[0],
@@ -849,7 +849,7 @@ class FwdStagedKernelTest(parameterized.TestCase):
       with self.assertRaises(NotImplementedError):
         kernel_lib.stage_latent_rows(
             packed,
-            kernel_lib.staged_indices(meta, 64),
+            meta.x_rows,
             meta.num_seg * 128,
             use_sparse_core=True,
         )
@@ -881,6 +881,150 @@ class FwdStagedKernelTest(parameterized.TestCase):
     err_ok, _ = jax.jit(checkify.checkify(lambda: _run_capped(8)))()
     err_ok.throw()
 
+    # Non-checkify overflow inspection via TrainingMeta + check_overflow=False
+    # and bitwise parity when reusing precomputed TrainingMeta.
+    meta_ovf = kernel_lib.build_training_meta(
+        topk_ovf,
+        1024,
+        qb=4,
+        seg=128,
+        num_chunks=2,
+        cap=2,
+        interpret=_interpret(),
+    )
+    self.assertTrue(bool(jnp.all(meta_ovf.overflow)))
+    self.assertEqual(int(meta_ovf.max_needed), 4)
+    err_no_chk, (out_ovf, _) = jax.jit(
+        checkify.checkify(
+            lambda: kernel_lib.sparse_mla_fwd_single(
+                q_ovf[0],
+                kn_ovf[0],
+                kr_ovf[0],
+                topk_ovf,
+                qb=4,
+                seg=128,
+                num_chunks=2,
+                meta=meta_ovf,
+                check_overflow=False,
+                interpret=_interpret(),
+            )
+        )
+    )()
+    err_no_chk.throw()
+    self.assertEqual(out_ovf.shape, (16, 8, 256))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(out_ovf))))
+    err_meta_chk, _ = jax.jit(
+        checkify.checkify(
+            lambda: kernel_lib.sparse_mla_fwd_single(
+                q_ovf[0],
+                kn_ovf[0],
+                kr_ovf[0],
+                topk_ovf,
+                qb=4,
+                seg=128,
+                num_chunks=2,
+                meta=meta_ovf,
+                check_overflow=True,
+                interpret=_interpret(),
+            )
+        )
+    )()
+    with self.assertRaisesRegex(
+        checkify.JaxRuntimeError, "segment capacity overflow"
+    ):
+      err_meta_chk.throw()
+
+    meta_ok = kernel_lib.build_training_meta(
+        topk[0], 64, qb=4, seg=128, num_chunks=1, interpret=_interpret()
+    )
+    self.assertFalse(bool(jnp.any(meta_ok.overflow)))
+    out_reuse, stats_reuse = kernel_lib.sparse_mla_fwd_single(
+        q[0],
+        k_nope[0],
+        k_rope[0],
+        topk[0],
+        qb=4,
+        seg=128,
+        meta=meta_ok,
+        interpret=_interpret(),
+    )
+    out_fresh, stats_fresh = kernel_lib.sparse_mla_fwd_single(
+        q[0],
+        k_nope[0],
+        k_rope[0],
+        topk[0],
+        qb=4,
+        seg=128,
+        interpret=_interpret(),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(out_reuse.astype(jnp.float32)),
+        np.asarray(out_fresh.astype(jnp.float32)),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(stats_reuse[0]), np.asarray(stats_fresh[0])
+    )
+    with self.assertRaisesRegex(ValueError, "Precomputed meta"):
+      kernel_lib.sparse_mla_fwd_single(
+          q[0],
+          k_nope[0],
+          k_rope[0],
+          topk[0],
+          qb=4,
+          seg=256,
+          meta=meta_ok,
+          interpret=_interpret(),
+      )
+    with self.assertRaisesRegex(ValueError, "Precomputed meta"):
+      kernel_lib.validate_training_meta(
+          meta_ok, t=8, num_keys=64, qb=4, seg=128, num_chunks=1, cap=8
+      )
+    uneven_meta = kernel_lib.TrainingMeta(
+        metas=(
+            dataclasses.replace(
+                meta_ovf.metas[0], ukey=meta_ovf.metas[0].ukey[:1]
+            ),
+            dataclasses.replace(
+                meta_ovf.metas[1],
+                ukey=jnp.concatenate(
+                    [meta_ovf.metas[1].ukey, meta_ovf.metas[1].ukey[:1]], axis=0
+                ),
+            ),
+        ),
+        overflow=meta_ovf.overflow,
+        max_needed=meta_ovf.max_needed,
+        cap=meta_ovf.cap,
+    )
+    with self.assertRaisesRegex(ValueError, "Precomputed meta"):
+      kernel_lib.validate_training_meta(
+          uneven_meta, t=16, num_keys=1024, qb=4, seg=128, num_chunks=2, cap=2
+      )
+    with self.assertRaisesRegex(ValueError, "divisible"):
+      kernel_lib.validate_training_meta(
+          meta_ok, t=10, num_keys=64, qb=4, seg=128, num_chunks=1, cap=None
+      )
+    with self.assertRaisesRegex(ValueError, "divisible"):
+      kernel_lib.validate_training_meta(
+          meta_ok, t=8, num_keys=64, qb=0, seg=128, num_chunks=1, cap=None
+      )
+    mismatch_cap_meta = dataclasses.replace(
+        meta_ovf,
+        metas=(
+            meta_ovf.metas[0],
+            dataclasses.replace(meta_ovf.metas[1], num_seg_cap=4),
+        ),
+    )
+    with self.assertRaisesRegex(ValueError, "Precomputed meta"):
+      kernel_lib.validate_training_meta(
+          mismatch_cap_meta,
+          t=16,
+          num_keys=1024,
+          qb=4,
+          seg=128,
+          num_chunks=2,
+          cap=2,
+      )
+
 
 class PallasMosaicTpuOpTest(parameterized.TestCase):
 
@@ -889,6 +1033,8 @@ class PallasMosaicTpuOpTest(parameterized.TestCase):
         tokamax_tpu.SparseMlaTraining, tpu_op.PallasMosaicTpuSparseMlaTraining
     )
     self.assertIs(tokamax_tpu.SparseMlaTrainingConfig, tpu_op.Config)
+    self.assertTrue(tpu_op.Config().use_gather_slots)
+    self.assertGreater(kernel_lib.default_vmem_limit_bytes(), 0)
 
     with self.assertRaisesRegex(ValueError, "must divide qb"):
       tpu_op.Config(qb=4, row_split=3)
@@ -937,6 +1083,17 @@ class PallasMosaicTpuOpTest(parameterized.TestCase):
         eff_cap * cfg_large.seg * w_pad * 4,
         kernel_lib.DEFAULT_MAX_PARTIAL_BYTES,
     )
+
+    # Heuristics and autotuning support k_rope=None (d_rope=0).
+    ba_nope = op.bind(
+        jax.ShapeDtypeStruct((1, 16, 8, 256), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 64, 256), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 16, 16), jnp.int32),
+        k_rope=None,
+    )
+    cfg_nope = op._get_heuristics_config(ba_nope)
+    self.assertEqual(cfg_nope.qb, 16)
+    self.assertIn(cfg_nope, op._get_autotuning_configs(ba_nope))
 
   def test_unsupported_shapes_cap_fallback_and_cross_compile(self):
     op = tpu_op.PallasMosaicTpuSparseMlaTraining()
@@ -1120,25 +1277,30 @@ class PallasMosaicTpuOpTest(parameterized.TestCase):
           )
 
   @parameterized.named_parameters(
-      ("b1_unified", 1, False, False),
-      ("b2_split_sorted", 2, True, True),
+      ("b1_unified", 1, False, False, True),
+      ("b2_split_sorted", 2, True, True, True),
+      ("b2_nope_only", 2, False, True, False),
   )
   def test_api_mosaic_tpu_matches_xla_reference(
-      self, batch_size: int, split_q: bool, topk_is_sorted: bool
+      self,
+      batch_size: int,
+      split_q: bool,
+      topk_is_sorted: bool,
+      with_rope: bool,
   ):
     op = tpu_op.PallasMosaicTpuSparseMlaTraining()
     if not op.supported_on(backend.get_default_device()):
       self.skipTest("Requires TPU7x with SparseCore.")
 
     q, q_nope, q_rope, k_nope, k_rope, topk, sinks = _make_inputs(
-        seed=707 + batch_size + int(split_q),
+        seed=707 + batch_size + int(split_q) + int(with_rope),
         b=batch_size,
         t=8,
         s=64,
         h=8,
         k=16,
         d_nope=256,
-        d_rope=64,
+        d_rope=64 if with_rope else 0,
         with_sinks=True,
     )
     if topk_is_sorted:

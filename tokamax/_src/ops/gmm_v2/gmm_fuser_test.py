@@ -725,6 +725,174 @@ class GmmFuserTest(parameterized.TestCase):
       )
       chex.assert_trees_all_close(actual, expected, atol=2e-2, rtol=2e-2)
 
+  @parameterized.product(
+      fuse_decorator=[fuser.fuse, op_fusion.fuse],
+      disable_multi_core_mode=[False, True],
+  )
+  def test_fusible_vmem_rhs_dequant(
+      self, fuse_decorator, disable_multi_core_mode
+  ):
+    if pltpu.get_tpu_info().generation <= 5:
+      self.skipTest("FP8 tests require TPU gen 6+.")
+    m, k, n, num_groups = 256, 256, 256, 4
+    k0, k1, k2, k3, k4 = jax.random.split(jax.random.key(11), 5)
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
+    rms_weight = jax.random.normal(k1, (1, k), jnp.bfloat16)
+    rhs_f = jax.random.uniform(k2, (num_groups, k, n), jnp.float32, -0.5, 0.5)
+    rhs_q, rhs_scale_q = util.quantize_tensor(
+        rhs_f,
+        # Intentionally pass float8 dtype to util.quantize_tensor.
+        jnp.float8_e4m3fn,  # pyrefly: ignore[bad-argument-type]
+        axis=1,
+        block_size=k,
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale_q, axis=2)
+    rhs_codes_t = jnp.swapaxes(rhs_q, 1, 2)
+    fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
+    contract_scale = (
+        jnp.abs(jax.random.normal(k3, (num_groups, 1, k), jnp.float32)) + 0.2
+    ) / fp8_max
+    out_bias = jax.random.normal(k4, (1, n), jnp.bfloat16)
+    gs = jnp.array([19, 0, 145, 92], dtype=jnp.int32)
+
+    @jax.jit
+    @fuse_decorator
+    def fused_contract_dequant(x, w, rc, cs, b, group_sizes):
+      out = gmm_fuser.gmm_v2_fusible(
+          _rms_norm(x, w),
+          rc,
+          group_sizes,
+          transpose_rhs=True,
+          rhs_contract_scale=cs,
+          preferred_element_type=jnp.bfloat16,
+      )
+      return out + b
+
+    @jax.jit
+    @fuse_decorator
+    def fused_vmem_dequant(x, w, rq, rs, b, group_sizes):
+      out = gmm_fuser.gmm_v2_fusible(
+          _rms_norm(x, w),
+          rq,
+          group_sizes,
+          rhs_scale=rs,
+          dequant_rhs_in_vmem=True,
+          rhs_dequant_dtype=jnp.bfloat16,
+          preferred_element_type=jnp.bfloat16,
+      )
+      return out + b
+
+    with config.disable_multi_core_mode(disable_multi_core_mode):
+      self.assertIn(
+          "-rhs_cdq",
+          fused_contract_dequant.lower(
+              lhs, rms_weight, rhs_codes_t, contract_scale, out_bias, gs
+          ).as_text(),
+      )
+      actual_cdq = fused_contract_dequant(
+          lhs, rms_weight, rhs_codes_t, contract_scale, out_bias, gs
+      )
+      expected_cdq = (
+          gmm_v2.gmm_v2(
+              _rms_norm(lhs, rms_weight),
+              rhs_codes_t,
+              gs,
+              transpose_rhs=True,
+              rhs_contract_scale=contract_scale,
+              preferred_element_type=jnp.bfloat16,
+          )
+          + out_bias
+      )
+      chex.assert_trees_all_close(
+          actual_cdq, expected_cdq, atol=2e-2, rtol=2e-2
+      )
+
+      self.assertIn(
+          "-rhs_vmem_dq",
+          fused_vmem_dequant.lower(
+              lhs, rms_weight, rhs_q, rhs_scale, out_bias, gs
+          ).as_text(),
+      )
+      actual_dq = fused_vmem_dequant(
+          lhs, rms_weight, rhs_q, rhs_scale, out_bias, gs
+      )
+      expected_dq = (
+          gmm_v2.gmm_v2(
+              _rms_norm(lhs, rms_weight),
+              rhs_q,
+              gs,
+              rhs_scale=rhs_scale,
+              dequant_rhs_in_vmem=True,
+              rhs_dequant_dtype=jnp.bfloat16,
+              preferred_element_type=jnp.bfloat16,
+          )
+          + out_bias
+      )
+      chex.assert_trees_all_close(actual_dq, expected_dq, atol=2e-2, rtol=2e-2)
+
+  def test_fusible_rhs_contract_dequant_unsupported_with_fused_rhs(self):
+    if pltpu.get_tpu_info().generation <= 5:
+      self.skipTest("FP8 tests require TPU gen 6+.")
+    lhs = jnp.zeros((128, 256), dtype=jnp.bfloat16)
+    rhs_bf16_t = jnp.zeros((4, 256, 256), dtype=jnp.bfloat16)
+    contract_scale = jnp.ones((4, 1, 256), dtype=jnp.float32)
+    gs = jnp.array([32, 32, 32, 32], dtype=jnp.int32)
+
+    @jax.jit
+    @op_fusion.fuse
+    def fused_rhs_cdq(x, r, cs, group_sizes):
+      return gmm_fuser.gmm_v2_fusible(
+          x,
+          r.astype(jnp.float8_e4m3fn),
+          group_sizes,
+          transpose_rhs=True,
+          rhs_contract_scale=cs,
+      )
+
+    with self.assertRaisesRegex(NotImplementedError, "rhs_contract_scale"):
+      fused_rhs_cdq(lhs, rhs_bf16_t, contract_scale, gs)
+
+  @parameterized.product(transpose_rhs=[False, True])
+  def test_fusible_vmem_rhs_dequant_prologue_rhs(self, transpose_rhs):
+    if pltpu.get_tpu_info().generation <= 5:
+      self.skipTest("FP8 tests require TPU gen 6+.")
+    m, k, n, num_groups = 128, 256, 256, 4
+    k0, k1, k2 = jax.random.split(jax.random.key(12), 3)
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
+    rhs_shape = (num_groups, n, k) if transpose_rhs else (num_groups, k, n)
+    rhs_bf16 = jax.random.uniform(k1, rhs_shape, jnp.bfloat16, -0.5, 0.5)
+    rhs_scale = (
+        jnp.abs(jax.random.normal(k2, (num_groups, 2, 1, n), jnp.float32)) + 0.1
+    )
+    gs = jnp.array([19, 0, 65, 44], dtype=jnp.int32)
+
+    @jax.jit
+    @op_fusion.fuse
+    def fused_rhs_dequant(x, r, rs, group_sizes):
+      return gmm_fuser.gmm_v2_fusible(
+          x,
+          r.astype(jnp.float8_e4m3fn),
+          group_sizes,
+          rhs_scale=rs,
+          transpose_rhs=transpose_rhs,
+          dequant_rhs_in_vmem=True,
+          rhs_dequant_dtype=jnp.bfloat16,
+          preferred_element_type=jnp.bfloat16,
+      )
+
+    actual = fused_rhs_dequant(lhs, rhs_bf16, rhs_scale, gs)
+    expected = gmm_v2.gmm_v2(
+        lhs,
+        rhs_bf16.astype(jnp.float8_e4m3fn),
+        gs,
+        rhs_scale=rhs_scale,
+        transpose_rhs=transpose_rhs,
+        dequant_rhs_in_vmem=True,
+        rhs_dequant_dtype=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,
+    )
+    chex.assert_trees_all_equal(actual, expected)
+
 
 if __name__ == "__main__":
   absltest.main()

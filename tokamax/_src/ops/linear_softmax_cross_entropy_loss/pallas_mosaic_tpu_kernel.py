@@ -33,6 +33,9 @@ Scalar = jt.Scalar
 partial = functools.partial
 reduce = functools.reduce
 
+_LOG2E: float = 1.4426950408889634
+_LN2: float = 0.6931471805599453
+
 
 @dataclasses.dataclass(frozen=True)
 class Config:
@@ -94,6 +97,23 @@ def _safe_input_output_buffer_count(
   return (min(in_count, revisit_distance), 1)
 
 
+def _w_grad_revisit_distance(
+    num_b_blocks: int,
+    num_h_blocks: int,
+    num_v_blocks_per_core: int,
+) -> int | None:
+  """Returns minimum grid steps between revisits to the same `w_grad` slice."""
+  # When num_h_blocks > 1 (not single_w_h1), out_specs[1] maps both v_step == 0
+  # and v_step == 1 to this core's first V block, num_h_blocks steps apart.
+  # Even though v_step == 0 writes nothing, its write-back can overlap the
+  # re-fetch for v_step == 1 unless revisit_distance accounts for num_h_blocks.
+  if num_h_blocks > 1:
+    return num_h_blocks
+  if num_b_blocks > 1:
+    return num_v_blocks_per_core
+  return None
+
+
 def _calculate_grad_bytes_per_elem(
     buffer_count: tuple[int, int] | int,
 ) -> int:
@@ -105,32 +125,44 @@ def _calculate_grad_bytes_per_elem(
   return total_buffers * 4 + 4
 
 
+def _effective_vmem_dtype(dtype: jax.typing.DTypeLike) -> jnp.dtype:
+  """Returns the input dtype held in VMEM (float16 is upcast to float32)."""
+  dt = jnp.dtype(dtype)
+  return jnp.dtype(jnp.float32) if dt == jnp.float16 else dt
+
+
 def _calculate_fwd_vmem_bytes(
     b_block_size: int,
     h_block_size: int,
     v_block_size: int,
     dtype: jnp.dtype = jnp.float32,  # pyrefly: ignore[bad-function-definition]
+    *,
+    w_dtype: jax.typing.DTypeLike | None = None,
 ) -> int:
   """Calculates VMEM memory usage in bytes for the forward kernel."""
-  dtype_bytes = jnp.dtype(dtype).itemsize
+  x_dtype_bytes = _effective_vmem_dtype(dtype).itemsize
+  w_dtype_bytes = _effective_vmem_dtype(
+      dtype if w_dtype is None else w_dtype
+  ).itemsize
   h_alloc = 1 << (h_block_size - 1).bit_length()
   return (
       # x tile (B, H) in input dtype (double buffered for pallas_call input)
-      2 * b_block_size * h_alloc * dtype_bytes
-      # labels (8 bytes), lse (8 bytes), and loss (8 bytes) tiles (all double
+      2 * b_block_size * h_alloc * x_dtype_bytes
+      # labels (8 bytes), lse (8 bytes), and loss (8 bytes) tiles (double
       # buffered for pallas_call inputs/outputs, 24 bytes per batch elem total)
       + 2 * 3 * 4 * b_block_size
-      # w tile (H, V) in input dtype (double buffered for pallas_call input)
-      + 2 * h_alloc * v_block_size * dtype_bytes
+      # w tile (H, V) in weight dtype (double buffered for pallas_call input)
+      + 2 * h_alloc * v_block_size * w_dtype_bytes
       # logits/xw tile (B, V) in float32 accumulator:
-      # We account for 4 simultaneous (B, V) float32 buffers
-      # (4 * 4 = 16 bytes/elem):
-      #   1) xw_tiled (explicit scratch buffer)
-      #   2) labels_one_hot (HLO stack temporary in accumulate_loss)
-      #   3) diff = xw_tiled - max (HLO stack temporary in logsumexp)
-      #   4) exp(diff) (HLO stack temporary in logsumexp)
+      # 4 simultaneous (B, V) float32 buffers (16 bytes/elem):
+      # xw_tiled, labels_one_hot, diff = xw_tiled - max, and exp(diff).
       + 4 * b_block_size * v_block_size * 4
   )
+
+
+def _is_single_w_h1(h_dim: int, h_block_size: int, generation: int) -> bool:
+  """Returns whether the backward kernel fuses single-H-block weight reads."""
+  return math.ceil(h_dim / h_block_size) == 1 and generation >= 7
 
 
 def _calculate_bwd_vmem_bytes(
@@ -139,43 +171,75 @@ def _calculate_bwd_vmem_bytes(
     v_block_size: int,
     dtype: jnp.dtype = jnp.float32,  # pyrefly: ignore[bad-function-definition]
     buffer_count: tuple[int, int] | int = (2, 2),
+    *,
+    w_dtype: jax.typing.DTypeLike | None = None,
+    single_w_h1: bool = False,
 ) -> int:
   """Calculates VMEM memory usage in bytes for the backward kernel."""
-  dtype_bytes = jnp.dtype(dtype).itemsize
+  x_dtype_bytes = _effective_vmem_dtype(dtype).itemsize
+  w_dtype_bytes = _effective_vmem_dtype(
+      dtype if w_dtype is None else w_dtype
+  ).itemsize
   h_alloc = 1 << (h_block_size - 1).bit_length()
-  # Note: grad_bytes is an upper bound when single-buffered output fallback
-  # engages.
+  # Single-buffered output fallback uses at most grad_bytes per element.
   grad_bytes = _calculate_grad_bytes_per_elem(buffer_count)
+  if single_w_h1:
+    # Fused single-H-block backward pipeline (num_h_blocks == 1 on Gen7+ TPUs):
+    # output-only x_grad, single double-buffered w tile (no w_vm1), and 1
+    # explicit xw_scratch slot plus 1 live float32 stack buffer in compute_s.
+    out_buf_count = (
+        buffer_count if isinstance(buffer_count, int) else buffer_count[1]
+    )
+    x_grad_bytes = out_buf_count * 4 + 4
+    w_in_bytes = 2 * w_dtype_bytes
+    xw_scratch_slots = 2
+  else:
+    x_grad_bytes = grad_bytes
+    w_in_bytes = 4 * w_dtype_bytes
+    xw_scratch_slots = 3
   return (
       # (B, H) shapes:
       # x tile (B, H) in input dtype (double buff for in_specs: 2 * dt)
-      # + x_grad tile accumulator (B, H) in float32 (total_buffers * 4B)
+      # + x_grad tile accumulator (B, H) in float32
       # + dot_general intermediate result in accumulate_x_grad (float32: 4B)
-      b_block_size * h_alloc * (2 * dtype_bytes + grad_bytes)
-      # (B) shapes
+      b_block_size * h_alloc * (2 * x_dtype_bytes + x_grad_bytes)
+      # (B) shapes:
       # labels (8 bytes), lse (8 bytes), and dout (8 bytes) tiles (all double
       # buffered for in_specs inputs, 24 bytes per batch elem total)
       + 2 * 3 * 4 * b_block_size
       # (H, V) shapes:
-      # 2x w tiles (w_v & w_vm1 double buff for in_specs: 4 * dt)
+      # w tiles (1 or 2 double-buffered in_specs tiles)
       # + w_grad tile accumulator (H, V) in float32 (total_buffers * 4B)
       # + dot_general intermediate result in accumulate_w_grad (float32: 4B)
-      + h_alloc * v_block_size * (4 * dtype_bytes + grad_bytes)
+      + h_alloc * v_block_size * (w_in_bytes + grad_bytes)
       # (B, V) shapes:
-      # logits/softmax tile (B, V) in float32 accumulator:
-      # Ping-pong xw_scratch_ref: 2 x (B, V) explicit float32 buffers (8B/elem)
-      # + 1 simultaneous float32 stack buffer during compute_s (4B/elem)
-      # In-place target subtraction with broadcasted_iota/jnp.where uses zero
-      # extra (B, V) buffers. Total 3 simultaneous (B, V) float32 buffers
-      # (12B/elem)
-      + 3 * b_block_size * v_block_size * 4
+      # explicit xw_scratch_ref buffers (1 slot when single_w_h1, else 2)
+      # + 1 simultaneous float32 stack buffer during compute_s.
+      + xw_scratch_slots * b_block_size * v_block_size * 4
       # Compiler stack, descriptor, and 2D layout alignment padding (~384KB)
       + 384 * 1024
   )
 
 
-def _get_vmem_limit_bytes() -> int:
-  return int(0.90 * pltpu.get_tpu_info().vmem_capacity_bytes)
+_REFERENCE_LARGE_VOCAB_VMEM_BYTES: int = 64 * 1024 * 1024
+
+
+def _get_vmem_limit_bytes(fraction: float = 0.90) -> int:
+  return int(fraction * pltpu.get_tpu_info().vmem_capacity_bytes)
+
+
+def _max_vmem_v_block(
+    vmem_for_v,
+    vmem_limit_bytes: int,
+    num_lanes: int,
+) -> int:
+  """Returns the largest lane-aligned V block fitting `vmem_limit_bytes`."""
+  fixed_bytes = vmem_for_v(0)
+  if vmem_limit_bytes <= fixed_bytes:
+    return num_lanes
+  per_v_bytes = vmem_for_v(1) - fixed_bytes
+  max_v = (vmem_limit_bytes - fixed_bytes) // per_v_bytes
+  return max(num_lanes, (max_v // num_lanes) * num_lanes)
 
 
 def _get_heuristic_config(
@@ -185,24 +249,39 @@ def _get_heuristic_config(
     *,
     is_bwd: bool = False,
     dtype: jnp.dtype = jnp.float32,  # pyrefly: ignore[bad-function-definition]
+    w_dtype: jax.typing.DTypeLike | None = None,
     vmem_limit_bytes: int | None = None,
     buffer_count: tuple[int, int] | int = (2, 2),
 ) -> Config:
   """Calculates heuristic config based on VMEM size, dtype, and divisibility."""
+  x_dtype = _effective_vmem_dtype(dtype)
+  eff_w_dtype = _effective_vmem_dtype(dtype if w_dtype is None else w_dtype)
   if vmem_limit_bytes is None:
     vmem_limit_bytes = _get_vmem_limit_bytes()
 
-  calc_vmem_fn = (
-      functools.partial(_calculate_bwd_vmem_bytes, buffer_count=buffer_count)
-      if is_bwd
-      else _calculate_fwd_vmem_bytes
-  )
-  dtype_bytes = jnp.dtype(dtype).itemsize
   tpu_info = pltpu.get_tpu_info()
   num_lanes = tpu_info.num_lanes
 
-  # 1. Choose b_block_size: needs at least num_sublanes * num_lanes, multiple of
-  # num_lanes. Prefer b_block_size such that b_dim % b_block_size == 0.
+  def calc_vmem_fn(b: int, h: int, v: int) -> int:
+    if is_bwd:
+      return _calculate_bwd_vmem_bytes(
+          b,
+          h,
+          v,
+          dtype=x_dtype,  # pyrefly: ignore[bad-argument-type]
+          w_dtype=eff_w_dtype,
+          buffer_count=buffer_count,
+          single_w_h1=_is_single_w_h1(h_dim, h, tpu_info.generation),
+      )
+    return _calculate_fwd_vmem_bytes(
+        b,
+        h,
+        v,
+        dtype=x_dtype,  # pyrefly: ignore[bad-argument-type]
+        w_dtype=eff_w_dtype,
+    )
+
+  # 1. Choose b_block_size and h_block_size.
   min_b_block_size = tpu_info.num_sublanes * num_lanes
   b_candidates = [
       b
@@ -216,10 +295,6 @@ def _get_heuristic_config(
   else:
     b_block_size = min_b_block_size
 
-  # 2. Choose h_block_size: at least num_lanes, multiple of num_lanes, close to
-  # h_dim_max. Prefer h_block_size such that h_dim % h_block_size == 0.
-  # Align h_dim_max down to a multiple of num_lanes (and at least num_lanes) so
-  # that the fallbacks below always produce a lane-aligned h_block_size.
   raw_h_dim_max = tpu_info.mxu_column_size * tpu_info.num_mxus
   h_dim_max = max(num_lanes, (raw_h_dim_max // num_lanes) * num_lanes)
   h_candidates = [
@@ -253,28 +328,10 @@ def _get_heuristic_config(
     else:
       h_block_size = h_dim_max
 
-  # Avoid exactly 2 H blocks in the backward kernel.
-  # With num_h_blocks == 2, the innermost grid dimension iterates over 2
-  # blocks, causing each x_grad tile to recur every 2 grid steps. Because
-  # pipelined write-back for (2, 2) buffering requires revisit_distance >=
-  # in + out - 1 = 3 to prevent read-after-write hazards, 2 blocks triggers
-  # the single-buffered output fallback (2, 1), which forces a synchronous
-  # HBM write-back and reload on every grid step.
-  # To avoid this fallback:
-  # 1. Prefer 1 H block (round_up(h_dim, num_lanes)) if it fits VMEM with a
-  #    reasonable v_block_size (>= 4 * num_lanes).
-  #    This measured fastest in hardware sweeps by eliminating cross-step
-  #    hazards and keeping all of H resident in VMEM.
-  # 2. Otherwise fall back to a 4-block geometry
-  #    (round_up(ceil(h_dim / 4), num_lanes)), which ensures num_h_blocks >= 3
-  #    (revisit_distance >= 3) while keeping VMEM per tile small.
   if is_bwd and math.ceil(h_dim / h_block_size) == 2:
     h_one_block = int(math.ceil(h_dim / num_lanes) * num_lanes)
     min_v_trial = 4 * num_lanes
-    if (
-        calc_vmem_fn(b_block_size, h_one_block, min_v_trial, dtype=dtype)
-        <= vmem_limit_bytes
-    ):
+    if calc_vmem_fn(b_block_size, h_one_block, min_v_trial) <= vmem_limit_bytes:
       h_block_size = h_one_block
     else:
       h_block_size = max(
@@ -282,111 +339,41 @@ def _get_heuristic_config(
       )
 
   # 3. Choose v_block_size: as large as possible to fit VMEM.
-  # Must be >= num_lanes, multiple of num_lanes. Divisible by v_dim if possible.
-  h_alloc = 1 << (h_block_size - 1).bit_length()
-  if is_bwd:
-    # Note: grad_bytes is an upper bound when single-buffered output fallback
-    # engages.
-    grad_bytes = _calculate_grad_bytes_per_elem(buffer_count)
-    # fixed_bytes accounts for VMEM costs that do not scale with V:
-    #   - x tile (2 * dt) + x_grad tile (accum in float32: total_buffers * 4B) +
-    #     dot_general res (4B) =
-    #          b_block_size * h_alloc * (2 * dtype_bytes + grad_bytes)
-    #   - labels (8 bytes) + lse (8 bytes) + dout (8 bytes) = 24 * b_block_size
-    #   - compiler stack, descriptor, and 2D layout alignment padding = 384KB
-    fixed_bytes = (
-        b_block_size * h_alloc * (2 * dtype_bytes + grad_bytes)
-        + 24 * b_block_size
-        + 384 * 1024
-    )
-    # per_v_bytes accounts for all VMEM costs per column of V:
-    #   - 2x w tiles (w_v & w_vm1 double-buffered in dtype: 4 * dt) +
-    #       w_grad tile (accum in float32: total_buffers * 4B) +
-    #       dot_general res (4B) =
-    #       h_alloc * (4 * dtype_bytes + grad_bytes)
-    #   - 3 simultaneous float32 (B, V) buffers on the VMEM stack:
-    #       1-2) 2x xw_scratch_ref (explicit VMEM scratch ping-pong: 8B/elem)
-    #       3) diff/prob temporary on the stack during compute_s (4B/elem)
-    #       Total 3 * 4 = 12 bytes per element across b_block_size
-    per_v_bytes = h_alloc * (4 * dtype_bytes + grad_bytes) + 12 * b_block_size
-  else:
-    # fixed_bytes accounts for VMEM costs that do not scale with V:
-    #   - x tile = 2 * b_block_size * h_alloc * dtype_bytes
-    #   - labels (8 bytes) + lse (8 bytes) + loss (8 bytes) = 24 * b_block_size
-    fixed_bytes = 2 * b_block_size * h_alloc * dtype_bytes + 24 * b_block_size
-    # per_v_bytes accounts for all VMEM costs per column of V:
-    #   - w tile (double-buff in dtype: 2 * dt) = 2 * h_alloc * dtype_bytes
-    #   - 4 simultaneous float32 (B, V) buffers on the VMEM stack:
-    #     (4 * 4 = 16 bytes per element across b_block_size):
-    #       1) xw_tiled (explicit scratch buffer)
-    #       2) labels_one_hot (HLO stack temporary in accumulate_loss)
-    #       3) diff = xw_tiled - max (HLO stack temporary in logsumexp)
-    #       4) exp(diff) (HLO stack temporary in logsumexp)
-    per_v_bytes = 2 * h_alloc * dtype_bytes + 16 * b_block_size
-
-  if vmem_limit_bytes > fixed_bytes:
-    max_v_vmem = (vmem_limit_bytes - fixed_bytes) // per_v_bytes
-  else:
-    max_v_vmem = num_lanes
-
-  max_v = min(v_dim, max_v_vmem)
-  max_v_aligned = max(num_lanes, (max_v // num_lanes) * num_lanes)
+  max_v_vmem_aligned = _max_vmem_v_block(
+      lambda v: calc_vmem_fn(b_block_size, h_block_size, v),
+      vmem_limit_bytes,
+      num_lanes,
+  )
+  max_v_aligned = max(
+      num_lanes,
+      min((v_dim // num_lanes) * num_lanes, max_v_vmem_aligned),
+  )
 
   max_cores = tpu_info.num_cores
 
   def is_mc_compatible(v: int) -> bool:
     if max_cores <= 1:
       return True
-    n_v_b = math.ceil(v_dim / v)
-    return n_v_b % max_cores == 0
+    return math.ceil(v_dim / v) % max_cores == 0
 
-  # 1. First try to find a divisor of v_dim that fits in VMEM and is multi-core
-  # compatible.
-  v_block_size = None
-  for v in range(max_v_aligned, num_lanes - 1, -num_lanes):
-    if (
-        v_dim % v == 0
-        and is_mc_compatible(v)
-        and calc_vmem_fn(b_block_size, h_block_size, v, dtype=dtype)
-        <= vmem_limit_bytes
-    ):
-      v_block_size = v
+  # Priority order: (1) divisor + multi-core compatible, (2) multi-core
+  # compatible, (3) divisor, (4) largest lane-aligned multiple fitting VMEM.
+  fitting_v = [
+      v
+      for v in range(max_v_aligned, num_lanes - 1, -num_lanes)
+      if calc_vmem_fn(b_block_size, h_block_size, v) <= vmem_limit_bytes
+  ]
+  v_block_size = num_lanes
+  for pred in (
+      lambda v: v_dim % v == 0 and is_mc_compatible(v),
+      is_mc_compatible,
+      lambda v: v_dim % v == 0,
+      lambda _: True,
+  ):
+    match = next((v for v in fitting_v if pred(v)), None)
+    if match is not None:
+      v_block_size = match
       break
-
-  # 2. If no divisor fits, pick a multiple of num_lanes that is multi-core
-  # compatible
-  if v_block_size is None:
-    for v in range(max_v_aligned, num_lanes - 1, -num_lanes):
-      if (
-          is_mc_compatible(v)
-          and calc_vmem_fn(b_block_size, h_block_size, v, dtype=dtype)
-          <= vmem_limit_bytes
-      ):
-        v_block_size = v
-        break
-
-  # 3. Fallback: try divisor of v_dim that fits in VMEM
-  if v_block_size is None:
-    for v in range(max_v_aligned, num_lanes - 1, -num_lanes):
-      if (
-          v_dim % v == 0
-          and calc_vmem_fn(b_block_size, h_block_size, v, dtype=dtype)
-          <= vmem_limit_bytes
-      ):
-        v_block_size = v
-        break
-
-  # 4. Fallback: pick the largest multiple of num_lanes that fits
-  if v_block_size is None:
-    for v in range(max_v_aligned, num_lanes - 1, -num_lanes):
-      if (
-          calc_vmem_fn(b_block_size, h_block_size, v, dtype=dtype)
-          <= vmem_limit_bytes
-      ):
-        v_block_size = v
-        break
-    if v_block_size is None:
-      v_block_size = num_lanes
 
   return Config(
       b_block_size=b_block_size,
@@ -402,16 +389,45 @@ def get_heuristic_fwd_config(
     v_dim: int,
     dtype: jnp.dtype = jnp.float32,  # pyrefly: ignore[bad-function-definition]
     vmem_limit_bytes: int | None = None,
+    *,
+    w_dtype: jax.typing.DTypeLike | None = None,
 ) -> Config:
   """Returns heuristic config for forward pass based on VMEM size and dtype."""
-  return _get_heuristic_config(
+  x_dtype = _effective_vmem_dtype(dtype)
+  eff_w_dtype = _effective_vmem_dtype(dtype if w_dtype is None else w_dtype)
+  cfg = _get_heuristic_config(
       b_dim,
       h_dim,
       v_dim,
       is_bwd=False,
-      dtype=dtype,
+      dtype=x_dtype,  # pyrefly: ignore[bad-argument-type]
+      w_dtype=eff_w_dtype,
       vmem_limit_bytes=vmem_limit_bytes,
   )
+  if vmem_limit_bytes is None:
+    bt, ht, vt = _select_effective_fwd_blocks(
+        b_dim=b_dim,
+        h_dim=h_dim,
+        v_dim=v_dim,
+        dtype_bytes=x_dtype.itemsize,
+        w_dtype_bytes=eff_w_dtype.itemsize,
+        b_block_size=cfg.b_block_size,
+        h_block_size=cfg.h_block_size,
+        v_block_size=cfg.v_block_size,
+    )
+    vmem_cap = _get_vmem_limit_bytes(fraction=0.95)
+    if (
+        _calculate_fwd_vmem_bytes(
+            bt,
+            ht,
+            vt,
+            dtype=x_dtype,  # pyrefly: ignore[bad-argument-type]
+            w_dtype=eff_w_dtype,
+        )
+        <= vmem_cap
+    ):
+      return Config(b_block_size=bt, h_block_size=ht, v_block_size=vt)
+  return cfg
 
 
 def get_heuristic_bwd_config(
@@ -421,17 +437,247 @@ def get_heuristic_bwd_config(
     dtype: jnp.dtype = jnp.float32,  # pyrefly: ignore[bad-function-definition]
     vmem_limit_bytes: int | None = None,
     buffer_count: tuple[int, int] | int = (2, 2),
+    *,
+    w_dtype: jax.typing.DTypeLike | None = None,
 ) -> Config:
   """Returns heuristic config for backward pass based on VMEM size and dtype."""
-  return _get_heuristic_config(
+  x_dtype = _effective_vmem_dtype(dtype)
+  eff_w_dtype = _effective_vmem_dtype(dtype if w_dtype is None else w_dtype)
+  cfg = _get_heuristic_config(
       b_dim,
       h_dim,
       v_dim,
       is_bwd=True,
-      dtype=dtype,
+      dtype=x_dtype,  # pyrefly: ignore[bad-argument-type]
+      w_dtype=eff_w_dtype,
       vmem_limit_bytes=vmem_limit_bytes,
       buffer_count=buffer_count,
   )
+  if vmem_limit_bytes is None:
+    bt, ht, vt = _select_effective_bwd_blocks(
+        b_dim=b_dim,
+        h_dim=h_dim,
+        v_dim=v_dim,
+        dtype_bytes=x_dtype.itemsize,
+        w_dtype_bytes=eff_w_dtype.itemsize,
+        b_block_size=cfg.b_block_size,
+        h_block_size=cfg.h_block_size,
+        v_block_size=cfg.v_block_size,
+        buffer_count=cfg.buffer_count,
+    )
+    tpu_info = pltpu.get_tpu_info()
+    vmem_cap = _get_vmem_limit_bytes(fraction=0.95)
+    single_w_h1 = _is_single_w_h1(h_dim, ht, tpu_info.generation)
+    if (
+        _calculate_bwd_vmem_bytes(
+            bt,
+            ht,
+            vt,
+            dtype=x_dtype,  # pyrefly: ignore[bad-argument-type]
+            w_dtype=eff_w_dtype,
+            buffer_count=buffer_count,
+            single_w_h1=single_w_h1,
+        )
+        <= vmem_cap
+    ):
+      return Config(
+          b_block_size=bt,
+          h_block_size=ht,
+          v_block_size=vt,
+          buffer_count=buffer_count,
+      )
+  return cfg
+
+
+def _supports_large_vocab_heuristic(
+    tpu_info: pltpu.TpuInfo,
+    b_dim: int,
+    v_dim: int,
+) -> bool:
+  """Returns whether 64 MiB large-vocabulary hardware-fit tiling applies."""
+  return (
+      tpu_info.vmem_capacity_bytes == _REFERENCE_LARGE_VOCAB_VMEM_BYTES
+      and b_dim >= 1024
+      and v_dim >= 65536
+      and tpu_info.num_lanes == 128
+      and tpu_info.num_sublanes * tpu_info.num_lanes <= 1024
+  )
+
+
+def _pick_aligned_v_block(
+    v_dim: int,
+    max_vt: int,
+    min_vt: int,
+    num_lanes: int,
+    max_cores: int,
+) -> int:
+  """Selects the largest lane-aligned V block compatible with core count."""
+  vt_hi = (min(v_dim, max_vt) // num_lanes) * num_lanes
+  vt_lo = max(num_lanes, (min_vt // num_lanes) * num_lanes)
+  if max_cores > 1:
+    for cand in range(vt_hi, vt_lo - 1, -num_lanes):
+      if math.ceil(v_dim / cand) % max_cores == 0:
+        return cand
+  return max(num_lanes, vt_hi)
+
+
+def _select_effective_fwd_blocks(
+    *,
+    b_dim: int,
+    h_dim: int,
+    v_dim: int,
+    dtype_bytes: int,
+    w_dtype_bytes: int | None = None,
+    b_block_size: int,
+    h_block_size: int,
+    v_block_size: int,
+) -> tuple[int, int, int]:
+  """Selects VMEM-derived forward block sizes for large-vocabulary inputs."""
+  tpu_info = pltpu.get_tpu_info()
+  if not _supports_large_vocab_heuristic(tpu_info, b_dim, v_dim):
+    return b_block_size, h_block_size, v_block_size
+
+  num_lanes = tpu_info.num_lanes
+  gen = tpu_info.generation
+  max_cores = tpu_info.num_cores
+  eff_w_bytes = dtype_bytes if w_dtype_bytes is None else w_dtype_bytes
+  is_16bit = dtype_bytes == 2 and eff_w_bytes == 2
+  x_vmem_dtype = jnp.dtype(jnp.bfloat16 if dtype_bytes == 2 else jnp.float32)
+  w_vmem_dtype = jnp.dtype(jnp.bfloat16 if eff_w_bytes == 2 else jnp.float32)
+  bt = 1024
+
+  max_ht = 4096 if is_16bit else 2048
+  if h_dim <= max_ht and (h_dim <= 512 or h_dim % num_lanes == 0):
+    ht = pl.align_to(h_dim, num_lanes)
+  else:
+    multi_h_max = max_ht if (gen >= 7 and is_16bit) else 2048
+    ht = next(
+        (
+            cand
+            for cand in range(multi_h_max, num_lanes - 1, -num_lanes)
+            if h_dim % cand == 0
+        ),
+        num_lanes,
+    )
+    if ht < 512 and h_dim >= 1024:
+      ht = 1024
+
+  ref_vmem = tpu_info.vmem_capacity_bytes
+  vmem_vt = _max_vmem_v_block(
+      lambda v: _calculate_fwd_vmem_bytes(
+          bt,
+          ht,
+          v,
+          dtype=x_vmem_dtype,  # pyrefly: ignore[bad-argument-type]
+          w_dtype=w_vmem_dtype,
+      ),
+      int(0.88 * ref_vmem),
+      num_lanes,
+  )
+  if ht <= 512:
+    max_vt = vmem_vt
+  elif gen >= 7:
+    max_vt = min(vmem_vt, 2048 if (ht <= 2048 and is_16bit) else 1024)
+  else:
+    base_vt = 2048 if ht <= 1024 else (1024 if ht <= 2560 else 512)
+    max_vt = min(vmem_vt, base_vt if is_16bit else max(512, base_vt // 2))
+
+  split_v = (
+      max_cores > 1
+      and (math.ceil(b_dim / bt) % max_cores != 0)
+      and (math.ceil(v_dim / max_vt) >= max_cores)
+  )
+  vt = _pick_aligned_v_block(
+      v_dim, max_vt, 512, num_lanes, max_cores if split_v else 1
+  )
+  return bt, ht, vt
+
+
+def _select_effective_bwd_blocks(
+    *,
+    b_dim: int,
+    h_dim: int,
+    v_dim: int,
+    dtype_bytes: int,
+    w_dtype_bytes: int | None = None,
+    b_block_size: int,
+    h_block_size: int,
+    v_block_size: int,
+    buffer_count: tuple[int, int] | int,
+) -> tuple[int, int, int]:
+  """Selects VMEM-derived backward block sizes for large-vocabulary inputs."""
+  tpu_info = pltpu.get_tpu_info()
+  if (
+      not _supports_large_vocab_heuristic(tpu_info, b_dim, v_dim)
+      or buffer_count == 1
+      or buffer_count == (1, 1)
+  ):
+    return b_block_size, h_block_size, v_block_size
+
+  num_lanes = tpu_info.num_lanes
+  max_cores = tpu_info.num_cores
+  eff_w_bytes = dtype_bytes if w_dtype_bytes is None else w_dtype_bytes
+  is_16bit = dtype_bytes == 2 and eff_w_bytes == 2
+  x_vmem_dtype = jnp.dtype(jnp.bfloat16 if dtype_bytes == 2 else jnp.float32)
+  w_vmem_dtype = jnp.dtype(jnp.bfloat16 if eff_w_bytes == 2 else jnp.float32)
+
+  if h_dim <= 512:
+    ht = pl.align_to(h_dim, num_lanes)
+  else:
+    ht = next(
+        (c for c in (512, 256) if h_dim % c == 0 and h_dim // c != 2),
+        512 if math.ceil(h_dim / 512) != 2 else h_block_size,
+    )
+
+  single_h = math.ceil(h_dim / ht) == 1
+  single_w_h1 = _is_single_w_h1(h_dim, ht, tpu_info.generation)
+  vmem_cap = _get_vmem_limit_bytes(fraction=0.95)
+  ref_vmem = tpu_info.vmem_capacity_bytes
+
+  def vmem_vt_for(
+      bt_cand: int,
+      limit_bytes: int,
+      *,
+      fused: bool = single_w_h1,
+  ) -> int:
+    return _max_vmem_v_block(
+        lambda v: _calculate_bwd_vmem_bytes(
+            bt_cand,
+            ht,
+            v,
+            dtype=x_vmem_dtype,  # pyrefly: ignore[bad-argument-type]
+            w_dtype=w_vmem_dtype,
+            buffer_count=buffer_count,
+            single_w_h1=fused,
+        ),
+        limit_bytes,
+        num_lanes,
+    )
+
+  if single_h:
+    b2048_cap = (1536 if ht <= 256 else 1024) + (
+        num_lanes if max_cores > 1 else 0
+    )
+    b2048_vmem_vt = vmem_vt_for(2048, vmem_cap)
+    min_b2048_vt = 1024 if is_16bit else b2048_cap
+    use_b2048 = b2048_vmem_vt >= min_b2048_vt and (
+        (b_dim % 2048 == 0 and (max_cores > 1 or b_dim == 2048))
+        if ht <= 256
+        else (b_dim > 1024 and is_16bit)
+    )
+    bt = 2048 if use_b2048 else 1024
+    if bt == 2048:
+      max_vt = min(b2048_vmem_vt, b2048_cap)
+    else:
+      b1024_cap = 3072 if ht <= 256 else 2048
+      max_vt = min(vmem_vt_for(1024, int(0.90 * ref_vmem)), b1024_cap)
+  else:
+    bt = 1024 if (b_dim % 2048 != 0 and b_dim < 3 * 2048) else 2048
+    tile_cap = (2048 if ht <= 256 else 1536) if bt == 1024 else 1024
+    max_vt = min(vmem_vt_for(bt, int(0.95 * ref_vmem), fused=False), tile_cap)
+
+  vt = _pick_aligned_v_block(v_dim, max_vt, 512, num_lanes, max_cores)
+  return bt, ht, vt
 
 
 def validate_inputs(
@@ -497,6 +743,80 @@ def validate_inputs(
     )
 
 
+def _mask_rows_and_cols(
+    val: jax.Array,
+    *,
+    mask_rows: bool | jax.Array = False,
+    rem_rows: int = 0,
+    mask_cols: bool | jax.Array = False,
+    rem_cols: int = 0,
+) -> jax.Array:
+  """Zeros out-of-bounds tail rows and/or columns of a 2D array."""
+  zero = jnp.zeros((), dtype=val.dtype)
+  if rem_rows:
+    row_idx = jax.lax.broadcasted_iota(
+        jnp.int32, (val.shape[0], 1), dimension=0
+    )
+    val = jnp.where(mask_rows & (row_idx >= rem_rows), zero, val)
+  if rem_cols:
+    col_idx = jax.lax.broadcasted_iota(
+        jnp.int32, (1, val.shape[1]), dimension=1
+    )
+    val = jnp.where(mask_cols & (col_idx >= rem_cols), zero, val)
+  return val
+
+
+def _is_last_block(index: jax.Array | int, num_blocks: int) -> bool | jax.Array:
+  """Returns whether `index` is the final block along an axis."""
+  return True if num_blocks == 1 else (index == num_blocks - 1)
+
+
+def _read_masked_x(
+    x_ref,
+    *,
+    b_index,
+    h_index,
+    num_b_blocks: int,
+    num_h_blocks: int,
+    rem_b: int,
+    rem_h: int,
+) -> jax.Array:
+  """Reads an `x` tile and zeros out-of-bounds tail rows/columns."""
+  x_val = x_ref[...]
+  if rem_b or rem_h:
+    x_val = _mask_rows_and_cols(
+        x_val,
+        mask_rows=_is_last_block(b_index, num_b_blocks),
+        rem_rows=rem_b,
+        mask_cols=_is_last_block(h_index, num_h_blocks),
+        rem_cols=rem_h,
+    )
+  return x_val
+
+
+def _read_masked_w(
+    w_ref,
+    *,
+    h_index,
+    v_index,
+    num_h_blocks: int,
+    num_v_blocks_unpadded: int,
+    rem_h: int,
+    rem_v: int,
+) -> jax.Array:
+  """Reads a `w` tile and zeros out-of-bounds tail rows/columns."""
+  w_val = w_ref[...]
+  if rem_h or rem_v:
+    w_val = _mask_rows_and_cols(
+        w_val,
+        mask_rows=_is_last_block(h_index, num_h_blocks),
+        rem_rows=rem_h,
+        mask_cols=v_index >= num_v_blocks_unpadded - 1,
+        rem_cols=rem_v,
+    )
+  return w_val
+
+
 @jax.named_scope("calculate_xw_tiled")
 def calculate_xw_tiled(
     x_ref,
@@ -507,7 +827,6 @@ def calculate_xw_tiled(
     v_index,
     num_b_blocks,
     num_h_blocks,
-    num_v_blocks,
     b_dim,
     h_dim,
     v_dim,
@@ -519,50 +838,43 @@ def calculate_xw_tiled(
       x_ref.shape[1],
       w_ref.shape[1],
   )
-  x_val = x_ref[...]
-  if b_dim % b_block_size != 0:
-    rem_b = b_dim % b_block_size
-    row_idx = jax.lax.broadcasted_iota(
-        dtype=jnp.int32, shape=(b_block_size, 1), dimension=0
-    )
-    x_val = jnp.where(
-        (b_index == num_b_blocks - 1) & (row_idx >= rem_b), 0.0, x_val
-    )
-  if h_dim % h_block_size != 0:
-    rem_h = h_dim % h_block_size
-    col_idx = jax.lax.broadcasted_iota(
-        dtype=jnp.int32, shape=(1, h_block_size), dimension=1
-    )
-    x_val = jnp.where(
-        (h_index == num_h_blocks - 1) & (col_idx >= rem_h), 0.0, x_val
-    )
+  rem_b = b_dim % b_block_size
+  rem_h = h_dim % h_block_size
+  rem_v = v_dim % v_block_size
+  num_v_blocks_unpadded = math.ceil(v_dim / v_block_size)
 
-  w_val = w_ref[...]
-  if h_dim % h_block_size != 0:
-    rem_h = h_dim % h_block_size
-    row_idx = jax.lax.broadcasted_iota(
-        dtype=jnp.int32, shape=(h_block_size, 1), dimension=0
-    )
-    w_val = jnp.where(
-        (h_index == num_h_blocks - 1) & (row_idx >= rem_h), 0.0, w_val
-    )
-  if v_dim % v_block_size != 0 or num_v_blocks * v_block_size > v_dim:
-    col_idx = jax.lax.broadcasted_iota(
-        dtype=jnp.int32, shape=(1, v_block_size), dimension=1
-    )
-    w_val = jnp.where((v_index * v_block_size + col_idx) >= v_dim, 0.0, w_val)
+  x_val = _read_masked_x(
+      x_ref,
+      b_index=b_index,
+      h_index=h_index,
+      num_b_blocks=num_b_blocks,
+      num_h_blocks=num_h_blocks,
+      rem_b=rem_b,
+      rem_h=rem_h,
+  )
+  w_val = _read_masked_w(
+      w_ref,
+      h_index=h_index,
+      v_index=v_index,
+      num_h_blocks=num_h_blocks,
+      num_v_blocks_unpadded=num_v_blocks_unpadded,
+      rem_h=rem_h,
+      rem_v=rem_v,
+  )
 
-  @pl.when(h_index == 0)
-  def init_xw():
+  if num_h_blocks == 1:
     xw_tiled[...] = jax.lax.dot_general(
         x_val,
         w_val,
         dimension_numbers=(((1,), (0,)), ((), ())),
         preferred_element_type=preferred_element_type,
     )
+  else:
 
-  @pl.when(h_index != 0)
-  def accumulate_xw():
+    @pl.when(h_index == 0)
+    def zero_xw():
+      xw_tiled[...] = jnp.zeros_like(xw_tiled)
+
     xw_tiled[...] += jax.lax.dot_general(
         x_val,
         w_val,
@@ -792,42 +1104,51 @@ def linear_softmax_cross_entropy_loss_forward_pallas_kernel(
   num_b_blocks = math.ceil(b_dim / b_block_size)
   num_h_blocks = math.ceil(h_dim / h_block_size)
   num_v_blocks = math.ceil(v_dim / v_block_size)
+  max_cores = pltpu.get_tpu_info().num_cores
+  split_v_across_cores = (
+      max_cores > 1
+      and (num_b_blocks % max_cores != 0)
+      and (num_v_blocks >= max_cores)
+  )
+  num_v_blocks_padded = (
+      int(math.ceil(num_v_blocks / max_cores) * max_cores)
+      if split_v_across_cores
+      else num_v_blocks
+  )
+  num_v_blocks_per_core = (
+      num_v_blocks_padded // max_cores if split_v_across_cores else num_v_blocks
+  )
 
-  out_type = [
-      jax.ShapeDtypeStruct(shape=(b_dim,), dtype=jnp.float32),  # Loss
-      jax.ShapeDtypeStruct(shape=(b_dim,), dtype=jnp.float32),  # LSE
+  logical_out_type = [
+      jax.ShapeDtypeStruct(shape=(b_dim,), dtype=jnp.float32),
+      jax.ShapeDtypeStruct(shape=(b_dim,), dtype=jnp.float32),
   ]
+  if split_v_across_cores:
+    kernel_out_type = [
+        jax.ShapeDtypeStruct(shape=(max_cores, b_dim), dtype=jnp.float32),
+        jax.ShapeDtypeStruct(shape=(max_cores, b_dim), dtype=jnp.float32),
+    ]
+  else:
+    kernel_out_type = logical_out_type
   get_b_ds = lambda i: pl.ds(
       i * b_block_size, jnp.minimum(b_block_size, b_dim - i * b_block_size)
-  )
-  loss_out_spec = pl.BlockSpec(
-      (pl.BoundedSlice(b_block_size),),
-      lambda i, j, k: (get_b_ds(i),),
-      memory_space=pltpu.VMEM,
-  )
-  lse_out_spec = pl.BlockSpec(
-      (pl.BoundedSlice(b_block_size),),
-      lambda i, j, k: (get_b_ds(i),),
-      memory_space=pltpu.VMEM,
   )
 
   cost_estimate = linear_softmax_cross_entropy_loss_fwd_cost_estimate(
       x=x,
       labels=labels,
       w=w,
-      out_type=out_type,
+      out_type=logical_out_type,
   )
 
   @pl.kernel(
-      out_type=out_type,
-      mesh=pltpu.TensorCoreMesh(axis_name="core"),
+      out_type=kernel_out_type,
+      mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=max_cores),
       scratch_types=(
-          pltpu.VMEM(
-              (b_block_size, v_block_size), dtype=jnp.float32
-          ),  # xw_tiled
+          pltpu.VMEM((b_block_size, v_block_size), dtype=jnp.float32),
       ),
       compiler_params=pltpu.CompilerParams(
-          vmem_limit_bytes=_get_vmem_limit_bytes(),
+          vmem_limit_bytes=_get_vmem_limit_bytes(fraction=0.95),
           disable_bounds_checks=True,
       ),
       cost_estimate=cost_estimate,
@@ -841,6 +1162,8 @@ def linear_softmax_cross_entropy_loss_forward_pallas_kernel(
       lse_hbm_ref,
       xw_tiled_ref,
   ):
+    c_index = jax.lax.axis_index("core") if split_v_across_cores else 0
+
     def fwd_pipeline(
         step,
         x_ref,
@@ -850,115 +1173,179 @@ def linear_softmax_cross_entropy_loss_forward_pallas_kernel(
         lse_ref,
         xw_tiled,
     ):
-      b_index, v_index, h_index = step.index
-
-      # xw_tiled += x_ref @ w_ref
-      calculate_xw_tiled(
-          x_ref,
-          w_ref,
-          xw_tiled,
-          b_index=b_index,
-          h_index=h_index,
-          v_index=v_index,
-          num_b_blocks=num_b_blocks,
-          num_h_blocks=num_h_blocks,
-          num_v_blocks=num_v_blocks,
-          b_dim=b_dim,
-          h_dim=h_dim,
-          v_dim=v_dim,
-          preferred_element_type=preferred_element_type,
+      b_index, v_step, h_index = step.index
+      v_index = (
+          c_index * num_v_blocks_per_core + v_step
+          if split_v_across_cores
+          else v_step
       )
 
-      @pl.when(jnp.logical_and(v_index == 0, h_index == 0))
+      @pl.when(jnp.logical_and(v_step == 0, h_index == 0))
       @jax.named_scope("init_lse")
       def init_lse():
         lse_ref[...] = jnp.full_like(lse_ref, -jnp.inf)
         loss_ref[...] = jnp.zeros_like(loss_ref)
 
-      @pl.when(h_index == num_h_blocks - 1)
-      @jax.named_scope("accumulate_loss")
-      def accumulate_loss():
-        # Convert labels to one-hot, due to chunking on v dimension, the indices
-        # needs to be shifted down by the v starting index. Negative or
-        # out-of-bound indices are OK since jax.nn.one_hot will set them to 0.
-        labels_adjusted = labels_ref[...] - v_index * v_block_size
-        labels_one_hot = jax.nn.one_hot(
-            labels_adjusted, num_classes=v_block_size, dtype=x_ref.dtype
+      def run_active_v_step():
+        calculate_xw_tiled(
+            x_ref,
+            w_ref,
+            xw_tiled,
+            b_index=b_index,
+            h_index=h_index,
+            v_index=v_index,
+            num_b_blocks=num_b_blocks,
+            num_h_blocks=num_h_blocks,
+            b_dim=b_dim,
+            h_dim=h_dim,
+            v_dim=v_dim,
+            preferred_element_type=preferred_element_type,
         )
-        if b_dim % b_block_size != 0:
-          rem_b = b_dim % b_block_size
-          row_idx = jax.lax.broadcasted_iota(
-              jnp.int32, labels_one_hot.shape, dimension=0
-          )
-          labels_one_hot = jnp.where(
-              (b_index == num_b_blocks - 1) & (row_idx >= rem_b),
-              0.0,
-              labels_one_hot,
-          )
-        loss_ref[...] -= jnp.sum(labels_one_hot * xw_tiled[...], axis=-1)
-        if v_dim % v_block_size != 0:
-          rem_v = v_dim % v_block_size
-          col_idx = jax.lax.broadcasted_iota(
-              jnp.int32, xw_tiled.shape, dimension=1
-          )
-          xw_tiled[...] = jnp.where(
-              (v_index == num_v_blocks - 1) & (col_idx >= rem_v),
-              -jnp.inf,  # forcing exp(-inf)=0, instead of 1
-              xw_tiled[...],
-          )
-        lse_block = jax.nn.logsumexp(xw_tiled[...], axis=-1)
-        if b_dim % b_block_size != 0:
-          rem_b = b_dim % b_block_size
-          row_idx = jax.lax.broadcasted_iota(
-              jnp.int32, lse_block.shape, dimension=0
-          )
-          lse_block = jnp.where(
-              (b_index == num_b_blocks - 1) & (row_idx >= rem_b),
-              -jnp.inf,
-              lse_block,
-          )
-        lse_ref[...] = jnp.logaddexp(lse_ref[...], lse_block)
 
-      @pl.when(
-          jnp.logical_and(
-              v_index == num_v_blocks - 1, h_index == num_h_blocks - 1
+        @pl.when(h_index == num_h_blocks - 1)
+        @jax.named_scope("accumulate_loss")
+        def accumulate_loss():
+          rem_b = b_dim % b_block_size
+          rem_v = v_dim % v_block_size
+          labels_raw = labels_ref[...]
+          if rem_v:
+            labels_raw = jnp.where(labels_raw < v_dim, labels_raw, -1)
+          labels_adjusted = labels_raw - v_index * v_block_size
+          oob_b = False
+          if rem_b:
+            is_b_last = _is_last_block(b_index, num_b_blocks)
+            oob_b = is_b_last & (
+                jax.lax.broadcasted_iota(
+                    jnp.int32, (b_block_size,), dimension=0
+                )
+                >= rem_b
+            )
+            labels_adjusted = jnp.where(oob_b, -1, labels_adjusted)
+
+          col_idx = jax.lax.broadcasted_iota(
+              jnp.int32, (1, v_block_size), dimension=1
           )
-      )
+          xw_val = xw_tiled[...]
+          tgt_sum = jnp.sum(
+              jnp.where(col_idx == labels_adjusted[:, None], xw_val, 0.0),
+              axis=-1,
+          )
+          if rem_v:
+            is_v_last = _is_last_block(v_index, num_v_blocks)
+            xw_val = jnp.where(is_v_last & (col_idx >= rem_v), -jnp.inf, xw_val)
+
+          m_2d = jnp.max(xw_val, axis=-1, keepdims=True)
+          m_safe_2d = jnp.where(jnp.isfinite(m_2d), m_2d, 0.0)
+          sum_exp2 = jnp.sum(jnp.exp2((xw_val - m_safe_2d) * _LOG2E), axis=-1)
+          lse_block = m_safe_2d[:, 0] + jnp.log2(sum_exp2) * _LN2
+
+          if rem_b:
+            lse_block = jnp.where(oob_b, -jnp.inf, lse_block)
+
+          loss_ref[...] -= tgt_sum
+          lse_prev = lse_ref[...]
+          lse_max = jnp.maximum(lse_prev, lse_block)
+          lse_max_safe = jnp.where(jnp.isfinite(lse_max), lse_max, 0.0)
+          lse_ref[...] = (
+              lse_max_safe
+              + jnp.log2(
+                  jnp.exp2((lse_prev - lse_max_safe) * _LOG2E)
+                  + jnp.exp2((lse_block - lse_max_safe) * _LOG2E)
+              )
+              * _LN2
+          )
+
+      if num_v_blocks_padded > num_v_blocks:
+
+        @pl.when(v_index < num_v_blocks)
+        def run_unpadded_v():
+          run_active_v_step()
+
+      else:
+        run_active_v_step()
+
       def perform_loss_reduction():
         loss_ref[...] += lse_ref[...]
+
+      if not split_v_across_cores:
+        pl.when(
+            jnp.logical_and(
+                v_index == num_v_blocks - 1, h_index == num_h_blocks - 1
+            )
+        )(perform_loss_reduction)
 
     get_h_ds = lambda k: pl.ds(
         k * h_block_size, jnp.minimum(h_block_size, h_dim - k * h_block_size)
     )
-    get_v_ds = lambda j: pl.ds(
-        j * v_block_size, jnp.minimum(v_block_size, v_dim - j * v_block_size)
-    )
+
+    def get_v_ds(j):
+      j_clamped = (
+          jnp.minimum(j, num_v_blocks - 1)
+          if num_v_blocks_padded > num_v_blocks
+          else j
+      )
+      return pl.ds(
+          j_clamped * v_block_size,
+          jnp.minimum(v_block_size, v_dim - j_clamped * v_block_size),
+      )
+
+    if split_v_across_cores:
+      loss_out_spec = pl.BlockSpec(
+          (None, pl.BoundedSlice(b_block_size)),
+          lambda i, j, k: (c_index, get_b_ds(i)),
+          memory_space=pltpu.VMEM,
+      )
+      lse_out_spec = pl.BlockSpec(
+          (None, pl.BoundedSlice(b_block_size)),
+          lambda i, j, k: (c_index, get_b_ds(i)),
+          memory_space=pltpu.VMEM,
+      )
+      w_in_spec = pl.BlockSpec(
+          (pl.BoundedSlice(h_block_size), pl.BoundedSlice(v_block_size)),
+          lambda i, j, k: (
+              get_h_ds(k),
+              get_v_ds(c_index * num_v_blocks_per_core + j),
+          ),
+          memory_space=pltpu.VMEM,
+      )
+    else:
+      loss_out_spec = pl.BlockSpec(
+          (pl.BoundedSlice(b_block_size),),
+          lambda i, j, k: (get_b_ds(i),),
+          memory_space=pltpu.VMEM,
+      )
+      lse_out_spec = pl.BlockSpec(
+          (pl.BoundedSlice(b_block_size),),
+          lambda i, j, k: (get_b_ds(i),),
+          memory_space=pltpu.VMEM,
+      )
+      w_in_spec = pl.BlockSpec(
+          (pl.BoundedSlice(h_block_size), pl.BoundedSlice(v_block_size)),
+          lambda i, j, k: (get_h_ds(k), get_v_ds(j)),
+          memory_space=pltpu.VMEM,
+      )
 
     pltpu.emit_pipeline(
         fwd_pipeline,
-        grid=(num_b_blocks, num_v_blocks, num_h_blocks),
+        grid=(num_b_blocks, num_v_blocks_per_core, num_h_blocks),
         in_specs=[
             pl.BlockSpec(
                 (pl.BoundedSlice(b_block_size), pl.BoundedSlice(h_block_size)),
                 lambda i, j, k: (get_b_ds(i), get_h_ds(k)),
                 memory_space=pltpu.VMEM,
-            ),  # x
+            ),
             pl.BlockSpec(
                 (pl.BoundedSlice(b_block_size),),
                 lambda i, j, k: (get_b_ds(i),),
                 memory_space=pltpu.VMEM,
-            ),  # labels
-            pl.BlockSpec(
-                (pl.BoundedSlice(h_block_size), pl.BoundedSlice(v_block_size)),
-                lambda i, j, k: (get_h_ds(k), get_v_ds(j)),
-                memory_space=pltpu.VMEM,
-            ),  # w
+            ),
+            w_in_spec,
         ],
         out_specs=[
-            loss_out_spec,  # loss
-            lse_out_spec,  # lse
+            loss_out_spec,
+            lse_out_spec,
         ],
-        core_axis_name="core",
+        core_axis_name=None if split_v_across_cores else "core",
         dimension_semantics=(
             pltpu.PARALLEL,
             pltpu.ARBITRARY,
@@ -974,7 +1361,13 @@ def linear_softmax_cross_entropy_loss_forward_pallas_kernel(
         scratches=(xw_tiled_ref,),
     )
 
-  loss, lse = fwd_kernel(x, labels, w)  # pylint: disable=unpacking-non-sequence
+  if split_v_across_cores:
+    # pylint: disable-next=unpacking-non-sequence
+    neg_tgt_per_core, lse_per_core = fwd_kernel(x, labels, w)
+    lse = jax.scipy.special.logsumexp(lse_per_core, axis=0)
+    loss = jnp.sum(neg_tgt_per_core, axis=0) + lse
+  else:
+    loss, lse = fwd_kernel(x, labels, w)  # pylint: disable=unpacking-non-sequence
   if reduction == "sum":
     return jnp.sum(loss), lse
   elif reduction == "mean":
@@ -1043,7 +1436,7 @@ def linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
   if w.dtype == jnp.float16:
     w = w.astype(preferred_element_type)
 
-  h_dim = x.shape[-1]
+  _, h_dim = x.shape
   v_dim = w.shape[1]
 
   # Constrain the memory spaces for x, labels, and w to prevent OOB accesses
@@ -1069,7 +1462,7 @@ def linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
 
 
 def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
-    dout: Real[Array, "B"],
+    dout: Real[Array, "B"] | Real[Array, "1"],
     x: Real[Array, "B H"],
     labels: Integer[Array, "B"],
     w: Real[Array, "H V"],
@@ -1083,11 +1476,12 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
     h_block_size: int,
     v_block_size: int,
     buffer_count: tuple[int, int] | int = (2, 2),
+    dout_is_scalar: bool = False,
 ) -> tuple[Real[Array, "B H"], Real[Array, "H V"]]:
   """Pallas kernel for the backward pass of Linear Softmax Cross-Entropy Loss.
 
   Args:
-    dout: Gradient of the loss (b_dim,).
+    dout: Gradient of the loss, shape (b_dim,) in HBM or (1,) in SMEM.
     x: Input activations `x` (b_dim, h_dim).
     labels: Ground truth labels (b_dim,).
     w: LM Head projection weights `w` (h_dim, v_dim).
@@ -1100,6 +1494,7 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
     h_block_size: Block size for hidden dimension.
     v_block_size: Block size for vocabulary dimension.
     buffer_count: The buffer count configuration for input/output buffering.
+    dout_is_scalar: Whether `dout` is a `(1,)` scalar tensor in SMEM.
 
   Returns:
     A tuple of (x_grad, w_grad).
@@ -1116,23 +1511,41 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
   else:
     num_cores = 1
   num_v_blocks_per_core = num_v_blocks // num_cores
-  num_v_steps = num_v_blocks_per_core + 1
+  single_w_h1 = _is_single_w_h1(
+      h_dim, h_block_size, pltpu.get_tpu_info().generation
+  )
+  num_v_steps = (
+      num_v_blocks_per_core if single_w_h1 else (num_v_blocks_per_core + 1)
+  )
+  use_exact_w_grad = num_v_blocks == num_v_blocks_unpadded
 
   out_type = [
+      jax.ShapeDtypeStruct((num_cores, b_dim, h_dim), dtype=jnp.float32),
       jax.ShapeDtypeStruct(
-          (num_cores, b_dim, h_dim), dtype=jnp.float32
-      ),  # x_grad
-      jax.ShapeDtypeStruct(
-          (h_dim, num_v_blocks * v_block_size), dtype=jnp.float32
-      ),  # w_grad
+          (
+              h_dim,
+              v_dim if use_exact_w_grad else num_v_blocks * v_block_size,
+          ),
+          dtype=jnp.float32,
+      ),
   ]
+  cost_dout = (
+      jax.ShapeDtypeStruct((b_dim,), dtype=dout.dtype)
+      if dout_is_scalar
+      else dout
+  )
   cost_estimate = linear_softmax_cross_entropy_loss_bwd_cost_estimate(
-      dout=dout,
+      dout=cost_dout,
       x=x,
       labels=labels,
       w=w,
       lse=lse,
-      out_type=out_type,
+      out_type=[
+          out_type[0],
+          jax.ShapeDtypeStruct(
+              (h_dim, num_v_blocks * v_block_size), dtype=jnp.float32
+          ),
+      ],
   )
 
   @pl.kernel(
@@ -1140,11 +1553,12 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
       mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=num_cores),
       scratch_types=(
           pltpu.VMEM(
-              (2, b_block_size, v_block_size), dtype=jnp.float32
-          ),  # xw_scratch
+              (1 if single_w_h1 else 2, b_block_size, v_block_size),
+              dtype=jnp.float32,
+          ),
       ),
       compiler_params=pltpu.CompilerParams(
-          vmem_limit_bytes=_get_vmem_limit_bytes(),
+          vmem_limit_bytes=_get_vmem_limit_bytes(fraction=0.95),
           disable_bounds_checks=True,
       ),
       cost_estimate=cost_estimate,
@@ -1184,32 +1598,30 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
       )
 
     def get_v_ds_w_grad(j: jax.Array | int) -> pl.Slice:
+      if use_exact_w_grad:
+        return get_v_ds_w(j)
       return pl.ds(j * v_block_size, v_block_size)
 
-    in_specs = [
-        pl.BlockSpec(  # dout
-            (pl.BoundedSlice(b_block_size),),
-            lambda i, j, k: (get_b_ds(i),),
-            memory_space=pltpu.VMEM,
-        ),
-        pl.BlockSpec(  # x
+    def get_w_v_h_index(j: jax.Array | int, k: jax.Array | int):
+      if num_h_blocks == 1:
+        return k
+      return jnp.where(j < num_v_blocks_per_core, k, num_h_blocks - 1)
+
+    core_in_specs = [
+        pl.BlockSpec(
             (pl.BoundedSlice(b_block_size), pl.BoundedSlice(h_block_size)),
             lambda i, j, k: (get_b_ds(i), get_h_ds(k)),
             memory_space=pltpu.VMEM,
         ),
-        pl.BlockSpec(  # labels
+        pl.BlockSpec(
             (pl.BoundedSlice(b_block_size),),
             lambda i, j, k: (get_b_ds(i),),
             memory_space=pltpu.VMEM,
         ),
-        # Notes for w_v and w_vm1:
-        # - V is split across cores
-        # - We have one extra V block for additional pipelining in
-        #   the v dimension.
-        pl.BlockSpec(  # w_v
+        pl.BlockSpec(
             (pl.BoundedSlice(h_block_size), pl.BoundedSlice(v_block_size)),
             lambda i, j, k: (
-                get_h_ds(k),
+                get_h_ds(get_w_v_h_index(j, k)),
                 get_v_ds_w(
                     c_index * num_v_blocks_per_core
                     + jnp.minimum(j, num_v_blocks_per_core - 1),
@@ -1217,24 +1629,44 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
             ),
             memory_space=pltpu.VMEM,
         ),
-        pl.BlockSpec(  # w_vm1
-            (pl.BoundedSlice(h_block_size), pl.BoundedSlice(v_block_size)),
-            lambda i, j, k: (
-                get_h_ds(k),
-                get_v_ds_w(
-                    c_index * num_v_blocks_per_core + jnp.maximum(0, j - 1),
-                ),
-            ),
-            memory_space=pltpu.VMEM,
-        ),
-        pl.BlockSpec(  # lse
+    ]
+    if not single_w_h1:
+      core_in_specs.append(
+          pl.BlockSpec(
+              (
+                  pl.BoundedSlice(h_block_size),
+                  pl.BoundedSlice(v_block_size),
+              ),
+              lambda i, j, k: (
+                  get_h_ds(k),
+                  get_v_ds_w(
+                      c_index * num_v_blocks_per_core + jnp.maximum(0, j - 1),
+                  ),
+              ),
+              memory_space=pltpu.VMEM,
+          )
+      )
+    core_in_specs.append(
+        pl.BlockSpec(
             (pl.BoundedSlice(b_block_size),),
             lambda i, j, k: (get_b_ds(i),),
             memory_space=pltpu.VMEM,
-        ),
-    ]
+        )
+    )
+    if dout_is_scalar:
+      in_specs = core_in_specs
+    else:
+      in_specs = [
+          pl.BlockSpec(
+              (pl.BoundedSlice(b_block_size),),
+              lambda i, j, k: (get_b_ds(i),),
+              memory_space=pltpu.VMEM,
+          ),
+          *core_in_specs,
+      ]
+
     out_specs = [
-        pl.BlockSpec(  # x_grad
+        pl.BlockSpec(
             (
                 None,
                 pl.BoundedSlice(b_block_size),
@@ -1243,245 +1675,319 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
             lambda i, j, k: (c_index, get_b_ds(i), get_h_ds(k)),
             memory_space=pltpu.VMEM,
         ),
-        pl.BlockSpec(  # w_grad
+        pl.BlockSpec(
             (pl.BoundedSlice(h_block_size), pl.BoundedSlice(v_block_size)),
             lambda i, j, k: (
                 get_h_ds(k),
                 get_v_ds_w_grad(
-                    c_index * num_v_blocks_per_core + jnp.maximum(0, j - 1)
+                    c_index * num_v_blocks_per_core
+                    + (j if single_w_h1 else jnp.maximum(0, j - 1))
                 ),
             ),
             memory_space=pltpu.VMEM,
         ),
     ]
-    x_grad_revisit = None if num_h_blocks == 1 else num_h_blocks
-    # Within a B block, w_grad visits block 0 at v_step 0 and v_step 1.
-    # v_step 0 does not write to w_grad, so that recurrence is content-benign.
-    # The first real write is at v_step 1, and the block recurs at v_step 0 of
-    # the next B block, exactly num_v_blocks_per_core * num_h_blocks steps
-    # later.
-    w_grad_revisit = (
-        None if num_b_blocks == 1 else num_v_blocks_per_core * num_h_blocks
+    out_only_buf_count = (
+        buffer_count if isinstance(buffer_count, int) else buffer_count[1]
     )
-    x_grad_buffer_count = _safe_input_output_buffer_count(
-        buffer_count, x_grad_revisit
+    if num_h_blocks == 1:
+      x_grad_alloc = pltpu.BufferedRef.output(
+          out_specs[0],
+          jnp.float32,
+          buffer_count=1 if num_b_blocks == 1 else out_only_buf_count,
+      )
+    else:
+      x_grad_alloc = pltpu.BufferedRef.input_output(
+          out_specs[0],
+          jnp.float32,
+          buffer_count=_safe_input_output_buffer_count(
+              buffer_count, num_h_blocks
+          ),
+      )
+    if num_b_blocks == 1 and num_h_blocks == 1:
+      w_grad_alloc = pltpu.BufferedRef.output(
+          out_specs[1],
+          jnp.float32,
+          buffer_count=(
+              1 if num_v_blocks_per_core == 1 else out_only_buf_count
+          ),
+      )
+    else:
+      w_grad_revisit = _w_grad_revisit_distance(
+          num_b_blocks, num_h_blocks, num_v_blocks_per_core
+      )
+      w_grad_alloc = pltpu.BufferedRef.input_output(
+          out_specs[1],
+          jnp.float32,
+          buffer_count=_safe_input_output_buffer_count(
+              buffer_count, w_grad_revisit
+          ),
+      )
+    core_in_dtypes = (
+        [x.dtype, labels.dtype, w.dtype, lse.dtype]
+        if single_w_h1
+        else [x.dtype, labels.dtype, w.dtype, w.dtype, lse.dtype]
     )
-    w_grad_buffer_count = _safe_input_output_buffer_count(
-        buffer_count, w_grad_revisit
+    in_dtypes = (
+        core_in_dtypes if dout_is_scalar else [dout.dtype, *core_in_dtypes]
     )
     inner_allocs = [
-        pltpu.BufferedRef.input(in_specs[0], dout.dtype),
-        pltpu.BufferedRef.input(in_specs[1], x.dtype),
-        pltpu.BufferedRef.input(in_specs[2], labels.dtype),
-        pltpu.BufferedRef.input(in_specs[3], w.dtype),
-        pltpu.BufferedRef.input(in_specs[4], w.dtype),
-        pltpu.BufferedRef.input(in_specs[5], lse.dtype),
-        pltpu.BufferedRef.input_output(
-            out_specs[0],
-            jnp.float32,
-            buffer_count=x_grad_buffer_count,
+        *(
+            pltpu.BufferedRef.input(spec, dt)
+            for spec, dt in zip(in_specs, in_dtypes)
         ),
-        pltpu.BufferedRef.input_output(
-            out_specs[1],
-            jnp.float32,
-            buffer_count=w_grad_buffer_count,
-        ),
+        x_grad_alloc,
+        w_grad_alloc,
     ]
 
-    def bwd_pipeline(
-        step,
-        dout_ref,
-        x_ref,
-        labels_ref,
-        w_v_ref,
-        w_vm1_ref,
-        lse_ref,
-        x_grad_ref,
-        w_grad_ref,
-        xw_scratch_ref,
-    ):
+    def bwd_pipeline(step, *refs):
+      if dout_is_scalar:
+        dout_ref = None
+        rest = refs
+      else:
+        dout_ref, *rest = refs
+      if single_w_h1:
+        (
+            x_ref,
+            labels_ref,
+            w_v_ref,
+            lse_ref,
+            x_grad_ref,
+            w_grad_ref,
+            xw_scratch_ref,
+        ) = rest
+        w_vm1_ref = w_v_ref
+      else:
+        (
+            x_ref,
+            labels_ref,
+            w_v_ref,
+            w_vm1_ref,
+            lse_ref,
+            x_grad_ref,
+            w_grad_ref,
+            xw_scratch_ref,
+        ) = rest
       b_index, v_step, h_index = step.index
       global_v = c_index * num_v_blocks_per_core + v_step
       v_vm1 = jnp.maximum(0, v_step - 1)
       global_v_vm1 = c_index * num_v_blocks_per_core + v_vm1
-      v_buf_idx = v_step % 2
-      vm1_buf_idx = (v_step - 1) % 2
+      v_buf_idx = 0 if single_w_h1 else (v_step % 2)
+      vm1_buf_idx = 0 if single_w_h1 else (1 - v_buf_idx)
 
-      # 1. Forward logit accumulation for next tile (v_step)
-      # Was: @pl.when(v_step < num_v_blocks_per_core)
-      # Note: we let this run on the last V block even though it'll be garbage.
-      with jax.named_scope("calculate_xw"):
-        calculate_xw_tiled(
+      rem_b = b_dim % b_block_size
+      rem_h = h_dim % h_block_size
+      rem_v = v_dim % v_block_size
+
+      def get_clean_x():
+        return _read_masked_x(
             x_ref,
-            w_v_ref,
-            xw_scratch_ref.at[v_buf_idx],
             b_index=b_index,
             h_index=h_index,
-            v_index=global_v,
             num_b_blocks=num_b_blocks,
             num_h_blocks=num_h_blocks,
-            num_v_blocks=num_v_blocks,
-            b_dim=b_dim,
-            h_dim=h_dim,
-            v_dim=v_dim,
-            preferred_element_type=preferred_element_type,
+            rem_b=rem_b,
+            rem_h=rem_h,
         )
 
-      # 2. Compute Softmax and store s = -labels*dout + softmax(x@w)*dout to
-      # xw_scratch_ref[v_buf_idx] when forward accumulation finishes on H
+      def get_clean_w_v():
+        return _read_masked_w(
+            w_v_ref,
+            h_index=h_index,
+            v_index=global_v,
+            num_h_blocks=num_h_blocks,
+            num_v_blocks_unpadded=num_v_blocks_unpadded,
+            rem_h=rem_h,
+            rem_v=rem_v,
+        )
+
       @jax.named_scope("compute_s")
       def compute_s():
         lse_val = lse_ref[...]
-        if b_dim % b_block_size != 0:
-          rem_b = b_dim % b_block_size
-          row_idx = jax.lax.broadcasted_iota(
-              jnp.int32, lse_val.shape, dimension=0
-          )
-          lse_val = jnp.where(
-              (b_index == num_b_blocks - 1) & (row_idx >= rem_b),
-              jnp.inf,
-              lse_val,
-          )
-
-        # 1. Broadcast dout once to avoid redundant vector staging registers
-        dout_val = dout_ref[...][:, None]
-
-        # 2. Compute probabilities: prob = exp(xw - lse)
-        prob = jnp.exp(xw_scratch_ref[v_buf_idx] - lse_val[:, None])
-
-        # 3. In-kernel target gradient subtraction: (prob - 1.0) * dout for
-        # targets
         labels_adjusted = labels_ref[...] - global_v * v_block_size
+        dout_val = dout_hbm_ref[0] if dout_ref is None else dout_ref[...]
+
         col_idx = jax.lax.broadcasted_iota(
             jnp.int32, (1, v_block_size), dimension=1
         )
-        is_target = col_idx == labels_adjusted[:, None]
-        prob_sub = jnp.where(is_target, prob - 1.0, prob)
-        s_val = prob_sub * dout_val
-
-        # 4. Zero out padding elements only when dimensions are not aligned
-        if b_dim % b_block_size != 0:
-          rem_b = b_dim % b_block_size
-          row_idx = jax.lax.broadcasted_iota(
-              jnp.int32, (b_block_size, 1), dimension=0
-          )
-          s_val = jnp.where(
-              (b_index == num_b_blocks - 1) & (row_idx >= rem_b),
-              0.0,
+        scale = dout_val if dout_is_scalar else dout_val[:, None]
+        prob = jnp.exp2((xw_scratch_ref[v_buf_idx] - lse_val[:, None]) * _LOG2E)
+        s_val = (
+            jnp.where(col_idx == labels_adjusted[:, None], prob - 1.0, prob)
+            * scale
+        )
+        if rem_b:
+          # Mask in 2D via _mask_rows_and_cols to zero OOB batch rows (including
+          # any NaN/inf from garbage OOB lse/dout entries) without an
+          # unsupported Mosaic 1D->2D i1 reshape.
+          s_val = _mask_rows_and_cols(
               s_val,
+              mask_rows=_is_last_block(b_index, num_b_blocks),
+              rem_rows=rem_b,
           )
-        if v_dim % v_block_size != 0 or num_v_blocks * v_block_size > v_dim:
-          s_val = jnp.where(
-              (global_v * v_block_size + col_idx) >= v_dim,
-              0.0,
-              s_val,
-          )
-
+        if rem_v or num_v_blocks > num_v_blocks_unpadded:
+          oob_v = (global_v * v_block_size + col_idx) >= v_dim
+          s_val = jnp.where(oob_v, 0.0, s_val)
         xw_scratch_ref[v_buf_idx] = s_val
 
-      # was: @pl.when((h_index == num_h_blocks - 1) &
-      #               (v_step < num_v_blocks_per_core))
-      # Note: we let this run on the last V block even though it'll be garbage.
+      if single_w_h1:
+        if num_v_blocks_per_core > 1 or num_v_blocks > num_v_blocks_unpadded:
+
+          @pl.when(v_step == 0)
+          def zero_x_grad_h1():
+            x_grad_ref[...] = jnp.zeros_like(x_grad_ref)
+
+        def _fused_h1_step():
+          if num_b_blocks > 1:
+
+            @pl.when(b_index == 0)
+            def zero_w_grad_h1():
+              w_grad_ref[...] = jnp.zeros_like(w_grad_ref)
+
+          x_clean = get_clean_x()
+          w_clean = get_clean_w_v()
+          with jax.named_scope("calculate_xw"):
+            xw_scratch_ref.at[0][...] = jax.lax.dot_general(
+                x_clean,
+                w_clean,
+                dimension_numbers=(((1,), (0,)), ((), ())),
+                preferred_element_type=preferred_element_type,
+            )
+          compute_s()
+          s_cur = xw_scratch_ref.at[0][...]
+          if num_b_blocks == 1:
+            w_grad_ref[...] = jax.lax.dot_general(
+                x_clean, s_cur, (((0,), (0,)), ((), ()))
+            )
+          else:
+            w_grad_ref[...] += jax.lax.dot_general(
+                x_clean, s_cur, (((0,), (0,)), ((), ()))
+            )
+          if (
+              num_v_blocks_per_core == 1
+              and num_v_blocks == num_v_blocks_unpadded
+          ):
+            x_grad_ref[...] = jax.lax.dot_general(
+                s_cur, w_clean, (((1,), (1,)), ((), ()))
+            )
+          else:
+            x_grad_ref[...] += jax.lax.dot_general(
+                s_cur, w_clean, (((1,), (1,)), ((), ()))
+            )
+
+        if num_v_blocks > num_v_blocks_unpadded:
+
+          @pl.when(global_v < num_v_blocks_unpadded)
+          def _run_fused_h1():
+            _fused_h1_step()
+
+        else:
+          _fused_h1_step()
+        return
       if num_h_blocks == 1:
+        with jax.named_scope("calculate_xw"):
+          xw_scratch_ref.at[v_buf_idx][...] = jax.lax.dot_general(
+              get_clean_x(),
+              get_clean_w_v(),
+              dimension_numbers=(((1,), (0,)), ((), ())),
+              preferred_element_type=preferred_element_type,
+          )
         compute_s()
       else:
-        jax.lax.cond(
-            (h_index == num_h_blocks - 1) & (v_step < num_v_blocks_per_core),
-            compute_s,
-            lambda: None,
-        )
+        active_fwd = v_step < num_v_blocks_per_core
+        if num_v_blocks > num_v_blocks_unpadded:
+          active_fwd = active_fwd & (global_v < num_v_blocks_unpadded)
 
-      @jax.named_scope("get_clean_x")
-      def get_clean_x():
-        """Zeros out out-of-bounds padding elements in x_ref in VMEM."""
-        x_val = x_ref[...]
-        if b_dim % b_block_size != 0:
-          rem_b = b_dim % b_block_size
-          row_idx = jax.lax.broadcasted_iota(
-              dtype=jnp.int32, shape=(b_block_size, 1), dimension=0
-          )
-          x_val = jnp.where(
-              (b_index == num_b_blocks - 1) & (row_idx >= rem_b),
-              0.0,
-              x_val,
-          )
-        if h_dim % h_block_size != 0:
-          rem_h = h_dim % h_block_size
-          col_idx = jax.lax.broadcasted_iota(
-              dtype=jnp.int32, shape=(1, h_block_size), dimension=1
-          )
-          x_val = jnp.where(
-              (h_index == num_h_blocks - 1) & (col_idx >= rem_h),
-              0.0,
-              x_val,
-          )
-        return x_val
+        @pl.when(active_fwd)
+        @jax.named_scope("calculate_xw")
+        def run_fwd_recompute():
+          @pl.when(h_index == 0)
+          def zero_bwd_xw():
+            xw_scratch_ref.at[v_buf_idx][...] = jnp.zeros_like(
+                xw_scratch_ref.at[v_buf_idx]
+            )
 
-      @jax.named_scope("get_clean_w_vm1")
-      def get_clean_w_vm1():
-        """Zeros out out-of-bounds padding elements in w_vm1_ref in VMEM."""
-        w_val = w_vm1_ref[...]
-        if h_dim % h_block_size != 0:
-          rem_h = h_dim % h_block_size
-          row_idx = jax.lax.broadcasted_iota(
-              dtype=jnp.int32, shape=(h_block_size, 1), dimension=0
+          xw_scratch_ref.at[v_buf_idx][...] += jax.lax.dot_general(
+              get_clean_x(),
+              get_clean_w_v(),
+              dimension_numbers=(((1,), (0,)), ((), ())),
+              preferred_element_type=preferred_element_type,
           )
-          w_val = jnp.where(
-              (h_index == num_h_blocks - 1) & (row_idx >= rem_h),
-              0.0,
-              w_val,
+
+        @pl.when(active_fwd & (h_index == num_h_blocks - 1))
+        def run_compute_s():
+          compute_s()
+
+      @pl.when(v_step > 0)
+      @jax.named_scope("bwd_grads")
+      def bwd_grads():
+        if num_v_blocks_per_core > 1 or num_v_blocks > num_v_blocks_unpadded:
+
+          @pl.when(v_step == 1)
+          def zero_x_grad():
+            x_grad_ref[...] = jnp.zeros_like(x_grad_ref)
+
+        def compute_valid_grads():
+          if num_b_blocks > 1:
+
+            @pl.when(b_index == 0)
+            def zero_w_grad():
+              w_grad_ref[...] = jnp.zeros_like(w_grad_ref)
+
+          w_vm1_val = _read_masked_w(
+              w_vm1_ref,
+              h_index=h_index,
+              v_index=global_v_vm1,
+              num_h_blocks=num_h_blocks,
+              num_v_blocks_unpadded=num_v_blocks_unpadded,
+              rem_h=rem_h,
+              rem_v=rem_v,
           )
-        if v_dim % v_block_size != 0 or num_v_blocks * v_block_size > v_dim:
-          col_idx = jax.lax.broadcasted_iota(
-              dtype=jnp.int32, shape=(1, v_block_size), dimension=1
-          )
-          w_val = jnp.where(
-              (global_v_vm1 * v_block_size + col_idx) >= v_dim,
-              0.0,
-              w_val,
-          )
-        return w_val
 
-      # 3. Gradient calculation for current tile (v_step - 1)
-      # Init W gradient
-      @pl.when((v_step > 0) & (b_index == 0))
-      @jax.named_scope("init_w_grad")
-      def init_w_grad():
-        w_grad_ref[...] = jax.lax.dot_general(
-            get_clean_x(),
-            xw_scratch_ref.at[vm1_buf_idx][...],
-            (((0,), (0,)), ((), ())),
-        )
+          if num_b_blocks == 1:
+            w_grad_ref[...] = jax.lax.dot_general(
+                get_clean_x(),
+                xw_scratch_ref.at[vm1_buf_idx][...],
+                (((0,), (0,)), ((), ())),
+            )
+          else:
+            w_grad_ref[...] += jax.lax.dot_general(
+                get_clean_x(),
+                xw_scratch_ref.at[vm1_buf_idx][...],
+                (((0,), (0,)), ((), ())),
+            )
 
-      # Init X gradient
-      @pl.when(v_step == 1)
-      @jax.named_scope("init_x_grad")
-      def init_x_grad():
-        x_grad_ref[...] = jax.lax.dot_general(
-            xw_scratch_ref.at[vm1_buf_idx][...],
-            get_clean_w_vm1(),
-            (((1,), (1,)), ((), ())),
-        )
+          if (
+              num_v_blocks_per_core == 1
+              and num_v_blocks == num_v_blocks_unpadded
+          ):
+            x_grad_ref[...] = jax.lax.dot_general(
+                xw_scratch_ref.at[vm1_buf_idx][...],
+                w_vm1_val,
+                (((1,), (1,)), ((), ())),
+            )
+          else:
+            x_grad_ref[...] += jax.lax.dot_general(
+                xw_scratch_ref.at[vm1_buf_idx][...],
+                w_vm1_val,
+                (((1,), (1,)), ((), ())),
+            )
 
-      # Accumulate W grad on B dimension
-      @pl.when((v_step > 0) & (b_index != 0))
-      @jax.named_scope("accumulate_w_grad")
-      def accumulate_w_grad():
-        w_grad_ref[...] += jax.lax.dot_general(
-            get_clean_x(),
-            xw_scratch_ref.at[vm1_buf_idx][...],
-            (((0,), (0,)), ((), ())),
-        )
+        if num_v_blocks > num_v_blocks_unpadded:
 
-      # Accumulate X grad on V dimension
-      @pl.when(v_step > 1)
-      @jax.named_scope("accumulate_x_grad")
-      def accumulate_x_grad():
-        x_grad_ref[...] += jax.lax.dot_general(
-            xw_scratch_ref.at[vm1_buf_idx][...],
-            get_clean_w_vm1(),
-            (((1,), (1,)), ((), ())),
-        )
+          @pl.when(global_v_vm1 < num_v_blocks_unpadded)
+          def run_valid_grads():
+            compute_valid_grads()
+
+        else:
+          compute_valid_grads()
+
+    pipeline_hbm_args = (
+        (() if dout_is_scalar else (dout_hbm_ref,))
+        + (x_hbm_ref, labels_hbm_ref, w_hbm_ref)
+        + (() if single_w_h1 else (w_hbm_ref,))
+        + (lse_hbm_ref, x_grad_hbm_ref, w_grad_hbm_ref)
+    )
 
     def run_pipeline(allocations):
       pltpu.emit_pipeline(
@@ -1496,14 +2002,7 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
           ),
           _explicit_indices=True,
       )(
-          dout_hbm_ref,
-          x_hbm_ref,
-          labels_hbm_ref,
-          w_hbm_ref,
-          w_hbm_ref,
-          lse_hbm_ref,
-          x_grad_hbm_ref,
-          w_grad_hbm_ref,
+          *pipeline_hbm_args,
           scratches=(xw_scratch_ref,),
           allocations=allocations,
       )
@@ -1512,8 +2011,11 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
 
   # pylint: disable-next=unpacking-non-sequence
   x_grad_blocks, w_grad = bwd_kernel(dout, x, labels, w, lse)
-  x_grad = jnp.sum(x_grad_blocks, axis=0)
-  w_grad = w_grad[:, :v_dim]
+  x_grad = (
+      x_grad_blocks[0] if num_cores == 1 else jnp.sum(x_grad_blocks, axis=0)
+  )
+  if w_grad.shape[1] != v_dim:
+    w_grad = w_grad[:, :v_dim]
   return x_grad, w_grad
 
 
@@ -1586,16 +2088,27 @@ def linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
   if w.dtype == jnp.float16:
     w = w.astype(preferred_element_type)
 
-  # Prepare dout array of shape (B,) for all reduction modes.
   b_dim = x.shape[0]
+  dout_is_scalar = reduction in ("sum", "mean")
   if reduction == "sum":
-    dout_scalar = jnp.squeeze(jnp.asarray(dout, dtype=preferred_element_type))
-    dout_array = jnp.broadcast_to(dout_scalar, (b_dim,))
+    dout_arg = jnp.reshape(
+        jnp.asarray(dout, dtype=preferred_element_type), (1,)
+    )
+    dout_arg = pltpu.with_memory_space_constraint(
+        dout_arg, memory_space=pltpu.SMEM
+    )
   elif reduction == "mean":
-    dout_scalar = jnp.squeeze(jnp.asarray(dout, dtype=preferred_element_type))
-    dout_array = jnp.broadcast_to(dout_scalar / b_dim, (b_dim,))
+    dout_arg = jnp.reshape(
+        jnp.asarray(dout, dtype=preferred_element_type) / b_dim, (1,)
+    )
+    dout_arg = pltpu.with_memory_space_constraint(
+        dout_arg, memory_space=pltpu.SMEM
+    )
   else:
-    dout_array = jnp.asarray(dout, dtype=preferred_element_type)
+    dout_arg = jnp.asarray(dout, dtype=preferred_element_type)
+    dout_arg = pltpu.with_memory_space_constraint(
+        dout_arg, memory_space=pltpu.HBM
+    )
 
   h_dim = x.shape[-1]
   v_dim = w.shape[1]
@@ -1608,7 +2121,7 @@ def linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
   # Backward
   # pylint: disable-next=unpacking-non-sequence
   x_grad, w_grad = linear_softmax_cross_entropy_loss_backward_pallas_kernel(
-      dout_array,
+      dout_arg,
       x,
       labels,
       w,
@@ -1621,6 +2134,7 @@ def linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
       h_block_size=h_block_size,
       v_block_size=v_block_size,
       buffer_count=buffer_count,
+      dout_is_scalar=dout_is_scalar,
   )
 
   # There is no gradient for the labels

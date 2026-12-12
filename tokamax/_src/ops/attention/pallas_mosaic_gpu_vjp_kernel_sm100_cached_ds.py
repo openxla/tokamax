@@ -493,7 +493,9 @@ def _get_dkv_scratch_shapes(
       smem=_DkvSmem(
           # K/V are dead once the Q loop ends, so dK and dV epilogues alias them
           # sequentially (guarded by `dk_epi_done`) to fit SMEM capacity.
-          kv_epi_smems=plgpu.RefUnion((k_ref, v_ref), dk_epi_ref, dv_epi_ref),
+          kv_epi_smems=mgpu_lib.RefUnion(
+              (k_ref, v_ref), dk_epi_ref, dv_epi_ref
+          ),
           q_s_smem=_tiled_smem((tile_q, head_dim), q_dtype),
           do_dp_smem=_tiled_smem((tile_q, head_dim_out), dout_dtype),
           q_dk_smem=_tiled_smem((block_q, tile_d), q_dtype),
@@ -1129,7 +1131,7 @@ def _get_dq_scratch_shapes(
   epi_dtype = jnp.float32 if accumulate_dq else q_dtype
   epi_ref = _tiled_smem((tile_q, head_dim), epi_dtype)
   return dict(
-      pipe_epi_smems=plgpu.RefUnion((ds_ref, k_ref), epi_ref),
+      pipe_epi_smems=mgpu_lib.RefUnion((ds_ref, k_ref), epi_ref),
       dq_tmem=plgpu.TMEM((tile_q, head_dim), jnp.float32, collective=True),
       barriers=_DqBarriers(
           ds_produced=plgpu.Barrier(num_barriers=num_stages),

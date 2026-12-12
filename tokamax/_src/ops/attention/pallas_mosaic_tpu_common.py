@@ -84,6 +84,14 @@ def check_inputs_support(
     raise NotImplementedError(
         "Causal offset and window size are not supported."
     )
+  if (
+      mask.bool_mask is not None
+      and mask.bool_mask.ndim >= 3
+      and mask.bool_mask.shape[-3] != 1
+  ):
+    raise NotImplementedError(
+        "Only num_mask_heads=1 is supported with a boolean mask."
+    )
 
 
 def build_splash_kernel(

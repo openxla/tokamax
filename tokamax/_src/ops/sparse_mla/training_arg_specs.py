@@ -27,7 +27,12 @@ ShapeDtype = jax.ShapeDtypeStruct
 
 
 class _DistinctTopKInitializer(jax.ShapeDtypeStruct, numerics.ArrayInitializer):
-  """Initializes `[B, T, K]` int32 indices with distinct keys per query row."""
+  """Initializes `[B, T, K]` int32 indices with distinct keys per query row.
+
+  Attributes:
+    num_keys: Upper bound `S` for sampled key indices in `[0, num_keys)`.
+    sorted_rows: Whether each query's sampled keys are sorted ascending.
+  """
 
   def __init__(
       self,
@@ -100,8 +105,10 @@ def _make_training_argspec(
     name: str | None = None,
 ) -> arg_spec.ArgSpec:
   """Makes a training SparseMLA `ArgSpec` with distinct top-k indices."""
+  if d_rope == 0 and split_q:
+    raise ValueError("split_q requires d_rope > 0.")
   if name is None:
-    q_mode = "split" if split_q else "unified"
+    q_mode = "nope" if d_rope == 0 else ("split" if split_q else "unified")
     name = (
         f"train_b{batch_size}_t{q_len}_s{kv_len}_h{num_heads}"
         f"_k{topk}_d{d_nope}_{d_rope}_{q_mode}"
@@ -119,7 +126,11 @@ def _make_training_argspec(
           if split_q
           else None
       ),
-      "k_rope": ShapeDtype((batch_size, kv_len, d_rope), q_dtype),
+      "k_rope": (
+          ShapeDtype((batch_size, kv_len, d_rope), q_dtype)
+          if d_rope > 0
+          else None
+      ),
       "attention_sinks": (
           ShapeDtype((num_heads,), jnp.float32) if with_sinks else None
       ),
@@ -153,6 +164,15 @@ ARG_SPECS: Final[tuple[arg_spec.ArgSpec, ...]] = (
         d_nope=512,
         d_rope=64,
         split_q=True,
+    ),
+    _make_training_argspec(
+        q_len=16,
+        kv_len=256,
+        num_heads=8,
+        topk=64,
+        d_nope=256,
+        d_rope=0,
+        split_q=False,
     ),
     # Production DSA Stage-2 long-context shapes (32K - 256K).
     _make_training_argspec(

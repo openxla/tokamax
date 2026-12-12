@@ -19,7 +19,8 @@
 #      matmuls and VPU softmax overlap across chunks without spilling MXU
 #      accumulators.
 #   2. Keep `(batch_size, bq_sz, bkv_sz)` tiles whose multi-buffered VMEM
-#      allocations, softmax scratch, and live workspace fit within VMEM.
+#      allocations, softmax scratch, and live workspace fit within VMEM, and
+#      whose SMEM schedule chunk fits within SMEM.
 #   3. Pick the feasible tile with the lowest Roofline latency:
 #      `t_startup + steps * t_overhead + max(t_hbm, steps * (t_mxu + t_vmem))`.
 
@@ -31,12 +32,28 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src.ops.batched_rpa.kernel import configs
+from tokamax._src.ops.batched_rpa.kernel import schedule
 from tokamax._src.ops.batched_rpa.kernel import utils
 
 
 @dataclasses.dataclass(frozen=True)
 class TuningConfig:
-  """Candidate grids and Roofline rates derived from `TpuInfo`."""
+  """Candidate grids and Roofline rates derived from `TpuInfo`.
+
+  Attributes:
+    max_q_chunk_qk_vregs: Max VREGs in one query chunk's `qk` tile, sized to fit
+      the MXU accumulators.
+    vmem_bw_bytes_per_second: Modeled VMEM <-> VREG bandwidth.
+    batch_sizes: Candidate `batch_size` values.
+    prefill_bq_sizes: Candidate prefill `bq_sz` values.
+    vmem_budget_fraction: Fraction of `vmem_limit_bytes` a tile may occupy.
+    max_bkv_size: Upper bound on `bkv_sz`.
+    max_bkv_pages: Upper bound on KV pages per tile (`bkv_sz <= max_bkv_pages *
+      page_size`, floored at one `bkv_sz` step). Each page adds per-lane scalar
+      DMA descriptors, and more than 128 pages spill scalar registers.
+      `page_size >= 32` is unaffected (`128 * 32 == max_bkv_size`).
+    step_overhead_seconds: Fixed per-step latency.
+  """
 
   max_q_chunk_qk_vregs: int
   vmem_bw_bytes_per_second: float
@@ -46,6 +63,7 @@ class TuningConfig:
   vmem_budget_fraction: float = 0.90
   # Caps `bkv_sz` so ragged batches don't pad short sequences to `max_seq_len`.
   max_bkv_size: int = 4096
+  max_bkv_pages: int = 128
   # Per-step SMEM schedule read and DMA dispatch latency in seconds.
   step_overhead_seconds: float = 2.5e-7
 
@@ -87,7 +105,49 @@ def calculate_block_sizes(
     A `(decode_block_sizes, prefill_block_sizes)` tuple.
 
   Raises:
-    ValueError: If no candidate tile fits within `vmem_limit_bytes`.
+    ValueError: If no candidate tile of either pass fits within the VMEM and
+      SMEM limits.
+  """
+  decode_blocks, prefill_blocks = (
+      select_block_sizes(
+          model_cfgs,
+          serve_cfgs,
+          vmem_limit_bytes,
+          mode=mode,
+          decode_query_size=decode_query_size,
+          cfg=cfg,
+      )
+      for mode in (configs.RpaCase.DECODE, configs.RpaCase.MIXED)
+  )
+  return decode_blocks, prefill_blocks
+
+
+def select_block_sizes(
+    model_cfgs: configs.ModelConfigs,
+    serve_cfgs: configs.ServingConfigs,
+    vmem_limit_bytes: int,
+    *,
+    mode: configs.RpaCase,
+    decode_query_size: int = 1,
+    cfg: TuningConfig | None = None,
+) -> configs.BlockSizes:
+  """Selects block sizes for one Batched RPA kernel pass.
+
+  Args:
+    model_cfgs: Static attention head and mask configuration.
+    serve_cfgs: Per-batch sequence, page, and dtype configuration.
+    vmem_limit_bytes: Available per-core VMEM capacity in bytes.
+    mode: Kernel pass to tune: `RpaCase.DECODE`, or `RpaCase.MIXED` /
+      `RpaCase.PREFILL` for prefill.
+    decode_query_size: Query tokens per sequence in the decode pass.
+    cfg: Optional candidate grids and Roofline parameters; derived from
+      `pltpu.get_tpu_info()` when `None`.
+
+  Returns:
+    The minimum Roofline latency block sizes for `mode`.
+
+  Raises:
+    ValueError: If no candidate tile fits within the VMEM and SMEM limits.
   """
   tpu_info = pltpu.get_tpu_info()
   if cfg is None:
@@ -100,39 +160,39 @@ def calculate_block_sizes(
   )
   max_seq_len = max(1, serve_cfgs.pages_per_seq * serve_cfgs.page_size)
 
-  decode_blocks = _select_block_sizes(
+  if mode == configs.RpaCase.DECODE:
+    mode_serve_cfgs = (
+        dataclasses.replace(serve_cfgs, has_page_bitmask=False)
+        if serve_cfgs.has_page_bitmask and decode_query_size == 1
+        else serve_cfgs
+    )
+    num_seqs = serve_cfgs.num_seqs
+    q_len = decode_query_size
+    kv_len = max_seq_len
+  else:
+    mode_serve_cfgs = serve_cfgs
+    # Per-sequence query lengths (`cu_q_lens`) are dynamic on device; at trace
+    # time, approximate prefill by packing `total_q_tokens` into `max_seq_len`
+    # chunks.
+    q_len = min(max(1, serve_cfgs.total_q_tokens), max_seq_len)
+    if serve_cfgs.has_page_bitmask:
+      q_len = min(q_len, 32)
+    num_seqs = min(
+        serve_cfgs.num_seqs, max(1, serve_cfgs.total_q_tokens // q_len)
+    )
+    kv_len = max(q_len, max_seq_len)
+  return _select_block_sizes(
       model_cfgs,
-      serve_cfgs,
+      mode_serve_cfgs,
       layout,
       tpu_info,
       vmem_limit_bytes,
-      num_seqs=serve_cfgs.num_seqs,
-      q_len=decode_query_size,
-      kv_len=max_seq_len,
-      is_decode=True,
+      num_seqs=num_seqs,
+      q_len=q_len,
+      kv_len=kv_len,
+      is_decode=mode == configs.RpaCase.DECODE,
       cfg=cfg,
   )
-
-  # Per-sequence query lengths (`cu_q_lens`) are dynamic on device; approximate
-  # prefill at trace time by packing `total_q_tokens` into `max_seq_len` chunks.
-  prefill_q_len = min(max(1, serve_cfgs.total_q_tokens), max_seq_len)
-  prefill_seqs = min(
-      serve_cfgs.num_seqs, max(1, serve_cfgs.total_q_tokens // prefill_q_len)
-  )
-  prefill_blocks = _select_block_sizes(
-      model_cfgs,
-      serve_cfgs,
-      layout,
-      tpu_info,
-      vmem_limit_bytes,
-      num_seqs=prefill_seqs,
-      q_len=prefill_q_len,
-      kv_len=max(prefill_q_len, max_seq_len),
-      is_decode=False,
-      cfg=cfg,
-  )
-  return decode_blocks, prefill_blocks
-
 
 def _select_block_sizes(
     model_cfgs: configs.ModelConfigs,
@@ -147,18 +207,32 @@ def _select_block_sizes(
     is_decode: bool,
     cfg: TuningConfig,
 ) -> configs.BlockSizes:
-  """Filters VMEM-feasible tiles and returns the min Roofline latency tile."""
+  """Returns the min Roofline latency tile among VMEM/SMEM-feasible tiles."""
   vmem_budget = vmem_limit_bytes * cfg.vmem_budget_fraction
+  max_bkv_size = min(cfg.max_bkv_size, cfg.max_bkv_pages * serve_cfgs.page_size)
   bkv_step = math.lcm(tpu_info.mxu_column_size, serve_cfgs.page_size)
-  max_bkv = min(cfg.max_bkv_size, utils.align_to(kv_len, bkv_step))
+  if serve_cfgs.has_page_bitmask:
+    # The kernel streams one `num_lanes` row of page words per KV tile.
+    max_bkv_size = min(max_bkv_size, layout.num_lanes * serve_cfgs.page_size)
+    if max_bkv_size < bkv_step:
+      bkv_step = math.lcm(layout.num_lanes, serve_cfgs.page_size)
+  max_bkv = min(max_bkv_size, utils.align_to(kv_len, bkv_step))
   bkv_sizes = range(bkv_step, max(bkv_step, max_bkv) + 1, bkv_step)
+  mode = configs.RpaCase.DECODE if is_decode else configs.RpaCase.MIXED
 
   if is_decode:
     bq_sizes = (q_len,)
   else:
-    min_bq = cfg.prefill_bq_sizes[0]
+    prefill_bq_sizes = cfg.prefill_bq_sizes
+    if serve_cfgs.has_page_bitmask:
+      prefill_bq_sizes = tuple(q for q in prefill_bq_sizes if q <= 32)
+      if not prefill_bq_sizes:
+        raise ValueError(
+            "page_bitmask requires at least one prefill_bq_size <= 32."
+        )
+    min_bq = prefill_bq_sizes[0]
     max_bq = max(min_bq, utils.align_to(q_len, min_bq))
-    bq_sizes = tuple(q for q in cfg.prefill_bq_sizes if q <= max_bq)
+    bq_sizes = tuple(q for q in prefill_bq_sizes if q <= max_bq)
 
   feasible: list[configs.BlockSizes] = []
   for batch_size, bq_sz, bkv_sz in itertools.product(
@@ -174,11 +248,22 @@ def _select_block_sizes(
         vmem_budget=vmem_budget,
         cfg=cfg,
     )
-    if estimate_vmem_bytes(layout, serve_cfgs, block) <= vmem_budget:
+    if estimate_vmem_bytes(layout, serve_cfgs, block) > vmem_budget:
+      continue
+    rpa_cfgs = configs.RpaConfigs(
+        block=block,
+        model=model_cfgs,
+        serve=serve_cfgs,
+        mode=mode,
+        vmem_limit_bytes=vmem_limit_bytes,
+    )
+    if schedule.RpaSchedule.fits_in_smem(rpa_cfgs):
       feasible.append(block)
 
   if not feasible:
-    raise ValueError("Cannot find block sizes that fit within VMEM limit.")
+    raise ValueError(
+        "Cannot find block sizes that fit within VMEM and SMEM limits."
+    )
 
   return min(
       feasible,
@@ -279,7 +364,14 @@ def estimate_vmem_bytes(
       * layout.compute_kv_head_dim
       * (k_bits + v_bits)
   ) // 8
-  workspace_per_lane = qk_bytes + acc_out_bytes + q_tile_bytes + kv_tile_bytes
+  page_bitmask_ws = (
+      layout.num_sublanes * aligned_bkv * 4
+      if serve_cfgs.has_page_bitmask
+      else 0
+  )
+  workspace_per_lane = (
+      qk_bytes + acc_out_bytes + q_tile_bytes + kv_tile_bytes + page_bitmask_ws
+  )
   return _persistent_vmem_bytes(layout, serve_cfgs, block) + (
       block.batch_size * workspace_per_lane
   )
@@ -300,7 +392,12 @@ def _persistent_vmem_bytes(
   lse_buf = 0
   if serve_cfgs.return_lse:
     lse_buf = block.bq_sz * layout.lse_bytes_per_token * block.num_output_slots
-  buffers_per_lane = q_buf + kv_buf + o_buf + lse_buf
+  page_bitmask_buf = 0
+  if serve_cfgs.has_page_bitmask:
+    page_bitmask_buf = (
+        layout.num_sublanes * layout.num_lanes * 4 * block.num_input_slots
+    )
+  buffers_per_lane = q_buf + kv_buf + o_buf + lse_buf + page_bitmask_buf
 
   softmax_scratch_elems = 2 * math.prod(
       layout.lm_scratch_shape(block.bq_sz)

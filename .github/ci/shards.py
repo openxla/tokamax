@@ -92,7 +92,9 @@ THEMES = (
 )
 
 # Test files intentionally run by no shard.
-EXCLUDED_TESTS = ()
+EXCLUDED_TESTS = (
+    'tokamax/_src/ops/experimental/sorting/hbm_sample_sort_large_test.py',
+)
 
 # JAX versions tested in CI: `latest_jax()` for the shard jobs, `older_jaxs()`
 # for compat-tests. The oldest must match the floor in pyproject.toml.
@@ -379,10 +381,13 @@ SHARDS: ShardMap = {
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_aot_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_block_scaled_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_config_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_memory_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_metadata_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_plan_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_spec_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/helper/helper_assert_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/helper/helper_bitcast_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/helper/helper_hlo_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/helper/helper_inputs_unit_test.py',
         ),
@@ -655,15 +660,17 @@ SHARDS: ShardMap = {
             'tokamax/_src/ops/experimental/fused_moe/api_test.py',
             'tokamax/_src/ops/experimental/fused_moe/base_test.py',
             'tokamax/_src/ops/experimental/fused_moe/pallas_mosaic_tpu_test.py',
+            'tokamax/_src/ops/experimental/fused_moe/sc_routing_test.py',
             'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2.py',
             'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2_router.py',
+            'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2_sc.py',
             'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2_tables.py',
             'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2_tp_tokens.py',
             'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2_weight_slots.py',
             'tokamax/_src/ops/experimental/fused_moe/test_tp_token_layout.py',
         ),
-        minutes=1,
-        compat_minutes=1,
+        minutes=2,
+        compat_minutes=2,
     ),
     'experimental-fused-moe-decode': Spec(
         paths=(
@@ -741,6 +748,27 @@ SHARDS: ShardMap = {
         paths=('tokamax/_src/ops/experimental/ssd_scan/ssd_scan_test.py',),
         minutes=1,
         compat_minutes=1,
+    ),
+    'experimental-sorting-vmem': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/sorting/all_pairs_sort_test.py',
+            'tokamax/_src/ops/experimental/sorting/base_test.py',
+            'tokamax/_src/ops/experimental/sorting/bitonic_sort_test.py',
+            'tokamax/_src/ops/experimental/sorting/radix_sort_test.py',
+            'tokamax/_src/ops/experimental/sorting/transpose_planar_sort_test.py',
+            'tokamax/_src/ops/experimental/sorting/vmem_utils_test.py',
+        ),
+        minutes=4,
+        compat_minutes=2,
+    ),
+    'experimental-sorting-hbm': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/sorting/api_test.py',
+            'tokamax/_src/ops/experimental/sorting/hbm_pivots_test.py',
+            'tokamax/_src/ops/experimental/sorting/hbm_sample_sort_test.py',
+        ),
+        minutes=8,
+        compat_minutes=2,
     ),
     # Separated from experimental-topk-kernel to isolate TPU-only tests.
     'experimental-topk': Spec(

@@ -64,7 +64,7 @@ class MoETestCase(parameterized.TestCase):
       padded_ratio: float = 0.0,
       padded_prefix: bool = False,
       poison_padded: bool = False,
-  ) -> None:
+  ) -> moe_test_lib.MoECase:
     """Checks that the execution mode matches numerics on `case`."""
     sharding = case.sharding if layout is None else layout.sharding
     helper_util.skip_unless_supported(self, min_devices=sharding.num_cores)
@@ -101,6 +101,7 @@ class MoETestCase(parameterized.TestCase):
         padded_ratio=padded_ratio,
         padded_prefix=padded_prefix,
     )
+    return moe_case
 
   def check_matches_reference(
       self,
@@ -113,9 +114,9 @@ class MoETestCase(parameterized.TestCase):
       padded_ratio: float = 0.0,
       padded_prefix: bool = False,
       poison_padded: bool = False,
-  ) -> None:
+  ) -> moe_test_lib.MoECase:
     """Checks that the execution mode matches numerics on `shape`."""
-    self.check_case(
+    return self.check_case(
         helper_cases.Case(shape.name, shape, num_tokens),
         layout,
         reduce_output=reduce_output,
@@ -248,7 +249,7 @@ class MoEUnitTest(MoETestCase):
     self.check_matches_reference(shape)
 
   @parameterized.product(
-      w_dtype=[jnp.int8, jnp.float8_e5m2, jnp.float4_e2m1fn],
+      w_dtype=[jnp.int8, jnp.int4, jnp.float8_e5m2, jnp.float4_e2m1fn],
   )
   def test_sub_channel_quantization(self, w_dtype: jax.typing.DTypeLike):
     """Test weight sub-channel quantization."""
@@ -258,6 +259,39 @@ class MoEUnitTest(MoETestCase):
         w_quant_block_size=256,
     )
     self.check_matches_reference(shape)
+
+  @parameterized.product(
+      w_dtype=[jnp.int4, jnp.float4_e2m1fn],
+      case_cfg=[
+          # tp=2 pads 640->768 (384/shard) -> derives 384/shard (2 blocks).
+          (640, helper_cases.MoESharding(tp=2), 2),
+          # Unsharded 768 -> gcd(768, 512)=256 -> derives 256/shard (3 blocks).
+          (768, helper_cases.MoESharding(), 3),
+      ],
+  )
+  def test_sub_channel_quantization_resolved_w2_block_size(
+      self,
+      w_dtype: jax.typing.DTypeLike,
+      case_cfg: tuple[int, helper_cases.MoESharding, int],
+  ):
+    """Checks TPU execution when `w2` derives its quantization block size."""
+    intermediate_size, sharding, expected_w2_blocks = case_cfg
+    shape = dataclasses.replace(
+        helper_shapes.BASIC,
+        intermediate_size=intermediate_size,
+        w_dtype=jnp.dtype(w_dtype),
+        w_quant_block_size=512,
+        has_shared_expert=sharding.tp > 1,
+    )
+    layout = moe_test_lib.WeightLayout(sharding)
+    moe_case = self.check_matches_reference(shape, layout)
+    self.assertIsNotNone(moe_case.raw.w2_scale)
+    self.assertEqual(moe_case.raw.w2_scale.shape[1], expected_w2_blocks)
+    if shape.has_shared_expert:
+      self.assertIsNotNone(moe_case.raw.w2_shared_scale)
+      self.assertEqual(
+          moe_case.raw.w2_shared_scale.shape[1], expected_w2_blocks
+      )
 
   def test_bias(self):
     shape = dataclasses.replace(

@@ -206,7 +206,15 @@ def _compute_single_token(
   lse = jnp.squeeze(max_score + jnp.log(sum_probs), axis=-1).astype(jnp.float32)
 
   if quantize_p:
-    probs = probs.astype(kv_cache_dtype).astype(jnp.float32)
+    kv_dtype = jnp.dtype(kv_cache_dtype)
+    if (
+        jnp.issubdtype(kv_dtype, jnp.floating)
+        and kv_dtype.itemsize == 1
+        and float(jnp.finfo(kv_dtype).max) >= 256.0
+    ):
+      probs = (probs * 256.0).astype(kv_dtype).astype(jnp.float32) / 256.0
+    else:
+      probs = probs.astype(kv_dtype).astype(jnp.float32)
 
   token_out = (
       jnp.einsum(

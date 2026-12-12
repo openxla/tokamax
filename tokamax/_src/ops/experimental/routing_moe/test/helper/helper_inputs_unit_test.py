@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests for helper_inputs and helper_reference."""
 
+import dataclasses
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -28,6 +30,8 @@ from tokamax._src.ops.experimental.routing_moe.common import out_format as out_f
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_bitcast
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
@@ -144,8 +148,8 @@ class HelperReferenceBlockScaledTest(absltest.TestCase):
         w2=arg.SingleWeightWrapper.create(w2_f32.astype(jnp.bfloat16), bias=b2),
         fuse_act="silu",
     ).data
-    np.testing.assert_array_equal(out_compact, out_padded)
-    np.testing.assert_allclose(
+    helper_assert.assert_bit_exact(out_compact, out_padded)
+    helper_assert.assert_close(
         out_compact,
         out_unquant,
         rtol=0.0,
@@ -179,8 +183,8 @@ class HelperReferenceBlockScaledTest(absltest.TestCase):
         w_gate,
         activation="silu",
     )
-    np.testing.assert_array_equal(out_compact, out_padded)
-    np.testing.assert_allclose(
+    helper_assert.assert_bit_exact(out_compact, out_padded)
+    helper_assert.assert_close(
         out_compact,
         out_unquant,
         rtol=0.0,
@@ -241,6 +245,201 @@ class HelperReferenceBlockScaledTest(absltest.TestCase):
     self.assertEqual(quantized.w2_shared_scale.shape, (1, 2 * rows_256, 512))
 
 
+class MoEInputsQuantizeTest(parameterized.TestCase):
+
+  def _scale_shape(self, scale: jax.Array | None) -> tuple[int, ...]:
+    self.assertIsNotNone(scale)
+    return scale.shape
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="per_channel",
+          block_size=None,
+          input_size=640,
+          k_shards=1,
+          expected=None,
+      ),
+      dict(
+          testcase_name="divisible_unsharded",
+          block_size=512,
+          input_size=1024,
+          k_shards=1,
+          expected=512,
+      ),
+      dict(
+          testcase_name="divisible_b128",
+          block_size=128,
+          input_size=640,
+          k_shards=1,
+          expected=128,
+      ),
+      dict(
+          testcase_name="small_block_uses_gcd",
+          block_size=128,
+          input_size=640,
+          k_shards=2,
+          expected=64,
+      ),
+      dict(
+          testcase_name="small_block_non_pow2_uses_gcd",
+          block_size=192,
+          input_size=512,
+          k_shards=1,
+          expected=64,
+      ),
+      dict(
+          testcase_name="large_block_uses_gcd_256_on_768",
+          block_size=512,
+          input_size=768,
+          k_shards=1,
+          expected=256,
+      ),
+      dict(
+          testcase_name="large_block_uses_gcd_256_on_1280",
+          block_size=512,
+          input_size=2560,
+          k_shards=2,
+          expected=256,
+      ),
+      dict(
+          testcase_name="large_block_uses_gcd_512_on_1536",
+          block_size=1024,
+          input_size=1536,
+          k_shards=1,
+          expected=512,
+      ),
+      dict(
+          testcase_name="tp2_padded_384",
+          block_size=512,
+          input_size=768,
+          k_shards=2,
+          expected=384,
+      ),
+      dict(
+          testcase_name="local_384",
+          block_size=512,
+          input_size=384,
+          k_shards=1,
+          expected=384,
+      ),
+      dict(
+          testcase_name="ep2_unpadded_640",
+          block_size=512,
+          input_size=640,
+          k_shards=1,
+          expected=640,
+      ),
+      dict(
+          testcase_name="ep2_shared_320",
+          block_size=512,
+          input_size=640,
+          k_shards=2,
+          expected=320,
+      ),
+      dict(
+          testcase_name="tp4_padded_256",
+          block_size=512,
+          input_size=1024,
+          k_shards=4,
+          expected=256,
+      ),
+      dict(
+          testcase_name="tp8_narrow_128",
+          block_size=512,
+          input_size=1024,
+          k_shards=8,
+          expected=128,
+      ),
+      dict(
+          testcase_name="custom_min_block_size_128",
+          block_size=256,
+          input_size=384,
+          k_shards=1,
+          min_block_size=128,
+          expected=128,
+      ),
+  )
+  def test_resolve_quant_block_size(
+      self,
+      *,
+      block_size: int | None,
+      input_size: int,
+      k_shards: int,
+      expected: int | None,
+      min_block_size: int = 256,
+  ):
+    self.assertEqual(
+        helper_inputs.resolve_quant_block_size(
+            block_size,
+            input_size,
+            k_shards=k_shards,
+            min_block_size=min_block_size,
+        ),
+        expected,
+    )
+
+  def test_resolve_quant_block_size_validation(self):
+    with self.assertRaisesRegex(ValueError, "k_shards=0"):
+      helper_inputs.resolve_quant_block_size(512, 640, k_shards=0)
+    with self.assertRaisesRegex(ValueError, "k_shards=3"):
+      helper_inputs.resolve_quant_block_size(512, 640, k_shards=3)
+    with self.assertRaisesRegex(ValueError, "block_size must be positive"):
+      helper_inputs.resolve_quant_block_size(0, 640)
+    with self.assertRaisesRegex(ValueError, "min_block_size must be positive"):
+      helper_inputs.resolve_quant_block_size(512, 640, min_block_size=0)
+
+  def test_w2_block_size_derived_per_shard(self):
+    tp2_shape = helper_shapes.MoEShape(
+        "tp2_padded",
+        num_experts=4,
+        top_k=2,
+        hidden_size=1024,
+        intermediate_size=768,
+        w_dtype=jnp.dtype(jnp.int4),
+        w_quant_block_size=512,
+        has_shared_expert=True,
+    )
+    inputs = helper_inputs.MoEInputs.generate(tp2_shape, 8)
+    quantized = inputs.quantize(
+        jnp.dtype(jnp.int4), 512, w2_k_shards=2, shared_w2_k_shards=2
+    )
+    self.assertEqual(self._scale_shape(quantized.w1_scale), (4, 2, 1, 1536))
+    self.assertEqual(self._scale_shape(quantized.w2_scale), (4, 2, 1, 1024))
+    self.assertEqual(
+        self._scale_shape(quantized.w1_shared_scale), (1, 2, 1, 1536)
+    )
+    self.assertEqual(
+        self._scale_shape(quantized.w2_shared_scale), (1, 2, 1, 1024)
+    )
+
+    # Unsharded 768 with b=512 uses gcd(768, 512)=256 (3 blocks).
+    gcd_quantized = inputs.quantize(jnp.dtype(jnp.float8_e4m3fn), 512)
+    self.assertEqual(self._scale_shape(gcd_quantized.w2_scale), (4, 3, 1, 1024))
+
+    ep2_shape = dataclasses.replace(
+        tp2_shape, name="ep2_unpadded", intermediate_size=640
+    )
+    ep2_inputs = helper_inputs.MoEInputs.generate(ep2_shape, 8)
+    ep2_quantized = ep2_inputs.quantize(
+        jnp.dtype(jnp.int4), 512, w2_k_shards=1, shared_w2_k_shards=2
+    )
+    self.assertEqual(self._scale_shape(ep2_quantized.w2_scale), (4, 1, 1, 1024))
+    self.assertEqual(
+        self._scale_shape(ep2_quantized.w2_shared_scale), (1, 2, 1, 1024)
+    )
+
+    # Small block (< 256) on shared_w2 per_shard=320 uses gcd(320, 128)=64.
+    small_quantized = ep2_inputs.quantize(
+        jnp.dtype(jnp.float4_e2m1fn), 128, w2_k_shards=1, shared_w2_k_shards=2
+    )
+    self.assertEqual(
+        self._scale_shape(small_quantized.w2_scale), (4, 5, 1, 1024)
+    )
+    self.assertEqual(
+        self._scale_shape(small_quantized.w2_shared_scale), (1, 10, 1, 1024)
+    )
+
+
 class AbstractInputsParityTest(parameterized.TestCase):
 
   def _assert_trees_match(self, abstract, concrete):
@@ -253,14 +452,54 @@ class AbstractInputsParityTest(parameterized.TestCase):
       self.assertEqual(a.dtype, c.dtype)
 
   @parameterized.named_parameters(
-      ("bf16", None, None, False, False, False),
-      ("fp8_per_channel", jnp.float8_e4m3fn, None, False, True, False),
-      ("fp8_subchannel", jnp.float8_e4m3fn, 256, False, False, True),
-      ("fp4_bias_shared", jnp.float4_e2m1fn, 256, False, True, True),
-      ("block_scaled", jnp.float8_e4m3fn, None, True, True, True),
+      ("bf16", None, None, 512, 1, 1, False, False, False),
+      (
+          "fp8_per_channel",
+          jnp.float8_e4m3fn,
+          None,
+          512,
+          1,
+          1,
+          False,
+          True,
+          False,
+      ),
+      (
+          "fp8_subchannel",
+          jnp.float8_e4m3fn,
+          256,
+          512,
+          1,
+          1,
+          False,
+          False,
+          True,
+      ),
+      (
+          "fp4_bias_shared",
+          jnp.float4_e2m1fn,
+          256,
+          512,
+          1,
+          1,
+          False,
+          True,
+          True,
+      ),
+      ("int4_derived_w2", jnp.int4, 512, 768, 2, 2, False, False, True),
+      ("int4_derived_shared_w2", jnp.int4, 512, 640, 1, 2, False, False, True),
+      ("block_scaled", jnp.float8_e4m3fn, None, 512, 2, 2, True, True, True),
   )
   def test_moe_inputs_abstract_matches_concrete(
-      self, w_dtype, block_size, is_block_scaled, has_bias, has_shared
+      self,
+      w_dtype,
+      block_size,
+      intermediate_size,
+      w2_k_shards,
+      shared_w2_k_shards,
+      is_block_scaled,
+      has_bias,
+      has_shared,
   ):
     if is_block_scaled and not block_scaled.is_available():
       self.skipTest("Block-scaled matmul is not available in this build.")
@@ -269,7 +508,7 @@ class AbstractInputsParityTest(parameterized.TestCase):
         num_experts=4,
         top_k=2,
         hidden_size=512,
-        intermediate_size=512,
+        intermediate_size=intermediate_size,
         w_dtype=None if w_dtype is None else jnp.dtype(w_dtype),
         w_quant_block_size=block_size,
         w_block_scaled=is_block_scaled,
@@ -282,15 +521,19 @@ class AbstractInputsParityTest(parameterized.TestCase):
 
     if w_dtype is not None:
       w_dtype = jnp.dtype(w_dtype)
-      w2_k_shards = 2 if is_block_scaled else 1
       abstract_q = helper_inputs.MoEInputs.generate_abstract(
-          shape, 8, quantize=True, w2_k_shards=w2_k_shards
+          shape,
+          8,
+          quantize=True,
+          w2_k_shards=w2_k_shards,
+          shared_w2_k_shards=shared_w2_k_shards,
       )
       concrete_q = concrete.quantize(
           w_dtype,
           block_size,
           block_scaled=is_block_scaled,
           w2_k_shards=w2_k_shards,
+          shared_w2_k_shards=shared_w2_k_shards,
       )
       self._assert_trees_match(abstract_q, concrete_q)
 
@@ -319,7 +562,8 @@ def _unpack_scales(
   raw = np.asarray(packed.data)
   n_logical = packed.spec.num_logical_chunks
   payload = raw[:, :n_logical]
-  data = payload.reshape(layout_util.to_large_shape(payload.shape))
+  rows, cols = packed.spec.large_shape
+  data = payload.reshape(rows, -1)[:, :cols]
   scale_chunks = raw[:, n_logical:]
   scales = np.ascontiguousarray(scale_chunks.transpose(0, 1, 3, 2)).view(
       np.float32
@@ -490,11 +734,7 @@ class ReferenceInputPackTest(parameterized.TestCase):
         packed.spec,
         spec.ActivationSpec(shape[0], shape[1], x.dtype, quant=None),
     )
-    uint_dtype = np.dtype(f"uint{x.dtype.itemsize * 8}")
-    np.testing.assert_array_equal(
-        np.asarray(packed.data).view(uint_dtype),
-        np.asarray(x.reshape(expected_shape)).view(uint_dtype),
-    )
+    helper_assert.assert_bit_exact(packed.data, x.reshape(expected_shape))
 
   @parameterized.named_parameters(
       dict(testcase_name="rowwise", cols=1024, block_size=1024),
@@ -518,14 +758,21 @@ class ReferenceInputPackTest(parameterized.TestCase):
     )
     self.assertEqual(packed.spec.quant, expected_quant)
     data, scales = _unpack_scales(packed)
+    expected_nan_byte_scale = np.float32(3.49) / np.float32(448.0)
+    self.assertIn(
+        0xFF, np.array([scales[1, 0]], dtype=np.float32).view(np.uint8)
+    )
+    helper_assert.assert_close(
+        scales[1, 0], expected_nan_byte_scale, rtol=1e-6, atol=0.0
+    )
     num_blocks = (cols + block_size - 1) // block_size
     if expected_quant.is_replicated_scale:
-      np.testing.assert_array_equal(
+      helper_assert.assert_bit_exact(
           scales, np.broadcast_to(scales[:, :1], scales.shape)
       )
     col_scales = np.repeat(scales[:, :num_blocks], block_size, axis=1)[:, :cols]
     dequant = data.astype(np.float32) * col_scales
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         dequant, np.asarray(x, np.float32), rtol=0.07, atol=1e-4
     )
 
@@ -546,19 +793,25 @@ class ReferenceInputPackTest(parameterized.TestCase):
         spec.LaneStridedQuantSpec(block_col_size=block_col_size),
     )
     self.assertEqual(packed.spec.num_scale_chunks, num_blocks)
-    blocks = packed.data.reshape(rows, num_blocks, -1, 4, 128)
-    scale_bytes = jax.lax.bitcast_convert_type(blocks, jnp.uint8)[:, :, -1]
+    raw_u = helper_bitcast.bitcast(packed.data, jnp.uint8)
+    blocks = raw_u.reshape(rows, num_blocks, -1, 4, 128)
+    scale_bytes = blocks[:, :, -1]
     scales = np.asarray(
-        jax.lax.bitcast_convert_type(
-            jnp.swapaxes(scale_bytes, 2, 3), jnp.float32
-        )
+        helper_bitcast.bitcast(jnp.swapaxes(scale_bytes, 2, 3), jnp.float32)
     )
     self.assertEqual(scales.shape, (rows, num_blocks, 128))
-    data = np.asarray(blocks[:, :, :-1], np.float32).reshape(
-        rows, num_blocks, -1, 128
+    expected_nan_byte_scale = np.float32(3.49) / np.float32(448.0)
+    self.assertIn(
+        0xFF, np.array([scales[1, 0, 0]], dtype=np.float32).view(np.uint8)
     )
+    helper_assert.assert_close(
+        scales[1, 0, 0], expected_nan_byte_scale, rtol=1e-6, atol=0.0
+    )
+    data = np.asarray(
+        helper_bitcast.bitcast(blocks[:, :, :-1], packed.data.dtype), np.float32
+    ).reshape(rows, num_blocks, -1, 128)
     dequant = (data * scales[:, :, None, :]).reshape(rows, cols)
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         dequant, np.asarray(x, np.float32), rtol=0.07, atol=1e-4
     )
 
@@ -627,7 +880,7 @@ class ReferenceOutputReduceUnpackTest(parameterized.TestCase):
     self.assertEqual(actual.dtype, jnp.dtype(out_dtype))
     rtol = 0.07 if block_col_size is not None else 1e-2
     atol = rtol * max(float(np.abs(expected).max()), 1e-2)
-    np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+    helper_assert.assert_close(actual, expected, rtol=rtol, atol=atol)
 
 
 class ReferenceRoutingGmmTest(parameterized.TestCase):
@@ -720,7 +973,7 @@ class ReferenceRoutingGmmTest(parameterized.TestCase):
         if use_scatter
         else shard_routing.sorted_rows
     )
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         shard_large[written],
         full_large[shard_routing.sorted_rows],
         rtol=1e-3,
@@ -771,7 +1024,7 @@ class ReferenceRoutingGmmTest(parameterized.TestCase):
     expected = np.asarray(
         out_bf16.data.reshape(out_bf16.spec.large_shape), np.float32
     )
-    np.testing.assert_allclose(
+    helper_assert.assert_close(
         deq, expected, rtol=1e-1, atol=1e-1 * float(np.abs(expected).max())
     )
 
@@ -833,22 +1086,24 @@ class ReferenceRoutingGmmTest(parameterized.TestCase):
           out_format=out_fmt,
       ).data
 
-    actual = jax.shard_map(
-        run_shard,
-        mesh=mesh,
-        in_specs=(
-            pspec(),
-            pspec("ep"),
-            pspec("ep"),
-            pspec("ep"),
-            pspec("ep"),
-            pspec(),
-            pspec("ep"),
-            pspec(),
-            pspec(),
-        ),
-        out_specs=pspec("ep"),
-        check_vma=False,
+    actual = jax.jit(
+        jax.shard_map(
+            run_shard,
+            mesh=mesh,
+            in_specs=(
+                pspec(),
+                pspec("ep"),
+                pspec("ep"),
+                pspec("ep"),
+                pspec("ep"),
+                pspec(),
+                pspec("ep"),
+                pspec(),
+                pspec(),
+            ),
+            out_specs=pspec("ep"),
+            check_vma=False,
+        )
     )(
         x_compact,
         w1.weight,
@@ -868,19 +1123,19 @@ class ReferenceRoutingGmmTest(parameterized.TestCase):
       )
       _, actual_scales = _unpack_scales(actual_wrapped)
       _, expected_scales = _unpack_scales(expected)
-      np.testing.assert_allclose(
+      helper_assert.assert_close(
           actual_scales, expected_scales, rtol=5e-3, atol=1e-6
       )
       # Sharded vs. unsharded f32 sums can straddle an fp8_e4m3fn midpoint,
       # differing by up to 1 fp8 ULP (12.5%).
-      np.testing.assert_allclose(
+      helper_assert.assert_close(
           _dequantize_lane_strided(actual_wrapped),
           _dequantize_lane_strided(expected),
           rtol=0.13,
           atol=1e-3,
       )
     else:
-      np.testing.assert_allclose(
+      helper_assert.assert_close(
           actual.reshape(expected.spec.large_shape),
           expected.data.reshape(expected.spec.large_shape),
           rtol=1e-2,

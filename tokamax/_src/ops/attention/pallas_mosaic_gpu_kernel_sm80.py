@@ -214,12 +214,12 @@ def _get_scratch_types(
     al_scratch = plgpu.SMEM((num_p_slots + 1, block_q), jnp.float32)
 
     if config.q_smem:
-      main_epi_union = plgpu.RefUnion(
+      main_epi_union = mgpu_lib.RefUnion(
           (q_scratch, k_scratch, v0_scratch, v1_scratch, p_scratch),
           (epi0_scratch, epi1_scratch),
       )
     else:
-      main_epi_union = plgpu.RefUnion(
+      main_epi_union = mgpu_lib.RefUnion(
           (q_scratch,),
           (k_scratch, v0_scratch, v1_scratch, p_scratch),
           (epi0_scratch, epi1_scratch),
@@ -256,12 +256,12 @@ def _get_scratch_types(
     )
 
   if config.q_smem:
-    main_epi_union = plgpu.RefUnion(
+    main_epi_union = mgpu_lib.RefUnion(
         (q_scratch, k_scratch, v_scratch, extras),
         (epi_scratch,),
     )
   else:
-    main_epi_union = plgpu.RefUnion(
+    main_epi_union = mgpu_lib.RefUnion(
         (q_scratch,),
         (k_scratch, v_scratch, extras),
         (epi_scratch,),

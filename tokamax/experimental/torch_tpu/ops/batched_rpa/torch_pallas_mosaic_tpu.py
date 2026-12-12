@@ -27,7 +27,6 @@ from tokamax.experimental.torch_tpu.ops.batched_rpa import torch_base
 import torch
 
 Config = jax_pallas_mosaic_tpu.Config
-_KV_LAYOUTS = tuple(jax_types.KVLayout.__members__)
 
 # Index of `kv_cache` in `op_impl_call`'s positional arguments. The kernel
 # writes the new keys and values into the cache and returns it, so the input
@@ -53,9 +52,14 @@ class _PallasMosaicTpuBatchedRpa(
   def deconstruct_config(  # pyrefly: ignore[bad-override]
       self, config: Config | None
   ) -> tuple[int, ...] | None:
-    """Deconstructs a Config into a 6-int tuple for jax_op, or None if unset.
+    """Deconstructs a Config into a 6-int tuple for jax_op.
 
-    Unset (`None`) block-size fields are encoded as `0`.
+    Args:
+      config: Kernel configuration to serialize, or `None`. Unset (`None`)
+        block-size fields within `config` are encoded as `0`.
+
+    Returns:
+      A 6-int tuple representation of `config`, or `None` if `config` is `None`.
     """
     if config is None:
       return None
@@ -65,10 +69,10 @@ class _PallasMosaicTpuBatchedRpa(
     return (
         0 if config.prefill_bq_sz is None else config.prefill_bq_sz,
         0 if config.prefill_bq_c_sz is None else config.prefill_bq_c_sz,
-        0 if config.bkv_sz is None else config.bkv_sz,
+        0 if config.decode_bkv_sz is None else config.decode_bkv_sz,
+        0 if config.prefill_bkv_sz is None else config.prefill_bkv_sz,
         0 if config.decode_batch_size is None else config.decode_batch_size,
         0 if config.prefill_batch_size is None else config.prefill_batch_size,
-        _KV_LAYOUTS.index(config.kv_layout.upper()),
     )
 
   @override
@@ -79,10 +83,7 @@ class _PallasMosaicTpuBatchedRpa(
     """
     config = config_parts[0]
     assert config is not None, "Forward config not set."
-    return Config(
-        *(None if v == 0 else v for v in config[:5]),
-        kv_layout=_KV_LAYOUTS[config[5]],
-    )
+    return Config(*(None if v == 0 else v for v in config[:6]))
 
   @override
   def op_impl_call(

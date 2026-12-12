@@ -23,11 +23,11 @@ from typing import Any, Literal, Self
 import jax
 from jax import sharding
 import jax.numpy as jnp
-from tokamax._src import test_utils
 from tokamax._src.ops.experimental.routing_moe.layer import modular
 from tokamax._src.ops.experimental.routing_moe.layer import monolithic
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import spec as layer_spec
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -251,18 +251,23 @@ def _make_case_inputs(
     base = base.fold_shared_expert()
   if shape.w_dtype is None:
     return base, base
-  if not shape.w_block_scaled:
-    quantized = base.quantize(shape.w_dtype, shape.w_quant_block_size)
-    return quantized, quantized
-
-  raw = base.quantize(shape.w_dtype, block_scaled=True)
-  # Each TP shard of w2 quantizes and pads its K-dimension scale rows locally.
   w2_shards = layout.sharding.tp
   shared_shards = (
       layout.sharding.num_cores
       if base.w2_shared is not None and not layout.use_sp
       else 1
   )
+  if not shape.w_block_scaled:
+    quantized = base.quantize(
+        shape.w_dtype,
+        shape.w_quant_block_size,
+        w2_k_shards=w2_shards,
+        shared_w2_k_shards=shared_shards,
+    )
+    return quantized, quantized
+
+  raw = base.quantize(shape.w_dtype, block_scaled=True)
+  # Each TP shard of w2 quantizes and pads its K-dimension scale rows locally.
   if w2_shards == 1 and shared_shards == 1:
     return raw, raw
   for_shard = base.quantize(
@@ -629,7 +634,7 @@ class MoECase:
     else:
       rtol = 2e-2
     atol = rtol * float(jnp.abs(expected).max())
-    test_utils.assert_trees_all_close(actual, expected, atol=atol, rtol=rtol)
+    helper_assert.assert_close(actual, expected, atol=atol, rtol=rtol)
 
   @classmethod
   def make_case(
@@ -646,16 +651,9 @@ class MoECase:
     else:
       case = dataclasses.replace(case, sharding=layout.sharding)
     remote_scatter = plan is not None and bool(plan.remote_scatter)
-    gmm_plan = None if plan is None else plan.gmm_plan
-    fused_up_and_down = (
-        gmm_plan is None
-        or gmm_plan.fuse_up_and_down is None
-        or gmm_plan.fuse_up_and_down
-    )
     helper_util.check_moe_supported(
         case,
         remote_scatter=remote_scatter,
-        fused_up_and_down=fused_up_and_down,
     )
     aligned = dataclasses.replace(
         case.shape,

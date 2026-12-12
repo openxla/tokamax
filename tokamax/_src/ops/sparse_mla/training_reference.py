@@ -31,6 +31,7 @@ def _sparse_mla_chunk(
     *,
     d_nope: int,
     sm_scale: float,
+    differentiate_lse: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
   """Computes sparse MLA for one query chunk `[B, C, H, D_total]`."""
   s = lat.shape[1]
@@ -77,7 +78,7 @@ def _sparse_mla_chunk(
   lse = jnp.where(pos, m + jnp.log(den_safe), m)
   return (
       out.astype(q_full.dtype),
-      jax.lax.stop_gradient(lse),
+      lse if differentiate_lse else jax.lax.stop_gradient(lse),
       jax.lax.stop_gradient(max_logit),
   )
 
@@ -92,34 +93,39 @@ def sparse_mla_training_reference(
     attention_sinks: jax.Array | None = None,
     sm_scale: float = 1.0,
     q_chunk_size: int | None = None,
+    differentiate_lse: bool = False,
 ) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
   """Computes unpaged training SparseMLA and `(lse, max_logit)` residuals.
 
   Args:
     q: `[B, T, H, D_nope + D_rope]` unified query, or `[B, T, H, D_nope]` latent
-      query when `q_rope` is provided.
+      query when `q_rope` is provided or `k_rope` is `None`.
     k_nope: `[B, S, D_nope]` latent KV (also used as values).
     topk_indices: `[B, T, K]` int32 selected key indices; valid keys within each
       query row must be distinct, and values `< 0` or `>= S` are masked out.
     q_rope: Optional `[B, T, H, D_rope]` split RoPE query.
-    k_rope: Optional `[B, S, D_rope]` RoPE keys (`None` raises
-      `NotImplementedError` until zero-width `d_rope=0` support lands).
+    k_rope: Optional `[B, S, D_rope]` RoPE keys (`None` sets `D_rope = 0`).
     attention_sinks: Optional `[H]` per-head sink logits entering only the
       softmax denominator.
     sm_scale: Scale applied to `Q @ K^T` logits.
     q_chunk_size: Optional query chunk size dividing `T` to bound XLA memory via
       a checkpointed `lax.scan`.
+    differentiate_lse: If True, leaves `lse` differentiable (for online-softmax
+      / SWA merge backward); otherwise applies `stop_gradient` to `lse`.
 
   Returns:
     `(out, (lse, max_logit))`, where `out` has shape `[B, T, H, D_nope]` and
     `q.dtype`, and `lse` / `max_logit` are float32 `[B, T, H]`.
   """
-  if k_rope is None:
-    raise NotImplementedError("k_rope=None (d_rope=0) is not yet supported.")
+  if k_rope is None and q_rope is not None:
+    raise ValueError("q_rope requires k_rope to be provided.")
   d_nope = k_nope.shape[-1]
   q_full = jnp.concatenate([q, q_rope], axis=-1) if q_rope is not None else q
   # Cast KV to f32 before gather so backward scatter-add accumulates in f32.
-  lat = jnp.concatenate([k_nope, k_rope], axis=-1).astype(jnp.float32)
+  if k_rope is None:
+    lat = k_nope.astype(jnp.float32)
+  else:
+    lat = jnp.concatenate([k_nope, k_rope], axis=-1).astype(jnp.float32)
   b, t, h, d_total = q_full.shape
   if q_chunk_size is None or q_chunk_size == t:
     out, lse, max_logit = _sparse_mla_chunk(
@@ -129,6 +135,7 @@ def sparse_mla_training_reference(
         attention_sinks,
         d_nope=d_nope,
         sm_scale=sm_scale,
+        differentiate_lse=differentiate_lse,
     )
     return out, (lse, max_logit)
 
@@ -151,6 +158,7 @@ def sparse_mla_training_reference(
         attention_sinks,
         d_nope=d_nope,
         sm_scale=sm_scale,
+        differentiate_lse=differentiate_lse,
     )
 
   _, (out, lse, max_logit) = jax.lax.scan(

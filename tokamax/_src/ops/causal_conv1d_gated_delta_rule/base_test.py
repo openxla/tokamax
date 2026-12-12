@@ -14,6 +14,9 @@
 # ==============================================================================
 """Base tests for GDN attention."""
 
+import types
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -193,7 +196,8 @@ class GDNReferenceL2NormTest(parameterized.TestCase):
       dict(testcase_name="ratio_1", n_kq=2, n_v=2, valid_len=16),
       dict(testcase_name="ratio_2", n_kq=2, n_v=4, valid_len=16),
       dict(testcase_name="ratio_4", n_kq=2, n_v=8, valid_len=16),
-      dict(testcase_name="ratio_8", n_kq=2, n_v=16, valid_len=16),
+      dict(testcase_name="even_v_per_kq_paired", n_kq=2, n_v=16, valid_len=16),
+      dict(testcase_name="odd_v_per_kq_unpaired", n_kq=2, n_v=6, valid_len=16),
       dict(
           testcase_name="partial_chunk_zero_trailing_beta",
           n_kq=2,
@@ -254,6 +258,144 @@ class GDNReferenceL2NormTest(parameterized.TestCase):
 
     self.assertLess(float(jnp.max(jnp.abs(out - ref_out.swapaxes(0, 1)))), 1e-4)
     self.assertLess(float(jnp.max(jnp.abs(state - ref_state[0]))), 1e-4)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="kq8_v64", n_kq=8, n_v=64),
+      dict(testcase_name="kq1_v2", n_kq=1, n_v=2),
+  )
+  def test_pack_unpack_v_head_pairs_roundtrip(self, n_kq: int, n_v: int):
+    """Packing pairs sibling V heads per KQ group and unpacks bit-exactly."""
+    d_k, d_v = 128, 128
+    v_per_kq = n_v // n_kq
+    half_v = v_per_kq // 2
+    x = jax.random.normal(jax.random.key(53), (n_v, d_k, d_v))
+    packed = compute_gdn._pack_v_head_pairs(x, v_per_kq)
+    self.assertEqual(packed.shape, (n_v // 2, d_k, 2 * d_v))
+    for group_idx in range(n_kq):
+      for j in range(half_v):
+        pair_idx = group_idx * half_v + j
+        self.assertTrue(
+            bool(
+                jnp.array_equal(
+                    packed[pair_idx, :, :d_v], x[group_idx * v_per_kq + j]
+                )
+            )
+        )
+        self.assertTrue(
+            bool(
+                jnp.array_equal(
+                    packed[pair_idx, :, d_v:],
+                    x[group_idx * v_per_kq + half_v + j],
+                )
+            )
+        )
+    unpacked = compute_gdn._unpack_v_head_pairs(packed, v_per_kq)
+    self.assertEqual(unpacked.shape, x.shape)
+    self.assertEqual(float(jnp.max(jnp.abs(unpacked - x))), 0.0)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="even_d128_mxu256_paired",
+          n_kq=2,
+          n_v=16,
+          d_v=128,
+          mxu_cols=256,
+          expect_paired=True,
+      ),
+      dict(
+          testcase_name="odd_v_per_kq_unpaired",
+          n_kq=2,
+          n_v=6,
+          d_v=128,
+          mxu_cols=256,
+          expect_paired=False,
+      ),
+      dict(
+          testcase_name="unaligned_d64_unpaired",
+          n_kq=2,
+          n_v=4,
+          d_v=64,
+          mxu_cols=256,
+          expect_paired=False,
+      ),
+      dict(
+          testcase_name="wide_d256_mxu256_unpaired",
+          n_kq=2,
+          n_v=4,
+          d_v=256,
+          mxu_cols=256,
+          expect_paired=False,
+      ),
+      dict(
+          testcase_name="narrow_mxu128_unpaired",
+          n_kq=2,
+          n_v=16,
+          d_v=128,
+          mxu_cols=128,
+          expect_paired=False,
+      ),
+  )
+  def test_dot_kq_with_v_heads_pairing_gate_and_jaxpr_shape(
+      self,
+      n_kq: int,
+      n_v: int,
+      d_v: int,
+      mxu_cols: int,
+      expect_paired: bool,
+  ):
+    """`pair_v_heads` controls traced dot RHS width and preserves exact math."""
+    chunk, d_k = 16, 128
+    f32 = jnp.dtype(jnp.float32)
+    cfg = config.GDNConfig(
+        mode=config.GDNMode.PER_SEQ,
+        dtypes=config.Dtypes(f32, f32, f32, f32, f32),
+        batch_size=chunk,
+        dim_size=(2 * n_kq) * d_k + n_v * d_v,
+        kernel_size=4,
+        tile_size=chunk,
+        num_kq_heads=n_kq,
+        num_v_heads=n_v,
+        kq_head_dim=d_k,
+        v_head_dim=d_v,
+    )
+    fake_info = types.SimpleNamespace(num_lanes=128, mxu_column_size=mxu_cols)
+    with mock.patch.object(
+        config.pltpu, "get_tpu_info", return_value=fake_info
+    ):
+      paired = cfg.pair_v_heads
+    self.assertEqual(paired, expect_paired)
+
+    k0, k1 = jax.random.split(jax.random.key(71), 2)
+    kq_op = jax.random.normal(k0, (n_kq, 2 * chunk, d_k))
+    state_prev = jax.random.normal(k1, (n_v, d_k, d_v))
+    dim_nums = (((2,), (1,)), ((0,), (0,)))
+
+    def fn(lhs, rhs):
+      return compute_gdn._dot_kq_with_v_heads(
+          lhs, rhs, dim_nums, pair_v_heads=paired
+      )
+
+    jaxpr = jax.make_jaxpr(fn)(kq_op, state_prev)
+    dot_eqns = [
+        eqn for eqn in jaxpr.eqns if eqn.primitive.name == "dot_general"
+    ]
+    self.assertLen(dot_eqns, 1)
+    expected_rhs_shape = (
+        (n_v // 2, d_k, 2 * d_v) if expect_paired else (n_v, d_k, d_v)
+    )
+    rhs_aval = dot_eqns[0].invars[1].aval
+    self.assertIsInstance(rhs_aval, jax.core.ShapedArray)
+    self.assertEqual(rhs_aval.shape, expected_rhs_shape)
+
+    with jax.default_matmul_precision("float32"):
+      actual = fn(kq_op, state_prev)
+      ref = jax.lax.dot(
+          jnp.repeat(kq_op, n_v // n_kq, axis=0),
+          state_prev,
+          dimension_numbers=dim_nums,
+          preferred_element_type=jnp.float32,
+      )
+    self.assertLess(float(jnp.max(jnp.abs(actual - ref))), 1e-4)
 
 
 class GDNReferencePaddingTest(parameterized.TestCase):

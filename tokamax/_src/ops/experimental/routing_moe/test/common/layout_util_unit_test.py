@@ -23,6 +23,8 @@ from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_bitcast
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 
 jax.config.parse_flags_with_absl()
@@ -36,12 +38,7 @@ def _random_bits(shape: tuple[int, ...], dtype: jnp.dtype) -> jax.Array:
   bits = np.random.default_rng(0).integers(
       0, np.iinfo(uint_dtype).max, size=shape, dtype=uint_dtype, endpoint=True
   )
-  return jax.lax.bitcast_convert_type(jnp.asarray(bits), dtype)
-
-
-def _as_bits(x: jax.Array) -> np.ndarray:
-  uint_dtype = layout_util.get_uint_dtype(x.dtype.itemsize)
-  return np.asarray(jax.lax.bitcast_convert_type(x, uint_dtype))
+  return helper_bitcast.bitcast(jnp.asarray(bits), dtype)
 
 
 def _store_and_load(x: jax.Array, stride: int) -> tuple[jax.Array, jax.Array]:
@@ -91,9 +88,31 @@ class CompactLayoutTest(parameterized.TestCase):
     )
 
     # Element (r, (i * packing + p) * lanes + l) lives at compact[r, i, p, l].
-    expected = _as_bits(x).reshape(rows, blocks, packing, _LANES)
-    np.testing.assert_array_equal(_as_bits(compact)[:, :blocks], expected)
-    np.testing.assert_array_equal(_as_bits(large), _as_bits(x))
+    expected = np.asarray(x).reshape(rows, blocks, packing, _LANES)
+    helper_assert.assert_bit_exact(np.asarray(compact)[:, :blocks], expected)
+    helper_assert.assert_bit_exact(large, x)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="bf16_384", dtype=jnp.bfloat16, cols=384),
+      dict(testcase_name="fp8_128", dtype=jnp.float8_e4m3fn, cols=128),
+  )
+  def test_store_and_load_padded_compact_round_trips(
+      self, dtype: jax.typing.DTypeLike, cols: int
+  ):
+    dtype = jnp.dtype(dtype)
+    rows = 8
+    packing = layout_util.get_packing(dtype)
+    chunk_cols = packing * _LANES
+    blocks = (cols + chunk_cols - 1) // chunk_cols
+    x = _random_bits((rows, cols), dtype)
+
+    compact, large = jax.jit(_store_and_load, static_argnums=1)(x, blocks + 1)
+
+    pad_cols = blocks * chunk_cols - cols
+    padded = np.pad(np.asarray(x), ((0, 0), (0, pad_cols)))
+    expected = padded.reshape(rows, blocks, packing, _LANES)
+    helper_assert.assert_bit_exact(np.asarray(compact)[:, :blocks], expected)
+    helper_assert.assert_bit_exact(large, x)
 
 
 class LanePackingTest(parameterized.TestCase):
@@ -124,8 +143,8 @@ class LanePackingTest(parameterized.TestCase):
     outputs = jax.jit(_round_trip)(inputs)
     for expected, actual in zip(inputs, outputs, strict=True):
       self.assertEqual(actual.shape, (rows, broadcast_size))
-      np.testing.assert_array_equal(
-          np.asarray(actual),
+      helper_assert.assert_bit_exact(
+          actual,
           np.broadcast_to(np.asarray(expected), (rows, broadcast_size)),
       )
 
@@ -145,16 +164,16 @@ class LanePackingTest(parameterized.TestCase):
     )(packed)
     self.assertLen(outputs, 1)
     self.assertEqual(outputs[0].shape, (rows, broadcast_size))
-    np.testing.assert_array_equal(
-        np.asarray(outputs[0]),
+    helper_assert.assert_bit_exact(
+        outputs[0],
         np.broadcast_to(np.asarray(scale), (rows, broadcast_size)),
     )
 
   def test_split_along_lane_masks_other_lanes(self):
     rows = 8
     scale = jax.random.normal(jax.random.key(0), (rows, 1), jnp.float32)
-    packed = jnp.full((rows, _LANES), 99.0, dtype=jnp.float32).at[:, :1].set(
-        scale
+    packed = (
+        jnp.full((rows, _LANES), 99.0, dtype=jnp.float32).at[:, :1].set(scale)
     )
     outputs = jax.jit(
         lambda x: layout_util.split_along_lane(
@@ -163,8 +182,8 @@ class LanePackingTest(parameterized.TestCase):
     )(packed)
     self.assertLen(outputs, 1)
     self.assertEqual(outputs[0].shape, (rows, 256))
-    np.testing.assert_array_equal(
-        np.asarray(outputs[0]),
+    helper_assert.assert_bit_exact(
+        outputs[0],
         np.broadcast_to(np.asarray(scale), (rows, 256)),
     )
 

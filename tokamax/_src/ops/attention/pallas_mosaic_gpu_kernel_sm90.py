@@ -95,7 +95,7 @@ def _get_scratch_types(
   if config.persistent:
     qko_scratch = (q_scratch, k_scratch, o_scratch, *residuals_scratch)
   else:
-    qko_scratch = plgpu.RefUnion(
+    qko_scratch = mgpu_lib.RefUnion(
         (q_scratch, k_scratch), (o_scratch, *residuals_scratch)
     )
 
@@ -805,13 +805,7 @@ def flash_attention_kernel(
             carry = lax.fori_loop(lb, ub_no_causal, kv_loop, carry)
             causal_loop = functools.partial(kv_loop, do_causal=True)
             lb_causal = lax.max(lb, ub_no_causal)
-            # TODO: This cond should be redundant, but without it
-            # we hit a compiler bug.
-            carry = lax.cond(
-                lb_causal < ub,
-                lambda: lax.fori_loop(lb_causal, ub, causal_loop, carry),
-                lambda: carry,
-            )
+            carry = lax.fori_loop(lb_causal, ub, causal_loop, carry)
           else:
             carry = lax.fori_loop(lb, ub, kv_loop, carry)
 

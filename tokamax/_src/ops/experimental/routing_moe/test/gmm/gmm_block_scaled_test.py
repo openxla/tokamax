@@ -27,6 +27,7 @@ from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.test.gmm import gmm_test_lib
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
@@ -41,7 +42,7 @@ _FP8_OUT_FORMAT = out_format.ActivationFormat(
 
 def _assert_close(actual: np.ndarray, expected: np.ndarray, tol: float) -> None:
   atol = tol * max(float(np.abs(expected).max()), 1e-6)
-  np.testing.assert_allclose(actual, expected, rtol=0.0, atol=atol)
+  helper_assert.assert_close(actual, expected, rtol=0.0, atol=atol)
 
 
 def _block_scaled_weight(

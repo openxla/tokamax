@@ -119,7 +119,7 @@ def _get_dq_scratch_shapes(
       k_smem=_tiled_smem((num_stages, block_kv, head_dim), k_dtype),
       v_smem=_tiled_smem((num_stages, block_kv, head_dim_out), v_dtype),
       s_tmem=plgpu.TMEM((block_q, block_kv), jnp.float32),
-      dp_ds_tmems=plgpu.RefUnion(
+      dp_ds_tmems=mgpu_lib.RefUnion(
           plgpu.TMEM((block_q, block_kv), jnp.float32),
           plgpu.TMEM((block_q, block_kv), k_dtype, packed=True),
       ),
@@ -183,11 +183,11 @@ def _get_dkv_scratch_shapes(
       v_smem=_tiled_smem((block_kv, head_dim_out), v_dtype),
       q_smem=_tiled_smem((num_stages, block_q, head_dim), q_dtype),
       do_smem=_tiled_smem((num_stages, block_q, head_dim_out), dout_dtype),
-      s_p_tmems=plgpu.RefUnion(
+      s_p_tmems=mgpu_lib.RefUnion(
           plgpu.TMEM((block_kv, block_q), jnp.float32),
           plgpu.TMEM((block_kv, block_q), dout_dtype, packed=True),
       ),
-      dp_ds_tmems=plgpu.RefUnion(
+      dp_ds_tmems=mgpu_lib.RefUnion(
           plgpu.TMEM((block_kv, block_q), jnp.float32),
           plgpu.TMEM((block_kv, block_q), q_dtype, packed=True),
       ),

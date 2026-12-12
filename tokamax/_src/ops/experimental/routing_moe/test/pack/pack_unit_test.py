@@ -237,9 +237,9 @@ class InputPackUnitTest(parameterized.TestCase):
           dtype=jnp.float32,
       ),
       dict(
-          testcase_name="non_pow2_dim_768_bf16",
+          testcase_name="non_pow2_dim_384_bf16",
           batch_size=333,
-          dim_size=768,
+          dim_size=384,
           tile_size=None,
           dtype=jnp.bfloat16,
       ),
@@ -284,7 +284,7 @@ class InputPackUnitTest(parameterized.TestCase):
 
   @parameterized.product(
       batch_size=[1, 3, 5, 7, 17, 32, 100, 257, 512, 1000, 1024, 4128],
-      dim_size=[512, 2048],
+      dim_size=[128, 2048],
       tile_size=[None, 128],
       dtype=[jnp.int8, jnp.float8_e4m3fn],
   )
@@ -307,7 +307,7 @@ class InputPackUnitTest(parameterized.TestCase):
 
   @parameterized.product(
       batch_size=[8, 16, 32, 64],
-      dim_size=[1536, 2048],
+      dim_size=[1408, 2048],
       block_size=[128, 256, 512, 1024, 2048],
   )
   def test_input_pack_quantized_block_out(
@@ -345,7 +345,7 @@ class InputPackUnitTest(parameterized.TestCase):
 
   @parameterized.product(
       batch_size=[8, 16, 32, 64],
-      dim_size=[512, 2048],
+      dim_size=[384, 2048],
   )
   def test_input_pack_quantized_out(self, batch_size: int, dim_size: int):
     case = pack_test_lib.PackCase.make_case(

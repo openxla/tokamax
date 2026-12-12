@@ -20,11 +20,11 @@ from absl.testing import parameterized
 import jax
 from jax import sharding
 import jax.numpy as jnp
-import numpy as np
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.test.gmm import gmm_test_lib
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -208,7 +208,7 @@ class RemoteRoutingGmmProdTest(parameterized.TestCase):
       )
       out = timed.fn(timed.args)
       actual = out.reshape(routing.sorted_to_flat.size, -1)
-      np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+      helper_assert.assert_close(actual, expected, rtol=rtol, atol=atol)
       report.append(f"{name}: {timed.latency_us():.1f} us {timed.trace()}")
     logging.info("%s ep=%d: %s", case_spec.name, ep, "; ".join(report))
 

@@ -140,7 +140,7 @@ class MaskedDenseTestBase(parameterized.TestCase):
     """float32 MLA attention over the selected, dequantized KVs."""
     num_tokens = q.shape[0]
     q32 = np.asarray(q.astype(jnp.float32))
-    out = np.zeros((num_tokens, NUM_HEADS, LKV_DIM + ROPE_DIM), np.float32)
+    out = np.zeros((num_tokens, q.shape[1], LKV_DIM + ROPE_DIM), np.float32)
     valid = np.zeros(num_tokens, bool)
     for t in range(num_tokens):
       s = seq_of_token[t]
@@ -528,6 +528,47 @@ class AnalyticCausalMaskTest(MaskedDenseTestBase):
           1.0,
           max_kv_len=MAX_KV_LEN * 2,
       )
+
+  def test_pad_ref_avoids_hlo_pad_and_handles_unaligned_shapes(self):
+    """Checks pl.pad_ref removes HLO pad and masks NaN tail lanes."""
+    q_len, seq_len = 8, 64
+    block_tables = self._block_tables(1)
+    caches, kv_c_deq, k_pe_deq = self._fill_cache([seq_len], block_tables, 1.0)
+    seq_of_token = np.where(np.arange(TOKEN_PAD) < q_len, 0, -1)
+    topk_rows = self._causal_topk(
+        TOKEN_PAD, [seq_len], [q_len], [0, q_len], MAX_KV_LEN
+    )
+    q_wide = np.full((TOKEN_PAD, NUM_HEADS - 1, 640), np.nan, np.float32)
+    q_wide[:, :, : LKV_DIM + ROPE_DIM] = self.rng.standard_normal(
+        (TOKEN_PAD, NUM_HEADS - 1, LKV_DIM + ROPE_DIM)
+    )
+    q = jnp.asarray(q_wide, jnp.bfloat16)[:, :, : LKV_DIM + ROPE_DIM]
+    expected, valid = self._reference(
+        q, topk_rows, seq_of_token, kv_c_deq, k_pe_deq
+    )
+    run = jax.jit(
+        lambda q_in: self._run(
+            q_in,
+            caches,
+            [seq_len],
+            topk_rows,
+            block_tables,
+            [0, q_len],
+            [0, 0, 1],
+            1.0,
+            max_kv_len=MAX_KV_LEN,
+        )
+    )
+    for has_pad_ref in sorted({masked_dense.HAS_PAD_REF, False}):
+      jax.clear_caches()
+      with mock.patch.object(masked_dense, "HAS_PAD_REF", has_pad_ref):
+        hlo = run.lower(q).as_text()
+        (self.assertNotIn if has_pad_ref else self.assertIn)(
+            "stablehlo.pad", hlo
+        )
+        output = run(q)
+        self.assertEqual(output.shape, q.shape)
+        self._check(output, expected, valid)
 
 
 if __name__ == "__main__":

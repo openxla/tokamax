@@ -71,6 +71,8 @@ routing_moe/
     │   ├── ast_test_lib.py: Shared source discovery and AST helpers.
     │   └── *_unit_test.py: Repo-wide static AST invariant checks.
     ├── helper/
+    │   ├── helper_assert.py: Bit-exact and tolerance assertions built on chex.
+    │   ├── helper_bitcast.py: Bit-exact Pallas bitcast kernel for TPU and CPU.
     │   ├── helper_shapes.py: Static model configs (dims, experts, top-k).
     │   ├── helper_cases.py: Serving-time cases (model config + token/shard).
     │   ├── helper_inputs.py: Shared input and routing tensor generators.
@@ -82,4 +84,43 @@ routing_moe/
         ├── *_unit_test.py: Synthetic edge-case and stress tests.
         ├── *_prod_test.py: Production model shapes and benchmarks.
         └── *_test.py: Block-scaled and Tokamax op interface/parity tests.
+```
+
+## Numeric Test Structure
+
+```text
+Check:    [bit] Bit-exact  |  [tol] Tolerance
+Baseline: gt (ground truth: NumPy / raw input)  |  xla (XLA ref)  |  kern (baseline kernel)
+
+routing_moe/
+├── helper/
+│   ├── bitcast:        [bit] vs gt     cross-dtype bitcast, sharding
+│   ├── assert:         [bit] vs gt     signed zero, NaN bits, slices, pytrees
+│   │                   [tol] vs gt     scalar, rtol/atol tolerances
+│   └── reference:      [bit] vs gt     unquantized pack, scale packing
+│                       [tol] vs gt     pack, combine, gmm references
+├── common/
+│   ├── layout_util:    [bit] vs gt     compact <-> large, lane concat/split
+│   └── quant_util:     [tol] vs gt     scale accuracy, quant/dequant
+├── pack/
+│   ├── unquantized:    [bit] vs xla    unit, prod
+│   └── quantized:      [bit] vs xla    unit, prod
+│                       [tol] vs gt     dequantized output
+├── collective/
+│   └── packed_gather:  [bit] vs gt     multi-axis all-gather, embedded scales
+├── combine/
+│   ├── unit & prod:    [bit] vs xla    unquantized, quantized reduce-unpack
+│   └── ragged sum:     [tol] vs xla    sharded sum vs dense
+├── gmm/
+│   ├── memory:         [bit] vs xla    routing, w1/w2 DMA, pre/postquant, skipping, remote scatter
+│   ├── metadata:       [bit] vs gt     tile walk, shard boundaries
+│   ├── compute:        [bit] vs kern   prequant vs dynamic
+│   │                   [tol] vs xla    matmul, quant stages
+│   ├── unit:           [bit] vs kern   tiling, prefetch, prequant, metadata, remote scatter, skipping
+│   │                   [tol] vs xla    general numerics
+│   ├── block-scaled:   [tol] vs xla    block-scaled kernels
+│   └── prod:           [bit] vs kern   metadata walk, remote scatter
+│                       [tol] vs xla    prod shapes, remote unpermute
+└── layer/
+    └── unit & prod:    [tol] vs xla    end-to-end MoE
 ```

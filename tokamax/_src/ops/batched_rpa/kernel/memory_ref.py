@@ -625,6 +625,98 @@ class BatchingLSERef(BypassRef):
     )
 
 
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PageBitmaskBufferedRef(BypassRef):
+  """Streams each lane's per-KV-tile page bitmask row into VMEM."""
+
+  cfgs: configs.RpaConfigs = dataclasses.field(metadata=dict(static=True))
+
+  @classmethod
+  def create(
+      cls,
+      spec: pl.BlockSpec,
+      dtype_or_type: Any,
+      buffer_type: pltpu.BufferType,
+      buffer_count: int,
+      use_lookahead: bool = False,
+      cfgs: configs.RpaConfigs | None = None,
+      **kwargs,
+  ):
+    assert cfgs is not None
+    assert buffer_type == pltpu.BufferType.INPUT
+    return super().create(
+        spec=spec,
+        dtype_or_type=dtype_or_type,
+        buffer_type=buffer_type,
+        buffer_count=buffer_count,
+        use_lookahead=use_lookahead,
+        cfgs=cfgs,
+        **kwargs,
+    )
+
+  def copy_in(
+      self,
+      step: int | jax.Array,
+      slot: int | jax.Array,
+      total_steps: int | jax.Array,
+  ):
+    is_no_op, block_idx = _step_guard(step, total_steps)
+    pm_hbm, schedule_ref = self.src_ref
+    sem = self.sem_recvs.at[slot]
+    vmem_dst = self.window_ref.at[slot]
+    max_num_seqs, max_k_tiles, _ = pm_hbm.shape
+    rows = jnp.where(is_no_op, 0, 1)
+
+    for b in range(self.cfgs.batch_size):
+      meta: Any = schedule_ref.tile_meta[block_idx, b]
+      # Empty lanes (`s_idx < 0`) fetch an in-bounds row that is never used.
+      s_idx = jnp.clip(meta.s_idx, 0, max_num_seqs - 1)
+      k_idx = jnp.clip(meta.k_idx, 0, max_k_tiles - 1)
+      pltpu.make_async_copy(
+          pm_hbm.at[s_idx, pl.ds(k_idx, rows)],
+          vmem_dst.at[b, pl.ds(0, rows)],
+          sem,
+      ).start()
+
+  def wait_in(
+      self,
+      step: int | jax.Array,
+      slot: int | jax.Array,
+      total_steps: int | jax.Array,
+  ):
+    is_no_op, block_idx = _step_guard(step, total_steps)
+    del block_idx
+    # One `num_lanes` row of int32 page words per batch lane.
+    wait_lanes = jnp.where(is_no_op, 0, self.cfgs.batch_size)
+    _wait_lanes(
+        self.window_ref.at[slot],
+        wait_lanes,
+        self.sem_recvs.at[slot],
+        layout=self.cfgs.layout,
+    )
+
+
+def create_page_bitmask_alloc(
+    cfgs: configs.RpaConfigs,
+) -> PageBitmaskBufferedRef:
+  """Creates the unbound 3-slot VMEM allocation for page bitmasks."""
+  in_slots = cfgs.num_input_slots
+  mask_spec = pl.BlockSpec(
+      block_shape=cfgs.page_bitmask_vmem_shape,
+      memory_space=pltpu.VMEM,
+      index_map=lambda i: (i,),
+      pipeline_mode=pl.Buffered(buffer_count=in_slots, use_lookahead=False),
+  )
+  return PageBitmaskBufferedRef.input(
+      spec=mask_spec,
+      dtype_or_type=jnp.int32,
+      buffer_count=in_slots,
+      use_lookahead=False,
+      cfgs=cfgs,
+  )
+
+
 def create_allocs(
     kv_cache_hbm_ref: jax.Ref,
     q_hbm_ref: jax.Ref,

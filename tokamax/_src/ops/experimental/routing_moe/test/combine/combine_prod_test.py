@@ -14,6 +14,8 @@
 # ==============================================================================
 """Production-shape numerics and benchmarks for output_reduce_unpack."""
 
+import inspect
+
 from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -36,8 +38,9 @@ class OutputReduceProdTest(parameterized.TestCase):
   @parameterized.product(case=helper_cases.PROD_CASES)
   def test_prod_cases(self, case: helper_cases.Case):
     case_inputs = combine_test_lib.ReduceCase.make_case(case, seed=54321)
+    # Unwrap top-level compiler options so it can be re-wrapped in jax.jit.
     xla = helper_util.Timed.create(
-        helper_reference.reference_output_reduce_unpack,
+        inspect.unwrap(helper_reference.reference_output_reduce_unpack),
         case_inputs.rows_compact,
         case_inputs.topk_weights,
         case_inputs.topk_indices,

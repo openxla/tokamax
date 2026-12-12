@@ -245,13 +245,13 @@ class UnsignedDivRemTest(parameterized.TestCase):
 class EstimateSmemBytesTest(absltest.TestCase):
 
   def test_ref_union(self):
-    smem_union = plgpu.RefUnion(
+    smem_union = common.RefUnion(
         (plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((128,), jnp.float32)),
         plgpu.SMEM((256,), jnp.float32),
     )
     self.assertEqual(common.estimate_smem_bytes(smem_union), 2048)
 
-    tmem_union = plgpu.RefUnion(
+    tmem_union = common.RefUnion(
         plgpu.TMEM((128, 64), jnp.float32),
         plgpu.TMEM((128, 128), jnp.float16, packed=True),
     )

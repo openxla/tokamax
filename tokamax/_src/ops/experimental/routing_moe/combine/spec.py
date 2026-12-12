@@ -47,6 +47,11 @@ class OutputReduceSpec:
           f"weights must be [T, K] with T * K == {self.rows.row_size}, got"
           f" {weights_shape}"
       )
+    if self.rows.col_size <= 0 or self.rows.col_size % 128 != 0:
+      raise ValueError(
+          f"hidden_size ({self.rows.col_size}) must be a positive multiple of"
+          " 128."
+      )
     quant = self.rows.quant
     if quant is not None and not isinstance(
         quant, tensor_spec.LaneStridedQuantSpec
@@ -70,10 +75,3 @@ class OutputReduceSpec:
   @property
   def is_quantized(self) -> bool:
     return self.rows.quant is not None
-
-  @property
-  def quant_block_col_size(self) -> int | None:
-    if self.rows.quant is None:
-      return None
-    assert isinstance(self.rows.quant, tensor_spec.LaneStridedQuantSpec)
-    return self.rows.quant.block_col_size

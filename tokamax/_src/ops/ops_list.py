@@ -808,6 +808,17 @@ OPS: tuple[Op, ...] = (
         ),
     ),
     Op(
+        name="ple",
+        apis=(),
+        impls=(
+            Impl(
+                name="mosaic_tpu",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/ple/ple_gate_conv.py",
+            ),
+        ),
+    ),
+    Op(
         name="ssd_scan",
         apis=(),
         impls=(
@@ -854,6 +865,41 @@ OPS: tuple[Op, ...] = (
                 name="out_proj",
                 backend=MOSAIC_TPU,
                 module="_src/ops/experimental/fused_qkv_proj/kernel/out_proj/kernel.py",
+            ),
+        ),
+    ),
+    Op(
+        name="sorting",
+        apis=(),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module="_src/ops/experimental/sorting/base.py",
+            ),
+            Impl(
+                name="mosaic_tpu_vmem",
+                backend=MOSAIC_TPU,
+                module=(
+                    "_src/ops/experimental/sorting/transpose_planar_sort.py"
+                ),
+            ),
+            Impl(
+                name="mosaic_tpu_hbm",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/sorting/hbm_sample_sort.py",
+            ),
+        ),
+    ),
+    Op(
+        name="qsa",
+        apis=(),
+        impls=(
+            # TODO: Retarget to pallas_tc.py once the kernel lands.
+            Impl(
+                name="group_union_mosaic_tpu",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/qsa/group_union/spec.py",
             ),
         ),
     ),

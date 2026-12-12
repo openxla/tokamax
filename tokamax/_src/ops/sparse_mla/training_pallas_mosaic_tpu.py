@@ -26,13 +26,8 @@ from tokamax._src import config as config_lib
 from tokamax._src import jaxtyping
 from tokamax._src.ops import op
 from tokamax._src.ops.sparse_mla import training_base
-from tokamax._src.ops.sparse_mla import training_meta
 from tokamax._src.ops.sparse_mla import training_pallas_mosaic_tpu_kernel as kernel_lib
 from tokamax._src.ops.sparse_mla import training_pallas_mosaic_tpu_vjp
-
-_QB_CANDIDATES = (32, 16, 8, 4, 2, 1)
-_SEG_CANDIDATES = (512, 256, 128)
-_TARGET_BLOCK_ROWS = 1024
 
 
 @pydantic.dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
@@ -43,6 +38,18 @@ class Config:
   worst-case bound so no segments are dropped. Setting `cap_frac` sizes capacity
   from `training_meta.segment_capacity` and truncates tail segments on overflow,
   raising only when executed under `jax.experimental.checkify.checkify`.
+
+  Attributes:
+    qb: Queries grouped per block (`1 <= qb <= 32`).
+    seg: Union slots per segment (positive multiple of 128).
+    num_chunks: Query chunks dividing `T // qb`.
+    row_split: Query-row split factor dividing `qb`.
+    gather_streams: Concurrent SparseCore gather streams (`1..4`).
+    gather_chunk: Rows per SparseCore gather subcore chunk (multiple of 128).
+    cap_frac: Optional capacity-prior fraction; `None` uses worst-case capacity.
+    inflight: Maximum concurrent in-flight gather buffers (`0` disables gating).
+    use_gather_slots: Enables rotating aliased gather slots across chunks.
+    vmem_limit_bytes: Optional VMEM limit override (`None` uses device info).
   """
 
   qb: Annotated[int, pydantic.Field(gt=0, le=32)] = 8
@@ -53,7 +60,7 @@ class Config:
   gather_chunk: Annotated[int, pydantic.Field(gt=0, multiple_of=128)] = 2048
   cap_frac: Annotated[float, pydantic.Field(gt=0.0)] | None = None
   inflight: Annotated[int, pydantic.Field(ge=0)] = 2
-  use_gather_slots: bool = False
+  use_gather_slots: bool = True
   vmem_limit_bytes: Annotated[int, pydantic.Field(gt=0)] | None = None
 
   def __post_init__(self) -> None:
@@ -72,8 +79,9 @@ class PallasMosaicTpuSparseMlaTraining(
   Preconditions:
     - Each query's valid keys in `topk_indices` must be distinct (duplicate
       valid keys within one query can create union runs longer than `qb`).
-    - `q`, `k_nope`, `k_rope` (and optional `q_rope`) must be `bfloat16` with
-      `d_nope % 256 == 0` and `d_rope % 64 == 0`; `float32` falls back to `xla`.
+    - `q`, `k_nope`, and optional `k_rope` / `q_rope` must be `bfloat16` with
+      `d_nope % 256 == 0` and `d_rope % 64 == 0` (`k_rope=None` uses
+      `d_rope=0`); `float32` falls back to `xla`.
     - When `topk_is_sorted=True`, each query's `topk_indices` row must be
       pre-sorted ascending with invalid entries at the tail (enables the Pallas
       bitonic union kernel when `qb * K >= 1024` and `qb`, `K` are powers of 2).
@@ -110,16 +118,14 @@ class PallasMosaicTpuSparseMlaTraining(
       config: Config,
   ) -> tuple[jax.Array, training_base.TrainingResiduals]:
     del q_chunk_size, return_residuals
-    if k_rope is None:
-      raise NotImplementedError("k_rope=None (d_rope=0) is not yet supported.")
     b, t, h, _ = q.shape
     _, s, d_nope = k_nope.shape
-    _, _, d_rope = k_rope.shape
+    d_rope = 0 if k_rope is None else k_rope.shape[2]
     k = topk_indices.shape[2]
     if (
         q.dtype != jnp.bfloat16
         or k_nope.dtype != jnp.bfloat16
-        or k_rope.dtype != jnp.bfloat16
+        or (k_rope is not None and k_rope.dtype != jnp.bfloat16)
         or (q_rope is not None and q_rope.dtype != jnp.bfloat16)
     ):
       raise NotImplementedError(
@@ -144,32 +150,16 @@ class PallasMosaicTpuSparseMlaTraining(
       raise NotImplementedError(
           f"S={s} with qb={config.qb} overflows 31-bit key/query packing."
       )
-    nb_c = (t // config.qb) // config.num_chunks
-    if config.cap_frac is not None:
-      _, w_pad = kernel_lib.packed_row_width(d_nope, d_rope)
-      cap = training_meta.segment_capacity(
-          t,
-          qb=config.qb,
-          seg=config.seg,
-          topk=k,
-          num_chunks=config.num_chunks,
-          cap_frac=config.cap_frac,
-          partial_row_bytes=w_pad * 4,
-      )
-      effective_cap = cap
-    else:
-      cap = None
-      worst_cap = (
-          nb_c * kernel_lib.align_up(config.qb * k, config.seg) // config.seg
-      )
-      effective_cap = max(8, kernel_lib.align_up(worst_cap, 8))
-    max_cap = kernel_lib.MAX_SCALAR_PREFETCH_BYTES // 16
-    if effective_cap < nb_c or effective_cap > max_cap:
-      raise NotImplementedError(
-          f"Segment capacity {effective_cap} out of supported range"
-          f" [{nb_c}, {max_cap}] for T={t}, qb={config.qb}, seg={config.seg},"
-          f" num_chunks={config.num_chunks}."
-      )
+    _, w_pad = kernel_lib.packed_row_width(d_nope, d_rope)
+    cap = kernel_lib.resolve_segment_capacity(
+        t,
+        qb=config.qb,
+        seg=config.seg,
+        topk=k,
+        num_chunks=config.num_chunks,
+        cap_frac=config.cap_frac,
+        partial_row_bytes=w_pad * 4,
+    )
     interpret = (
         not pltpu.is_tpu_device() and not config_lib.cross_compile.value
     )
@@ -203,27 +193,18 @@ class PallasMosaicTpuSparseMlaTraining(
       out_0, (lse_0, mx_0) = run_seq(
           q[0],
           k_nope[0],
-          k_rope[0],
+          None if k_rope is None else k_rope[0],
           topk_indices[0],
           None if q_rope is None else q_rope[0],
       )
       return out_0[None], (lse_0[None], mx_0[None])
 
-    xs = (
-        (q, k_nope, k_rope, topk_indices)
-        if q_rope is None
-        else (q, k_nope, k_rope, topk_indices, q_rope)
-    )
-
     def _scan_body(_, item):
-      if q_rope is None:
-        q_i, kn_i, kr_i, idx_i = item
-        qr_i = None
-      else:
-        q_i, kn_i, kr_i, idx_i, qr_i = item
-      return None, run_seq(q_i, kn_i, kr_i, idx_i, qr_i)
+      return None, run_seq(*item)
 
-    _, (outs, (lses, mxs)) = jax.lax.scan(_scan_body, None, xs)
+    _, (outs, (lses, mxs)) = jax.lax.scan(
+        _scan_body, None, (q, k_nope, k_rope, topk_indices, q_rope)
+    )
     return outs, (lses, mxs)
 
   @override
@@ -231,41 +212,17 @@ class PallasMosaicTpuSparseMlaTraining(
     q = ba.arguments["q"]
     k_nope = ba.arguments["k_nope"]
     k_rope = ba.arguments["k_rope"]
-    if k_rope is None:
-      raise NotImplementedError("k_rope=None (d_rope=0) is not yet supported.")
     topk_indices = ba.arguments["topk_indices"]
     _, t, h, _ = q.shape
     d_nope = k_nope.shape[2]
-    d_rope = k_rope.shape[2]
+    d_rope = 0 if k_rope is None else k_rope.shape[2]
     k = topk_indices.shape[2]
-    # Pick the largest valid qb <= 32 dividing t with qb * h <= 1024 and a
-    # multiple of 8 (falling back to any qb dividing t with (qb * h) % 8 == 0).
-    qb = next(
-        (
-            c
-            for c in _QB_CANDIDATES
-            if t % c == 0 and (c * h) % 8 == 0 and c * h <= _TARGET_BLOCK_ROWS
-        ),
-        None,
-    )
-    if qb is None:
-      qb = next(
-          (c for c in _QB_CANDIDATES if t % c == 0 and (c * h) % 8 == 0),
-          None,
-      )
-    if qb is None:
-      raise NotImplementedError(
-          f"No valid query block size qb <= 32 divides T={t} with (qb * H) % 8"
-          f" == 0 for H={h}."
-      )
+    qb, seg = kernel_lib.select_heuristic_qb_seg(t, h, k)
     row_split = 2 if qb >= 2 and (qb * h // 2) % 8 == 0 else 1
-    seg = next((c for c in _SEG_CANDIDATES if c <= max(128, qb * k)), 128)
-    # Choose num_chunks so scalar-prefetched tables fit SMEM and staged rows
-    # stay within the per-chunk HBM staging budget.
     nb = t // qb
     partial_row_bytes = (
         kernel_lib.packed_row_width(d_nope, d_rope)[1] * 4
-        if d_nope > 0 and d_nope % 2 == 0 and d_rope > 0 and d_rope % 2 == 0
+        if d_nope > 0 and d_nope % 2 == 0 and d_rope >= 0 and d_rope % 2 == 0
         else None
     )
     num_chunks = kernel_lib.min_num_chunks(
@@ -278,7 +235,7 @@ class PallasMosaicTpuSparseMlaTraining(
         )
         and self.vjp.config is None
         and d_nope > 0
-        and d_rope > 0
+        and d_rope >= 0
     ):
       bwd_row_bytes = (
           kernel_lib.align_up(d_nope + d_rope, kernel_lib.LANES) * 4
@@ -307,45 +264,39 @@ class PallasMosaicTpuSparseMlaTraining(
     q = ba.arguments["q"]
     k_nope = ba.arguments["k_nope"]
     k_rope = ba.arguments["k_rope"]
-    if k_rope is None:
-      raise NotImplementedError("k_rope=None (d_rope=0) is not yet supported.")
     topk_indices = ba.arguments["topk_indices"]
     _, t, h, _ = q.shape
     d_nope = k_nope.shape[2]
-    d_rope = k_rope.shape[2]
+    d_rope = 0 if k_rope is None else k_rope.shape[2]
     k = topk_indices.shape[2]
-    heur = self._get_heuristics_config(ba)
-    configs = {heur}
+    heuristic_config = self._get_heuristics_config(ba)
+    configs = {heuristic_config}
     partial_row_bytes = (
         kernel_lib.packed_row_width(d_nope, d_rope)[1] * 4
-        if d_nope > 0 and d_nope % 2 == 0 and d_rope > 0 and d_rope % 2 == 0
+        if d_nope > 0 and d_nope % 2 == 0 and d_rope >= 0 and d_rope % 2 == 0
         else None
     )
-    for qb in _QB_CANDIDATES:
-      if t % qb != 0 or (qb * h) % 8 != 0 or qb * h > _TARGET_BLOCK_ROWS:
-        continue
-      nb = t // qb
-      for seg in _SEG_CANDIDATES:
-        if seg > max(128, qb * k):
-          continue
-        num_chunks = kernel_lib.min_num_chunks(
-            nb, qb, k, seg, partial_row_bytes=partial_row_bytes
+    for qb, seg, num_chunks, use_gather_slots in (
+        kernel_lib.iter_autotuning_candidates(
+            t, h, k, partial_row_bytes=partial_row_bytes
         )
-        if num_chunks is None:
+    ):
+      for row_split in (1, 2):
+        if (
+            row_split > qb
+            or qb % row_split != 0
+            or (qb * h // row_split) % 8 != 0
+        ):
           continue
-        for row_split in (1, 2):
-          if row_split > qb or qb % row_split != 0:
-            continue
-          if (qb * h // row_split) % 8 != 0:
-            continue
-          configs.add(
-              Config(
-                  qb=qb,
-                  seg=seg,
-                  num_chunks=num_chunks,
-                  row_split=row_split,
-              )
-          )
+        configs.add(
+            Config(
+                qb=qb,
+                seg=seg,
+                num_chunks=num_chunks,
+                row_split=row_split,
+                use_gather_slots=use_gather_slots,
+            )
+        )
     return configs
 
   @override

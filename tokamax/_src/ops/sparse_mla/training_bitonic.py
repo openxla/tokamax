@@ -251,7 +251,7 @@ def _kernel_union(
     mem = mem | jnp.where(sk == skey, mm, 0)
     step_width *= 2
   prev = jnp.where(fi >= 1, _shr(skey, 1, ci), -1)
-  keep = ((skey != prev) & (skey < num_keys)).astype(jnp.int32)
+  keep = ((skey != prev) & (skey >= 0) & (skey < num_keys)).astype(jnp.int32)
   ko_ref[0], vo_ref[0] = _compact_body(skey, mem, keep, fi, ci, rows, n, empty)
 
 
@@ -280,7 +280,8 @@ def union_rows(
     packed: `[B, n]` int32 packed words `(key << r_bits) | r`, composed of
       ascending runs of length `run`.
     run: Length of each ascending input run (power of 2, `1 <= run <= n`).
-    r_bits: Number of low bits holding the in-block query index `r`.
+    r_bits: Number of low bits holding the in-block query index `r`
+      (`1 <= r_bits <= 5`).
     qb: Number of queries per block (`1 <= qb <= 32`, `qb <= 1 << r_bits`).
     num_keys: Total number of valid keys (sentinel key >= `num_keys`).
     empty: Sentinel key written to compacted tail slots.
@@ -292,17 +293,24 @@ def union_rows(
   """
   if packed.ndim != 2:
     raise ValueError(f"Expected 2D array [B, n], got shape {packed.shape}.")
+  if packed.dtype != jnp.int32:
+    raise ValueError(f"Expected int32 dtype for packed, got {packed.dtype}.")
   b, n = packed.shape
   _validate_row_args(b, n, g)
   if not _is_power_of_two(run) or run > n:
     raise ValueError(f"run ({run}) must be a power of 2 in [1, {n}].")
-  if r_bits <= 0 or qb <= 0 or qb > 32 or qb > (1 << r_bits):
+  if r_bits <= 0 or r_bits > 5 or qb <= 0 or qb > (1 << r_bits):
     raise ValueError(
-        f"Invalid (r_bits={r_bits}, qb={qb}): require 1 <= qb <="
-        " min(32, 2^r_bits)."
+        f"Invalid (r_bits={r_bits}, qb={qb}): require 1 <= r_bits <= 5 and"
+        " 1 <= qb <= 2^r_bits."
     )
   if num_keys <= 0:
     raise ValueError(f"num_keys must be positive, got {num_keys}.")
+  if (num_keys + 1) << r_bits >= 2**31:
+    raise ValueError(
+        f"num_keys={num_keys} with r_bits={r_bits} overflows signed 32-bit"
+        " packing."
+    )
   if run < n:
     y = packed.reshape(b, n // (2 * run), 2, run)
     y = jnp.concatenate([y[:, :, :1], y[:, :, 1:, ::-1]], axis=2).reshape(b, n)
@@ -320,7 +328,7 @@ def union_rows(
           num_keys=num_keys,
           empty=empty,
       ),
-      (y.astype(jnp.int32).reshape(nb_steps, rows, LANES),),
+      (y.reshape(nb_steps, rows, LANES),),
       (jnp.int32, jnp.int32),
       nb_steps=nb_steps,
       rows=rows,

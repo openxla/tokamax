@@ -19,12 +19,15 @@ fits. Nothing here runs inside the Pallas body."""
 
 import enum
 import math
+import os
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental.pallas import tpu as pltpu
+
+from . import sc_routing
 
 FP8_MAX = 448.0
 FP8 = jnp.float8_e4m3fn
@@ -830,6 +833,7 @@ def build_routing_tables_sharded(
     shard_stride,
     all_gather_rows=None,
     gathered=None,
+    slab_scatter="scatter",
 ):
     """Build only the routing-plan slices consumed by shard ``me``.
 
@@ -844,9 +848,16 @@ def build_routing_tables_sharded(
     ``gathered`` supplies it instead, from a caller that folded the count row
     into the routing all-gather it was already paying for; ``topk_idx`` is
     then unused. Every table below is identical either way.
+
+    ``slab_scatter="sc"`` moves the two per-pair lookups (``pos`` and
+    ``mirror_pos``) and the slab-row ranking onto SparseCore where the chip
+    supports it (see ``sc_routing.supports_hbm4b_sc``) and the step is large
+    enough to win; smaller steps and other chips keep the TensorCore passes.
+    The tables are bit-identical either way.
     """
     if (gathered is None) == (all_gather_rows is None):
         raise ValueError("pass exactly one of all_gather_rows and gathered")
+    slab_scatter = slab_scatter_mode(slab_scatter)
     T, K = topk_idx.shape if gathered is None else (gathered.n_tokens, gathered.topk)
     n = T * K
     g_local = e_total // ep
@@ -866,8 +877,26 @@ def build_routing_tables_sharded(
         if gathered is None
         else gathered.expert_blocks
     )
-    bins = jnp.arange(e_total, dtype=jnp.int32)
-    window = rank_window(block, blocks_per_dest * block)
+    use_sc = slab_scatter == "sc" and sc_routing.supports_hbm4b_sc()
+    # Below these sizes the SparseCore launch costs more than the TensorCore
+    # one-hot passes it replaces (measured on TPU v8t), so small (decode)
+    # steps keep the TensorCore path.
+    use_sc_pair_lookup = (
+        use_sc
+        and block > 0
+        and (block & (block - 1)) == 0
+        and (t_local * K) >= SC_PAIR_LOOKUP_MIN_PAIRS
+    )
+    use_sc_slab_rows = (
+        use_sc
+        and sc_routing.can_sc_route_slab_rows(block)
+        and n >= SC_SLAB_ROWS_MIN_PAIRS
+    )
+    bins = (
+        None
+        if (gathered is not None and use_sc_pair_lookup)
+        else jnp.arange(e_total, dtype=jnp.int32)
+    )
 
     # This rank's token block across every expert. Its histogram row is the
     # only non-local input needed by the small-table reconstruction below.
@@ -908,7 +937,6 @@ def build_routing_tables_sharded(
     # The rank pass this consumer needs is the block-wide one restricted to
     # this rank's own blocks, which is that pass over those blocks alone.
     my_rank = _rank_within_block(my_blocks, block)
-    pos = (_lookup_per_pair(pos_table, my_blocks, bins) + my_rank).reshape(t_local, K)
 
     # The mirror position of the same pair: its offset within the run, past
     # the lane its source tile's sublane starts on. Same shape of lookup as
@@ -929,31 +957,67 @@ def build_routing_tables_sharded(
             + (my_run_start & (tile_m - 1))
         )[None, :]
     )
-    mirror_pos = (_lookup_per_pair(mirror_table, my_blocks, bins) + my_rank).reshape(
-        t_local, K
-    )
+    if use_sc_pair_lookup:
+        pos_flat, mirror_flat = sc_routing.sc_lookup_pair_tables(
+            my_blocks,
+            pos_table,
+            mirror_table,
+            my_rank,
+            block=block,
+            e_total=e_total,
+        )
+        pos = pos_flat.reshape(t_local, K)
+        mirror_pos = mirror_flat.reshape(t_local, K)
+    else:
+        pos = (_lookup_per_pair(pos_table, my_blocks, bins) + my_rank).reshape(
+            t_local, K
+        )
+        mirror_pos = (
+            _lookup_per_pair(mirror_table, my_blocks, bins) + my_rank
+        ).reshape(t_local, K)
 
     # Across all tokens, compute offsets only for this rank's local experts.
     first = me * g_local
-    my_experts = first + jnp.arange(g_local, dtype=jnp.int32)
-    win_hist = _window_hist(expert_blocks, my_experts, window)
-    hist_mine = _over_sub_blocks(win_hist)
-    by_source = hist_mine.reshape(ep, blocks_per_dest, g_local)
-    off_in_source = jnp.cumsum(by_source, axis=1) - by_source
     run_base = (
         lax.dynamic_slice(expert_base, (first,), (g_local,))[None, :]
         + lax.dynamic_slice(run_start_aligned, (first, 0), (g_local, ep)).T
     )
-    row_table = _window_table(
-        (off_in_source + run_base[:, None, :]).reshape(n_blocks, g_local), win_hist
-    )
-    on_me = (expert_blocks >= first) & (expert_blocks < first + g_local)
-    my_row = _lookup_per_sub_pair(
-        row_table, expert_blocks, my_experts, window
-    ) + _rank_within_window(expert_blocks, window)
-    slab_row = jnp.where(
-        on_me, my_row, jnp.int32(off_shard_slab_row(shard_stride, ep))
-    ).reshape(-1)
+    if use_sc_slab_rows:
+        # The same per-(block, expert) base, then one in-order count per
+        # pair on SparseCore in place of the windowed one-hot passes.
+        hist_mine = sc_routing.sc_local_block_hist(
+            expert_blocks, first, g_local=g_local
+        )
+        by_source = hist_mine.reshape(ep, blocks_per_dest, g_local)
+        off_in_source = jnp.cumsum(by_source, axis=1) - by_source
+        block_base = (run_base[:, None, :] + off_in_source).reshape(
+            n_blocks, g_local
+        )
+        slab_row = sc_routing.sc_slab_rows_from_block_base(
+            expert_blocks,
+            block_base,
+            first,
+            g_local=g_local,
+            sentinel=off_shard_slab_row(shard_stride, ep),
+        )
+    else:
+        window = rank_window(block, blocks_per_dest * block)
+        my_experts = first + jnp.arange(g_local, dtype=jnp.int32)
+        win_hist = _window_hist(expert_blocks, my_experts, window)
+        hist_mine = _over_sub_blocks(win_hist)
+        by_source = hist_mine.reshape(ep, blocks_per_dest, g_local)
+        off_in_source = jnp.cumsum(by_source, axis=1) - by_source
+        row_table = _window_table(
+            (off_in_source + run_base[:, None, :]).reshape(n_blocks, g_local),
+            win_hist,
+        )
+        on_me = (expert_blocks >= first) & (expert_blocks < first + g_local)
+        my_row = _lookup_per_sub_pair(
+            row_table, expert_blocks, my_experts, window
+        ) + _rank_within_window(expert_blocks, window)
+        slab_row = jnp.where(
+            on_me, my_row, jnp.int32(off_shard_slab_row(shard_stride, ep))
+        ).reshape(-1)
 
     return ShardRoutingTables(
         pos=pos,
@@ -1042,6 +1106,45 @@ def shard_token_gather(routing, me, *, shard_stride, rows=None):
         jnp.zeros((shard_stride,), jnp.int32).at[row].add(token_of_pair, mode="drop")
     )
     return jnp.clip(scattered, jnp.int32(gather_lo), jnp.int32(gather_hi))
+
+
+# How the layer builds its per-slab tables (token gather and activation row
+# scale), the sharded plan's per-pair lookups and slab rows, and the combine's
+# per-pair scale gather. "scatter" is the TensorCore path: XLA scatter-adds
+# and one-hot passes over all T * K routed pairs. "sc" runs the same steps as
+# SparseCore Pallas kernels (sc_routing.py) where the chip supports them, and
+# falls back to "scatter" elsewhere; every table and the layer output are
+# bit-identical. The position of a mode in this tuple is its wire encoding in
+# the torch_tpu config tuple, so new modes are appended.
+SLAB_SCATTER_MODES = ("scatter", "sc")
+SLAB_SCATTER_ENV_VAR = "FUSED_EP_MOE_V2_SLAB_SCATTER"
+# The sharded plan moves its per-pair lookups onto SparseCore from this many
+# local pairs (t_local * topk) and its slab-row ranking from this many global
+# pairs (T * topk). Below them the launch is not repaid.
+SC_PAIR_LOOKUP_MIN_PAIRS = 16384
+SC_SLAB_ROWS_MIN_PAIRS = 262144
+
+
+def slab_scatter_mode(slab_scatter=None):
+    """The validated slab-table mode: `slab_scatter`, else the env default.
+
+    None reads FUSED_EP_MOE_V2_SLAB_SCATTER (default "scatter"), so callers
+    that do not pass a mode, such as the tpu_inference serving path, can
+    still select one per process.
+    """
+    mode = (
+        os.environ.get(SLAB_SCATTER_ENV_VAR, "scatter")
+        if slab_scatter is None
+        else slab_scatter
+    )
+    if mode not in SLAB_SCATTER_MODES:
+        source = (
+            f"{SLAB_SCATTER_ENV_VAR}={mode!r}"
+            if slab_scatter is None
+            else f"slab_scatter={mode!r}"
+        )
+        raise ValueError(f"{source}; expected one of {SLAB_SCATTER_MODES}")
+    return mode
 
 
 def expert_visit_list(rows, g_local):

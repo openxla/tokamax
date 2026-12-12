@@ -53,9 +53,30 @@ import numpy as np
 LANES = 16
 NUM_BUCKETS = 256
 # Largest per-subcore resident slice, in 32-bit words (256KB single-buffered or
-# 128KB double-buffered by emit_pipeline out of the 512KB tile memory).
+# 128KB double-buffered by emit_pipeline out of the 512KB tile memory on TPU7x).
 MAX_SLICE_WORDS = 64 * 1024
 MAX_DOUBLE_BUF_WORDS = 32 * 1024
+
+
+def _sc_slice_word_limits(k: int = 0) -> tuple[int, int]:
+  """Returns `(max_slice_words, max_double_buf_words)` for this SparseCore."""
+  sc = pltpu.get_tpu_info().sparse_core
+  vmem_bytes = sc.vmem_capacity_bytes if sc is not None else 512 * 1024
+  num_subcores = sc.num_subcores if sc is not None else 16
+  total_words = vmem_bytes // 4
+  # Reserve space for worst-case scratch (histograms, row/key bufs, compaction)
+  # plus ~4K words of compiler/pipeline headroom.
+  scratch_words = num_subcores * NUM_BUCKETS + 8 * k + 4096
+  # Reserve half of tile SPMEM for input slice buffer(s) so scratch buffers
+  # (histograms, candidate compaction, peer gather) fit without spilling.
+  max_slice_words = max(
+      1,
+      min(MAX_SLICE_WORDS, vmem_bytes // (2 * 4), total_words - scratch_words),
+  )
+  max_double_buf_words = max(1, max_slice_words // 2)
+  return max_slice_words, max_double_buf_words
+
+
 # Unroll factor for the loops that walk the whole resident slice.
 SCAN_UNROLL = 8
 
@@ -103,12 +124,12 @@ def _topk_body(
     num_waves: int,
     write_empty: bool,
     return_scores: bool,
+    num_sc_cores: int,
+    num_subcores: int,
     local_idxs_hbm: Any = None,
 ):
   dcp_merge = local_idxs_hbm is not None
   use_compact = (not dcp_merge) and (slice_len >= 8 * k)
-  num_subcores = 16
-  num_sc_cores = 2
   core = lax.axis_index("core")
   sub = lax.axis_index("subcore")
   flat = core * num_subcores + sub
@@ -650,7 +671,8 @@ def _topk_body(
           )
 
   cores_per_chip = num_sc_cores * num_subcores
-  buf_count = 1 if (num_waves == 1 or slice_len > MAX_DOUBLE_BUF_WORDS) else 2
+  _, max_double_buf_words = _sc_slice_word_limits(k)
+  buf_count = 1 if (num_waves == 1 or slice_len > max_double_buf_words) else 2
   if p == 1:
     in_specs = (
         pl.BlockSpec(
@@ -774,7 +796,7 @@ def _sc_topk_direct(
       if scores.dtype == jnp.int32
       else jax.lax.bitcast_convert_type(scores, jnp.int32)
   )
-  groups_per_chip = 32 // p
+  groups_per_chip = (sc.num_cores * sc.num_subcores) // p
   slice_len = _align_to(n // p, LANES)
   num_waves = _cdiv(b, groups_per_chip)
   padded_b = num_waves * groups_per_chip
@@ -850,6 +872,8 @@ def _sc_topk_direct(
       num_waves=num_waves,
       write_empty=write_empty,
       return_scores=return_scores,
+      num_sc_cores=sc.num_cores,
+      num_subcores=sc.num_subcores,
   )
   if local_idxs is not None:
     orig_body = body_fn
@@ -881,21 +905,31 @@ def _sc_topk_direct(
 
 
 def _pick_partition(b: int, n: int, k: int) -> int:
-  """Picks the power-of-two partition factor P (1..16) per row to maximize
+  """Picks the power-of-two partition factor P (1..num_subcores) per row to
 
-  subcore utilization across subcores while fitting in VMEM and VMEM_SHARED.
+  maximize subcore utilization across subcores while fitting in VMEM and
+  VMEM_SHARED.
   """
+  sc = pltpu.get_tpu_info().sparse_core
+  num_subcores = sc.num_subcores if sc is not None else 16
+  cores_per_chip = (sc.num_cores * sc.num_subcores) if sc is not None else 32
+  max_slice_words, max_double_buf_words = _sc_slice_word_limits(k)
   max_slice = (
-      MAX_DOUBLE_BUF_WORDS
-      if n <= 16 * MAX_DOUBLE_BUF_WORDS
-      else MAX_SLICE_WORDS
+      max_double_buf_words
+      if n <= num_subcores * max_double_buf_words
+      else max_slice_words
   )
   p_min = _cdiv(n, max_slice)
+  if p_min > num_subcores:
+    raise ValueError(
+        f"n={n} exceeds single-stage SparseCore capacity"
+        f" ({num_subcores * max_slice_words} words for tile_spmem)."
+    )
   p = 1
   while p < p_min:
     p *= 2
 
-  max_p = min(16, 32 // b) if b < 32 else 1
+  max_p = min(num_subcores, cores_per_chip // b) if b < cores_per_chip else 1
   while p * 2 <= max_p:
     next_np = n // (p * 2)
     if next_np >= k and next_np >= LANES and (n % (p * 2)) == 0:

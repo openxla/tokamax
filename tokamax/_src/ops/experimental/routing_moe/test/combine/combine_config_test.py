@@ -267,6 +267,30 @@ class ConfigBatchingTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "SMEM allocation"):
       _create_config(num_tokens=16, hidden_size=256, topk=3200)
 
+  def test_padded_128_aligned_hidden_size(self):
+    cfg_bf16 = _create_config(num_tokens=32, hidden_size=128, topk=4)
+    self.assertEqual(cfg_bf16.acc_chunks, 1)
+    self.assertEqual(cfg_bf16.stride, 1)
+
+    cfg_384 = _create_config(num_tokens=32, hidden_size=384, topk=4)
+    self.assertEqual(cfg_384.acc_chunks, 2)
+
+    fp8_spec = _spec(32, 128, 4, in_dtype=jnp.float8_e4m3fn)
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_7X
+    )
+    fp8_plan = plan_lib.ResolvedOutputReducePlan.create(
+        None, spec=fp8_spec, tpu_info=tpu_info
+    )
+    cfg_fp8 = config.Config.create(
+        spec=fp8_spec, plan=fp8_plan, tpu_info=tpu_info
+    )
+    self.assertEqual(cfg_fp8.acc_chunks, 2)
+
+  def test_unaligned_hidden_size_raises(self):
+    with self.assertRaisesRegex(ValueError, "multiple of 128"):
+      _create_config(num_tokens=16, hidden_size=192, topk=4)
+
 
 class SpecTest(parameterized.TestCase):
 

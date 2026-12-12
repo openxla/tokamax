@@ -44,6 +44,7 @@ def _make_config(
     *,
     out_format: out_format_lib.ActivationFormat | None = None,
     size_ep: int = 1,
+    size_k: int = 2560,
     size_n: int = 1280,
     quantize_w: bool = True,
     w_q_block_size: int | None = None,
@@ -53,7 +54,7 @@ def _make_config(
     top_k: int = 10,
 ) -> gmm_config.RoutingGmmConfig:
   """Builds a RoutingGmmConfig for a 512-expert, top-`top_k` MoE layer."""
-  num_experts, ep_size, size_k = 512, 4, 2560
+  num_experts, ep_size = 512, 4
   w_q_block_size = w_q_block_size if w_q_block_size is not None else size_k
   x = spec.ActivationSpec(
       row_size=num_tokens,
@@ -558,11 +559,15 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     gmm_spec, resolved_fmt, plan_8t, tpu_8t = self._block_scaled_fixture()
     unaligned_k_spec = dataclasses.replace(
         gmm_spec,
-        x=dataclasses.replace(gmm_spec.x, col_size=128),
-        w=dataclasses.replace(gmm_spec.w, in_size=128),
+        x=dataclasses.replace(gmm_spec.x, col_size=192),
+        w=dataclasses.replace(
+            gmm_spec.w,
+            in_size=192,
+            quant=spec.BlockScaledQuantSpec(scale_rows=64),
+        ),
     )
-    unaligned_k_plan = dataclasses.replace(plan_8t, tile_k=128)
-    with self.assertRaisesRegex(ValueError, "tile_k .* compact chunk width"):
+    unaligned_k_plan = dataclasses.replace(plan_8t, tile_k=192)
+    with self.assertRaisesRegex(ValueError, "tile_k .* multiple of 128"):
       gmm_config.RoutingGmmConfig.create(
           spec=unaligned_k_spec,
           out_format=resolved_fmt,
@@ -1281,6 +1286,43 @@ class PrequantizedXConfigTest(parameterized.TestCase):
     # size_ep=4 leaves 28 bits for received rows; row_size = 1 << 28 overflows.
     with self.assertRaisesRegex(ValueError, "Remote scatter semaphore"):
       _make_config(num_tokens=1 << 27, top_k=8, size_ep=4)
+
+  def test_padded_compact_128_aligned_dims(self):
+    cfg = _make_config(8, size_k=128, size_n=128)
+    self.assertEqual(cfg.x.spec.col_size, 128)
+    self.assertEqual(cfg.x.spec.padded_col_size, 256)
+    self.assertEqual(cfg.x.spec.logical_compact_shape, (8, 1, 2, 128))
+    self.assertEqual(cfg.x.spec.physical_compact_shape, (8, 1, 2, 128))
+    self.assertEqual(cfg.x.spec.large_shape, (8, 128))
+    self.assertEqual(cfg.out.spec.col_size, 128)
+    self.assertEqual(cfg.out.spec.padded_col_size, 256)
+    self.assertEqual(cfg.out.spec.physical_compact_shape, (80, 1, 2, 128))
+    self.assertEqual(cfg.plan.tile_k, 128)
+    self.assertEqual(cfg.plan.tile_n, 128)
+
+    cfg_384 = _make_config(8, size_k=384, size_n=384)
+    self.assertEqual(cfg_384.x.spec.padded_col_size, 512)
+    self.assertEqual(cfg_384.x.spec.physical_compact_shape, (8, 2, 2, 128))
+    self.assertEqual(cfg_384.out.spec.physical_compact_shape, (80, 2, 2, 128))
+
+    quant_spec = spec.ActivationSpec(
+        row_size=8,
+        col_size=128,
+        dtype=jnp.dtype(jnp.float8_e4m3fn),
+        quant=spec.SubchannelQuantSpec(
+            block_size=128, is_replicated_scale=False
+        ),
+    )
+    self.assertEqual(quant_spec.padded_col_size, 512)
+    self.assertEqual(quant_spec.num_logical_chunks, 1)
+    self.assertEqual(quant_spec.num_scale_chunks, 1)
+    self.assertEqual(quant_spec.physical_compact_shape, (8, 2, 4, 128))
+
+    # Multi-tile N must still align to compact chunk width.
+    with self.assertRaisesRegex(ValueError, "compact chunk width"):
+      _make_config(8, gmm_plan.RoutingGmmPlan(tile_n=128), size_n=384)
+    with self.assertRaisesRegex(ValueError, "multiple of 128"):
+      _make_config(8, size_n=192)
 
 
 if __name__ == "__main__":

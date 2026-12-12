@@ -121,42 +121,49 @@ class _BlockedPrefillConfig:
       seq_batch_size: int,
   ) -> "_BlockedPrefillConfig":
     """Computes the blocked-prefill layout parameters for a kernel pass."""
-    tok_blk = math.gcd(bq_sz, 32)
+    tpu_info = pltpu.get_tpu_info()
+    num_sublanes = tpu_info.num_sublanes
+    q_sublane_tiling = num_sublanes * get_dtype_packing(q_dtype)
+    tok_blk = math.gcd(bq_sz, max(32, q_sublane_tiling))
     num_tok_blks = bq_sz // tok_blk
-    num_head_groups = math.gcd(num_q_heads, pltpu.get_tpu_info().num_mxus)
+    num_head_groups = math.gcd(num_q_heads, tpu_info.num_mxus)
     heads_per_group = num_q_heads // num_head_groups
 
     lane_chunk = math.gcd(bkv_sz, 256)
     num_lane_chunks = bkv_sz // lane_chunk
     tiles_per_chunk = lane_chunk // 128
 
-    q_sublane_tiling = 8 * get_dtype_packing(q_dtype)
     enabled = (
         seq_batch_size == 1 and bq_sz > 1 and tok_blk % q_sublane_tiling == 0
     )
 
     # Scores are written straight into the [bq, nsub, 128] block with strided
-    # stores when every token owns whole (8, 128) tiles of it.
+    # stores when every token owns whole (num_sublanes, 128) tiles of it.
     num_sublanes_bkv = bkv_sz // 128
-    strided_score_store = num_sublanes_bkv % 8 == 0
+    strided_score_store = num_sublanes_bkv % num_sublanes == 0
     # Rows between consecutive tokens of the VMEM score block. The sublanes of
     # one store must fall in distinct VMEM banks (row mod 32), so with a pitch
-    # of nsub rows, a multiple of 16 for the usual block sizes, every strided
-    # store splits into 2-row pieces (1-row at nsub = 32), and a bundle holding
-    # two stores cannot also pop the MXU. A pitch of 8 mod 16 rows lets each
-    # store cover 4 rows; the padding rows are never copied out.
+    # of nsub rows, a multiple of 2*num_sublanes for the usual block sizes,
+    # strided stores split into smaller pieces; adding num_sublanes avoids bank
+    # conflicts and the padding rows are never copied out.
     score_pitch = num_sublanes_bkv
-    if enabled and strided_score_store and score_pitch % 16 == 0:
-      score_pitch += 8
+    if (
+        enabled
+        and strided_score_store
+        and score_pitch % (2 * num_sublanes) == 0
+    ):
+      score_pitch += num_sublanes
 
     # Reduced-precision head reduction (used for FP8 queries):
     # relu(q @ k) is rounded to bf16 and the weights are held in bf16, so each
     # weighted term is an exact bf16 x bf16 product accumulated in f32. The
     # compiler lowers that pattern to one multiply-accumulate per packed bf16
     # register, which halves the VPU work of the reduction; see
-    # `reduce_token_block`. It needs whole packed (16, 128) tiles per token
-    # block.
-    bf16_reduce = get_dtype_bitwidth(q_dtype) == 8 and tok_blk % 16 == 0
+    # `reduce_token_block`. It needs whole packed (2*num_sublanes, 128) tiles
+    # per token block.
+    bf16_reduce = (
+        get_dtype_bitwidth(q_dtype) == 8 and tok_blk % (2 * num_sublanes) == 0
+    )
     wb_dtype = jnp.bfloat16 if bf16_reduce else jnp.float32
 
     return cls(
@@ -414,7 +421,7 @@ def kernel(
   # vreg-aligned: at the 7-token verify window a head straddles two groups,
   # and realigning every slice costs more VPU work than the reduction itself.
   # The zero pad rows are scored and dropped.
-  hm_tok = align_to(bq_sz, 8)
+  hm_tok = align_to(bq_sz, pltpu.get_tpu_info().num_sublanes)
 
   def pad_tokens(bq_rows, n_tok):
     """[n_tok, H, D] -> [hm_tok, H, D], zero rows appended."""

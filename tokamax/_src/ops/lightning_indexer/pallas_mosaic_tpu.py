@@ -71,9 +71,7 @@ class Config:
   num_kv_pages_per_block: tuple[int, int, int] | int = (1, 1, 1)
   num_queries_per_block: tuple[int, int, int] | int = (1, 16, 16)
   buffer_count: tuple[int, int, int] | int = kernel_config.DEFAULT_BUFFER_COUNT
-  vmem_limit_bytes: Annotated[int, pydantic.Field(gt=0)] = (
-      kernel_lib.DEFAULT_VMEM_LIMIT_BYTES
-  )
+  vmem_limit_bytes: Annotated[int, pydantic.Field(gt=0)] | None = None
   decode_req_batch_size: Annotated[int, pydantic.Field(gt=0)] = 4
   enable_early_exit: bool = False
   chunk_tokens: Annotated[int, pydantic.Field(gt=0)] | None = None
@@ -290,6 +288,11 @@ class PallasTpuLightningIndexer(base.LightningIndexer[Config]):
       config: Config,
   ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], None]:
     del return_residuals
+    vmem_limit_bytes = (
+        config.vmem_limit_bytes
+        if config.vmem_limit_bytes is not None
+        else int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.90)
+    )
     out = kernel_lib.streamindex_topk(
         q=q,
         indexer_weights=indexer_weights,
@@ -303,7 +306,7 @@ class PallasTpuLightningIndexer(base.LightningIndexer[Config]):
         num_kv_pages_per_block=config.num_kv_pages_per_block,
         num_queries_per_block=config.num_queries_per_block,
         buffer_count=config.buffer_count,
-        vmem_limit_bytes=config.vmem_limit_bytes,
+        vmem_limit_bytes=vmem_limit_bytes,
         decode_req_batch_size=config.decode_req_batch_size,
         enable_early_exit=config.enable_early_exit,
         kv_layout=kv_layout,
@@ -321,14 +324,49 @@ class PallasTpuLightningIndexer(base.LightningIndexer[Config]):
   def _get_heuristics_config(self, ba: op.BoundArguments) -> Config:
     if not tc_topk.has_full_sparsecore_topk():
       return _tc_heuristics_config(ba)
+    tpu_info = pltpu.get_tpu_info()
+    vmem_limit_bytes = int(tpu_info.vmem_capacity_bytes * 0.90)
+    num_tokens, max_num_seqs, pages_per_seq, page_size = _tc_topk_shape_params(
+        ba
+    )
+    page_bytes = _tc_page_bytes(ba)
+    max_kv_buf_bytes = vmem_limit_bytes // (
+        2 * max(kernel_config.DEFAULT_BUFFER_COUNT)
+    )
+    total_pos = pages_per_seq * page_size
+    decode_bs = 8 if max_num_seqs >= 8 else (4 if max_num_seqs >= 4 else 1)
+    target_dec_pos = 4096 if total_pos >= 16384 else 2048
+    max_dec_pages = max(1, max_kv_buf_bytes // (page_bytes * decode_bs))
+    bkv_p_dec = _tc_kv_pages(
+        min(max(1, target_dec_pos // page_size), max_dec_pages),
+        pages_per_seq,
+        page_size,
+    )
+    target_pre_pos = 4096 if total_pos >= 8192 else 2048
+    max_pre_pages = max(1, max_kv_buf_bytes // page_bytes)
+    bkv_p_pre = _tc_kv_pages(
+        min(max(1, target_pre_pos // page_size), max_pre_pages),
+        pages_per_seq,
+        page_size,
+    )
+    bq = 64 if num_tokens >= 64 else (32 if num_tokens >= 32 else 16)
+    chunk_tokens = (
+        256
+        if (
+            num_tokens >= 512
+            and num_tokens % 256 == 0
+            and num_tokens >= 64 * max_num_seqs
+        )
+        else None
+    )
     return Config(
-        num_kv_pages_per_block=(1, 1, 1),
-        num_queries_per_block=(1, 16, 16),
+        num_kv_pages_per_block=(bkv_p_dec, bkv_p_pre, bkv_p_pre),
+        num_queries_per_block=(1, bq, bq),
         buffer_count=kernel_config.DEFAULT_BUFFER_COUNT,
-        vmem_limit_bytes=kernel_lib.DEFAULT_VMEM_LIMIT_BYTES,
-        decode_req_batch_size=4,
+        vmem_limit_bytes=vmem_limit_bytes,
+        decode_req_batch_size=decode_bs,
         enable_early_exit=False,
-        chunk_tokens=None,
+        chunk_tokens=chunk_tokens,
     )
 
   @override

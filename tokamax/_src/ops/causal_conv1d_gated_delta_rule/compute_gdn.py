@@ -219,6 +219,70 @@ def fused_transpose_broadcast(
   return jnp.where(mask, x, 0).sum(axis=src_dim, keepdims=True, dtype=dtype)
 
 
+def _pack_v_head_pairs(x: jax.Array, v_per_kq_head: int) -> jax.Array:
+  """Packs sibling V-head halves along the last axis.
+
+  Requires an even `v_per_kq_head` dividing `x.shape[0]`. Maps
+  `[num_v_heads, ..., d_v]` to `[num_v_heads // 2, ..., 2 * d_v]`, pairing
+  head `g * v_per_kq_head + j` with `g * v_per_kq_head + v_per_kq_head // 2 +
+  j`.
+  """
+  half_v = v_per_kq_head // 2
+  group_starts = range(0, x.shape[0], v_per_kq_head)
+  first_half = jnp.concat(
+      [x[start : start + half_v] for start in group_starts], axis=0
+  )
+  second_half = jnp.concat(
+      [x[start + half_v : start + v_per_kq_head] for start in group_starts],
+      axis=0,
+  )
+  return jnp.concat([first_half, second_half], axis=-1)
+
+
+def _unpack_v_head_pairs(x_pairs: jax.Array, v_per_kq_head: int) -> jax.Array:
+  """Unpacks `[num_v_heads // 2, ..., 2 * d_v]` to `[num_v_heads, ..., d_v]`."""
+  half_v = v_per_kq_head // 2
+  first_half, second_half = jnp.split(x_pairs, 2, axis=-1)
+  heads = []
+  for start in range(0, x_pairs.shape[0], half_v):
+    heads += [
+        first_half[start : start + half_v],
+        second_half[start : start + half_v],
+    ]
+  return jnp.concat(heads, axis=0)
+
+
+def _dot_kq_with_v_heads(
+    kq_operand: jax.Array,  # [num_kq_heads, ...]
+    v_operand: jax.Array,  # [num_v_heads, ..., v_head_dim]
+    dimension_numbers: jax.lax.DotDimensionNumbers,
+    *,
+    pair_v_heads: bool,
+) -> jax.Array:
+  """Contracts a per-KQ-head operand with a per-V-head operand.
+
+  Assumes axis 0 is the batch/head axis in `dimension_numbers` and the
+  trailing axis of `v_operand` (`v_head_dim`) is non-contracting. When
+  `pair_v_heads` is True, packs sibling V heads in pairs along that trailing
+  axis so each matmul fills `2 * v_head_dim` MXU columns.
+  """
+  v_per_kq_head = v_operand.shape[0] // kq_operand.shape[0]
+  kq_repeats = v_per_kq_head // 2 if pair_v_heads else v_per_kq_head
+  if kq_repeats > 1:
+    kq_operand = jnp.repeat(kq_operand, kq_repeats, axis=0)
+  if pair_v_heads:
+    v_operand = _pack_v_head_pairs(v_operand, v_per_kq_head)
+  out = jax.lax.dot(
+      kq_operand,
+      v_operand,
+      dimension_numbers=dimension_numbers,
+      preferred_element_type=jnp.float32,
+  )
+  if pair_v_heads:
+    out = _unpack_v_head_pairs(out, v_per_kq_head)
+  return out
+
+
 def chunked_gdn_head_group_compute(
     q_group: jax.Array,  # [H_kq_group, C, D_k]
     k_group: jax.Array,  # [H_kq_group, C, D_k]
@@ -329,12 +393,12 @@ def chunked_gdn_head_group_compute(
 
   # Contract unscaled [K; Q] against state_prev_group before the triangular
   # solve so the solve operates on the single v_head_dim-wide residual v_diff.
-  merged_kq_rep = jnp.repeat(kq_group, cfg.v_per_kq_head, axis=0)
-  kq_state = jax.lax.dot(
-      merged_kq_rep,
+  # [H_group, 2 * C, D_v]
+  kq_state = _dot_kq_with_v_heads(
+      kq_group,
       state_prev_group.astype(mxu_dtype),
-      dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-      preferred_element_type=jnp.float32,
+      (((2,), (1,)), ((0,), (0,))),
+      pair_v_heads=cfg.pair_v_heads,
   )
   k_state, q_state = jnp.split(kq_state, 2, axis=1)
   out_updated = q_state * gating_forward

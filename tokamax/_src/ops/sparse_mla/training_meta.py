@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -29,18 +28,6 @@ _BITONIC_STEP_ELEMS = 65536
 # 576-dim DeepSeek latent (512 nope + 64 rope) padded to 128-lane multiple, f32.
 _DEFAULT_PARTIAL_ROW_BYTES = 640 * 4
 _DEFAULT_SC_MAX_BYTES = 16 * 2**30
-
-
-class SegTable(TypedDict):
-  """Flat segment table fields returned by `seg_table`."""
-
-  seg_group: jax.Array
-  seg_part: jax.Array
-  seg_start: jax.Array
-  seg_count: jax.Array
-  num_seg: jax.Array
-  num_seg_cap: int
-  part_size: int
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -55,46 +42,36 @@ class UnionMeta:
 
   Attributes:
     ukey: `[NB, NC, SEG]` int32 sorted unique key indices per block (`BIG` past
-      `usize`).
-    umem: `[NB, NC, 1, SEG]` int32 query-membership bitmasks (`0` past `usize`).
-    usize: `[NB]` int32 number of unique keys per query block.
-    seg_group: `[cap]` int32 group index (`part * NB + block`).
-    seg_part: `[cap]` int32 key-range partition index.
+      the block's valid union size).
+    seg_group: `[cap]` int32 query-block index per segment.
     seg_start: `[cap]` int32 starting union slot inside the block's union row.
-    seg_count: `[cap]` int32 number of valid union slots in the segment.
     num_seg: `[]` int32 dynamic count of active segments (`<= num_seg_cap`).
+    x_rows: `[cap * SEG]` int32 staged row indices in segment order.
+    x_mem: `[cap, 1, SEG]` int32 per-segment query-membership bitmasks.
     qb: Queries per block (`<= 32`).
     seg: Union slots per segment.
     num_seg_cap: Static segment grid capacity.
-    num_parts: Number of key-range partitions (`1` for forward).
-    part_size: Keys per partition (8-aligned).
     num_keys: Total KV sequence length.
-    x_rows: Optional precomputed `[cap * SEG]` int32 staged row indices.
-    x_mem: Optional precomputed `[cap, 1, SEG]` int32 per-segment masks.
-    x_keys: Optional precomputed `[cap, SEG]` int32 scatter keys.
-    x_ranges: Optional precomputed coarse scatter ranges.
-    x_ranges_fine: Optional precomputed fine scatter ranges.
+    x_keys: Optional precomputed `[cap * SEG]` int32 scatter keys (`BIG` pad).
+    x_ranges_fine: Optional precomputed `[E + 1, NB]` fine scatter ranges.
+    x_key_tile: Optional `key_tile` used to compute `x_ranges_fine`.
   """
 
   ukey: jax.Array
-  umem: jax.Array
-  usize: jax.Array
   seg_group: jax.Array
-  seg_part: jax.Array
   seg_start: jax.Array
-  seg_count: jax.Array
   num_seg: jax.Array
+  x_rows: jax.Array
+  x_mem: jax.Array
   qb: int = dataclasses.field(metadata={"static": True})
   seg: int = dataclasses.field(metadata={"static": True})
   num_seg_cap: int = dataclasses.field(metadata={"static": True})
-  num_parts: int = dataclasses.field(default=1, metadata={"static": True})
-  part_size: int = dataclasses.field(default=0, metadata={"static": True})
   num_keys: int = dataclasses.field(default=0, metadata={"static": True})
-  x_rows: jax.Array | None = None
-  x_mem: jax.Array | None = None
   x_keys: jax.Array | None = None
-  x_ranges: jax.Array | None = None
   x_ranges_fine: jax.Array | None = None
+  x_key_tile: int | None = dataclasses.field(
+      default=None, metadata={"static": True}
+  )
 
   @property
   def nb(self) -> int:
@@ -145,6 +122,40 @@ def _validate_union_inputs(
   return t // qb, qb * k, r_bits, valid_mask
 
 
+def _pack_key_rows(
+    topk_indices: jax.Array,
+    valid_mask: jax.Array,
+    num_keys: int,
+    nb: int,
+    qb: int,
+    k: int,
+    r_bits: int,
+) -> jax.Array:
+  """Packs valid keys and in-block query indices into `[NB, QB * K]` int32."""
+  key = (
+      jnp.where(valid_mask, topk_indices, num_keys)
+      .astype(jnp.int32)
+      .reshape(nb, qb, k)
+  )
+  r = jnp.broadcast_to(
+      jnp.arange(qb, dtype=jnp.int32)[None, :, None], key.shape
+  )
+  return ((key << r_bits) | r).reshape(nb, qb * k)
+
+
+def _pad_union_outputs(
+    ukey: jax.Array, umem: jax.Array, nb: int, n: int, seg: int
+) -> tuple[jax.Array, jax.Array]:
+  """Pads compacted `(ukey, umem)` into segment chunks with 2 spare chunks."""
+  nc = -(-n // seg) + 2
+  pad = nc * seg - n
+  ukey = jnp.pad(ukey, ((0, 0), (0, pad)), constant_values=BIG).reshape(
+      nb, nc, seg
+  )
+  umem = jnp.pad(umem, ((0, 0), (0, pad))).reshape(nb, nc, 1, seg)
+  return ukey, umem
+
+
 def union_core(
     topk_indices: jax.Array,
     num_keys: int,
@@ -175,15 +186,10 @@ def union_core(
       topk_indices, valid, num_keys, qb, seg
   )
   k = topk_indices.shape[1]
-  key = (
-      jnp.where(valid_mask, topk_indices, num_keys)
-      .astype(jnp.int32)
-      .reshape(nb, qb, k)
+  packed = jnp.sort(
+      _pack_key_rows(topk_indices, valid_mask, num_keys, nb, qb, k, r_bits),
+      axis=-1,
   )
-  r = jnp.broadcast_to(
-      jnp.arange(qb, dtype=jnp.int32)[None, :, None], key.shape
-  )
-  packed = jnp.sort(((key << r_bits) | r).reshape(nb, n), axis=-1)
   skey = packed >> r_bits
   bit = jnp.left_shift(1, packed & ((1 << r_bits) - 1)).astype(jnp.int32)
   is_new = jnp.concatenate(
@@ -201,12 +207,7 @@ def union_core(
   )
   umem = jnp.where(ukey < num_keys, umem, 0)
   usize = jnp.sum(is_new, axis=1).astype(jnp.int32)
-  nc = -(-n // seg) + 2
-  pad = nc * seg - n
-  ukey = jnp.pad(ukey, ((0, 0), (0, pad)), constant_values=BIG).reshape(
-      nb, nc, seg
-  )
-  umem = jnp.pad(umem, ((0, 0), (0, pad))).reshape(nb, nc, 1, seg)
+  ukey, umem = _pad_union_outputs(ukey, umem, nb, n, seg)
   return ukey, umem, usize
 
 
@@ -217,7 +218,7 @@ def union_core_fast(
     seg: int,
     *,
     valid: jax.Array | None = None,
-    use_bitonic: bool = True,
+    use_bitonic: bool = False,
     step_elems: int = _BITONIC_STEP_ELEMS,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -269,15 +270,7 @@ def union_core_fast(
   g = 1
   while g * n < step_elems and nb % (2 * g) == 0:
     g *= 2
-  key = (
-      jnp.where(valid_mask, topk_indices, num_keys)
-      .astype(jnp.int32)
-      .reshape(nb, qb, k)
-  )
-  r = jnp.broadcast_to(
-      jnp.arange(qb, dtype=jnp.int32)[None, :, None], key.shape
-  )
-  packed = ((key << r_bits) | r).reshape(nb, n)
+  packed = _pack_key_rows(topk_indices, valid_mask, num_keys, nb, qb, k, r_bits)
   ukey, umem = training_bitonic.union_rows(
       packed,
       k,
@@ -289,78 +282,8 @@ def union_core_fast(
       interpret=interpret,
   )
   usize = jnp.sum(ukey < num_keys, axis=1).astype(jnp.int32)
-  nc = -(-n // seg) + 2
-  pad = nc * seg - n
-  ukey = jnp.pad(ukey, ((0, 0), (0, pad)), constant_values=BIG).reshape(
-      nb, nc, seg
-  )
-  umem = jnp.pad(umem, ((0, 0), (0, pad))).reshape(nb, nc, 1, seg)
+  ukey, umem = _pad_union_outputs(ukey, umem, nb, n, seg)
   return ukey, umem, usize
-
-
-def seg_table(
-    ukey: jax.Array,
-    usize: jax.Array,
-    num_keys: int,
-    seg: int,
-    *,
-    num_parts: int = 1,
-    num_seg_cap: int | None = None,
-) -> SegTable:
-  """Builds the flat segment table over per-block key unions."""
-  _require(num_keys > 0, f"num_keys must be positive, got {num_keys}.")
-  _require(seg > 0, f"seg must be positive, got {seg}.")
-  _require(num_parts > 0, f"num_parts must be positive, got {num_parts}.")
-  _require(
-      ukey.ndim == 3 and ukey.shape[2] == seg,
-      f"Expected ukey shape [NB, NC, {seg}], got {ukey.shape}.",
-  )
-  nb, nc, _ = ukey.shape
-  _require(nc >= 2, f"Expected nc >= 2 (with 2 spare chunks), got {nc}.")
-  _require(
-      usize.shape == (nb,),
-      f"Expected usize shape ({nb},), got {usize.shape}.",
-  )
-  n = (nc - 2) * seg
-  pstart, pcount, part_size = part_bounds(ukey, usize, num_keys, num_parts)
-  nseg_g = (pcount + seg - 1) // seg
-  if num_parts == 1:
-    nseg_g = jnp.maximum(nseg_g, 1)
-  cum = jnp.cumsum(nseg_g)
-  ng = num_parts * nb
-  cap = (
-      num_seg_cap
-      if num_seg_cap is not None
-      else nb * (-(-n // seg)) + (num_parts - 1) * nb
-  )
-  _require(cap > 0, f"num_seg_cap must be positive, got {cap}.")
-  num_seg = jnp.minimum(cum[-1], cap).astype(jnp.int32)
-  s_ids = jnp.arange(cap, dtype=jnp.int32)
-  grp = jnp.minimum(jnp.searchsorted(cum, s_ids, side="right"), ng - 1).astype(
-      jnp.int32
-  )
-  j = s_ids - (cum[grp] - nseg_g[grp])
-  real = s_ids < num_seg
-  j = jnp.where(real, j, 0)
-  start = pstart[grp] + j * seg
-  count = jnp.where(real, jnp.clip(pcount[grp] - j * seg, 0, seg), 0).astype(
-      jnp.int32
-  )
-  return {
-      "seg_group": grp,
-      "seg_part": (grp // nb).astype(jnp.int32),
-      "seg_start": start.astype(jnp.int32),
-      "seg_count": count,
-      "num_seg": num_seg,
-      "num_seg_cap": cap,
-      "part_size": part_size,
-  }
-
-
-def needed_segments(usize: jax.Array, seg: int) -> jax.Array:
-  """Total forward segments needed (`num_parts == 1`); compare to `num_seg_cap`."""
-  _require(seg > 0, f"seg must be positive, got {seg}.")
-  return jnp.sum(jnp.maximum((usize + seg - 1) // seg, 1)).astype(jnp.int32)
 
 
 def segment_capacity(
@@ -402,169 +325,46 @@ def segment_capacity(
   return min(cap, max(16, sc_max))
 
 
-def build_union_meta(
-    topk_indices: jax.Array,
-    num_keys: int,
-    qb: int,
-    seg: int,
-    *,
-    valid: jax.Array | None = None,
-    num_parts: int = 1,
-    num_seg_cap: int | None = None,
-    use_bitonic: bool = True,
-    interpret: bool = False,
-    core: tuple[jax.Array, jax.Array, jax.Array] | None = None,
-) -> UnionMeta:
-  """Builds a `UnionMeta` PyTree for one sequence or query chunk.
-
-  Preconditions (when `core` is `None`):
-    - Each query's valid keys in `topk_indices` must be distinct; duplicate
-      valid keys within a single query can create sorted runs longer than `qb`
-      and drop membership bits in the `step < qb` OR loop.
-    - When `use_bitonic=True`, `valid is None`, `qb * K >= 1024`, and both `qb`
-      and `K` are powers of 2, each query's `topk_indices` row must be
-      pre-sorted ascending with invalid entries at the tail, and execution
-      requires a TPU device unless `interpret=True`.
-
-  Args:
-    topk_indices: `[T, K]` int32 selected key indices (`< 0` or `>= num_keys`
-      marks invalid).
-    num_keys: Total KV sequence length `S`.
-    qb: Number of consecutive queries per query block (`1 <= qb <= 32`).
-    seg: Segment length for chunked union storage.
-    valid: Optional `[T, K]` bool mask intersected with `(0 <= idx < num_keys)`.
-    num_parts: Number of key-range partitions (`1` for forward).
-    num_seg_cap: Optional static segment grid capacity override.
-    use_bitonic: Whether to use `union_core_fast` (Pallas bitonic when
-      eligible) instead of XLA `union_core`.
-    interpret: Whether to run Pallas in interpret mode off-TPU.
-    core: Optional precomputed `(ukey, umem, usize)` tuple bypassing union
-      computation.
-
-  Returns:
-    A `UnionMeta` PyTree containing per-block unions and the flat segment table.
-  """
-  if core is not None:
-    ukey, umem, usize = core
-  elif use_bitonic:
-    ukey, umem, usize = union_core_fast(
-        topk_indices,
-        num_keys,
-        qb,
-        seg,
-        valid=valid,
-        use_bitonic=True,
-        interpret=interpret,
-    )
-  else:
-    ukey, umem, usize = union_core(
-        topk_indices, num_keys, qb, seg, valid=valid
-    )
-  tb = seg_table(
-      ukey,
-      usize,
-      num_keys,
-      seg,
-      num_parts=num_parts,
-      num_seg_cap=num_seg_cap,
-  )
-  return UnionMeta(
-      ukey=ukey,
-      umem=umem,
-      usize=usize,
-      seg_group=tb["seg_group"],
-      seg_part=tb["seg_part"],
-      seg_start=tb["seg_start"],
-      seg_count=tb["seg_count"],
-      num_seg=tb["num_seg"],
-      qb=qb,
-      seg=seg,
-      num_seg_cap=int(tb["num_seg_cap"]),
-      num_parts=num_parts,
-      part_size=int(tb["part_size"]),
-      num_keys=num_keys,
-  )
-
-
-def segments_dense(meta: UnionMeta) -> tuple[jax.Array, jax.Array]:
-  """Materializes per-segment keys `[cap, SEG]` (`-1` pad) and membership masks."""
-  nb = meta.nb
-  flat_k = meta.ukey.reshape(nb, -1)
-  flat_m = meta.umem.reshape(nb, -1)
-  b = meta.seg_group % nb
-  pos = meta.seg_start[:, None] + jnp.arange(meta.seg, dtype=jnp.int32)[None, :]
-  ok = jnp.arange(meta.seg, dtype=jnp.int32)[None, :] < meta.seg_count[:, None]
-  rows = jnp.where(ok, flat_k[b[:, None], pos], -1)
-  mem = jnp.where(ok, flat_m[b[:, None], pos], 0)
-  return rows, mem
-
-
-def part_bounds(
-    ukey: jax.Array, usize: jax.Array, num_keys: int, num_parts: int
-) -> tuple[jax.Array, jax.Array, int]:
-  """Returns `(pstart, pcount, part_size)` for `(part, block)` groups."""
-  _require(
-      num_keys > 0 and num_parts > 0, "num_keys and num_parts must be > 0."
-  )
-  _require(
-      ukey.ndim >= 2,
-      f"Expected ukey with ndim >= 2, got shape {ukey.shape}.",
-  )
-  nb = ukey.shape[0]
-  _require(
-      usize.shape == (nb,),
-      f"Expected usize shape ({nb},), got {usize.shape}.",
-  )
-  part_size = -(-num_keys // num_parts)
-  part_size = -(-part_size // 8) * 8
-  if num_parts == 1:
-    return jnp.zeros((nb,), jnp.int32), usize.astype(jnp.int32), part_size
-  idx = jnp.arange(num_parts + 1, dtype=jnp.int32)
-  limit = num_keys // part_size
-  bounds = jnp.where(
-      idx <= limit,
-      jnp.minimum(idx, limit) * jnp.int32(part_size),
-      jnp.int32(num_keys),
-  )
-  pos = jax.vmap(
-      lambda row: jnp.searchsorted(row, bounds, side="left")
-  )(ukey.reshape(nb, -1)).astype(jnp.int32)
-  return (
-      pos[:, :-1].T.reshape(-1),
-      (pos[:, 1:] - pos[:, :-1]).T.reshape(-1),
-      part_size,
-  )
-
-
-def pack_latent(k_nope: jax.Array, k_rope: jax.Array) -> jax.Array:
-  """Packs bf16 `(k_nope, k_rope)` into `[..., (D_nope + D_rope) // 2]` uint32.
+def pack_latent(
+    k_nope: jax.Array, k_rope: jax.Array | None = None
+) -> jax.Array:
+  """Packs bf16 `k_nope` and optional `k_rope` into uint32 pairs.
 
   Each uint32 word holds `(lo_bf16 | hi_bf16 << 16)` where
   `lo = [k_nope[..., :D_nope//2], k_rope[..., :D_rope//2]]` and
-  `hi = [k_nope[..., D_nope//2:], k_rope[..., D_rope//2:]]`.
+  `hi = [k_nope[..., D_nope//2:], k_rope[..., D_rope//2:]]`. When `k_rope` is
+  `None`, packs `k_nope` alone (`D_rope = 0`).
 
   Args:
     k_nope: `[..., D_nope]` latent KV tensor (`D_nope` positive even).
-    k_rope: `[..., D_rope]` RoPE key tensor (`D_rope` positive even).
+    k_rope: Optional `[..., D_rope]` RoPE key tensor (`D_rope` positive even).
 
   Returns:
     Packed `[..., (D_nope + D_rope) // 2]` uint32 tensor.
   """
   d_nope = k_nope.shape[-1]
+  _require(
+      d_nope > 0 and d_nope % 2 == 0,
+      f"Expected positive even d_nope, got {d_nope}.",
+  )
+  half_nope = d_nope // 2
+  to_u32 = lambda x: jax.lax.bitcast_convert_type(
+      x.astype(jnp.bfloat16), jnp.uint16
+  ).astype(jnp.uint32)
+  if k_rope is None:
+    lo = to_u32(k_nope[..., :half_nope])
+    hi = to_u32(k_nope[..., half_nope:])
+    return lo | (hi << 16)
   d_rope = k_rope.shape[-1]
   _require(
       k_nope.shape[:-1] == k_rope.shape[:-1],
       f"Leading shapes must match: {k_nope.shape} vs {k_rope.shape}.",
   )
   _require(
-      d_nope > 0 and d_nope % 2 == 0 and d_rope > 0 and d_rope % 2 == 0,
+      d_rope > 0 and d_rope % 2 == 0,
       f"Expected positive even dims, got (d_nope={d_nope}, d_rope={d_rope}).",
   )
-  half_nope = d_nope // 2
   half_rope = d_rope // 2
-  to_u32 = lambda x: jax.lax.bitcast_convert_type(
-      x.astype(jnp.bfloat16), jnp.uint16
-  ).astype(jnp.uint32)
   lo = jnp.concatenate(
       [to_u32(k_nope[..., :half_nope]), to_u32(k_rope[..., :half_rope])],
       axis=-1,
@@ -574,29 +374,3 @@ def pack_latent(k_nope: jax.Array, k_rope: jax.Array) -> jax.Array:
       axis=-1,
   )
   return lo | (hi << 16)
-
-
-def split_q(
-    q: jax.Array,
-    *,
-    d_nope: int,
-    d_rope: int,
-) -> tuple[jax.Array, jax.Array]:
-  """Splits `[..., d_nope + d_rope]` into `(q_lo, q_hi)` matching `pack_latent`."""
-  _require(
-      d_nope > 0 and d_nope % 2 == 0 and d_rope > 0 and d_rope % 2 == 0,
-      f"Expected positive even dims, got (d_nope={d_nope}, d_rope={d_rope}).",
-  )
-  _require(
-      q.shape[-1] == d_nope + d_rope,
-      f"Expected q last dim {d_nope + d_rope}, got {q.shape[-1]}.",
-  )
-  half_nope = d_nope // 2
-  half_rope = d_rope // 2
-  q_lo = jnp.concatenate(
-      [q[..., :half_nope], q[..., d_nope : d_nope + half_rope]], axis=-1
-  )
-  q_hi = jnp.concatenate(
-      [q[..., half_nope:d_nope], q[..., d_nope + half_rope :]], axis=-1
-  )
-  return q_lo, q_hi

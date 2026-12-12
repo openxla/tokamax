@@ -44,6 +44,36 @@ IMPLEMENTATIONS: Final[immutabledict.immutabledict[str, Callable[..., Any]]] = (
 del _IMPLEMENTATIONS
 
 
+def _normalize_implementations(
+    implementation: (
+        str | Callable[..., Any] | Sequence[str | Callable[..., Any]] | None
+    ),
+    default: tuple[str, ...],
+) -> tuple[str | Callable[..., Any], ...]:
+  """Normalizes an implementation specification into a non-empty tuple."""
+  if implementation is None:
+    return default
+  if isinstance(implementation, str) or callable(implementation):
+    return (implementation,)
+  if not implementation:
+    raise ValueError("implementation must not be an empty sequence.")
+  return tuple(implementation)
+
+
+def _lookup_implementation(
+    impl: str | Callable[..., Any],
+    registry: immutabledict.immutabledict[str, Callable[..., Any]],
+) -> Callable[..., Any]:
+  if isinstance(impl, str):
+    if impl not in registry:
+      raise ValueError(
+          f"Unknown implementation: {impl}. You may need to add a dependency"
+          " on the corresponding backend."
+      )
+    return registry[impl]
+  return impl
+
+
 def sparse_mla(
     q: Float[Array, "T H D"],
     cache_kv_nope: Int[Array, "P S 128"],
@@ -88,23 +118,12 @@ def sparse_mla(
     ExceptionGroup: If multiple implementations are provided and all of them
       raise NotImplementedError
   """
-  if implementation is None:
-    implementation = _DEFAULT_IMPLEMENTATIONS
-  elif isinstance(implementation, str) or callable(implementation):
-    implementation = (implementation,)
-  elif not implementation:
-    raise ValueError("implementation must not be an empty sequence.")
-
+  impl_specs = _normalize_implementations(
+      implementation, _DEFAULT_IMPLEMENTATIONS
+  )
   errors = []
-  for impl in implementation:
-    if isinstance(impl, str):
-      if impl not in IMPLEMENTATIONS:
-        raise ValueError(
-            f"Unknown implementation: {impl}. You may need to add a dependency"
-            " on the corresponding backend."
-        )
-      impl = IMPLEMENTATIONS[impl]
-
+  for impl_spec in impl_specs:
+    impl = _lookup_implementation(impl_spec, IMPLEMENTATIONS)
     try:
       return impl(
           q,
@@ -121,7 +140,7 @@ def sparse_mla(
           sm_scale=sm_scale,
       )
     except NotImplementedError as e:
-      if len(implementation) == 1:
+      if len(impl_specs) == 1:
         raise
       errors.append(e)
 
@@ -131,7 +150,7 @@ def sparse_mla(
 _TRAINING_IMPLEMENTATIONS: dict[str, Callable[..., Any]] = dict(
     xla=training_base.SparseMlaTraining()
 )
-_default_training_implementations: list[str] = ["xla"]
+_default_training_implementations: tuple[str, ...] = ("xla",)
 
 try:
   from tokamax._src.ops.sparse_mla import training_pallas_mosaic_tpu  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-module-attribute]
@@ -139,11 +158,13 @@ try:
   _TRAINING_IMPLEMENTATIONS["mosaic_tpu"] = (
       training_pallas_mosaic_tpu.PallasMosaicTpuSparseMlaTraining()
   )
-  _default_training_implementations.insert(0, "mosaic_tpu")
+  _default_training_implementations = (
+      "mosaic_tpu",
+  ) + _default_training_implementations
 except ImportError:
   pass
 
-_DEFAULT_TRAINING_IMPLEMENTATIONS: Final[tuple[str, ...]] = tuple(
+_DEFAULT_TRAINING_IMPLEMENTATIONS: Final[tuple[str, ...]] = (
     _default_training_implementations
 )
 del _default_training_implementations
@@ -169,6 +190,7 @@ def sparse_mla_training(
     return_residuals: Literal[False] = ...,
     implementation: (
         TrainingImplementation
+        | Callable[..., Any]
         | Sequence[TrainingImplementation | Callable[..., Any]]
         | None
     ) = ...,
@@ -191,6 +213,7 @@ def sparse_mla_training(
     return_residuals: Literal[True],
     implementation: (
         TrainingImplementation
+        | Callable[..., Any]
         | Sequence[TrainingImplementation | Callable[..., Any]]
         | None
     ) = ...,
@@ -212,6 +235,7 @@ def sparse_mla_training(
     return_residuals: bool = False,
     implementation: (
         TrainingImplementation
+        | Callable[..., Any]
         | Sequence[TrainingImplementation | Callable[..., Any]]
         | None
     ) = None,
@@ -228,26 +252,27 @@ def sparse_mla_training(
 
   Args:
     q: Unified `[B, T, H, D_nope + D_rope]` query, or latent `[B, T, H, D_nope]`
-      query when `q_rope` is provided.
+      query when `q_rope` is provided or `k_rope` is `None`.
     k_nope: `[B, S, D_nope]` latent KV (also values).
     topk_indices: `[B, T, K]` int32 selected key indices. Valid indices
       (`0 <= idx < S`) must be distinct within each query row; entries `< 0` or
       `>= S` are masked out (encoding causal and packed-document boundaries
       produced by the upstream indexer/top-k).
-    q_rope: Optional `[B, T, H, D_rope]` split RoPE query.
-    k_rope: Optional `[B, S, D_rope]` RoPE keys (`None` raises
-      `NotImplementedError` until zero-width `d_rope=0` support lands).
+    q_rope: Optional `[B, T, H, D_rope]` split RoPE query; `None` expects
+      unified `q`.
+    k_rope: Optional `[B, S, D_rope]` RoPE keys; `None` sets `D_rope = 0`.
     attention_sinks: Optional `[H]` per-head sink logits entering only the
-      softmax denominator.
+      softmax denominator; `None` disables sinks.
     sm_scale: Scale applied to `Q @ K^T` logits.
     topk_is_sorted: If True, caller guarantees each query row's valid
       `topk_indices` are ascending with invalid entries at the tail.
-    q_chunk_size: Optional query chunk size dividing `T` for the XLA reference.
-    return_residuals: If True, also returns non-differentiable `(lse,
-      max_logit)` float32 tensors of shape `[B, T, H]` (`jax.grad` ignores
-      residual cotangents).
-    implementation: Backend(s) to try (`"xla"`, `"mosaic_tpu"`). Defaults to
-      the best available backend.
+    q_chunk_size: Optional query chunk size dividing `T` for the XLA reference;
+      `None` runs unchunked.
+    return_residuals: If True, also returns `(lse, max_logit)` float32 tensors
+      of shape `[B, T, H]`. `lse` is differentiable (for online-softmax / SWA
+      merging); `max_logit` is non-differentiable.
+    implementation: Backend(s) to try (`"xla"`, `"mosaic_tpu"`), or `None` to
+      select the best available backend.
 
   Returns:
     Attention output `[B, T, H, D_nope]`, or `(out, (lse, max_logit))` when
@@ -258,27 +283,12 @@ def sparse_mla_training(
     ExceptionGroup: If multiple implementations are provided and all raise
       `NotImplementedError`.
   """
-  if implementation is None:
-    implementations = _DEFAULT_TRAINING_IMPLEMENTATIONS
-  elif isinstance(implementation, str) or callable(implementation):
-    implementations = (implementation,)
-  elif not implementation:
-    raise ValueError("implementation must not be an empty sequence.")
-  else:
-    implementations = tuple(implementation)
-
+  impl_specs = _normalize_implementations(
+      implementation, _DEFAULT_TRAINING_IMPLEMENTATIONS
+  )
   errors = []
-  for impl in implementations:
-    if isinstance(impl, str):
-      if impl not in TRAINING_IMPLEMENTATIONS:
-        raise ValueError(
-            f"Unknown implementation: {impl}. You may need to add a dependency"
-            " on the corresponding backend."
-        )
-      impl_fn = TRAINING_IMPLEMENTATIONS[impl]
-    else:
-      impl_fn = impl
-
+  for impl_spec in impl_specs:
+    impl_fn = _lookup_implementation(impl_spec, TRAINING_IMPLEMENTATIONS)
     try:
       return impl_fn(
           q,
@@ -293,7 +303,7 @@ def sparse_mla_training(
           return_residuals=return_residuals,
       )
     except NotImplementedError as e:
-      if len(implementations) == 1:
+      if len(impl_specs) == 1:
         raise
       errors.append(e)
 

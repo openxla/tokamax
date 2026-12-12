@@ -397,13 +397,13 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
     explicit_cfg = jax_pallas_mosaic_tpu.Config(
         prefill_bq_sz=128,
         prefill_bq_c_sz=64,
-        bkv_sz=512,
+        decode_bkv_sz=2048,
+        prefill_bkv_sz=512,
         decode_batch_size=8,
         prefill_batch_size=2,
-        kv_layout="SEQ_ALONG_LANE",
     )
     deconstructed = op_pallas.deconstruct_config(explicit_cfg)
-    self.assertEqual(deconstructed, (128, 64, 512, 8, 2, 1))
+    self.assertEqual(deconstructed, (128, 64, 2048, 512, 8, 2))
     self.assertEqual(op_pallas.reconstruct_config(deconstructed), explicit_cfg)
 
 
