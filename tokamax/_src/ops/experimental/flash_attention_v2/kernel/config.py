@@ -40,6 +40,7 @@ MAX_Q_FRAGMENTS: Final = MAX_Q_ROWS // FRAGMENT_ROWS
 
 PIPELINE_PERIOD: Final = 64
 MRB_SLOTS: Final = 64
+MXU_ACC_SLOTS: Final = 32
 MRB_ADDRESS_STRIDE: Final = 4
 QK_POP_DELAY: Final = 28
 PV_ISSUE_DELAY: Final = 32
@@ -67,6 +68,11 @@ MIB: Final = 1024 * 1024
 # TPU v7x has 64 MiB VMEM per core; keep a margin for compiler spill/scratch.
 # Entry validation in api.py restricts execution to TPU v7x.
 EXPLICIT_VMEM_BYTES: Final = 62 * MIB
+# Native IO with folds == 2 (128 < head_dim <= 256) allocates full-width Q/O
+# refs plus TokenMajorBlockIO bitcast/unpacking and register-allocator spill
+# slots (~4.4 MiB non-causal, ~6.4 MiB causal on v7x), so reserve an extra
+# 8 MiB (54 MiB explicit, capping 16-head KV at 5 ring slots = 20 MiB).
+NATIVE_FOLDS2_VMEM_MARGIN_BYTES: Final = 8 * MIB
 VMEM_LIMIT_BYTES: Final = 63 * MIB
 NATIVE_CHANNELS: Final = 128
 NATIVE_HEAD_ALIGNMENT: Final = 8
@@ -233,6 +239,7 @@ class IOPlan:
         q_staging_bytes: int = 0,
         kv_tile_bytes: int | None = None,
         output_staging_bytes: int = 0,
+        vmem_budget_bytes: int = EXPLICIT_VMEM_BYTES,
     ) -> IOPlan:
         if packed_kv_tokens < 0 or not 1 <= kv_group_heads <= MAX_HEAD_GROUP:
             raise ValueError(
@@ -249,7 +256,7 @@ class IOPlan:
             q_bytes * (FP32_STATE_FACTOR + tuning.q_buffers)
             + (rows // KV_ROWS + MASK_EXTRA_TILES) * rows * KV_ROWS * WORD_BYTES
         )
-        available = EXPLICIT_VMEM_BYTES - fixed - q_staging_bytes * tuning.q_buffers
+        available = vmem_budget_bytes - fixed - q_staging_bytes * tuning.q_buffers
         output_bytes = q_bytes + output_staging_bytes
         tiles = max(MIN_KV_TILES, (packed_kv_tokens + (KV_ROWS - 1)) // KV_ROWS)
         outputs = tuning.output_buffers or MAX_IO_BUFFERS
@@ -275,7 +282,8 @@ class IOPlan:
         )
         if cache_tiles < 0 or cache_tiles + ring_slots > capacity:
             raise ValueError(
-                "Tuning configuration exceeds the 62 MiB explicit VMEM budget"
+                f"Tuning configuration exceeds the {vmem_budget_bytes // MIB} MiB "
+                "explicit VMEM budget"
             )
         return cls(
             q, BufferPlan(cache_tiles, ring_slots), BufferPlan(ring_slots=outputs)

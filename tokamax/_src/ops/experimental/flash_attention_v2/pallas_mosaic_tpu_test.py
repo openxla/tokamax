@@ -21,9 +21,11 @@ from jax.extend import backend
 import jax.numpy as jnp
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 import numpy as np
+from tokamax._src.ops.experimental.flash_attention_v2 import base
 from tokamax._src.ops.experimental.flash_attention_v2 import pallas_mosaic_tpu
 from tokamax._src.ops.experimental.flash_attention_v2 import test_base
 from tokamax._src.ops.experimental.flash_attention_v2.kernel import api as kernel_api
+from tokamax._src.ops.experimental.flash_attention_v2.kernel import config as kernel_config
 
 
 class PallasMosaicTpuFlashAttentionV2Test(test_base.FlashAttentionV2TestBase):
@@ -114,6 +116,63 @@ class PallasMosaicTpuFlashAttentionV2Test(test_base.FlashAttentionV2TestBase):
     for a, b in zip(fwd, rev, strict=True):
       np.testing.assert_array_equal(a, b)
 
+  def test_native_ring_recovery(self):
+    lengths = (1521, 1600, 3025)
+    q, k, v, cu_q, cu_kv = test_base.make_inputs(
+        lengths=lengths, num_q_heads=16, num_kv_heads=16, head_dim=64
+    )
+    actual = jax.jit(
+        lambda q, k, v, cq, ck: kernel_api.flash_attention(
+            q, k, v, cq, ck, causal=False, force_recovery=True
+        )
+    )(q, k, v, cu_q, cu_kv)
+    expected = test_base.naive_reference(q, k, v, lengths, causal=False)
+    np.testing.assert_allclose(
+        np.asarray(actual, dtype=np.float32), expected, atol=0.015, rtol=0.015
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="non_causal", causal=False),
+      dict(testcase_name="causal", causal=True),
+  )
+  def test_native_d256_folds2(self, causal: bool):
+    lengths = (512, 1024, 1024)
+    q, k, v, cu_q, cu_kv = test_base.make_inputs(
+        lengths=lengths, num_q_heads=16, num_kv_heads=16, head_dim=256
+    )
+    cfg = pallas_mosaic_tpu.Config(io_layout="native")
+    op_impl = pallas_mosaic_tpu.PallasMosaicTpuFlashAttentionV2(config=cfg)
+    actual = jax.jit(
+        lambda q, k, v, cq, ck: op_impl(q, k, v, cq, ck, causal=causal)
+    )(q, k, v, cu_q, cu_kv)
+    expected = test_base.naive_reference(q, k, v, lengths, causal=causal)
+    np.testing.assert_allclose(
+        np.asarray(actual, dtype=np.float32), expected, atol=0.015, rtol=0.015
+    )
+
+  def test_unequal_q_kv_and_empty_kv(self):
+    q_lengths = (128, 700, 128)
+    kv_lengths = (384, 150, 0)
+    keys = jax.random.split(jax.random.key(42), 3)
+    q = jax.random.normal(keys[0], (sum(q_lengths), 16, 128), jnp.bfloat16)
+    k = jax.random.normal(keys[1], (sum(kv_lengths), 16, 128), jnp.bfloat16)
+    v = jax.random.normal(keys[2], (sum(kv_lengths), 16, 128), jnp.bfloat16)
+    cu_q = jnp.asarray([0, *np.cumsum(q_lengths)], dtype=jnp.int32)
+    cu_kv = jnp.asarray([0, *np.cumsum(kv_lengths)], dtype=jnp.int32)
+    op_impl = pallas_mosaic_tpu.PallasMosaicTpuFlashAttentionV2()
+    actual = jax.jit(lambda q, k, v, cq, ck: op_impl(q, k, v, cq, ck, causal=True))(
+        q, k, v, cu_q, cu_kv
+    )
+    expected = base.reference_flash_attention_v2(
+        q, k, v, cu_q, cu_kv, causal=True
+    )
+    np.testing.assert_allclose(
+        np.asarray(actual, dtype=np.float32),
+        np.asarray(expected, dtype=np.float32),
+        atol=0.015,
+        rtol=0.015,
+    )
+
 
 class FlashAttentionV2ConfigAndTargetTest(parameterized.TestCase):
   """Host/CPU-runnable config validation and abstract target checks."""
@@ -121,6 +180,71 @@ class FlashAttentionV2ConfigAndTargetTest(parameterized.TestCase):
   def test_config_rejects_small_ring_buffers(self):
     with self.assertRaisesRegex(ValueError, "kv_ring_buffers"):
       pallas_mosaic_tpu.Config(kv_lookahead=4, kv_ring_buffers=5)
+
+  def test_native_folds2_vmem_budget_leaves_compiler_headroom(self):
+    plan = kernel_config.IOPlan.create(
+        8192,
+        16,
+        kernel_config.TuningConfig(io_layout="native"),
+        q_staging_bytes=512 * 16 * 256 * kernel_config.BF16_BYTES,
+        kv_tile_bytes=(
+            kernel_config.KV_STREAMS
+            * kernel_config.KV_ROWS
+            * 16
+            * 256
+            * kernel_config.BF16_BYTES
+        ),
+        output_staging_bytes=512 * 16 * 256 * kernel_config.BF16_BYTES,
+        vmem_budget_bytes=(
+            kernel_config.EXPLICIT_VMEM_BYTES
+            - kernel_config.NATIVE_FOLDS2_VMEM_MARGIN_BYTES
+        ),
+    )
+    self.assertEqual(plan.kv.slot_count, 5)
+
+  def test_is_supported_by_flash_attention_v2(self):
+    self.assertTrue(
+        kernel_api.is_supported_by_flash_attention_v2(
+            num_heads=16, num_kv_heads=16, head_dim=64, q_dtype=jnp.bfloat16
+        )
+    )
+    self.assertTrue(
+        kernel_api.is_supported_by_flash_attention_v2(
+            num_heads=16,
+            num_kv_heads=4,
+            head_dim=256,
+            q_dtype=jnp.dtype(jnp.bfloat16),
+        )
+    )
+    self.assertFalse(
+        kernel_api.is_supported_by_flash_attention_v2(
+            num_heads=16, num_kv_heads=16, head_dim=64, q_dtype="bfloat16"
+        )
+    )
+    self.assertFalse(
+        kernel_api.is_supported_by_flash_attention_v2(
+            num_heads=16, num_kv_heads=16, head_dim=64, q_dtype=None
+        )
+    )
+    self.assertFalse(
+        kernel_api.is_supported_by_flash_attention_v2(
+            num_heads=16, num_kv_heads=16, head_dim=257, q_dtype=jnp.bfloat16
+        )
+    )
+    self.assertFalse(
+        kernel_api.is_supported_by_flash_attention_v2(
+            num_heads=16,
+            num_kv_heads=16,
+            head_dim=64,
+            q_dtype=jnp.bfloat16,
+            k_dtype=jnp.float32,
+        )
+    )
+    self.assertFalse(
+        kernel_api.is_supported_by_flash_attention_v2(
+            num_heads=15, num_kv_heads=4, head_dim=64, q_dtype=jnp.bfloat16
+        )
+    )
 
   @parameterized.parameters("cpu", "TPU v6e", "TPU7x")
   def test_abstract_device_target(self, kind: str):

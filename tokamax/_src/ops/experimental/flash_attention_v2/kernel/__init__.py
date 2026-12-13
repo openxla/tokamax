@@ -13,9 +13,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TPU v7x Q-block pipelined varlen Flash Attention v2 (from sglang-jax#1800)."""
+"""TPU v7x Q-block pipelined varlen Flash Attention v2.
 
-from .api import flash_attention
+Ported from sgl-project/sglang-jax#1800.
+Changes from the upstream source:
+- ``kernel.py``: allocates 32 (``MXU_ACC_SLOTS``) typed ``pltpu.ACC(mxu)``
+  accumulator refs per MXU instead of 64 raw MRB address slots, and narrows
+  accumulator/RHS register types for JAX 0.12 strict type-checking.
+- ``config.py``: validates ``kv_lookahead`` before comparing ``kv_ring_buffers``
+  against it in ``TuningConfig.__post_init__``, defines ``MXU_ACC_SLOTS``, and
+  reserves ``NATIVE_FOLDS2_VMEM_MARGIN_BYTES`` (8 MiB) for ``folds == 2`` native
+  IO so 16-head ``128 < head_dim <= 256`` rings stay within v7x VMEM.
+- ``api.py``: makes ``tuning`` required in the private ``_flash_attention`` and
+  ``_flash_attention_native`` entrypoints, passes the ``folds == 2`` VMEM budget
+  margin in ``_flash_attention_native``, and adds
+  ``is_supported_by_flash_attention_v2`` so callers share the kernel envelope.
+"""
+
+from .api import flash_attention, is_supported_by_flash_attention_v2
 from .config import AttentionOptions, TuningConfig, select_tuning
 
-__all__ = ["AttentionOptions", "TuningConfig", "flash_attention", "select_tuning"]
+__all__ = [
+    "AttentionOptions",
+    "TuningConfig",
+    "flash_attention",
+    "is_supported_by_flash_attention_v2",
+    "select_tuning",
+]

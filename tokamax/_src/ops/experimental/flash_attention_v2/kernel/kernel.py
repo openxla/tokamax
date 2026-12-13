@@ -23,6 +23,7 @@ from typing import cast
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.experimental import hijax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.ref import Ref
@@ -41,6 +42,7 @@ from .config import (
     LOG2_E,
     MAX_IO_BUFFERS,
     MRB_ADDRESS_STRIDE,
+    MXU_ACC_SLOTS,
     NATIVE_CHANNELS,
     NATIVE_HEAD_ALIGNMENT,
     PROBABILITY_SLOTS,
@@ -85,9 +87,9 @@ class AttentionOps:
         init=False, repr=False
     )
 
-    def _acc(self, mxu: int, mrb_address: int) -> Ref:
+    def _acc(self, mxu: int, mrb_address: int) -> hijax.TransformedRef:
         slot = (mrb_address // MRB_ADDRESS_STRIDE) % len(self.accumulators[mxu])
-        return self.accumulators[mxu][slot]
+        return cast(hijax.TransformedRef, self.accumulators[mxu][slot])
 
     def kv_head(self, head_index: ScalarIndex) -> ScalarIndex:
         head = self.head_start + head_index
@@ -111,7 +113,7 @@ class AttentionOps:
                     head_index
                 )
             rhs = _read_native_head(ref.at[self.kv_plan.slot(kv)], head, 0, KV_ROWS)
-            pltpu.matmul_push_rhs(rhs, rhs_slot, mxu, transpose=(mxu == 0))
+            pltpu.matmul_push_rhs(rhs, cast(int, rhs_slot), mxu, transpose=(mxu == 0))
             return
         pltpu.matmul_push_rhs(
             ref[self.kv_plan.slot(kv), self.kv_head(head_index), :, :],
@@ -504,7 +506,7 @@ def _kernel(
                 jax.ShapeDtypeStruct((FRAGMENT_ROWS, KV_ROWS), jnp.float32),
                 memory_space=pltpu.ACC(mxu),
             )
-            for _ in range(32)
+            for _ in range(MXU_ACC_SLOTS)
         )
 
     accumulators = (_make_mxu_accumulators(0), _make_mxu_accumulators(1))
