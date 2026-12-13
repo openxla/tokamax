@@ -158,6 +158,13 @@ table.ops-table code {
       <td>Computes scaled dot-product attention with user-defined score modification and masking functions (<a href="https://pytorch.org/blog/flexattention/">FlexAttention</a>).</td>
     </tr>
     <tr>
+      <td colspan="2"><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/flash_attention_v2"><code>flash_attention_v2</code></a> (experimental)</td>
+      <td>TPU (v7x)</td>
+      <td align="center" style="text-align: center;">✅</td>
+      <td align="center" style="text-align: center;"></td>
+      <td>Computes Q-block software-pipelined variable-length MHA/GQA Flash Attention (causal, non-causal, sliding window, logit soft-cap, attention sink, and per-head scales) on packed <code>cu_seqlens</code> sequences for vision encoders and long-context prefill on TPU v7x.</td>
+    </tr>
+    <tr>
       <td colspan="2"><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/mla"><code>mla</code></a> (experimental)</td>
       <td>TPU</td>
       <td align="center" style="text-align: center;"></td>

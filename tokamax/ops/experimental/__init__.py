@@ -18,12 +18,14 @@ import importlib
 from typing import Any
 
 # pylint: disable=g-importing-member,useless-import-alias
+from tokamax._src.ops.experimental.flash_attention_v2.api import flash_attention_v2 as flash_attention_v2
 from tokamax._src.ops.experimental.mla_swa.api import mla_swa as mla_swa
 
 # pylint: enable=g-importing-member,useless-import-alias
 
 # pylint: disable=undefined-all-variable
 __all__ = (
+    "flash_attention_v2",
     "mla_swa",
     "tpu",
 )
