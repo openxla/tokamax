@@ -489,6 +489,46 @@ class OpsListTest(absltest.TestCase):
             f"kernel_dir '{kernel_dir}' on op '{op.name}' has no python files",
         )
 
+  def test_dependent_platforms_validation(self):
+    op = ops_list.Op(
+        name="foo",
+        apis=(),
+        impls=(),
+        dependent_platforms=frozenset({ops_list.Platform.TPU}),
+    )
+    self.assertEqual(op.dependent_platforms, frozenset({ops_list.Platform.TPU}))
+    with self.assertRaisesRegex(ValueError, "invalid dependent_platforms"):
+      ops_list.Op(
+          name="foo",
+          apis=(),
+          impls=(),
+          dependent_platforms=frozenset({ops_list.Platform.CPU}),
+      )
+
+  def test_impl_kernel_platforms(self):
+    self.assertEqual(
+        ops_list.Impl(
+            name="xla", backend=ops_list.XLA, module="_src/ops/a/base.py"
+        ).kernel_platforms,
+        frozenset(),
+    )
+    self.assertEqual(
+        ops_list.Impl(
+            name="mosaic_tpu",
+            backend=ops_list.MOSAIC_TPU,
+            module="_src/ops/a/pallas_mosaic_tpu.py",
+        ).kernel_platforms,
+        frozenset({ops_list.Platform.TPU}),
+    )
+    self.assertEqual(
+        ops_list.Impl(
+            name="triton",
+            backend=ops_list.TRITON,
+            module="_src/ops/a/triton.py",
+        ).kernel_platforms,
+        frozenset({ops_list.Platform.GPU}),
+    )
+
   def test_experimental_ops_and_impl_modules_consistency(self):
     for op in ops_list.OPS:
       self.assertNotEmpty(
