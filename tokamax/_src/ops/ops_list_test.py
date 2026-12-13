@@ -193,6 +193,13 @@ def _module_op_dir(module: str) -> str | None:
   return None
 
 
+def _top_level_class_names(file_path: pathlib.Path) -> set[str]:
+  tree = _parse_source_file(file_path)
+  return {
+      node.name for node in tree.body if isinstance(node, ast.ClassDef)
+  }
+
+
 class OpsListTest(absltest.TestCase):
   """Tests verifying ops_list manifest integrity and consistency."""
 
@@ -350,37 +357,42 @@ class OpsListTest(absltest.TestCase):
     self.assertEqual(recorded_root_symbols, expected_root_entrypoints)
 
   def test_api_implementations_keys_appear_in_impls(self):
+    ops_by_dir: dict[str, list[ops_list.Op]] = {}
     for op_entry in ops_list.OPS:
-      api_rel_path = f"_src/ops/{op_entry.op_dir}/api.py"
+      ops_by_dir.setdefault(op_entry.op_dir, []).append(op_entry)
+
+    for op_dir, entries in ops_by_dir.items():
+      api_rel_path = f"_src/ops/{op_dir}/api.py"
       api_full_path = _TOKAMAX_ROOT / api_rel_path
-      if op_entry.apis:
-        self.assertTrue(
-            api_full_path.is_file(),
-            f"Op '{op_entry.name}' defines APIs {op_entry.apis} but lacks"
-            f" {api_rel_path}",
-        )
+      for op_entry in entries:
+        if op_entry.apis:
+          self.assertTrue(
+              api_full_path.is_file(),
+              f"Op '{op_entry.name}' defines APIs {op_entry.apis} but lacks"
+              f" {api_rel_path}",
+          )
       if not api_full_path.is_file():
         continue
 
-      all_names = frozenset(impl.name for impl in op_entry.impls)
+      impls: list[ops_list.Impl] = []
+      for op_entry in entries:
+        impls.extend(op_entry.impls)
+      all_names = frozenset(impl.name for impl in impls)
       oss_names = frozenset(
-          impl.name
-          for impl in op_entry.impls
-          if not impl.module.startswith("google/")
+          impl.name for impl in impls if not impl.module.startswith("google/")
       )
       api_tree = _parse_source_file(api_full_path)
       api_keys = _extract_implementation_keys(api_tree)
       self.assertContainsSubset(
           oss_names,
           api_keys,
-          f"OSS impl names not registered in api.py for op '{op_entry.name}'"
-          f" in '{api_rel_path}'",
+          f"OSS impl names not registered in api.py for '{op_dir}' in"
+          f" '{api_rel_path}'",
       )
       self.assertContainsSubset(
           api_keys,
           all_names,
-          f"Declared impl names mismatch for op '{op_entry.name}' in"
-          f" '{api_rel_path}'",
+          f"Declared impl names mismatch for '{op_dir}' in '{api_rel_path}'",
       )
 
   def test_op_directories_covered(self):
@@ -456,49 +468,103 @@ class OpsListTest(absltest.TestCase):
         with self.assertRaises(ValueError):
           ops_list.Op(name=bad_name, apis=(), impls=())
 
-  def test_unique_op_names_and_dirs(self):
+  def test_unique_op_names(self):
     op_names = [op.name for op in ops_list.OPS]
     self.assertCountEqual(
         op_names,
         set(op_names),
         "Op names in ops_list.OPS must be unique",
     )
-    op_dirs = _all_op_dirs()
+    module_cls: list[tuple[str, str | None]] = [
+        (impl.module, impl.cls)
+        for op in ops_list.OPS
+        for impl in op.impls
+    ]
     self.assertCountEqual(
-        op_dirs,
-        set(op_dirs),
-        "Op directories in ops_list.OPS must be unique",
+        module_cls,
+        set(module_cls),
+        "(module, cls) pairs across ops_list.OPS must be unique",
     )
 
   def test_kernel_dirs(self):
+    op_dirs = {op.op_dir for op in ops_list.OPS}
+    seen_kernel_dirs: list[str] = []
     for op in ops_list.OPS:
-      for kernel_dir in op.dirs[1:]:
-        self.assertRegex(
-            kernel_dir,
-            r"^(experimental/)?[a-z0-9_]+$",
-            f"kernel_dir '{kernel_dir}' on op '{op.name}' must name a"
-            " top-level op directory",
-        )
-        name = kernel_dir.rpartition("/")[2]
-        self.assertTrue(
-            any(
-                (path := _TOKAMAX_ROOT / root / "ops" / kernel_dir).is_dir()
-                and name in _op_subdirs_with_py_files(path.parent)
-                for root in ("_src", "google")
-            ),
-            f"kernel_dir '{kernel_dir}' on op '{op.name}' has no python files",
-        )
+      for impl in op.impls:
+        for kernel_dir in impl.kernel_dirs:
+          seen_kernel_dirs.append(kernel_dir)
+          self.assertNotIn(
+              kernel_dir,
+              op_dirs,
+              f"kernel_dir '{kernel_dir}' on op '{op.name}' collides with an"
+              " op_dir",
+          )
+          self.assertRegex(
+              kernel_dir,
+              r"^(experimental/)?[a-z0-9_]+$",
+              f"kernel_dir '{kernel_dir}' on op '{op.name}' must name a"
+              " top-level op directory",
+          )
+          name = kernel_dir.rpartition("/")[2]
+          self.assertTrue(
+              any(
+                  (path := _TOKAMAX_ROOT / root / "ops" / kernel_dir).is_dir()
+                  and name in _op_subdirs_with_py_files(path.parent)
+                  for root in ("_src", "google")
+              ),
+              f"kernel_dir '{kernel_dir}' on op '{op.name}' has no python"
+              " files",
+          )
+    self.assertCountEqual(
+        seen_kernel_dirs,
+        set(seen_kernel_dirs),
+        "kernel_dirs must be unique across ops_list.OPS",
+    )
+
+  def test_dependent_platforms_validation(self):
+    op = ops_list.Op(
+        name="foo",
+        apis=(),
+        impls=(),
+        dependent_platforms=frozenset({ops_list.Platform.TPU}),
+    )
+    self.assertEqual(op.dependent_platforms, frozenset({ops_list.Platform.TPU}))
+    with self.assertRaisesRegex(ValueError, "invalid dependent_platforms"):
+      ops_list.Op(
+          name="foo",
+          apis=(),
+          impls=(),
+          dependent_platforms=frozenset({ops_list.Platform.CPU}),
+      )
+
+  def test_impl_kernel_platforms(self):
+    self.assertEqual(
+        ops_list.Impl(
+            name="xla", backend=ops_list.XLA, module="_src/ops/a/base.py"
+        ).kernel_platforms,
+        frozenset(),
+    )
+    self.assertEqual(
+        ops_list.Impl(
+            name="mosaic_tpu",
+            backend=ops_list.MOSAIC_TPU,
+            module="_src/ops/a/pallas_mosaic_tpu.py",
+        ).kernel_platforms,
+        frozenset({ops_list.Platform.TPU}),
+    )
+    self.assertEqual(
+        ops_list.Impl(
+            name="triton",
+            backend=ops_list.TRITON,
+            module="_src/ops/a/triton.py",
+        ).kernel_platforms,
+        frozenset({ops_list.Platform.GPU}),
+    )
 
   def test_experimental_ops_and_impl_modules_consistency(self):
     for op in ops_list.OPS:
       self.assertNotEmpty(
           op.impls, f"Op '{op.name}' must have at least one implementation"
-      )
-      modules = [impl.module for impl in op.impls]
-      self.assertCountEqual(
-          modules,
-          set(modules),
-          f"Implementation modules must be unique within op '{op.name}'",
       )
       for impl in op.impls:
         impl_op_dir = _module_op_dir(impl.module)
@@ -513,6 +579,57 @@ class OpsListTest(absltest.TestCase):
             f"Impl {impl.module} resolves to {impl_op_dir}, expected"
             f" {op.op_dir}",
         )
+
+  def _assert_impl_cls_valid(
+      self,
+      op_entry: ops_list.Op,
+      impl: ops_list.Impl,
+      *,
+      has_base: bool,
+      google_dir_exists: bool,
+  ) -> None:
+    if has_base:
+      self.assertIsNotNone(
+          impl.cls,
+          f"Op '{op_entry.name}' has base.py so impl '{impl.name}' must set"
+          " cls",
+      )
+    if impl.cls is None or (
+        impl.module.startswith("google/") and not google_dir_exists
+    ):
+      return
+    class_names = _top_level_class_names(_TOKAMAX_ROOT / impl.module)
+    self.assertIn(
+        impl.cls,
+        class_names,
+        f"Class '{impl.cls}' for op '{op_entry.name}' impl '{impl.name}'"
+        f" not found in '{impl.module}'",
+    )
+
+  def test_impl_cls_defined_in_module(self):
+    google_dir_exists = (_TOKAMAX_ROOT / "google").is_dir()
+    for op_entry in ops_list.OPS:
+      has_base = any(
+          impl.module.endswith("base.py") for impl in op_entry.impls
+      )
+      for impl in op_entry.impls:
+        self._assert_impl_cls_valid(
+            op_entry,
+            impl,
+            has_base=has_base,
+            google_dir_exists=google_dir_exists,
+        )
+
+  def test_impl_cls_validation(self):
+    for bad_cls in ("", cast(Any, 123)):
+      with self.subTest(bad_cls=bad_cls):
+        with self.assertRaisesRegex(ValueError, "Impl.cls"):
+          ops_list.Impl(
+              name="xla",
+              backend=ops_list.XLA,
+              module="_src/ops/attention/base.py",
+              cls=bad_cls,
+          )
 
 
 if __name__ == "__main__":
