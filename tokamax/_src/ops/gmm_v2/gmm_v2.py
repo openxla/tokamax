@@ -2300,6 +2300,16 @@ def calculate_tiling(
       if rhs_cfgs.is_transposed
       else dims.size_m
   )
+  # On TPU v5e, tile_m above 256 makes the kernel up to 2.5x slower once the
+  # weight tile has more than 2**22 elements (e.g. 2176x2048 or 4096x2048),
+  # even with a single bucket. Smaller weight tiles keep the full growth: with
+  # f32 weights and ~1k rows per group, tile_m=512 is 10-16% faster than 256
+  # there, as each step's matmul hides more of the next group's weight fetch.
+  if (
+      getattr(tpu_info, "chip_version", None) == pltpu.ChipVersion.TPU_V5E
+      and tile_k * tile_n * fuse_act_factor > 2**22
+  ):
+    max_tile_m = min(max_tile_m, 256)
   for _ in range(1, max_num_buckets):
     new_tile_m = tile_m + bucket_base
     if new_tile_m > max_tile_m:
