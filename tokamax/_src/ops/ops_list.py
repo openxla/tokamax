@@ -759,6 +759,22 @@ OPS: tuple[Op, ...] = (
         ),
     ),
     Op(
+        name="muir",
+        apis=("tokamax.ops.experimental.muir_attention",),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module="_src/ops/experimental/muir/base.py",
+            ),
+            Impl(
+                name="xla_chunked",
+                backend=XLA,
+                module="_src/ops/experimental/muir/xla_chunked.py",
+            ),
+        ),
+    ),
+    Op(
         name="gated_linear_unit",
         apis=("tokamax.gated_linear_unit",),
         impls=(
