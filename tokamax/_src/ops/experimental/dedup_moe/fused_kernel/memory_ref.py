@@ -78,6 +78,7 @@ Fixed-slot receive buffer (`lhs_hbm`) and return landing buffer (`recv_hbm`)
 import functools
 from typing import Any
 
+import jax
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -94,6 +95,36 @@ slot_copy = fused_kernel._slot_copy
 rows_wait = fused_kernel._rows_wait
 and_nonempty = fused_kernel._and_nonempty
 # pylint: enable=protected-access
+
+
+def is_interpret_mode() -> bool:
+  """Whether Pallas TPU interpret mode is active."""
+  ctx = getattr(jax.config, "pallas_tpu_interpret_mode_context_manager", None)
+  return (ctx is not None and ctx.value is not None) or hasattr(
+      pl.pallas_call, "__wrapped__"
+  )
+
+
+def maybe_annotate_no_hazard(ref: Any, *, enabled: bool = True) -> Any:
+  """Annotates a VMEM ref with `no_hazard_no_deps=True` when lowering to TPU.
+
+  Pallas TPU interpret mode (`jax._src.pallas.mosaic.interpret.utils.to_access`)
+  only handles `TransposeTransform` and `NDIndexer` and raises `AttributeError`
+  on `AccessAssumptionTransform` (and interpret mode has no Mosaic VLIW bundle
+  scheduler). When lowering for TPU (`not is_interpret_mode()`), attaches
+  `pltpu.annotate(ref, no_hazard_no_deps=True)` so Mosaic does not serialize
+  parity-disjoint row DMAs against compute.
+
+  Args:
+    ref: The VMEM reference to annotate.
+    enabled: Whether hazard-free annotation is enabled.
+
+  Returns:
+    The annotated reference (or `ref` unchanged when disabled or interpreted).
+  """
+  if not enabled or is_interpret_mode():
+    return ref
+  return pltpu.annotate(ref, no_hazard_no_deps=True)
 
 
 def all_pairs_barrier(ep):
@@ -153,6 +184,22 @@ def rows_wait_send(sem, ref, rows):
     rows_wait(sem, ref, rem)
 
 
+def flatten_fwd_tab_smem(fwd_tab: Any) -> Any:
+  """Flattens `[S, W, fwd_max_runs, 4]` into SoA 1-D `[S, 4, W, fwd_max_runs]`.
+
+  Keeping `fwd_max_runs` minor (matching `dedup_plan._forward_runs_packed`'s
+  natural `{2,1,3,0}` layout) avoids minor-dim-4 `T(8,128)` 32x padding and
+  prevents XLA from emitting a ~23K-bundle unpadding reshape before the kernel.
+
+  Args:
+    fwd_tab: [S, W, fwd_max_runs, 4] forward table.
+
+  Returns:
+    The flat int32 [S * 4 * W * fwd_max_runs] table.
+  """
+  return jnp.transpose(fwd_tab.astype(jnp.int32), (0, 3, 1, 2)).reshape(-1)
+
+
 def forward_staged_wave_body(
     w,
     *,
@@ -182,17 +229,18 @@ def forward_staged_wave_body(
   on the target's `wave_sems[w + offset]`, the target's own first wave for
   the row (per-target-wave forwarding).
 
-  The three dedup tables arrive flattened to 1-D (row-major; see the
-  wrapper's `dedup_smem_args`): Mosaic pads the minor dim of a rank >= 2
-  SMEM array to 128 words, which made the [S*W*128, 4] forward table 32x
-  its size in SMEM.
+  The three dedup tables arrive flattened to 1-D (see `dedup_smem_args`):
+  Mosaic pads the minor dim of a rank >= 2 SMEM array to 128 words, which made
+  the [S*W*128, 4] forward table 32x its size in SMEM. `fwd_tab_sm` is laid
+  out in SoA order `[S, FWD_FIELDS, W, fwd_max_runs]` via
+  `flatten_fwd_tab_smem` so `fwd_max_runs` stays minor.
 
   Args:
     w: The issue wave (traced int32).
     me: This device (traced int32).
     stage_tab_sm: Flat [(2 nb + S + 2) * W] stage table (expected stage rows of
       (sigma, w) at row 2 nb + sigma).
-    fwd_tab_sm: Flat [S * W * fwd_max_runs * FWD_FIELDS] forward table.
+    fwd_tab_sm: Flat SoA [S * FWD_FIELDS * W * fwd_max_runs] forward table.
     fwd_cnt_sm: Flat [S * W * FWD_SLOTS] runs per (sigma, w, ready slot).
     stage_sems: [S * W] stage semaphores.
     stage_hbm: The stage buffer.
@@ -205,6 +253,7 @@ def forward_staged_wave_body(
     fwd_max_runs: Forward-table depth per (sigma, w).
   """
   fwd_slots = dedup_plan_mod.FWD_SLOTS
+  field_stride = num_waves * fwd_max_runs
 
   def issue_slot(sig, slot):
     cnt_base = (sig * num_waves + w) * fwd_slots
@@ -212,14 +261,18 @@ def forward_staged_wave_body(
     for k in range(slot):
       first = first + fwd_cnt_sm[cnt_base + k]
     n_runs = fwd_cnt_sm[cnt_base + slot]
-    tab_base = (sig * num_waves + w) * fwd_max_runs + first
+    slot_base = (
+        sig * dedup_plan_mod.FWD_FIELDS * field_stride
+        + w * fwd_max_runs
+        + first
+    )
 
     def issue_fwd(r, _):
-      base = (tab_base + r) * dedup_plan_mod.FWD_FIELDS
-      s_row = fwd_tab_sm[base + dedup_plan_mod.FWD_STAGE_ROW]
-      m = fwd_tab_sm[base + dedup_plan_mod.FWD_ROWS]
-      d_field = fwd_tab_sm[base + dedup_plan_mod.FWD_DST]
-      d_row = fwd_tab_sm[base + dedup_plan_mod.FWD_DST_ROW]
+      pos = slot_base + r
+      s_row = fwd_tab_sm[pos + dedup_plan_mod.FWD_STAGE_ROW * field_stride]
+      m = fwd_tab_sm[pos + dedup_plan_mod.FWD_ROWS * field_stride]
+      d_field = fwd_tab_sm[pos + dedup_plan_mod.FWD_DST * field_stride]
+      d_row = fwd_tab_sm[pos + dedup_plan_mod.FWD_DST_ROW * field_stride]
       d = d_field & dedup_plan_mod.FWD_DST_MASK
       sem = wave_sems.at[
           w + jnp.right_shift(d_field, dedup_plan_mod.FWD_DST_SHIFT)
@@ -272,13 +325,21 @@ def build_scratch_shapes(cfg: config.FusedKernelConfig) -> tuple[Any, ...]:
   """
   out_parities = fused_host.OUT_PARITIES
   nbuf = cfg.nbuf
-  scratch = [
-      # Two independent scalar-memory windows keep dynamic slot selection
-      # out of the per-token loop. Their total is fixed for the 128-row,
-      # four-tile schedule, regardless of request size.
-      pltpu.SMEM((cfg.gather_window_rows,), jnp.int32),
-      pltpu.SMEM((cfg.gather_window_rows,), jnp.int32),
-  ]
+  if cfg.branchless_gather_window:
+    scratch = [
+        # Single 2-slot scalar-memory window indexed by
+        # `slot * gather_window_rows` so gather window issue, wait, and tile
+        # gather need no `pl.when(slot)` branches or duplicated loops.
+        pltpu.SMEM((2 * cfg.gather_window_rows,), jnp.int32),
+    ]
+  else:
+    scratch = [
+        # Two independent scalar-memory windows keep dynamic slot selection
+        # out of the per-token loop. Their total is fixed for the 128-row,
+        # four-tile schedule, regardless of request size.
+        pltpu.SMEM((cfg.gather_window_rows,), jnp.int32),
+        pltpu.SMEM((cfg.gather_window_rows,), jnp.int32),
+    ]
   scratch += [
       pltpu.VMEM(shape, dtype)
       for _, shape, dtype in plan_lib.vmem_scratch_arrays(
@@ -290,11 +351,20 @@ def build_scratch_shapes(cfg: config.FusedKernelConfig) -> tuple[Any, ...]:
           weight_format=cfg.weight_format,
           has_w1_bias=cfg.has_w1_bias,
           has_w2_bias=cfg.has_w2_bias,
+          wire_dtype=cfg.wire_dtype,
+          chunked_epilogue=cfg.chunked_epilogue,
       )
   ]
+  if cfg.branchless_gather_window:
+    scratch += [
+        pltpu.SemaphoreType.DMA((2,)),  # token_gather_sems
+    ]
+  else:
+    scratch += [
+        pltpu.SemaphoreType.DMA,  # token_gather_sem0
+        pltpu.SemaphoreType.DMA,  # token_gather_sem1
+    ]
   scratch += [
-      pltpu.SemaphoreType.DMA,  # token_gather_sem0
-      pltpu.SemaphoreType.DMA,  # token_gather_sem1
       # lhs_sems. Parity-deep, not nbuf-deep: every index into it, and into
       # the lhs_vm and ls_vm buffers it guards, is an out-parity.
       pltpu.SemaphoreType.DMA((out_parities,)),
