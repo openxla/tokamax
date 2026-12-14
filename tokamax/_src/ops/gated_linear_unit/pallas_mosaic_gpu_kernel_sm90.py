@@ -101,16 +101,36 @@ def get_heuristics_config(ba: op.BoundArguments) -> common.Config:
     elif n % (cta_tile_n * 2) == 0:
       cluster_size_n = 2
 
-  # Prefer tile_k=64 with 4 pipeline stages unless CTA tile footprint is small
+  epi_tile_m = 64
+  epi_tile_n = 32 if tile_n >= 64 else tile_n
+
+  # Prefer tile_k=64 with 4 pipeline stages unless the SMEM footprint is small
   # enough to fit >=3 stages at tile_k=128; fall back to tile_k=32 when k % 64.
+  # The footprint depends on the tile shape, not only on its area, because the
+  # RHS holds both the gate and the projection.
   if k % 64 != 0:
     tile_k = 32
-  elif k % 128 == 0 and k >= 384 and cta_tile_m * cta_tile_n <= 128 * 64:
+  elif (
+      k % 128 == 0
+      and k >= 384
+      and _sm90_smem_bytes(
+          tile_m,
+          tile_n,
+          128,
+          3,
+          epi_tile_m,
+          epi_tile_n,
+          wg_dimension,
+          k,
+          in_itemsize,
+          out_itemsize,
+          return_residuals,
+      )
+      <= _SM90_MAX_SMEM_BYTES
+  ):
     tile_k = 128
   else:
     tile_k = 64
-  epi_tile_m = 64
-  epi_tile_n = 32 if tile_n >= 64 else tile_n
 
   num_stages = max(1, min(4, k // tile_k))
   while (

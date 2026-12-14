@@ -15,6 +15,9 @@
 """Tests for Pallas Mosaic GPU Gated Linear Unit."""
 
 import re
+import types
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
@@ -27,6 +30,7 @@ from tokamax._src import hlo_utils_common
 from tokamax._src.ops.gated_linear_unit import base
 from tokamax._src.ops.gated_linear_unit import pallas_mosaic_gpu as pl_glu
 from tokamax._src.ops.gated_linear_unit import pallas_mosaic_gpu_common as common
+from tokamax._src.ops.gated_linear_unit import pallas_mosaic_gpu_kernel_sm90 as sm90
 from tokamax._src.ops.gated_linear_unit import test_base
 
 _DISALLOWED_STABLEHLO_OPS_RE = re.compile(
@@ -76,6 +80,28 @@ class PallasMosaicGpuGatedLinearUnitTest(test_base.GatedLinearUnitTestBase):
     self.assertIsInstance(ba.heuristics_config, common.Config)
     for cfg in self._glu_fn._get_autotuning_configs(ba):
       self.assertIsInstance(cfg, common.Config)
+
+  @parameterized.parameters(
+      # A wg=N tile holds twice the RHS columns, so 3 stages of tile_k=128 do
+      # not fit and 4 stages of tile_k=64 use the same SMEM as 2 of 128.
+      dict(m=1024, n=1024, tile_k=64, num_stages=4),
+      # A wg=M tile of the same area fits 3 stages of tile_k=128.
+      dict(m=128, n=64, tile_k=128, num_stages=3),
+  )
+  def test_sm90_heuristic_uses_tile_k_128_only_if_3_stages_fit(
+      self, m, n, tile_k, num_stages
+  ):
+    k = 4096
+    x = jax.ShapeDtypeStruct(shape=(m, k), dtype=jnp.bfloat16)
+    w = jax.ShapeDtypeStruct(shape=(k, 2, n), dtype=jnp.bfloat16)
+    ba = self._glu_fn.bind(x, w)
+    with mock.patch.object(
+        sm90.backend,
+        "get_default_device",
+        return_value=types.SimpleNamespace(core_count=132),
+    ):
+      cfg = sm90.get_heuristics_config(ba)
+    self.assertEqual((cfg.tile_k, cfg.num_stages), (tile_k, num_stages))
 
   @parameterized.parameters(
       dict(x_dtype=jnp.float64, w_dtypes=jnp.float64),
