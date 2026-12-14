@@ -1,0 +1,50 @@
+name: splash-bench-primatrix-mixed256k
+exp_type: PROFILING
+group: infra/falcon-ai-infra
+cluster_name: gke-tpu-train-us-central1-2-prod
+artifact_type: operator-profile
+role_to_task_spec:
+  worker:
+    replica: 1
+    image: python:3.12
+    device_count: 8
+    device_type: v7x
+    device_topo: 2x2x1
+    envs:
+      PYTHONUNBUFFERED: "1"
+      TMPDIR: /tmp/tpu_logs/tmp
+      PIP_CACHE_DIR: /tmp/tpu_logs/pip-cache
+      UV_CACHE_DIR: /tmp/tpu_logs/uv-cache
+      UV_LINK_MODE: copy
+      XDG_CACHE_HOME: /tmp/tpu_logs/xdg-cache
+      REPO_URL: https://github.com/primatrix/tokamax.git
+      GIT_REF: vit-mha-256k
+    command: |
+      bash -lc '
+        set -exo pipefail
+        ulimit -c 0
+        mkdir -p /tmp/tpu_logs/tmp /workspace
+        if ! command -v git >/dev/null 2>&1; then
+          apt-get update -qq && apt-get install -y --no-install-recommends git ca-certificates
+        fi
+        rm -rf /workspace/tokamax
+        git clone --depth 1 --branch "$GIT_REF" "$REPO_URL" /workspace/tokamax
+        pip install -q uv
+        cd /workspace/tokamax
+        uv sync --extra tpu
+        uv pip install -q tune_jax
+        uv run python -m tokamax.experimental.utils.tuning.tpu.splash_attention_benchmarking \
+          --batch_size=1 \
+          --q_heads=8 \
+          --kv_heads=8 \
+          --q_seq_len=32768 \
+          --kv_seq_len=1048576 \
+          --qk_head_dim=72 \
+          --v_head_dim=72 \
+          --dtype=bfloat16 \
+          --mask_name=full_mask \
+          --mode=fwd \
+          --tune_pallas_only \
+          --segment_mode=mixed_256k \
+          --num_samples=10
+      '
