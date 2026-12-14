@@ -226,6 +226,28 @@ class FusedQkvTest(parameterized.TestCase):
         strict_reference(model.config, *args),
     )
 
+  @parameterized.named_parameters(*(
+      (f"_{name}_{layout.symbol}_t{num_tokens}", name, layout, num_tokens)
+      for name, layout, num_tokens in itertools.product(
+          ("qwen3_5_tp8", "gpt_oss_tp4"), KV_LAYOUTS, (64, 128)
+      )
+  ))
+  def test_bf16_kv_matches_reference(
+      self, name: str, kv_layout: rpa_configs.KVLayout, num_tokens: int
+  ) -> None:
+    """BF16 KV output matches strict_reference in both layouts."""
+    base = models.BY_NAME[name]
+    model = dataclasses.replace(
+        base,
+        config=dataclasses.replace(base.config, kv_dtype=jnp.bfloat16),
+    )
+    args = models.make_exact_inputs(model, num_tokens)
+    self.assert_exact(
+        f"{name} bf16_kv {kv_layout} T={num_tokens}",
+        run_kernel(model, *args, kv_layout=kv_layout),
+        strict_reference(model.config, *args, kv_layout=kv_layout),
+    )
+
   @parameterized.named_parameters(
       *((f"_{m.name}", m.name) for m in models.MODELS if m.config.fp8)
   )

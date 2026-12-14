@@ -158,18 +158,30 @@ def make_rope(
   )
 
 
+def _cast_kv(
+    cfg: config_lib.FusedQkvConfig,
+    y: Float[Array, "..."],
+    scale: float,
+) -> BFloat16[Array, "..."] | Float8e4m3fn[Array, "..."]:
+  """Casts a K or V head to cfg.model.kv_dtype (fp8 quant or direct bf16)."""
+  if jnp.dtype(cfg.model.kv_dtype) == jnp.dtype(quantized_matmul.F8):
+    return quantized_matmul.quantize_fp8_per_tensor(y, scale)
+  return y.astype(cfg.model.kv_dtype)
+
+
 def kv_heads(
     cfg: config_lib.FusedQkvConfig,
     qkv: jax.Ref,
     pinned: model_config.PinnedGqaWeights[jax.Ref],
     rope: Rope,
-) -> Iterator[Float8e4m3fn[Array, "..."]]:
-  """Yields fp8 K/V heads in cache order: k_0, v_0, k_1, v_1, ...
+) -> Iterator[BFloat16[Array, "..."] | Float8e4m3fn[Array, "..."]]:
+  """Yields K/V heads in cache order: k_0, v_0, k_1, v_1, ...
 
-  Each head is k/v norm, RoPE (K only) and the static fp8 cast. SEQ_ALONG_LANE
-  heads are transposed to (D, tile), tokens on lanes; HEAD_ALONG_SUBLANE heads
-  stay (tile, D). Yielding one head at a time lets the caller store it before
-  the next is computed.
+  Each head is k/v norm, RoPE (K only) and the kv_dtype cast (static fp8
+  quantization or direct bf16 cast). SEQ_ALONG_LANE heads are transposed to
+  (D, tile), tokens on lanes; HEAD_ALONG_SUBLANE heads stay (tile, D).
+  Yielding one head at a time lets the caller store it before the next is
+  computed.
 
   Args:
     cfg: the kernel's config.
@@ -178,7 +190,7 @@ def kv_heads(
     rope: the tile's RoPE (make_rope).
 
   Yields:
-    One fp8 head per KV slot.
+    One head in cfg.model.kv_dtype per KV slot.
   """
   m = cfg.model
   for kv_head in range(m.num_kv_heads):
@@ -193,8 +205,8 @@ def kv_heads(
     )
     k = _to_kv_layout(cfg, rope(k))
     v = _to_kv_layout(cfg, v)
-    yield quantized_matmul.quantize_fp8_per_tensor(k, m.k_scale)
-    yield quantized_matmul.quantize_fp8_per_tensor(v, m.v_scale)
+    yield _cast_kv(cfg, k, m.k_scale)
+    yield _cast_kv(cfg, v, m.v_scale)
 
 
 def packed_q_heads(
@@ -248,8 +260,8 @@ def kv_head_pairs(
         jax.Ref
     ],  # Unused: no per-head norms.
     rope: Rope,
-) -> Iterator[Float8e4m3fn[Array, "..."]]:
-  """kv_heads for D = 64: RoPE (K only) and the fp8 cast, two heads per read."""
+) -> Iterator[BFloat16[Array, "..."] | Float8e4m3fn[Array, "..."]]:
+  """kv_heads for D = 64: RoPE (K only) and kv_dtype cast, two heads/read."""
   del pinned
   m = cfg.model
   for kv_head in range(0, m.num_kv_heads, 2):
@@ -258,8 +270,8 @@ def kv_head_pairs(
     k_heads = _split_pair(cfg, _to_kv_layout(cfg, rope(k)))
     v_heads = _split_pair(cfg, _to_kv_layout(cfg, v))
     for k_head, v_head in zip(k_heads, v_heads):
-      yield quantized_matmul.quantize_fp8_per_tensor(k_head, m.k_scale)
-      yield quantized_matmul.quantize_fp8_per_tensor(v_head, m.v_scale)
+      yield _cast_kv(cfg, k_head, m.k_scale)
+      yield _cast_kv(cfg, v_head, m.v_scale)
 
 
 def packed_q_head_pair(

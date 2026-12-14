@@ -139,7 +139,17 @@ class FusedQkvConfig:
     tpu_info = pltpu.get_tpu_info()
     num_lanes, num_sublanes = tpu_info.num_lanes, tpu_info.num_sublanes
     assert m.q_dtype == jnp.bfloat16, "only bf16 Q is implemented"
-    assert m.kv_dtype == quantized_matmul.F8, "only fp8 KV is implemented"
+    assert jnp.dtype(m.kv_dtype) in (
+        jnp.dtype(quantized_matmul.F8),
+        jnp.dtype(jnp.bfloat16),
+    ), f"only fp8 and bf16 KV are implemented, got {m.kv_dtype}"
+    if jnp.dtype(m.kv_dtype) != jnp.dtype(quantized_matmul.F8):
+      # Only the fp8 cast divides by k_scale/v_scale; batched_rpa would still
+      # multiply them back in.
+      assert m.k_scale == m.v_scale == 1.0, (
+          "k_scale and v_scale must be 1.0 for a bf16 KV cache, got"
+          f" {m.k_scale} and {m.v_scale}"
+      )
     assert (residual is not None) == m.residual
     assert weights.w.shape == (self.hidden_size, m.num_cols)
     assert m.q_per_kv % m.q_packing == 0

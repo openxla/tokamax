@@ -339,7 +339,7 @@ def store_kv_seq_along_lane(
     kv_packing: int,
     tile_size: int,
 ) -> None:
-  """Stores fp8 heads [k_0, v_0, k_1, ...], each (D, tile), tokens on lanes.
+  """Stores fp8 or bf16 heads [k_0, v_0, k_1, ...], each (D, tile).
 
   Each head has its own slab; kv_packing sublanes pack into one u32:
   (D / kv_packing, kv_packing, kv_lanes) == (D / kv_packing, kv_lanes) u32.
@@ -347,10 +347,10 @@ def store_kv_seq_along_lane(
   zero.
 
   Args:
-    kv_ref: (2 Hkv, D / kv_packing, kv_packing, kv_lanes) fp8.
-    heads: the fp8 heads in cache order, each (D, tile).
+    kv_ref: (2 Hkv, D / kv_packing, kv_packing, kv_lanes) fp8 or bf16.
+    heads: the fp8 or bf16 heads in cache order, each (D, tile).
     head_dim: D.
-    kv_packing: fp8 values per u32 (4).
+    kv_packing: KV values per u32 (4 for fp8, 2 for bf16).
     tile_size: tokens in the tile; lanes past it are zeroed.
   """
   kv_lanes = kv_ref.shape[-1]
@@ -368,16 +368,16 @@ def store_kv_head_along_sublane(
     kv_packing: int,
     folds: int = 1,
 ) -> None:
-  """Stores fp8 heads [k_0, v_0, k_1, ...], each (tile, D).
+  """Stores fp8 or bf16 heads [k_0, v_0, k_1, ...], each (tile, D).
 
   Each head is split into `folds` lane slices; slice f of head h is row
   f * len(heads) + h. kv_packing rows share each u32, so they are packed in
   groups, the last zero-padded.
 
   Args:
-    kv_ref: (tile, groups, kv_packing, align(D / folds, 128)) fp8.
-    heads: the fp8 heads in cache order, each (tile, D).
-    kv_packing: fp8 values per u32 (4).
+    kv_ref: (tile, groups, kv_packing, align(D / folds, 128)) fp8 or bf16.
+    heads: the fp8 or bf16 heads in cache order, each (tile, D).
+    kv_packing: KV values per u32 (4 for fp8, 2 for bf16).
     folds: batched_rpa's lane folds per head; D / folds is 128-aligned.
   """
   heads = list(heads)

@@ -416,10 +416,16 @@ def gqa_reference(
   k = norm.norm(config.k_norm, k, weights.k_norm_w, config.eps)
   k = rope.rope(config.rope, k, cos, sin, precision)
   v = norm.norm(config.v_norm, v, None, config.eps)
+  if jnp.dtype(config.kv_dtype) == jnp.dtype(quantized_matmul.F8):
+    k = quantized_matmul.quantize_fp8_per_tensor(k, config.k_scale)
+    v = quantized_matmul.quantize_fp8_per_tensor(v, config.v_scale)
+  else:
+    k = k.astype(config.kv_dtype)
+    v = v.astype(config.kv_dtype)
   q, kv, _ = rpa_wrapper.prepare_inputs(
       q,
-      quantized_matmul.quantize_fp8_per_tensor(k, config.k_scale),
-      quantized_matmul.quantize_fp8_per_tensor(v, config.v_scale),
+      k,
+      v,
       jnp.dtype(config.q_dtype),
       jnp.dtype(config.kv_dtype),
       kv_layout=kv_layout,

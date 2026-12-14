@@ -93,7 +93,7 @@ def fused_qkv(
     page_size: int = 128,
     tile_size: int | None = None,
 ) -> memory_ref.Outputs[jax.Array]:
-  """Input norm + QKV projection + q/k/v norms + RoPE + KV fp8 cast.
+  """Input norm + QKV projection + q/k/v norms + RoPE + KV cast.
 
   The kernel itself starts at pipeline.tile_body; this function only sets up
   the call.
@@ -131,7 +131,7 @@ def fused_qkv(
     v_scale: static fp8 scale of the V cache.
     act_quant_block: fp8 only: columns per activation quant block.
     q_dtype: Q's dtype; only bf16 is implemented.
-    kv_dtype: the KV cache's dtype; only float8_e4m3fn is implemented.
+    kv_dtype: the KV cache's dtype; float8_e4m3fn or bfloat16.
     kv_layout: batched_rpa KV layout to write.
     page_size: batched_rpa KV cache page size; SEQ_ALONG_LANE pads to it.
     tile_size: overrides the token tile (tiling.TileConfig.create).
