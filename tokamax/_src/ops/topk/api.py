@@ -38,11 +38,13 @@ IMPLEMENTATIONS = immutabledict.immutabledict(_implementations)
 
 
 def top_k(
-    scores: Float[Array, "b n"] | Int[Array, "b n"],
+    scores: Float[Array, "..."] | Int[Array, "..."],
     k: int,
     row_lengths: Int[Array, "b"] | None = None,
     *,
     return_scores: bool = False,
+    ordered: bool = False,
+    shape: tuple[int, int] | None = None,
     implementation: (
         Implementation
         | Sequence[Implementation | Callable[..., jax.Array]]
@@ -52,13 +54,20 @@ def top_k(
   """Selects exact top-k indices per row.
 
   Args:
-    scores: 2D array of shape (b, n), with float32 dtype or int32 holding raw
-      float32 bits.
+    scores: Array of shape (b, n) (or any shape holding b * n elements when
+      `shape=(b, n)` is set), with float32 dtype or int32 holding raw float32
+      bits.
     k: Integer specifying the number of top entries per row.
     row_lengths: Optional int32 array of shape (b,) specifying effective row
       lengths. Defaults to n for all rows.
     return_scores: If True, also returns the selected scores as int32 raw
       float32 bits (-inf bits in padded slots).
+    ordered: If True, the indices of each row are ascending, a tie at the k-th
+      score keeps the lowest columns, and -0.0 ties with +0.0 (and is returned
+      as +0.0). Otherwise the order and the tie-breaking are unspecified.
+    shape: If set to (b, n), scores may have any shape holding b * n elements
+      and is read as those rows in row-major order. A tiled kernel's output of
+      shape (b, n // t, t) then needs no reshape before the selection.
     implementation: Can be set to "mosaic_tpu" or "xla" explicitly.
 
   Returns:
@@ -73,6 +82,8 @@ def top_k(
             k,
             row_lengths,
             return_scores=return_scores,
+            ordered=ordered,
+            shape=shape,
         )
       else:
         raise ValueError(f"Unsupported implementation: {implementation}")
@@ -95,6 +106,8 @@ def top_k(
           k,
           row_lengths,
           return_scores=return_scores,
+          ordered=ordered,
+          shape=shape,
       )
     except NotImplementedError as e:
       if len(impl_seq) == 1:

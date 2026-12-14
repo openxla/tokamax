@@ -15,6 +15,9 @@
 
 """Tests for the SparseCore top-k kernel."""
 
+import dataclasses
+import itertools
+from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
@@ -24,6 +27,8 @@ from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.topk import pallas_mosaic_tpu_kernel as sc_module
+from tokamax._src.ops.topk import reference
+from tokamax._src.ops.topk import test_base
 from tokamax._src.ops.topk.pallas_mosaic_tpu_kernel import (
     LANES,
     MAX_SLICE_WORDS,
@@ -106,11 +111,11 @@ def _scores(kind: str, b: int, n: int, rng: np.random.Generator) -> np.ndarray:
   if kind == "strict_desc":
     # Strictly descending negative values to exercise monotone_key on negative floats.
     return np.repeat(-np.arange(n, dtype=np.float32)[None, :], b, axis=0)
-  if kind == "random":
-    return rng.standard_normal((b, n), dtype=np.float32)
   if kind == "heavy_ties":
     # 17 distinct values across the row to force ties at partition boundaries.
     return rng.integers(0, 17, size=(b, n), dtype=np.int8).astype(np.float32)
+  if kind in ("random", "relu0", "int"):
+    return test_base.make_tied_scores(kind, b, n, rng, relu0_zero_prob=0.995)
   if kind == "all_neg_inf":
     return np.full((b, n), -np.inf, np.float32)
   raise ValueError(kind)
@@ -294,6 +299,283 @@ class SparseCoreTopKTest(parameterized.TestCase):
           assert score_val == -np.inf
 
 
+# (name, b, n, k) covering P == 1 and P > 1, with and without candidate
+# compaction, rows shorter than 3k, and n that is not a multiple of 16 * P.
+ORDERED_SHAPES = (
+    ("p1_b64_n32768", 64, 32768, 2048),
+    ("p8_b16_n262144", 16, 262144, 2048),
+    ("p8_b16_n133120_k512", 16, N_128K, 512),
+    ("p16_b2_n65536", 2, 65536, 2048),
+    ("p1_b64_n4096", 64, 4096, 2048),
+    ("p2_b16_n5120", 16, 5120, 2048),
+    ("p1_b32_n2048", 32, 2048, 2048),
+    ("p2_b4_n40001", 4, 40001, 2048),
+    ("p16_b2_n524296", 2, 524296, 2048),
+)
+
+
+def _run_ordered(
+    scores: np.ndarray, k: int, row_lengths: np.ndarray | None = None, **kwargs
+) -> np.ndarray:
+  return np.asarray(
+      sparsecore_topk(
+          jnp.asarray(scores),
+          k,
+          None if row_lengths is None else jnp.asarray(row_lengths),
+          ordered=True,
+          **kwargs,
+      )
+  )
+
+
+def _reference_ordered(
+    scores: np.ndarray, k: int, row_lengths: np.ndarray
+) -> np.ndarray:
+  return np.asarray(
+      reference.topk(
+          jnp.asarray(scores), k, jnp.asarray(row_lengths), ordered=True
+      )
+  )
+
+
+def _causal_row_lengths(
+    b: int, n: int, k: int, rng: np.random.Generator
+) -> np.ndarray:
+  """Ascending row lengths with one row shorter than k and one full row."""
+  row_lengths = np.sort(rng.integers(1, n + 1, size=b)).astype(np.int32)
+  row_lengths[0] = k // 3
+  row_lengths[-1] = n
+  return row_lengths
+
+
+class SparseCoreTopKOrderedTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    if jax.default_backend() != "tpu":
+      self.skipTest("Only supported on TPUs.")
+    if pltpu.get_tpu_info().generation < 7:
+      self.skipTest(
+          "SparseCore TopK Pallas TPU kernel requires TPU v7 or newer."
+      )
+
+  @parameterized.named_parameters(
+      (f"{name}_{kind}", b, n, k, kind)
+      for (name, b, n, k), kind in itertools.product(
+          ORDERED_SHAPES, ("random", "relu0", "int")
+      )
+  )
+  def test_ordered_matches_reference(self, b, n, k, kind):
+    rng = np.random.default_rng(SEED)
+    scores = _scores(kind, b, n, rng)
+    row_lengths = _causal_row_lengths(b, n, k, rng)
+    want = _reference_ordered(scores, k, row_lengths)
+    self.assertIsNone(_mismatch(scores, want, k, row_lengths))
+
+    np.testing.assert_array_equal(_run_ordered(scores, k, row_lengths), want)
+    # Masking with -inf selects the same columns as passing row lengths.
+    visible = np.arange(n)[None, :] < row_lengths[:, None]
+    masked = np.where(visible, scores, -np.inf).astype(np.float32)
+    np.testing.assert_array_equal(_run_ordered(masked, k), want)
+
+  @parameterized.parameters(
+      (16, N_128K, 2048),  # P > 1
+      (64, N_SHORT, 2048),  # P == 1
+  )
+  def test_ordered_signed_zeros_tie(self, b, n, k):
+    rng = np.random.default_rng(SEED)
+    scores = np.where(rng.random((b, n)) < 0.5, -0.0, 0.0).astype(np.float32)
+    scores[:, :: n // (k // 2)] = 1.0
+    row_lengths = np.full(b, n, np.int32)
+    want = _reference_ordered(scores, k, row_lengths)
+
+    idx, bits = sparsecore_topk(
+        jnp.asarray(scores), k, ordered=True, return_scores=True
+    )
+    np.testing.assert_array_equal(idx, want)
+    # The zeros come back as +0.0 whatever their sign was.
+    np.testing.assert_array_equal(
+        np.asarray(bits),
+        np.take_along_axis(np.abs(scores), want, axis=1).view(np.int32),
+    )
+
+  def test_ordered_shape_reads_rows_in_row_major_order(self):
+    b, n, k = 16, N_128K, 2048
+    rng = np.random.default_rng(SEED)
+    scores = _scores("relu0", b, n, rng)
+    row_lengths = _causal_row_lengths(b, n, k, rng)
+    want = _run_ordered(scores, k, row_lengths)
+    for view in ((b, n // 128, 128), (b * n,), (b // 4, 4, n)):
+      np.testing.assert_array_equal(
+          _run_ordered(scores.reshape(view), k, row_lengths, shape=(b, n)),
+          want,
+      )
+
+  def test_ordered_shape_unaligned_pads_non_2d_view(self):
+    # b=3, n=1000 triggers both pad_b > 0 and pad_n > 0 on TPU7x (p=8,
+    # groups_per_chip=4, slice_len=128), exercising words.reshape(b, n) inside
+    # the padding branch on non-2D inputs.
+    b, n, k = 3, 1000, 64
+    rng = np.random.default_rng(SEED)
+    scores = _scores("int", b, n, rng)
+    row_lengths = _causal_row_lengths(b, n, k, rng)
+    want = _reference_ordered(scores, k, row_lengths)
+    for view in ((b, 10, 100), (b * n,)):
+      with self.subTest(view=view):
+        np.testing.assert_array_equal(
+            _run_ordered(scores.reshape(view), k, row_lengths, shape=(b, n)),
+            want,
+        )
+
+  def test_ordered_requires_writing_empty_rows(self):
+    with self.assertRaisesRegex(ValueError, "write_empty_rows"):
+      sparsecore_topk(
+          jnp.zeros((32, 2048), jnp.float32),
+          16,
+          ordered=True,
+          write_empty_rows=False,
+      )
+
+  def test_shape_must_hold_all_scores(self):
+    with self.assertRaisesRegex(ValueError, "do not hold"):
+      sparsecore_topk(jnp.zeros((32, 2048), jnp.float32), 16, shape=(32, 1024))
+
+
+_VMEM_512K = 512 * 1024
+_VMEM_256K = 256 * 1024
+
+# (num_cores, num_subcores, vmem_bytes, b, n, k, expected_p)
+GEOMETRIES = (
+    (2, 16, _VMEM_512K, 64, N_SHORT, 2048, 1),
+    (2, 16, _VMEM_512K, 16, N_SHORT, 2048, 2),
+    (2, 16, _VMEM_512K, 16, N_128K, 2048, 8),
+    (2, 16, _VMEM_256K, 16, N_128K, 2048, 16),
+    (4, 16, _VMEM_512K, 16, N_SHORT, 2048, 4),
+    (4, 16, _VMEM_512K, 128, N_1M, 2048, 16),
+    (1, 16, _VMEM_512K, 16, N_SHORT, 2048, 1),
+    (1, 4, _VMEM_512K, 1, N_SHORT, 2048, 4),
+    (1, 4, _VMEM_512K, 64, N_128K, 2048, 4),
+)
+
+
+def _with_sc_geometry(num_cores: int, num_subcores: int, vmem_bytes: int):
+  info = pltpu.get_tpu_info()
+  sc = info.sparse_core
+  assert sc is not None
+  return dataclasses.replace(
+      info,
+      sparse_core=dataclasses.replace(
+          sc,
+          num_cores=num_cores,
+          num_subcores=num_subcores,
+          vmem_capacity_bytes=vmem_bytes,
+      ),
+  )
+
+
+class SparseCoreGeometryTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    if jax.default_backend() != "tpu":
+      self.skipTest("Only supported on TPUs.")
+    if pltpu.get_tpu_info().generation < 7:
+      self.skipTest(
+          "SparseCore TopK Pallas TPU kernel requires TPU v7 or newer."
+      )
+
+  @parameterized.parameters(*GEOMETRIES)
+  def test_partition_factor_follows_the_geometry(
+      self, num_cores, num_subcores, vmem_bytes, b, n, k, expected_p
+  ):
+    fake_info = _with_sc_geometry(num_cores, num_subcores, vmem_bytes)
+    with mock.patch.object(
+        pltpu, "get_tpu_info", return_value=fake_info, autospec=True
+    ):
+      p = _pick_partition(b, n, k)
+    self.assertEqual(p, expected_p)
+
+  @parameterized.parameters(
+      (2, 16, _VMEM_512K, 16 * MAX_SLICE_WORDS + LANES),
+      (2, 16, _VMEM_256K, 16 * (MAX_SLICE_WORDS // 2) + LANES),
+      (1, 4, _VMEM_512K, 4 * MAX_SLICE_WORDS + LANES),
+  )
+  def test_rows_larger_than_a_sparsecore_are_not_implemented(
+      self, num_cores, num_subcores, vmem_bytes, n
+  ):
+    fake_info = _with_sc_geometry(num_cores, num_subcores, vmem_bytes)
+    with mock.patch.object(
+        pltpu, "get_tpu_info", return_value=fake_info, autospec=True
+    ):
+      with self.assertRaisesRegex(NotImplementedError, "does not fit"):
+        _pick_partition(1, n, 2048)
+
+  def test_input_validation_and_empty_batch(self):
+    scores = jnp.zeros((2, 32), dtype=jnp.float32)
+    bad_shape: Any = (2, 4, 4)
+    with self.assertRaisesRegex(ValueError, "do not hold shape="):
+      sparsecore_topk(scores, 16, shape=bad_shape)
+    with self.assertRaisesRegex(ValueError, "do not hold shape="):
+      sparsecore_topk(scores, 16, shape=(-2, -32))
+    with self.assertRaisesRegex(ValueError, "must be >= k="):
+      sparsecore_topk(scores[:, :8], 16)
+    with self.assertRaisesRegex(ValueError, "row_lengths shape"):
+      sparsecore_topk(scores, 16, row_lengths=jnp.array([32], dtype=jnp.int32))
+    with self.assertRaisesRegex(ValueError, "must be positive"):
+      _pick_partition(0, 64, 16)
+
+    empty_scores = jnp.empty((0, 64), dtype=jnp.float32)
+    idx, bits = sparsecore_topk(
+        empty_scores, 16, return_scores=True, ordered=True
+    )
+    self.assertEqual(idx.shape, (0, 16))
+    self.assertEqual(bits.shape, (0, 16))
+
+  @parameterized.named_parameters(
+      ("one_core", 1, 16),
+      ("half_the_subcores", 2, 8),
+      ("one_core_quarter_of_the_subcores", 1, 4),
+  )
+  def test_topk_on_a_smaller_sparsecore(self, num_cores, num_subcores):
+    """Runs the kernel on a SparseCore mesh smaller than the hardware one."""
+    info = pltpu.get_tpu_info()
+    sc = info.sparse_core
+    assert sc is not None
+    if sc.num_cores < num_cores or sc.num_subcores < num_subcores:
+      self.skipTest(f"Needs {num_cores} x {num_subcores} subcores.")
+    if (
+        num_cores < sc.num_cores or num_subcores < sc.num_subcores
+    ) and jax.__version_info__ < (0, 12, 1):
+      self.skipTest(
+          "Smaller SparseCore meshes with subcore barriers require JAX >="
+          f" 0.12.1 (got {jax.__version__})."
+      )
+    smaller = dataclasses.replace(
+        info,
+        sparse_core=dataclasses.replace(
+            sc, num_cores=num_cores, num_subcores=num_subcores
+        ),
+    )
+    rng = np.random.default_rng(SEED)
+    # P == 1 over several waves, P > 1 by choice, and P > 1 forced by n.
+    for b, n, k in ((40, 4096, 256), (3, 16384, 256), (2, 131072, 256)):
+      scores = _scores("int", b, n, rng)
+      row_lengths = _causal_row_lengths(b, n, k, rng)
+      # The unjitted function, so that no trace of another geometry is reused.
+      with mock.patch.object(
+          pltpu, "get_tpu_info", return_value=smaller, autospec=True
+      ):
+        # jax.jit attaches __wrapped__ at runtime.
+        # pyrefly: ignore[missing-attribute]
+        got = sc_module.sparsecore_topk.__wrapped__(
+            jnp.asarray(scores), k, jnp.asarray(row_lengths), ordered=True
+        )
+      with self.subTest(b=b, n=n):
+        np.testing.assert_array_equal(
+            got, _reference_ordered(scores, k, row_lengths)
+        )
+
+
 TWO_STAGE = (16, N_128K, 2048)
 SINGLE_STAGE = (64, N_SHORT, 2048)
 
@@ -312,8 +594,9 @@ def _stage_group_ids(b, n, k, **kwargs) -> list[int | None]:
       write_empty=True,
       return_scores=True,
       scheduling_group_id=None,
+      **kwargs,
   ):
-    del row_lengths, local_idxs, p, write_empty
+    del row_lengths, local_idxs, p, write_empty, kwargs
     seen.append(scheduling_group_id)
     out = jnp.zeros((scores.shape[0], k_), jnp.int32)
     return (out, out) if return_scores else out

@@ -13,12 +13,12 @@
 # limitations under the License.
 # ==============================================================================
 
-"""Exact unsorted top-k over fp32 score rows on SparseCore.
+"""Exact top-k over fp32 score rows on SparseCore.
 
 Single-stage multi-subcore selection with VMEM_SHARED global histogram:
-1. For any batch size B (including B = 1, 2, 4, 8, 16, 32) and N in 2048..1M,
-   rows are partitioned into P slices across up to 16 subcores per SparseCore.
-2. When P == 1, all 32 subcores independently find the top-k on their full row
+1. For any batch size B and N up to ``num_subcores * max_slice_words``, rows
+   are partitioned into P slices across the subcores of one SparseCore.
+2. When P == 1, all subcores independently find the top-k on their full row
    in lock-free, single-subcore mode.
 3. When P > 1, groups of P subcores on the same SparseCore cooperatively build
    and refine a global radix histogram in ``VMEM_SHARED`` to find the exact
@@ -26,10 +26,13 @@ Single-stage multi-subcore selection with VMEM_SHARED global histogram:
    mask into VMEM once ``cnt <= k``, and emit only the final k winners directly
    to HBM in a single stage (plus fused ``sparsecore_topk_dcp_merge`` for DCP).
 
-Output rows are the top-k column indices in unspecified order, ``-1``
-suffix-padded, matching an exact top-k over the given scores as a set (equal
-boundary scores may be broken differently). ``-inf`` scores and positions at
+Output rows are the top-k column indices, ``-1`` suffix-padded, matching an
+exact top-k over the given scores as a set. ``-inf`` scores and positions at
 or beyond ``row_lengths`` are never selected. NaNs are unsupported.
+
+By default the order of the indices is unspecified and equal boundary scores
+may be broken differently. With ``ordered=True`` the indices are ascending, a
+tie at the k-th score keeps the lowest columns, and -0.0 ties with +0.0.
 
 Optimization Provenance:
   Single-stage ``VMEM_SHARED`` cooperative radix selection, 64K-word resident
@@ -126,6 +129,7 @@ def _topk_body(
     return_scores: bool,
     num_sc_cores: int,
     num_subcores: int,
+    canonicalize_zero: bool = False,
     local_idxs_hbm: Any = None,
 ):
   dcp_merge = local_idxs_hbm is not None
@@ -265,6 +269,9 @@ def _topk_body(
 
       def hist0_body(i):
         key = monotone_key(scores_vmem[pl.ds(i * LANES, LANES)])
+        if canonicalize_zero:
+          # -0.0 has key -1 and +0.0 has key 0; merge them so that zeros tie.
+          key = jnp.where(key == -1, jnp.int32(0), key)
         scores_vmem[pl.ds(i * LANES, LANES)] = key
         bucket = jnp.right_shift(key, L0_SHIFT) + jnp.int32(NUM_BUCKETS // 2)
         hist_add(bucket, key > neg_inf_key)
@@ -766,7 +773,7 @@ def _topk_body(
 
 
 def _sc_topk_direct(
-    scores: jax.Array,  # f32[b, n]
+    scores: jax.Array,  # f32[b, n], or any shape holding b * n scores
     k: int,
     row_lengths: jax.Array,  # i32[b]
     *,
@@ -775,17 +782,24 @@ def _sc_topk_direct(
     write_empty: bool = True,
     return_scores: bool = True,
     scheduling_group_id: int | None = None,
+    shape: tuple[int, int] | None = None,
+    canonicalize_zero: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-  """Single-stage SparseCore top-k on 32 subcores.
+  """Single-stage SparseCore top-k on all subcores of the chip.
 
   When ``p == 1``, each subcore processes a full row independently.
   When ``p > 1``, groups of ``p`` subcores on the same SparseCore cooperatively
   process a row using a shared global histogram in ``VMEM_SHARED``.
 
   ``scores`` may be f32 or the same values already bitcast to i32; the kernel
-  compares raw bits either way.
+  compares raw bits either way. With ``shape=(b, n)``, ``scores`` is read as
+  those rows in row-major order.
+
+  Returns:
+    The i32[b, k] indices, or (indices, i32[b, k] score bits) if
+    ``return_scores``.
   """
-  b, n = scores.shape
+  b, n = scores.shape if shape is None else shape
   info = pltpu.get_tpu_info()
   sc = info.sparse_core
   if sc is None:
@@ -796,14 +810,15 @@ def _sc_topk_direct(
       if scores.dtype == jnp.int32
       else jax.lax.bitcast_convert_type(scores, jnp.int32)
   )
-  groups_per_chip = (sc.num_cores * sc.num_subcores) // p
-  slice_len = _align_to(n // p, LANES)
+  groups_per_chip = sc.num_cores * (sc.num_subcores // p)
+  # Columns past n are padding; row lengths keep the kernel from reading them.
+  slice_len = _align_to(_cdiv(n, p), LANES)
   num_waves = _cdiv(b, groups_per_chip)
   padded_b = num_waves * groups_per_chip
   pad_b = padded_b - b
   pad_n = slice_len * p - n
   if pad_b > 0 or pad_n > 0:
-    words = jnp.pad(words, ((0, pad_b), (0, pad_n)))
+    words = jnp.pad(words.reshape(b, n), ((0, pad_b), (0, pad_n)))
 
   lengths = jnp.pad(row_lengths.astype(jnp.int32), (0, padded_b - b))
   if p > 1:
@@ -874,6 +889,7 @@ def _sc_topk_direct(
       return_scores=return_scores,
       num_sc_cores=sc.num_cores,
       num_subcores=sc.num_subcores,
+      canonicalize_zero=canonicalize_zero,
   )
   if local_idxs is not None:
     orig_body = body_fn
@@ -920,17 +936,19 @@ def _pick_partition(b: int, n: int, k: int) -> int:
       else max_slice_words
   )
   p_min = _cdiv(n, max_slice)
-  if p_min > num_subcores:
-    raise ValueError(
-        f"n={n} exceeds single-stage SparseCore capacity"
-        f" ({num_subcores * max_slice_words} words for tile_spmem)."
-    )
   p = 1
   while p < p_min:
     p *= 2
+  if p > num_subcores or num_subcores % p != 0:
+    raise NotImplementedError(
+        f"{n=} needs {p} slices of at most {max_slice} scores, which"
+        f" does not fit the {num_subcores} subcores of a SparseCore"
+    )
 
+  if b <= 0:
+    raise ValueError(f"{b=} must be positive")
   max_p = min(num_subcores, cores_per_chip // b) if b < cores_per_chip else 1
-  while p * 2 <= max_p:
+  while p * 2 <= max_p and num_subcores % (p * 2) == 0:
     next_np = n // (p * 2)
     if next_np >= k and next_np >= LANES and (n % (p * 2)) == 0:
       p *= 2
@@ -947,6 +965,8 @@ def _pick_partition(b: int, n: int, k: int) -> int:
         "scheduling_group_id",
         "stage2_scheduling_group_id",
         "return_scores",
+        "ordered",
+        "shape",
     ),
 )
 def sparsecore_topk(
@@ -958,37 +978,69 @@ def sparsecore_topk(
     scheduling_group_id: int | None = None,
     stage2_scheduling_group_id: int | None = None,
     return_scores: bool = False,
+    ordered: bool = False,
+    shape: tuple[int, int] | None = None,
 ) -> (
     jax.Array | tuple[jax.Array, jax.Array]
 ):  # i32[b, k] or (i32[b, k], i32[b, k])
-  """Exact top-k indices per row, unsorted, -1 suffix-padded.
+  """Exact top-k indices per row, -1 suffix-padded.
 
-  When ``p > 1`` (for ``b < 32`` or ``n > 64K``), subcores on the same
-  SparseCore cooperatively compute a global histogram in ``VMEM_SHARED`` to
+  When ``p > 1`` (for small ``b`` or ``n > max_slice_words``), subcores on the
+  same SparseCore cooperatively compute a global histogram in ``VMEM_SHARED`` to
   find the exact global threshold in a single stage without writing intermediate
   candidates back to HBM.
 
   ``scores`` may be f32 or i32 holding those f32 bits; the comparison is on
   raw bits either way.
+
+  With ``ordered=True`` the indices of a row are ascending, a tie at the k-th
+  score keeps the lowest columns, and -0.0 ties with +0.0 (and is returned as
+  +0.0). Otherwise the order and the tie-breaking are unspecified.
+
+  With ``shape=(b, n)``, ``scores`` may have any shape holding ``b * n``
+  elements and is read as those rows in row-major order. ``n`` that is not a
+  multiple of ``16 * p`` costs a padded copy of the scores.
   """
   del stage2_scheduling_group_id
-  if scores.ndim != 2:
-    raise ValueError(f"scores must be 2D, got {scores.shape}")
   if scores.dtype not in (jnp.float32, jnp.int32):
     raise ValueError(f"scores must be f32 or i32, got {scores.dtype}")
-  b, n = scores.shape
-  if n % LANES != 0:
-    raise ValueError(f"{n=} must be a multiple of {LANES}")
+  if shape is None:
+    if scores.ndim != 2:
+      raise ValueError(f"scores must be 2D, got {scores.shape}")
+    b, n = scores.shape
+  else:
+    if (
+        len(shape) != 2
+        or shape[0] < 0
+        or shape[1] < 0
+        or scores.size != shape[0] * shape[1]
+    ):
+      raise ValueError(f"scores of shape {scores.shape} do not hold {shape=}")
+    b, n = shape
   if k % LANES != 0 or not 0 < k <= 4096:
     raise ValueError(
         f"{k=} must be a positive multiple of {LANES}, at most 4096"
     )
+  if n < k:
+    raise ValueError(f"Number of scores per row ({n}) must be >= {k=}")
+  if ordered and not write_empty_rows:
+    raise ValueError("ordered=True requires write_empty_rows=True")
 
   if row_lengths is None:
     row_lengths = jnp.full((b,), n, jnp.int32)
   else:
+    if row_lengths.shape != (b,):
+      raise ValueError(
+          f"row_lengths shape {row_lengths.shape} must match ({b},)"
+      )
     row_lengths = row_lengths.astype(jnp.int32)
+  if b == 0:
+    empty = jnp.empty((0, k), jnp.int32)
+    return (empty, empty) if return_scores else empty
 
+  sc = pltpu.get_tpu_info().sparse_core
+  if sc is None:
+    raise NotImplementedError("SparseCore is not available")
   p = _pick_partition(b, n, k)
   return _sc_topk_direct(
       scores,
@@ -998,6 +1050,8 @@ def sparsecore_topk(
       write_empty=write_empty_rows,
       return_scores=return_scores,
       scheduling_group_id=scheduling_group_id,
+      shape=(b, n),
+      canonicalize_zero=ordered,
   )
 
 

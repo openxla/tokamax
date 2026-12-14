@@ -14,6 +14,7 @@
 # ==============================================================================
 """Base class for TopK operator."""
 
+import math
 from typing import Any, override
 
 import jax
@@ -34,31 +35,50 @@ class TopK[C](
   def bind(
       self,
       scores: (
-          Float[Array | AbstractArray, "b n"]
-          | Int[Array | AbstractArray, "b n"]
+          Float[Array | AbstractArray, "..."]
+          | Int[Array | AbstractArray, "..."]
       ),
       k: int,
       row_lengths: Int[Array | AbstractArray, "b"] | None = None,
       *,
       return_scores: bool = False,
+      ordered: bool = False,
+      shape: tuple[int, int] | None = None,
       return_residuals: bool = False,
   ) -> op.BoundArguments:
     if k <= 0:
       raise ValueError(f"k must be positive, got {k}.")
-    if scores.shape[-1] < k:
-      raise ValueError(
-          f"Last dimension of scores ({scores.shape[-1]}) must be >= k ({k})."
-      )
-    if row_lengths is not None and row_lengths.shape != (scores.shape[0],):
+    if shape is None:
+      if len(scores.shape) != 2:
+        raise ValueError(
+            f"scores must be 2D unless shape is set, got {scores.shape}."
+        )
+      b, n = scores.shape
+    else:
+      if (
+          len(shape) != 2
+          or shape[0] < 0
+          or shape[1] < 0
+          or math.prod(scores.shape) != shape[0] * shape[1]
+      ):
+        raise ValueError(
+            f"scores of shape {scores.shape} do not hold {shape=}."
+        )
+      b, n = shape
+    if n < k:
+      raise ValueError(f"Number of scores per row ({n}) must be >= k ({k}).")
+    if row_lengths is not None and row_lengths.shape != (b,):
       raise ValueError(
           f"row_lengths shape {row_lengths.shape} must match batch dimension"
-          f" ({scores.shape[0]},)."
+          f" ({b},)."
       )
     return super().bind(
         scores=scores,
         k=k,
         row_lengths=row_lengths,
         return_scores=return_scores,
+        ordered=ordered,
+        shape=shape,
         return_residuals=return_residuals,
     )
 
@@ -66,11 +86,13 @@ class TopK[C](
   @jaxtyping.jaxtyped
   def _fwd(
       self,
-      scores: Float[Array, "b n"] | Int[Array, "b n"],
+      scores: Float[Array, "..."] | Int[Array, "..."],
       k: int,
       row_lengths: Int[Array, "b"] | None = None,
       *,
       return_scores: bool = False,
+      ordered: bool = False,
+      shape: tuple[int, int] | None = None,
       return_residuals: bool = False,
       config: C | None = None,
   ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], None]:
@@ -81,6 +103,8 @@ class TopK[C](
             k,
             row_lengths,
             return_scores=return_scores,
+            ordered=ordered,
+            shape=shape,
         ),
         None,
     )

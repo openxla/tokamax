@@ -14,6 +14,8 @@
 # ==============================================================================
 """Shared correctness tests for TopK implementations."""
 
+import itertools
+
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
@@ -90,6 +92,55 @@ def assert_topk_matches_reference(
           assert got_scores[i, j] == -np.inf
 
 
+def ordered_topk_oracle(
+    scores: np.ndarray, k: int, row_lengths: np.ndarray | None = None
+) -> np.ndarray:
+  """NumPy top-k per row: ascending columns, lowest on ties, -1 padded."""
+  b, n = scores.shape
+  out = np.full((b, k), -1, np.int32)
+  for i in range(b):
+    row = scores[i, : n if row_lengths is None else int(row_lengths[i])]
+    cols = np.flatnonzero(row > -np.inf)
+    # A stable sort by descending score keeps the lowest columns among ties.
+    top = cols[np.argsort(-row[cols], kind="stable")[:k]]
+    out[i, : top.size] = np.sort(top)
+  return out
+
+
+def make_tied_scores(
+    kind: str,
+    b: int,
+    n: int,
+    rng: np.random.Generator,
+    *,
+    relu0_zero_prob: float = 0.9,
+) -> np.ndarray:
+  """Scores whose k-th value is usually tied."""
+  values = rng.standard_normal((b, n), dtype=np.float32)
+  if kind == "random":
+    return values
+  if kind == "relu0":
+    # Mostly zeros, as after a ReLU.
+    return np.where(
+        rng.random((b, n)) < relu0_zero_prob, np.float32(0), np.abs(values)
+    )
+  if kind == "int":
+    # A few integer values; adding 0.0 turns -0.0 into +0.0.
+    return np.round(values * 2) + 0.0
+  raise ValueError(kind)
+
+
+# (name, b, n, k) covering both partition regimes of the SparseCore kernel,
+# rows shorter than 3k, and n that is not a multiple of the slice width.
+_ORDERED_SHAPES = (
+    ("single_stage_b32_n2048_k256", 32, 2048, 256),
+    ("two_stage_b4_n8192_k256", 4, 8192, 256),
+    ("short_b16_n640_k256", 16, 640, 256),
+    ("all_b8_n256_k256", 8, 256, 256),
+    ("odd_b4_n40001_k256", 4, 40001, 256),
+)
+
+
 class TopKTestBase(parameterized.TestCase):
   """Correctness suite shared by all TopK implementations."""
 
@@ -164,3 +215,65 @@ class TopKTestBase(parameterized.TestCase):
     scores_i32 = jax.lax.bitcast_convert_type(jnp.asarray(scores), jnp.int32)
     actual = self._topk_fn(scores_i32, k)
     assert_topk_matches_reference(scores, actual, k)
+
+  @parameterized.named_parameters(
+      (f"{name}_{kind}", b, n, k, kind)
+      for (name, b, n, k), kind in itertools.product(
+          _ORDERED_SHAPES, ("random", "relu0", "int")
+      )
+  )
+  def test_topk_ordered(self, b: int, n: int, k: int, kind: str):
+    """Checks every output position against the NumPy oracle."""
+    rng = np.random.default_rng(300 + b + n + k)
+    scores = make_tied_scores(kind, b, n, rng)
+    # Include empty rows (0), partial rows (< k), and full rows.
+    row_lengths = np.array(
+        [0, k // 2, k, n] + list(rng.integers(0, n + 1, size=(b - 4,))),
+        dtype=np.int32,
+    )
+    actual_idx, actual_scores_bits = self._topk_fn(
+        jnp.asarray(scores),
+        k,
+        row_lengths=jnp.asarray(row_lengths),
+        return_scores=True,
+        ordered=True,
+    )
+    np.testing.assert_array_equal(
+        actual_idx, ordered_topk_oracle(scores, k, row_lengths)
+    )
+    assert_topk_matches_reference(
+        scores,
+        actual_idx,
+        k,
+        row_lengths=row_lengths,
+        actual_scores_bits=actual_scores_bits,
+    )
+
+  def test_topk_ordered_signed_zeros_tie(self):
+    b, n, k = 16, 2048, 64
+    rng = np.random.default_rng(11)
+    scores = np.where(rng.random((b, n)) < 0.5, -0.0, 0.0).astype(np.float32)
+    scores[:, ::97] = 1.0
+    actual_idx, actual_scores_bits = self._topk_fn(
+        jnp.asarray(scores), k, return_scores=True, ordered=True
+    )
+    want_idx = ordered_topk_oracle(scores, k)
+    np.testing.assert_array_equal(actual_idx, want_idx)
+    # The zeros come back as +0.0 whatever their sign was.
+    np.testing.assert_array_equal(
+        np.asarray(actual_scores_bits),
+        np.take_along_axis(np.abs(scores), want_idx, axis=1).view(np.int32),
+    )
+
+  @parameterized.parameters(False, True)
+  def test_topk_shape(self, ordered: bool):
+    b, n, k = 16, 4096, 64
+    rng = np.random.default_rng(13)
+    scores = make_tied_scores("int", b, n, rng)
+    for view in ((b, n // 128, 128), (b * n,)):
+      actual = self._topk_fn(
+          jnp.asarray(scores.reshape(view)), k, ordered=ordered, shape=(b, n)
+      )
+      assert_topk_matches_reference(scores, actual, k)
+      if ordered:
+        np.testing.assert_array_equal(actual, ordered_topk_oracle(scores, k))
