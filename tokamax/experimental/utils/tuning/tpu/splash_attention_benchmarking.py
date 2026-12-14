@@ -52,6 +52,12 @@ flags.DEFINE_bool(
     False,
     "Whether to only time Pallas kernels when tuning (no XLA work).",
 )
+flags.DEFINE_enum(
+    "segment_mode",
+    "none",
+    ["none", "mixed_256k"],
+    "Segment IDs mode: none or mixed_256k.",
+)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -72,26 +78,79 @@ _mask_name_to_fn = {
 }
 
 
-def get_benchmark_func(mask, config, mode, mqa: bool) -> Callable:
+def _make_segment_ids(
+    batch_size: int,
+    q_seq_len: int,
+    kv_seq_len: int,
+    segment_mode: str,
+) -> tuple[jax.Array, jax.Array] | None:
+  if segment_mode == "none":
+    return None
+  if segment_mode != "mixed_256k":
+    raise ValueError(f"Unknown segment_mode: {segment_mode}")
+
+  rng = np.random.default_rng(42)
+  kv_seg = np.zeros(kv_seq_len, dtype=np.int32)
+  pos, seg_id = 0, 1
+  while pos < kv_seq_len:
+    r = rng.random()
+    if r < 0.72:
+      raw = int(np.exp(rng.uniform(np.log(400), np.log(2560))))
+    elif r < 0.89:
+      raw = int(rng.uniform(3072, 10240))
+    else:
+      raw = int(rng.uniform(400, 1444))
+    slen = int(np.clip((raw // 4) * 4, 400, 10240))
+    if pos + slen > kv_seq_len:
+      break
+    kv_seg[pos : pos + slen] = seg_id
+    pos += slen
+    seg_id += 1
+
+  start = min(q_seq_len, kv_seq_len - q_seq_len)
+  q_seg = kv_seg[start : start + q_seq_len]
+  q_seg_b = jnp.broadcast_to(jnp.asarray(q_seg)[None, :], (batch_size, q_seq_len))
+  kv_seg_b = jnp.broadcast_to(jnp.asarray(kv_seg)[None, :], (batch_size, kv_seq_len))
+  return q_seg_b, kv_seg_b
+
+
+def get_benchmark_func(
+    mask, config, mode, mqa: bool, has_segment_ids: bool = False
+) -> Callable:
   config = dataclasses.replace(config, use_base2_exp=True)
   if mqa:
     kernel = splash.make_splash_mqa_single_device(mask, config=config)
 
     @jax.jit
-    def f(q, k, v):
+    def f(q, k, v, q_seg=None, kv_seg=None):
       q = q.reshape(q.shape[:-3] + (k.shape[-3], -1) + q.shape[-2:])
+      if has_segment_ids:
+        def _run_one(q_, k_, v_, qs_, kvs_):
+          seg = splash.SegmentIds(q=qs_, kv=kvs_)
+          return jax.vmap(
+              lambda qh, kh, vh: kernel(qh, kh, vh, segment_ids=seg),
+              in_axes=(0, 0, 0),
+          )(q_, k_, v_)
+        return jax.vmap(_run_one, in_axes=(0, 0, 0, 0, 0))(q, k, v, q_seg, kv_seg)
       kernel_ = jax.vmap(kernel, in_axes=(0, 0, 0))  # batch vmap
       kernel_ = jax.vmap(kernel_, in_axes=(0, 0, 0))  # mqa vmap
       return kernel_(q, k, v)
 
   else:
     kernel = splash.make_splash_mha_single_device(mask, config=config)
-    f = jax.jit(jax.vmap(kernel, in_axes=(0, 0, 0)))
+    if has_segment_ids:
+      @jax.jit
+      def f(q, k, v, q_seg, kv_seg):
+        def _run_one(q_, k_, v_, qs_, kvs_):
+          return kernel(q_, k_, v_, segment_ids=splash.SegmentIds(q=qs_, kv=kvs_))
+        return jax.vmap(_run_one, in_axes=(0, 0, 0, 0, 0))(q, k, v, q_seg, kv_seg)
+    else:
+      f = jax.jit(jax.vmap(kernel, in_axes=(0, 0, 0)))
 
   if mode == "fwd":
     return f
   if mode == "bwd":
-    return jax.grad(lambda q, k, v: f(q, k, v).mean(), argnums=(0, 1, 2))
+    return jax.grad(lambda *a: f(*a).mean(), argnums=(0, 1, 2))
   raise ValueError(f"Invalid mode: {mode}")
 
 
@@ -114,6 +173,7 @@ def run_benchmark(
     hyperparams_override: dict[str, Any] | None = None,
     event_filter_regex: str | None = None,
     num_samples: int = int(1e30),
+    segment_ids: tuple[jax.Array, jax.Array] | None = None,
 ):
   bmark_name = f"{name}_{mode}"
 
@@ -124,6 +184,8 @@ def run_benchmark(
   q = randn_init(k1, spec.q_shape, dtype=spec.dtype)
   k = randn_init(k2, spec.k_shape, dtype=spec.dtype)
   v = randn_init(k3, spec.v_shape, dtype=spec.dtype)
+  has_segment_ids = segment_ids is not None
+  call_args = (q, k, v, *segment_ids) if has_segment_ids else (q, k, v)
   # pick offset for causal masks for a "representative" slice of the causal
   # attention mask
   offset = (
@@ -164,7 +226,11 @@ def run_benchmark(
     )
 
     f = get_benchmark_func(
-        mask, config, mode, mqa=spec.q_shape[-3] != spec.k_shape[-3]
+        mask,
+        config,
+        mode,
+        mqa=spec.q_shape[-3] != spec.k_shape[-3],
+        has_segment_ids=has_segment_ids,
     )
     return f(*args)
 
@@ -221,12 +287,12 @@ def run_benchmark(
       event_filter_regex=event_filter_regex,
       sample_num=num_samples,
   )
-  tuned_splash(q, k, v)
+  tuned_splash( *call_args )
 
   # Collect an xprof trace using the best block sizes.
   with jax.profiler.trace("/tmp/splash_attention_benchmark"):
     for _ in range(3):
-      jax.block_until_ready(tuned_splash(q, k, v))
+      jax.block_until_ready(tuned_splash(*call_args))
 
   print("-------------------------------------------------------------------")
   print(f"Benchmarking [{bmark_name}]...")
@@ -279,6 +345,13 @@ def main(argv):
       dtype=jnp.dtype(dtype),
   )
 
+  segment_ids = _make_segment_ids(
+      batch_size=bs,
+      q_seq_len=q_seq_len,
+      kv_seq_len=kv_seq_len,
+      segment_mode=flags.FLAGS.segment_mode,
+  )
+
   # always tune the fwd kernel to discover the optimal forward hyperparameters
   if mode == "fwd":
     run_benchmark(
@@ -288,6 +361,7 @@ def main(argv):
         collect_paccheto_trace=False,
         num_samples=flags.FLAGS.num_samples,
         event_filter_regex=event_filter_regex,
+        segment_ids=segment_ids,
     )
   elif mode == "bwd":
     # don't tune fwd only hyperparams
@@ -304,6 +378,7 @@ def main(argv):
         hyperparams_override=hyperparams_override,
         num_samples=flags.FLAGS.num_samples,
         event_filter_regex=event_filter_regex,
+        segment_ids=segment_ids,
     )
   elif mode == "combined":
     run_benchmark(
@@ -313,6 +388,7 @@ def main(argv):
         collect_paccheto_trace=False,
         num_samples=flags.FLAGS.num_samples,
         event_filter_regex=None,  # for combined select kernels only
+        segment_ids=segment_ids,
     )
 
 
