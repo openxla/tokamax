@@ -318,6 +318,65 @@ class LayerInterpretTest(parameterized.TestCase):
       interpret_util.clear_layer_cache()
 
 
+class CombineOptionsTest(parameterized.TestCase):
+  """Tests for output_reduce.combine_arrivals with combine_options."""
+
+  @parameterized.parameters(
+      ("vmem", False, 16, 128),
+      ("vmem", False, 16, 256),
+      ("smem", False, 16, 128),
+      ("vmem", True, 32, 128),
+  )
+  def test_combine_options_matches_default(
+      self, fuse_scale_gather, decode_double_buffer, t_local, tile_m
+  ):
+    topk, lane_blocks, lanes = 4, 2, 128
+    recv_rows, mirror_sublanes = 64, 8
+    rng = np.random.default_rng(41 + t_local)
+    arrivals = jnp.asarray(
+        rng.normal(0.0, 1.0, (recv_rows, lane_blocks, lanes)),
+        jnp.float8_e4m3fn,
+    )
+    arrival_scales = jnp.asarray(
+        rng.uniform(0.1, 2.0, (mirror_sublanes, tile_m)), jnp.float32
+    )
+    pos = jnp.asarray(
+        rng.integers(0, recv_rows, (t_local, topk)), jnp.int32
+    )
+    mirror_pos = jnp.asarray(
+        rng.integers(0, mirror_sublanes * tile_m, (t_local, topk)), jnp.int32
+    )
+    topk_weights = jnp.asarray(
+        rng.uniform(0.05, 1.0, (t_local, topk)), jnp.float32
+    )
+    with hw_util.interpret_pallas():
+      ref = np.asarray(
+          output_reduce.combine_arrivals(
+              arrivals,
+              arrival_scales,
+              pos,
+              mirror_pos,
+              topk_weights,
+              jnp.bfloat16,
+          )
+      )
+      got = np.asarray(
+          output_reduce.combine_arrivals(
+              arrivals,
+              arrival_scales,
+              pos,
+              mirror_pos,
+              topk_weights,
+              jnp.bfloat16,
+              combine_options={
+                  "fuse_scale_gather": fuse_scale_gather,
+                  "decode_double_buffer": decode_double_buffer,
+              },
+          )
+      )
+    np.testing.assert_array_equal(got, ref)
+
+
 if __name__ == "__main__":
   jax.config.update("jax_num_cpu_devices", CPU_DEVICES)
   absltest.main()
