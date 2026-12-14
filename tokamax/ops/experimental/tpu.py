@@ -19,6 +19,8 @@ from tokamax._src.ops.experimental.fused_fp8_matmul.pallas_mosaic_tpu import Con
 from tokamax._src.ops.experimental.fused_fp8_matmul.pallas_mosaic_tpu import PallasMosaicTpuFusedFp8Matmul as FusedFp8Matmul
 from tokamax._src.ops.experimental.fused_moe.pallas_mosaic_tpu import Config as FusedMoeConfig
 from tokamax._src.ops.experimental.fused_moe.pallas_mosaic_tpu import PallasMosaicTpuFusedMoe as FusedMoe
+from tokamax._src.ops.experimental.indexer_kd.pallas_mosaic_tpu import DenseConfig as IndexerKdDenseConfig
+from tokamax._src.ops.experimental.indexer_kd.pallas_mosaic_tpu import PallasMosaicTpuIndexerKdDense as IndexerKdDense
 from tokamax._src.ops.experimental.mla.pallas_mosaic_tpu import Config as MultiHeadLatentAttentionConfig
 from tokamax._src.ops.experimental.mla.pallas_mosaic_tpu import PallasTpuMultiHeadLatentAttention as MultiHeadLatentAttention
 from tokamax._src.ops.experimental.mla_swa.pallas_mosaic_tpu import Config as MlaSwaConfig
@@ -33,6 +35,8 @@ __all__ = (
     "FusedFp8MatmulConfig",
     "FusedMoe",
     "FusedMoeConfig",
+    "IndexerKdDense",
+    "IndexerKdDenseConfig",
     "MlaSwa",
     "MlaSwaConfig",
     "MultiHeadLatentAttention",

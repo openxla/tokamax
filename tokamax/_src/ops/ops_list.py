@@ -237,6 +237,22 @@ OPS: tuple[Op, ...] = (
         ),
     ),
     Op(
+        name="indexer_kd",
+        apis=("tokamax.ops.experimental.indexer_kd_dense",),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module="_src/ops/experimental/indexer_kd/base.py",
+            ),
+            Impl(
+                name="mosaic",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/indexer_kd/pallas_mosaic_tpu.py",
+            ),
+        ),
+    ),
+    Op(
         name="topk",
         apis=("tokamax.ops.top_k",),
         impls=(

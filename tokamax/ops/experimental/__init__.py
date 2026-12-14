@@ -18,12 +18,14 @@ import importlib
 from typing import Any
 
 # pylint: disable=g-importing-member,useless-import-alias
+from tokamax._src.ops.experimental.indexer_kd.api import indexer_kd_dense as indexer_kd_dense
 from tokamax._src.ops.experimental.mla_swa.api import mla_swa as mla_swa
 
 # pylint: enable=g-importing-member,useless-import-alias
 
 # pylint: disable=undefined-all-variable
 __all__ = (
+    "indexer_kd_dense",
     "mla_swa",
     "tpu",
 )

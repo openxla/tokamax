@@ -100,6 +100,12 @@ THEMES = (
 
 # Test files intentionally run by no shard.
 EXCLUDED_TESTS = (
+    # TODO: Re-enable experimental op in CI after full review.
+    'tokamax/_src/ops/experimental/indexer_kd/base_test.py',
+    'tokamax/_src/ops/experimental/indexer_kd/benchmark_test.py',
+    'tokamax/_src/ops/experimental/indexer_kd/pallas_mosaic_tpu_kernel_test.py',
+    'tokamax/_src/ops/experimental/indexer_kd/pallas_mosaic_tpu_test.py',
+    'tokamax/_src/ops/experimental/indexer_kd/reference_test.py',
     'tokamax/_src/ops/experimental/sorting/hbm_sample_sort_large_test.py',
 )
 
