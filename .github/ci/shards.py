@@ -106,6 +106,8 @@ EXCLUDED_TESTS = (
     'tokamax/_src/ops/experimental/indexer_kd/pallas_mosaic_tpu_kernel_test.py',
     'tokamax/_src/ops/experimental/indexer_kd/pallas_mosaic_tpu_test.py',
     'tokamax/_src/ops/experimental/indexer_kd/reference_test.py',
+    'tokamax/_src/ops/experimental/lightning_indexer_training/training_benchmark_test.py',
+    'tokamax/_src/ops/experimental/lightning_indexer_training/training_test.py',
     'tokamax/_src/ops/experimental/sorting/hbm_sample_sort_large_test.py',
 )
 

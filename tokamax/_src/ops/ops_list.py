@@ -253,6 +253,31 @@ OPS: tuple[Op, ...] = (
         ),
     ),
     Op(
+        name="lightning_indexer_training",
+        apis=(
+            "tokamax.ops.experimental.lightning_indexer_scores",
+            "tokamax.ops.experimental.lightning_indexer_topk",
+        ),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module=(
+                    "_src/ops/experimental/lightning_indexer_training/"
+                    "training_base.py"
+                ),
+            ),
+            Impl(
+                name="mosaic",
+                backend=MOSAIC_TPU,
+                module=(
+                    "_src/ops/experimental/lightning_indexer_training/"
+                    "training_pallas_mosaic_tpu.py"
+                ),
+            ),
+        ),
+    ),
+    Op(
         name="topk",
         apis=("tokamax.ops.top_k",),
         impls=(

@@ -21,6 +21,8 @@ from tokamax._src.ops.experimental.fused_moe.pallas_mosaic_tpu import Config as 
 from tokamax._src.ops.experimental.fused_moe.pallas_mosaic_tpu import PallasMosaicTpuFusedMoe as FusedMoe
 from tokamax._src.ops.experimental.indexer_kd.pallas_mosaic_tpu import DenseConfig as IndexerKdDenseConfig
 from tokamax._src.ops.experimental.indexer_kd.pallas_mosaic_tpu import PallasMosaicTpuIndexerKdDense as IndexerKdDense
+from tokamax._src.ops.experimental.lightning_indexer_training.training_pallas_mosaic_tpu import Config as LightningIndexerScoresConfig
+from tokamax._src.ops.experimental.lightning_indexer_training.training_pallas_mosaic_tpu import PallasMosaicTpuLightningIndexerScores as LightningIndexerScores
 from tokamax._src.ops.experimental.mla.pallas_mosaic_tpu import Config as MultiHeadLatentAttentionConfig
 from tokamax._src.ops.experimental.mla.pallas_mosaic_tpu import PallasTpuMultiHeadLatentAttention as MultiHeadLatentAttention
 from tokamax._src.ops.experimental.mla_swa.pallas_mosaic_tpu import Config as MlaSwaConfig
@@ -37,6 +39,8 @@ __all__ = (
     "FusedMoeConfig",
     "IndexerKdDense",
     "IndexerKdDenseConfig",
+    "LightningIndexerScores",
+    "LightningIndexerScoresConfig",
     "MlaSwa",
     "MlaSwaConfig",
     "MultiHeadLatentAttention",
