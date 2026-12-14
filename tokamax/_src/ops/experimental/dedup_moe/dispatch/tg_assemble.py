@@ -39,6 +39,7 @@ same copy as a scalar loop in SMEM, for small tables only.
 """
 
 import functools
+import os
 
 import jax
 from jax import lax
@@ -58,7 +59,7 @@ SUBLANES = 8
 # source window of any tile stays inside the scratch (see _copy_run_vector).
 _FRONT = SUBLANES
 _BACK = 2 * SUBLANES
-IMPLS = ("vector", "smem")
+IMPLS = ("vector", "smem", "scatter_set", "sort")
 # Run-table rows (one column per run (s, local expert)).
 RUN_SRC = 0  # word of the run's first entry in tg_land (plane 0)
 RUN_N = 1  # entries
@@ -81,8 +82,23 @@ def gather_rows(ragged_stride, tile_m):
   return align_up(align_up(n, LANES) // LANES, SUBLANES)
 
 
+# DEDUP_MOE_TG_CLIP_FUSE=1: the vector kernel clips each run as it copies it
+# (tg_assemble `clip_fuse`).
+_TG_CLIP_FUSE = os.environ.get("DEDUP_MOE_TG_CLIP_FUSE", "0") == "1"
+
+
 def assemble_runs(
-    rows_by_dest, me, *, ep, g_local, t_local, topk, nw, slab_base, run_start
+    rows_by_dest,
+    me,
+    *,
+    ep,
+    g_local,
+    t_local,
+    topk,
+    nw,
+    slab_base,
+    run_start,
+    rbd_me=None,
 ):
   """Builds the run table and wait counts tg_assemble works from.
 
@@ -96,15 +112,20 @@ def assemble_runs(
     nw: Planes per list entry.
     slab_base: [g] i32 each local expert's first row in this shard's slab.
     run_start: [g, ep] i32 where source s's run starts inside each expert.
+    rbd_me: Optional [ep, g_local] i32 rows each source sends to this shard's
+      experts; sliced from `rows_by_dest` when None.
 
   Returns:
     (runs [4, ep * g] i32 with run r = s * g + local expert, meta [1 + ep] i32:
     rows to wait for on tg_sem, then rows landed per source).
   """
   me = jnp.asarray(me, jnp.int32)
-  n = lax.dynamic_slice(
-      rows_by_dest.astype(jnp.int32), (0, me * g_local), (ep, g_local)
-  )  # [s, g]
+  if rbd_me is not None:
+    n = rbd_me.astype(jnp.int32)
+  else:
+    n = lax.dynamic_slice(
+        rows_by_dest.astype(jnp.int32), (0, me * g_local), (ep, g_local)
+    )  # [s, g]
   n_s = n.sum(axis=1)
   off = jnp.cumsum(n, axis=1) - n
   words = source_plan.list_row_words(t_local, topk, nw)
@@ -132,7 +153,7 @@ def _sublanes_from(win, k):
   return out
 
 
-def _copy_run_vector(land_vm, img_vm, src, n, dst):
+def _copy_run_vector(land_vm, img_vm, src, n, dst, max_tok=None):
   """Copies a run of flat words: img[dst + i] = land[src + i] for i < n.
 
   Both refs are [rows, 128] words; src is already in land_vm's padded
@@ -151,6 +172,7 @@ def _copy_run_vector(land_vm, img_vm, src, n, dst):
     src: First source word.
     n: Words to copy.
     dst: First destination word.
+    max_tok: Optional upper bound `n_tokens - 1` to clip copied values.
   """
   delta = src - dst
   q = jnp.right_shift(delta, 7)  # floor division (arithmetic shift)
@@ -172,6 +194,8 @@ def _copy_run_vector(land_vm, img_vm, src, n, dst):
     vals = jnp.where(
         lane < LANES - rem, pltpu.roll(a, shift, 1), pltpu.roll(b, shift, 1)
     )
+    if max_tok is not None:
+      vals = jnp.clip(vals, 0, max_tok)
     w = (r0 + sub) * LANES + lane
     live = (w >= dst) & (w < dst + n)
     cur = img_vm[pl.ds(r0, SUBLANES), :]
@@ -201,6 +225,195 @@ def _wait_lists(tg_sem, land_hbm, rows):
     ).wait()
 
 
+def _wait_tg_sem(tg_land, meta, tg_sem):
+  """Waits for `meta[0]` rows of `tg_land` on `tg_sem` and returns `tg_land`."""
+  if tg_sem is None:
+    return tg_land
+
+  def _body(meta_sm, land_in, tg_sem_ref, land_out):
+    del land_in
+    _wait_lists(tg_sem_ref, land_out, meta_sm[0])
+
+  smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+  anyspec = pl.BlockSpec(memory_space=pl.ANY)
+  semspec = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
+  return pl.pallas_call(
+      _body,
+      out_shape=jax.ShapeDtypeStruct(tg_land.shape, tg_land.dtype),
+      in_specs=[smem, anyspec, semspec],
+      out_specs=anyspec,
+      input_output_aliases={1: 0},
+      name="tg_assemble_wait_sem",
+  )(meta.astype(jnp.int32), tg_land, tg_sem)
+
+
+def _extract_run_entries(tg_land, runs, *, ep, nw, n_tokens):
+  """Extracts `(valid, dst_word, val0, val1)` for all `[ep, lmax]` list slots."""
+  land_rows = tg_land.shape[0]
+  src_rows = land_rows // ep
+  words = src_rows * LANES
+  lmax = (words - source_plan.HDR_WORDS) // nw
+  g_local = runs.shape[1] // ep
+  runs_3d = runs.astype(jnp.int32).reshape(4, ep, g_local)
+  src_base = (
+      jnp.arange(ep, dtype=jnp.int32)[:, None] * words + source_plan.HDR_WORDS
+  )
+  off_se = runs_3d[RUN_SRC] - src_base  # [ep, g_local]
+  n_se = runs_3d[RUN_N]  # [ep, g_local]
+  dst_se = runs_3d[RUN_DST]  # [ep, g_local]
+  idx = jnp.arange(lmax, dtype=jnp.int32)
+  in_e = (idx[None, :, None] >= off_se[:, None, :]) & (
+      idx[None, :, None] < (off_se + n_se)[:, None, :]
+  )  # [ep, lmax, g_local]
+  valid = jnp.any(in_e, axis=2)  # [ep, lmax]
+  dst_word = jnp.sum(
+      jnp.where(
+          in_e, (dst_se - off_se)[:, None, :] + idx[None, :, None], 0
+      ),
+      axis=2,
+  )  # [ep, lmax]
+  land_by_src = tg_land.reshape(ep, words)
+  val0 = lax.dynamic_slice(
+      land_by_src, (0, source_plan.HDR_WORDS), (ep, lmax)
+  )
+  val0 = jnp.where(valid, jnp.clip(val0, 0, n_tokens - 1), 0)
+  if nw == 2:
+    stride_s = runs_3d[RUN_SRC1, :, 0] - runs_3d[RUN_SRC, :, 0]
+    val1 = jax.vmap(
+        lambda row, st: lax.dynamic_slice(
+            row, (st,), (lmax,), allow_negative_indices=False
+        )
+    )(land_by_src, source_plan.HDR_WORDS + stride_s)
+    val1 = jnp.where(valid, val1, 0)
+  else:
+    val1 = None
+  return valid.reshape(-1), dst_word.reshape(-1), val0.reshape(-1), (
+      None if val1 is None else val1.reshape(-1)
+  )
+
+
+def token_gather_by_sort(
+    dst_word,
+    valid,
+    val0,
+    val1=None,
+    *,
+    tg_rows,
+    scale_rows=None,
+):
+  """Assembles `(token_gather, scale_slab)` by sorting on destination slab row.
+
+  Sorts candidate entries by destination slab index so write offsets are
+  strictly ascending, then writes with `unique_indices=True`.
+
+  Args:
+    dst_word: [M] i32 destination slab index of each candidate entry.
+    valid: [M] bool validity mask.
+    val0: [M] i32 clipped token receive rows.
+    val1: Optional [M] i32 activation-scale bits (`nw == 2`).
+    tg_rows: Rows of the `[tg_rows, 128]` token-gather image.
+    scale_rows: Rows of the `[scale_rows, 128]` scale slab when `val1` is given.
+
+  Returns:
+    `(token_gather [tg_rows * 128] i32,
+    scale_slab [scale_rows, 128] i32 | None)`.
+  """
+  tg_len = tg_rows * LANES
+  scale_len = 0 if scale_rows is None else scale_rows * LANES
+  buf_len = max(tg_len, scale_len)
+  m = dst_word.shape[0]
+  sort_key = jnp.where(valid, dst_word.astype(jnp.int32), buf_len)
+  v0 = jnp.where(valid, val0.astype(jnp.int32), 0)
+  if val1 is None:
+    s_key, s_v0 = lax.sort((sort_key, v0), num_keys=1)
+    s_valid = s_key < buf_len
+    u_dst = source_plan.unique_scatter_rows(s_key, s_valid, buf_len)
+    tg = (
+        jnp.zeros((buf_len + m,), jnp.int32)
+        .at[u_dst]
+        .set(s_v0, unique_indices=True)[:tg_len]
+    )
+    return tg, None
+  v1 = jnp.where(valid, val1.astype(jnp.int32), 0)
+  s_key, s_v0, s_v1 = lax.sort((sort_key, v0, v1), num_keys=1)
+  s_valid = s_key < buf_len
+  u_dst = source_plan.unique_scatter_rows(s_key, s_valid, buf_len)
+  merged = jnp.stack([s_v0, s_v1], axis=1)
+  buf = (
+      jnp.zeros((buf_len + m, 2), jnp.int32)
+      .at[u_dst]
+      .set(merged, unique_indices=True)
+  )
+  return buf[:tg_len, 0], buf[:scale_len, 1].reshape(scale_rows, LANES)
+
+
+def _scatter_set_assemble(
+    tg_land,
+    runs,
+    meta,
+    tg_sem,
+    *,
+    ep,
+    nw,
+    n_tokens,
+    tg_rows,
+    scale_rows,
+):
+  """Assembles `(token_gather, scale_slab)` via `unique_indices=True` scatter."""
+  tg_land = _wait_tg_sem(tg_land, meta, tg_sem)
+  valid, dst_word, val0, val1 = _extract_run_entries(
+      tg_land, runs, ep=ep, nw=nw, n_tokens=n_tokens
+  )
+  tg_len = tg_rows * LANES
+  scale_len = 0 if scale_rows is None else scale_rows * LANES
+  buf_len = max(tg_len, scale_len)
+  m = dst_word.shape[0]
+  u_dst = source_plan.unique_scatter_rows(dst_word, valid, buf_len)
+  if nw == 1:
+    tg = (
+        jnp.zeros((buf_len + m,), jnp.int32)
+        .at[u_dst]
+        .set(val0, unique_indices=True)[:tg_len]
+    )
+    return tg, None
+  assert val1 is not None
+  assert scale_rows is not None
+  merged = jnp.stack([val0, val1], axis=1)
+  buf = (
+      jnp.zeros((buf_len + m, 2), jnp.int32)
+      .at[u_dst]
+      .set(merged, unique_indices=True)
+  )
+  return buf[:tg_len, 0], buf[:scale_len, 1].reshape(scale_rows, LANES)
+
+
+def _sort_assemble(
+    tg_land,
+    runs,
+    meta,
+    tg_sem,
+    *,
+    ep,
+    nw,
+    n_tokens,
+    tg_rows,
+    scale_rows,
+):
+  """Assembles `(token_gather, scale_slab)` via `token_gather_by_sort`."""
+  tg_land = _wait_tg_sem(tg_land, meta, tg_sem)
+  valid, dst_word, val0, val1 = _extract_run_entries(
+      tg_land, runs, ep=ep, nw=nw, n_tokens=n_tokens
+  )
+  return token_gather_by_sort(
+      dst_word,
+      valid,
+      val0,
+      val1,
+      tg_rows=tg_rows,
+      scale_rows=scale_rows,
+  )
+
+
 def _vector_kernel(
     runs_sm,
     meta_sm,
@@ -214,6 +427,7 @@ def _vector_kernel(
     tg_rows,
     scale_rows,
     wait,
+    clip_fuse=False,
 ):
   """Vector kernel body: assemble the image with lane rotates in VMEM."""
   tg_sem = None
@@ -252,6 +466,10 @@ def _vector_kernel(
   for c in copies:
     c.wait()
 
+  # clip_fuse clips each run as it is copied instead of in a pass over the
+  # image: never-written words stay 0, which the clip leaves unchanged.
+  max_tok = max(n_tokens - 1, 0) if clip_fuse else None
+
   def run(r, carry):
     n = runs_sm[RUN_N, r]
 
@@ -259,7 +477,7 @@ def _vector_kernel(
     def _():
       src = runs_sm[RUN_SRC, r] + _FRONT * LANES
       dst = runs_sm[RUN_DST, r]
-      _copy_run_vector(land_vm, tg_vm, src, n, dst)
+      _copy_run_vector(land_vm, tg_vm, src, n, dst, max_tok=max_tok)
       if scale_vm is not None:
         _copy_run_vector(
             land_vm, scale_vm, runs_sm[RUN_SRC1, r] + _FRONT * LANES, n, dst
@@ -269,12 +487,14 @@ def _vector_kernel(
 
   lax.fori_loop(0, n_runs, run, 0)
 
-  def clip(r0):
-    tg_vm[pl.ds(r0, SUBLANES), :] = jnp.clip(
-        tg_vm[pl.ds(r0, SUBLANES), :], 0, n_tokens - 1
-    )
+  if not clip_fuse:
 
-  _for_tiles(tg_rows, clip)
+    def clip(r0):
+      tg_vm[pl.ds(r0, SUBLANES), :] = jnp.clip(
+          tg_vm[pl.ds(r0, SUBLANES), :], 0, n_tokens - 1
+      )
+
+    _for_tiles(tg_rows, clip)
   out = [pltpu.make_async_copy(tg_vm, tg_hbm, sems.at[1])]
   if scale_vm is not None:
     out.append(
@@ -374,6 +594,7 @@ def tg_assemble(
     tg_rows,
     scale_rows=None,
     impl="vector",
+    clip_fuse=None,
 ):
   """Assembles the token-gather table (and the fp8 scale slab) on this shard.
 
@@ -389,6 +610,8 @@ def tg_assemble(
     tg_rows: Rows of the token-gather image.
     scale_rows: Rows of the scale slab, or None.
     impl: Kernel implementation to use.
+    clip_fuse: `vector` impl: clip each copied run instead of the whole image
+      after the copies (same bits); None reads DEDUP_MOE_TG_CLIP_FUSE.
 
   Returns:
     (token_gather [tg_rows * 128] i32, scale_slab [scale_rows, 128] i32 bit
@@ -404,6 +627,30 @@ def tg_assemble(
     raise ValueError(f"nw={nw}: one or two words per list entry")
   if (nw == 2) != (scale_rows is not None):
     raise ValueError("scale_rows is required exactly when nw == 2")
+  if impl == "scatter_set":
+    return _scatter_set_assemble(
+        tg_land,
+        runs,
+        meta,
+        tg_sem,
+        ep=ep,
+        nw=nw,
+        n_tokens=n_tokens,
+        tg_rows=tg_rows,
+        scale_rows=scale_rows,
+    )
+  if impl == "sort":
+    return _sort_assemble(
+        tg_land,
+        runs,
+        meta,
+        tg_sem,
+        ep=ep,
+        nw=nw,
+        n_tokens=n_tokens,
+        tg_rows=tg_rows,
+        scale_rows=scale_rows,
+    )
   land_rows = tg_land.shape[0]
   src_rows = land_rows // ep
   n_runs = runs.shape[1]
@@ -412,6 +659,9 @@ def tg_assemble(
   anyspec = pl.BlockSpec(memory_space=pl.ANY)
   in_specs = [smem, smem, anyspec]
   args = [runs.astype(jnp.int32), meta.astype(jnp.int32)]
+  clip_fuse = _TG_CLIP_FUSE if clip_fuse is None else bool(clip_fuse)
+  clip_fuse = clip_fuse and impl == "vector"
+  body_kw = {"clip_fuse": True} if clip_fuse else {}
   if impl == "vector":
     args.append(tg_land)
     out_shape = [jax.ShapeDtypeStruct((tg_rows, LANES), jnp.int32)]
@@ -449,13 +699,17 @@ def tg_assemble(
           tg_rows=tg_rows,
           scale_rows=scale_rows,
           wait=wait,
+          **body_kw,
       ),
       out_shape=tuple(out_shape),
       in_specs=in_specs,
       out_specs=tuple(anyspec for _ in out_shape),
       scratch_shapes=scratch,
       compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_limit()),
-      name=f"tg_assemble_{impl}_ep{ep}_nw{nw}",
+      name=(
+          f"tg_assemble_{impl}_ep{ep}_nw{nw}"
+          f"{'_clipfuse' if clip_fuse else ''}"
+      ),
   )(*args)
   token_gather = outs[0].reshape(-1)
   scale = outs[1].reshape(scale_rows, LANES) if nw == 2 else None

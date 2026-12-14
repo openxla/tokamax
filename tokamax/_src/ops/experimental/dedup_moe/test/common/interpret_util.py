@@ -343,8 +343,17 @@ def emulate_wave_exchange(axis_name: str = kernel.AXIS) -> Iterator[None]:
       num_boards=0,
       num_slots=0,
       board_size=0,
+      direct_order="ring",
+      stripe_boards=0,
+      stripe_board_size=0,
+      stage_hoist="none",
+      pack_parity=1,
   ):
+    # The scheduling options only reorder the sends; the emulation lands the
+    # same rows either way.
     del chunk_rows, list_tab, tg_land
+    del direct_order, stripe_boards, stripe_board_size, stage_hoist
+    del pack_parity
     send = rows[perm]
     filled = emulated_exchange(
         send, recv.shape[0], disp_tab, me, ep=ep, axis_name=axis_name

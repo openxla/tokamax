@@ -33,6 +33,7 @@ The waves are the layer's ramp waves (wave_dispatch.wave_plan).
 """
 
 import itertools
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -591,6 +592,159 @@ class TgAssembleTest(parameterized.TestCase):
         # `stride`, which nothing reads; the slab itself must match.
         np.testing.assert_array_equal(flat[:stride], ref_scale[:stride])
         np.testing.assert_array_equal(flat[stride:], 0)
+
+
+class SendListGatherAndSortFreeTest(parameterized.TestCase):
+  """Tests for vec/compact send-list gather, sort-free decode, and xboard."""
+
+  def setUp(self):
+    super().setUp()
+    hw_util.skip_unless_v8i(self)
+    self.enter_context(hw_util.host_only())
+
+  @parameterized.parameters(
+      ("vec", 1),
+      ("vec", 2),
+      ("compact", 1),
+      ("compact", 2),
+  )
+  def test_build_send_lists_gather_modes_match_loop(self, mode, nw):
+    c = _Setup("skewed", ep=4, t_local=16, g_local=4, topk=2, waves=2)
+    pairs = jnp.asarray(c.ids)
+    rng = np.random.default_rng(13)
+    for me in range(c.ep):
+      scale_bits = (
+          None
+          if nw == 1
+          else jnp.asarray(rng.integers(1, 1 << 20, size=c.t), jnp.int32)
+      )
+      ref = np.asarray(
+          sp.build_send_lists(
+              pairs,
+              c.plans[me],
+              jnp.int32(me),
+              jnp.asarray(c.hist_by_src[me]),
+              ep=c.ep,
+              t_local=c.t,
+              g_local=c.g,
+              scale_bits=scale_bits,
+              send_list_gather="loop",
+          )
+      )
+      with mock.patch.object(sp, "_PALLAS_INTERPRET", True):
+        got = np.asarray(
+            sp.build_send_lists(
+                pairs,
+                c.plans[me],
+                jnp.int32(me),
+                jnp.asarray(c.hist_by_src[me]),
+                ep=c.ep,
+                t_local=c.t,
+                g_local=c.g,
+                scale_bits=scale_bits,
+                send_list_gather=mode,
+            )
+        )
+      np.testing.assert_array_equal(
+          got, ref, err_msg=f"mode={mode} nw={nw} me={me}"
+      )
+
+  @parameterized.parameters(
+      (False, True),
+      (False, False),
+      (True, True),
+      (True, False),
+  )
+  def test_sort_pairs_sort_free_matches_lax_sort(self, use_mxu, keep_keys):
+    rng = np.random.default_rng(19)
+    m = 32
+    keys = jnp.asarray(rng.permutation(m) * 7 + 3, jnp.int32)
+    v1 = jnp.asarray(rng.integers(0, 1 << 28, size=m), jnp.int32)
+    v2 = jnp.asarray(rng.integers(0, 1 << 28, size=m), jnp.int32)
+    ref = lax.sort((keys, v1, v2), num_keys=1, is_stable=False)
+    with mock.patch.object(sp, "_SORT_FREE_MAX_T", 64):
+      got = sp._sort_pairs(
+          (keys, v1, v2), t_local=16, keep_keys=keep_keys, use_mxu=use_mxu
+      )
+    if keep_keys:
+      np.testing.assert_array_equal(np.asarray(got[0]), np.asarray(ref[0]))
+    np.testing.assert_array_equal(np.asarray(got[1]), np.asarray(ref[1]))
+    np.testing.assert_array_equal(np.asarray(got[2]), np.asarray(ref[2]))
+
+  def test_sort_free_decode_matches_standard(self):
+    c = _Setup("uniform", ep=4, t_local=16, g_local=4, topk=2, waves=2)
+    pairs = jnp.asarray(c.ids)
+    for me in range(c.ep):
+      total = int(c.np_plan(me)["send_cnt"].sum())
+      with mock.patch.object(sp, "_SORT_FREE_MAX_T", 0):
+        ref_perm = np.asarray(
+            sp.send_perm(c.plans[me], send_alloc=c.send_alloc)
+        )
+        ref_lists = np.asarray(
+            sp.build_send_lists(
+                pairs,
+                c.plans[me],
+                jnp.int32(me),
+                jnp.asarray(c.hist_by_src[me]),
+                ep=c.ep,
+                t_local=c.t,
+                g_local=c.g,
+                send_list_gather="loop",
+            )
+        )
+      with mock.patch.object(sp, "_SORT_FREE_MAX_T", 64):
+        got_perm = np.asarray(
+            sp.send_perm(c.plans[me], send_alloc=c.send_alloc)
+        )
+        got_lists = np.asarray(
+            sp.build_send_lists(
+                pairs,
+                c.plans[me],
+                jnp.int32(me),
+                jnp.asarray(c.hist_by_src[me]),
+                ep=c.ep,
+                t_local=c.t,
+                g_local=c.g,
+                send_list_gather="loop",
+            )
+        )
+      np.testing.assert_array_equal(got_perm[:total], ref_perm[:total])
+      np.testing.assert_array_equal(got_lists, ref_lists)
+
+  def test_wave_plan_xboard_order(self):
+    ep, g_local, waves = 8, 8, 4
+    rng = np.random.default_rng(23)
+    hist = jnp.asarray(rng.integers(1, 20, size=(ep * g_local,)), jnp.int32)
+    hist_remote = jnp.asarray(
+        rng.integers(0, 10, size=(ep * g_local,)), jnp.int32
+    )
+    visit, wave_of, ends = wave_dispatch.wave_plan(
+        hist, ep=ep, g_local=g_local, waves=waves, hist_remote=hist_remote
+    )
+    visit_np = np.asarray(visit)
+    wave_of_np = np.asarray(wave_of)
+    ends_np = np.asarray(ends)
+    self.assertEqual(visit_np.shape, (ep, g_local))
+    self.assertEqual(wave_of_np.shape, (ep, g_local))
+    self.assertEqual(ends_np.shape, (ep, waves))
+    for d in range(ep):
+      self.assertEqual(sorted(visit_np[d].tolist()), list(range(g_local)))
+      self.assertTrue(np.all((wave_of_np[d] >= 0) & (wave_of_np[d] < waves)))
+      self.assertEqual(int(ends_np[d, -1]), g_local)
+      self.assertTrue(np.all(np.diff(ends_np[d]) >= 0))
+
+  def test_start_rejects_pairs_none_without_recv_cnt_override(self):
+    with self.assertRaisesRegex(ValueError, "recv_cnt_override"):
+      wave_dispatch.start(
+          jnp.zeros((8, 1, 128), jnp.bfloat16),
+          None,
+          jnp.zeros((4, 16), jnp.int32),
+          jnp.int32(0),
+          ep=4,
+          g_local=4,
+          waves=1,
+          pairs_me=jnp.zeros((8, 2), jnp.int32),
+      )
 
 
 if __name__ == "__main__":
