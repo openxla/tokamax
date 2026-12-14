@@ -30,6 +30,7 @@ qsa/
 │   ├── batch.py: Ragged batch -> per-token request IDs and positions.
 │   └── config.py: `QsaConfig`, main-pool row layout, and input validation.
 ├── group_union/
+│   ├── pallas_tc_primitives.py: Array-only TPU VREG sort, shift, MXU, and compaction helpers.
 │   └── spec.py: `GroupUnionSpec`, `GroupUnionOutput`, and metadata helpers.
 ├── index_cache/
 │   └── update.py: RoPE, RMSNorm, block pooling, and paged index pool updates.
@@ -40,6 +41,7 @@ qsa/
 ├── reference.py: Float32 pure-JAX reference implementation.
 └── test/
     ├── group_union/
+    │   ├── pallas_tc_primitives_test.py: Direct CPU/TPU unit tests for VREG primitives.
     │   ├── reference.py: NumPy test oracle for grouped block union and bitmasks.
     │   ├── spec_test.py: Unit tests for spec validation, metadata, and oracle.
     │   └── test_utils.py: Shared generators, causal oracle, and assertions.
