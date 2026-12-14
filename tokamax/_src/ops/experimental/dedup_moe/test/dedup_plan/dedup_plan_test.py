@@ -1368,5 +1368,273 @@ class StructureTest(parameterized.TestCase):
       dp.FwdSchedule(per_target_wave=True).check(dp.MAX_PTW_WAVES + 1)
 
 
+class CompactAndHostTablesTest(PlanChecks):
+  """Tests for compact_plan, min_fanout=0 overflow, and sharded host tables."""
+
+  @parameterized.parameters(
+      (2, False),
+      (2, True),
+      (1, False),
+      (1, True),
+  )
+  def test_compact_plan_matches_standard(self, min_fanout, per_target_wave):
+    cfg = Cfg(
+        f"compact_mf{min_fanout}_ptw{int(per_target_wave)}",
+        ep=8,
+        board_size=4,
+        num_experts=64,
+        top_k=4,
+        t=32,
+        waves=2,
+        zipf=1.0,
+        min_fanout=min_fanout,
+        seed=7,
+    )
+    sched = dp.FwdSchedule(per_target_wave=per_target_wave)
+    env = build_env(cfg, fwd_schedule=sched)
+    bs = env.bs
+    for s in range(env.ep):
+      got = _np(
+          dp.dedup_plan(
+              env.fw_all[s],
+              jnp.int32(s),
+              tables=env.tables,
+              num_waves=cfg.waves,
+              min_fanout=min_fanout,
+              schedule=sched,
+              compact_plan=True,
+          )
+      )
+      ref = env.plans[s]
+      for field in ref._fields:
+        got_v = getattr(got, field)
+        ref_v = getattr(ref, field)
+        if field == "perm":
+          n = int(ref.send_total)
+          got_v = got_v[:n]
+          ref_v = ref_v[:n]
+        np.testing.assert_array_equal(
+            got_v,
+            ref_v,
+            err_msg=f"dedup_plan compact mismatch on {field} (s={s})",
+        )
+    for gw in range(env.ep):
+      b = gw // bs
+      src = np.maximum(env.tables.served[gw], 0)
+      fws = env.fw_all[src][:, bs * b : bs * (b + 1)]
+      got_gw = _np(
+          dp.gateway_plan(
+              fws,
+              jnp.int32(gw),
+              tables=env.tables,
+              num_waves=cfg.waves,
+              min_fanout=min_fanout,
+              schedule=sched,
+              compact_plan=True,
+          )
+      )
+      ref_gw = env.gws[gw]
+      for field in ref_gw._fields:
+        np.testing.assert_array_equal(
+            getattr(got_gw, field),
+            getattr(ref_gw, field),
+            err_msg=f"gateway_plan compact mismatch on {field} (gw={gw})",
+        )
+
+  @parameterized.parameters(
+      (False, False),
+      (True, False),
+      (False, True),
+      (True, True),
+  )
+  def test_min_fanout_zero_overflow_bounded(
+      self, compact_plan, per_target_wave
+  ):
+    """min_fanout=0 respects max_runs by demoting overflowing slots."""
+    cfg = Cfg(
+        f"mf0_c{int(compact_plan)}_ptw{int(per_target_wave)}",
+        ep=8,
+        board_size=4,
+        num_experts=64,
+        top_k=4,
+        t=32,
+        waves=2,
+        min_fanout=0,
+        seed=11,
+    )
+    sched = dp.FwdSchedule(max_runs=2, per_target_wave=per_target_wave)
+    env = build_env(cfg, fwd_schedule=sched)
+    bs = env.bs
+    plans = [
+        _np(
+            dp.dedup_plan(
+                env.fw_all[s],
+                jnp.int32(s),
+                tables=env.tables,
+                num_waves=cfg.waves,
+                min_fanout=0,
+                schedule=sched,
+                compact_plan=compact_plan,
+            )
+        )
+        for s in range(env.ep)
+    ]
+    gws = []
+    for gw in range(env.ep):
+      b = gw // bs
+      src = np.maximum(env.tables.served[gw], 0)
+      fws = env.fw_all[src][:, bs * b : bs * (b + 1)]
+      gws.append(
+          _np(
+              dp.gateway_plan(
+                  fws,
+                  jnp.int32(gw),
+                  tables=env.tables,
+                  num_waves=cfg.waves,
+                  min_fanout=0,
+                  schedule=sched,
+                  compact_plan=compact_plan,
+              )
+          )
+      )
+    env_mf0 = dataclasses.replace(env, plans=plans, gws=gws)
+    for p in plans:
+      self.assertTrue(np.all(p.fwd_cnt <= sched.max_runs))
+    for gp in gws:
+      self.assertTrue(np.all(gp.fwd_cnt <= sched.max_runs))
+    # Verify at least one slot actually hit overflow so the demotion path ran.
+    self.assertTrue(any(int(p.n_dir.sum()) > 0 for p in plans))
+    self._check_views_agree(env_mf0)
+    recv = self._check_exchange(env_mf0)
+    self._check_row_on_dest(env_mf0, recv)
+
+  @parameterized.parameters(
+      (False, False),
+      (True, False),
+      (False, True),
+      (True, True),
+  )
+  def test_build_shard_kernel_tables_and_skip_flags(self, fast_v2, skip_pos):
+    ep, t_local, e_total, top_k = 4, 16, 16, 2
+    block, tile_m, shard_stride = 16, 8, 128
+    ids = _generate_routing(ep, t_local, e_total, top_k, seed=5, zipf=0.0)
+    topk_all = jnp.asarray(ids.reshape(ep * t_local, top_k), jnp.int32)
+    expert_blocks = topk_all.reshape(-1, block)
+    bins = jnp.arange(e_total, dtype=jnp.int32)
+    bpd = (t_local * top_k) // block
+    rows_by_dest = jnp.stack(
+        [
+            jnp.sum(
+                (
+                    expert_blocks[d * bpd : (d + 1) * bpd, :, None]
+                    == bins[None, None, :]
+                ).astype(jnp.int32),
+                axis=(0, 1),
+            )
+            for d in range(ep)
+        ],
+        axis=0,
+    )
+
+    for me in range(ep):
+      local_blocks = expert_blocks[me * bpd : (me + 1) * bpd]
+      block_hist = jnp.sum(
+          (local_blocks[:, :, None] == bins[None, None, :]).astype(jnp.int32),
+          axis=1,
+      )
+      gathered = fused_host.GatheredPairs(
+          expert_blocks=expert_blocks,
+          local_blocks=local_blocks,
+          block_hist=block_hist,
+          rows_by_dest=rows_by_dest,
+          n_tokens=ep * t_local,
+          topk=top_k,
+      )
+      ref = fused_host.build_routing_tables_sharded(
+          topk_all,
+          me,
+          e_total=e_total,
+          ep=ep,
+          t_local=t_local,
+          block=block,
+          tile_m=tile_m,
+          shard_stride=shard_stride,
+          gathered=gathered,
+      )
+      skipped = fused_host.build_routing_tables_sharded(
+          topk_all,
+          me,
+          e_total=e_total,
+          ep=ep,
+          t_local=t_local,
+          block=block,
+          tile_m=tile_m,
+          shard_stride=shard_stride,
+          gathered=gathered,
+          skip_pos=True,
+          skip_slab_row=True,
+      )
+      np.testing.assert_array_equal(np.asarray(skipped.pos), 0)
+      np.testing.assert_array_equal(np.asarray(skipped.mirror_pos), 0)
+      np.testing.assert_array_equal(np.asarray(skipped.slab_row), 0)
+      np.testing.assert_array_equal(
+          np.asarray(skipped.run_rows), np.asarray(ref.run_rows)
+      )
+      np.testing.assert_array_equal(
+          np.asarray(skipped.recv_base), np.asarray(ref.recv_base)
+      )
+
+      got = fused_host.build_shard_kernel_tables(
+          gathered,
+          me,
+          e_total=e_total,
+          ep=ep,
+          t_local=t_local,
+          block=block,
+          tile_m=tile_m,
+          shard_stride=shard_stride,
+          skip_pos=skip_pos,
+          hist_me=rows_by_dest[me],
+          fast_v2=fast_v2,
+      )
+      rs, aligned, coff, _, _, pdst, _ = (
+          fused_host.shard_transport_tables_in_blocks(
+              ref, me, e_total=e_total, ep=ep
+          )
+      )
+      true_rows, _, _ = fused_host.shard_push_tables_in_rows(
+          ref, me, e_total=e_total, ep=ep
+      )
+      g_local = e_total // ep
+      exp_rows = (
+          jax.lax.dynamic_slice(
+              ref.run_rows_aligned, (me * g_local, 0), (g_local, ep)
+          )
+          .sum(axis=1)
+          .astype(jnp.int32)
+      )
+      ref_counts = fused_host.shard_count_vector(
+          ref, exp_rows, me, e_total=e_total, ep=ep
+      )
+      for a, b in zip(
+          got.kernel_tables, (rs, aligned, coff, pdst, true_rows)
+      ):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+      np.testing.assert_array_equal(
+          np.asarray(got.expert_rows), np.asarray(exp_rows)
+      )
+      np.testing.assert_array_equal(
+          np.asarray(got.counts), np.asarray(ref_counts)
+      )
+      if skip_pos:
+        np.testing.assert_array_equal(np.asarray(got.pos), 0)
+        np.testing.assert_array_equal(np.asarray(got.mirror_pos), 0)
+      else:
+        np.testing.assert_array_equal(np.asarray(got.pos), np.asarray(ref.pos))
+        np.testing.assert_array_equal(
+            np.asarray(got.mirror_pos), np.asarray(ref.mirror_pos)
+        )
+
+
 if __name__ == "__main__":
   absltest.main()

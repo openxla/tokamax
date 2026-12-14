@@ -41,6 +41,7 @@ Terms used by the tables:
 from collections.abc import Sequence
 import dataclasses
 import functools
+from typing import Any
 
 import numpy as np
 
@@ -51,6 +52,94 @@ MAX_BOARD_SIZE = 8
 # The board sizes the layer is tested with. Other sizes up to MAX_BOARD_SIZE
 # are refused until they are covered by tests.
 SUPPORTED_BOARD_SIZES = (4, 8)
+# Number of hash buckets per (expert, source_board) in the static replica LUT.
+REP_BUCKETS = 32
+
+
+def build_rep_lut(
+    slot_to_orig: Sequence[int] | np.ndarray | Any,
+    *,
+    ep: int,
+    e_total: int | None = None,
+    board_size: int | None = None,
+    rep_offsets: np.ndarray | Any | None = None,
+    rep_slots: np.ndarray | Any | None = None,
+    n_buckets: int = REP_BUCKETS,
+) -> np.ndarray:
+  """Builds quota-balanced `[e_total, nb, n_buckets] int32` replica lookup table.
+
+  Each replica `j` of logical expert `e` receives an equal quota
+  (`nb * n_buckets // m`) of `(src_board, bucket)` cells, assigning home-board
+  buckets (`src_board == slot_board`) first and distributing remaining cells
+  across replicas with spare quota.
+
+  Args:
+    slot_to_orig: `[n_slots]` mapping physical slot -> logical expert id.
+    ep: Expert-parallel width.
+    e_total: Number of logical experts (defaults to `max(slot_to_orig) + 1`).
+    board_size: Devices per board (defaults to `min(MAX_BOARD_SIZE, ep)`).
+    rep_offsets: Optional `[e_total + 1]` CSR offsets into `rep_slots`.
+    rep_slots: Optional `[n_rep_slots]` physical replica slots per expert.
+    n_buckets: Hash buckets per `(expert, source_board)`.
+
+  Returns:
+    `[e_total, nb, n_buckets]` int32 array of physical slot ids.
+  """
+  s2o = np.asarray(slot_to_orig, dtype=np.int32)
+  n_slots = len(s2o)
+  if e_total is None:
+    e_total = int(s2o.max()) + 1 if n_slots else 0
+  g = n_slots // ep
+  dpb = min(MAX_BOARD_SIZE if board_size is None else int(board_size), ep)
+  nb = max(1, ep // dpb)
+  lut = np.empty((e_total, nb, n_buckets), dtype=np.int32)
+  total_cells = nb * n_buckets
+
+  for e in range(e_total):
+    if rep_offsets is not None and rep_slots is not None:
+      slots = np.asarray(
+          rep_slots[rep_offsets[e] : rep_offsets[e + 1]], np.int32
+      )
+    else:
+      slots = np.flatnonzero(s2o == e).astype(np.int32)
+    m = len(slots)
+    if m == 0:
+      lut[e, :, :] = 0
+      continue
+    if m == 1:
+      lut[e, :, :] = int(slots[0])
+      continue
+    slot_boards = (slots // g) // dpb
+    base_q = total_cells // m
+    rem_q = total_cells % m
+    quota = np.array(
+        [base_q + (1 if j < rem_q else 0) for j in range(m)], dtype=np.int32
+    )
+    used = np.zeros(m, dtype=np.int32)
+    cell_assign = np.full((nb, n_buckets), -1, dtype=np.int32)
+
+    for b in range(nb):
+      local_j = [j for j in range(m) if int(slot_boards[j]) == b]
+      if not local_j:
+        continue
+      for u in range(n_buckets):
+        avail = [j for j in local_j if used[j] < quota[j]]
+        if not avail:
+          break
+        j_best = min(avail, key=lambda j, used=used: (used[j], j))
+        cell_assign[b, u] = int(slots[j_best])
+        used[j_best] += 1
+
+    for b in range(nb):
+      for u in range(n_buckets):
+        if cell_assign[b, u] >= 0:
+          continue
+        avail = [j for j in range(m) if used[j] < quota[j]]
+        j_best = min(avail, key=lambda j, used=used: (used[j], j))
+        cell_assign[b, u] = int(slots[j_best])
+        used[j_best] += 1
+    lut[e] = cell_assign
+  return lut
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
