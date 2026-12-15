@@ -30,6 +30,9 @@ qsa/
 │   ├── batch.py: Ragged batch -> per-token request IDs and positions.
 │   └── config.py: `QsaConfig`, main-pool row layout, and input validation.
 ├── group_union/
+│   ├── pallas_tc.py: Public TensorCore Pallas TPU entry point for grouped union.
+│   ├── pallas_tc_config.py: `GroupUnionPlan` and `GroupUnionConfig`.
+│   ├── pallas_tc_kernel.py: Pallas TPU kernel body and launcher.
 │   ├── pallas_tc_primitives.py: Array-only TPU VREG sort, shift, MXU, and compaction helpers.
 │   └── spec.py: `GroupUnionSpec`, `GroupUnionOutput`, and metadata helpers.
 ├── index_cache/
@@ -42,6 +45,7 @@ qsa/
 └── test/
     ├── group_union/
     │   ├── pallas_tc_primitives_test.py: Direct CPU/TPU unit tests for VREG primitives.
+    │   ├── pallas_tc_test.py: End-to-end TPU tests for `group_union_pallas_tc`.
     │   ├── reference.py: NumPy test oracle for grouped block union and bitmasks.
     │   ├── spec_test.py: Unit tests for spec validation, metadata, and oracle.
     │   └── test_utils.py: Shared generators, causal oracle, and assertions.

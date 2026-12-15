@@ -203,38 +203,55 @@ class PallasTcPrimitivesTest(parameterized.TestCase):
           got[g].reshape(-1), np.sort(raw[g].reshape(-1))
       )
 
-  @parameterized.parameters(1, 2, 4, 8, 16)
-  def test_exclusive_cumsum_mxu_matches_numpy(self, num_r: int):
-    rng = np.random.default_rng(200 + num_r)
-    flags_np = rng.integers(0, 2, (num_r, 8, 128), dtype=np.int32)
+  @parameterized.parameters(
+      (1, 1),
+      (1, 3),
+      (2, 3),
+      (4, 5),
+      (8, 3),
+      (16, 2),
+  )
+  def test_exclusive_cumsum_mxu_batch_matches_numpy(
+      self, num_r: int, num_groups: int
+  ):
+    rng = np.random.default_rng(200 + num_r * 17 + num_groups)
+    flags_np = rng.integers(0, 2, (num_groups, num_r, 8, 128), dtype=np.int32)
     triu_exc, ones = _make_mxu_constants()
 
     def _kernel(flags_ref, triu_ref, ones_ref, exc_ref, tot_ref):
-      exc, total = prim.exclusive_cumsum_mxu(
-          [flags_ref[r] != 0 for r in range(num_r)],
+      flags_batch = [
+          [flags_ref[g, r] != 0 for r in range(num_r)]
+          for g in range(num_groups)
+      ]
+      exc_batch, totals = prim.exclusive_cumsum_mxu_batch(
+          flags_batch,
           triu_ref[...],
           ones_ref[...],
       )
-      for r, reg_val in enumerate(exc):
-        exc_ref[r] = reg_val
-      tot_ref[...] = total
+      for g in range(num_groups):
+        for r, reg_val in enumerate(exc_batch[g]):
+          exc_ref[g, r] = reg_val
+        tot_ref[g] = totals[g]
 
     exc_out, total_out = pl.pallas_call(
         _kernel,
         out_shape=(
-            jax.ShapeDtypeStruct((num_r, 8, 128), jnp.int32),
-            jax.ShapeDtypeStruct((8, 128), jnp.int32),
+            jax.ShapeDtypeStruct((num_groups, num_r, 8, 128), jnp.int32),
+            jax.ShapeDtypeStruct((num_groups, 8, 128), jnp.int32),
         ),
         interpret=(not _is_tpu()),
     )(jnp.asarray(flags_np), triu_exc, ones)
 
-    flat = flags_np.reshape(-1)
-    np.testing.assert_array_equal(
-        np.asarray(exc_out).reshape(-1), np.cumsum(flat, dtype=np.int32) - flat
-    )
-    np.testing.assert_array_equal(
-        np.asarray(total_out), np.full((8, 128), int(flat.sum()), np.int32)
-    )
+    for g in range(num_groups):
+      flat = flags_np[g].reshape(-1)
+      np.testing.assert_array_equal(
+          np.asarray(exc_out[g]).reshape(-1),
+          np.cumsum(flat, dtype=np.int32) - flat,
+      )
+      np.testing.assert_array_equal(
+          np.asarray(total_out[g]),
+          np.full((8, 128), int(flat.sum()), np.int32),
+      )
 
   @parameterized.named_parameters(
       ("r1_shift1", 1, 1),

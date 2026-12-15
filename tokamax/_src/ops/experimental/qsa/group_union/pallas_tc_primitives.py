@@ -295,42 +295,62 @@ def unpack_and_merge_bits(sorted_packed: VregBatch, group_size: int) -> tuple[
   return sorted_valid, sorted_blocks, merged_bits, next_blocks
 
 
-def exclusive_cumsum_mxu(
-    flags: Vregs,
+def exclusive_cumsum_mxu_batch(
+    flags_batch: VregBatch,
     triu_exc_bf16: jax.Array,
     ones_bf16: jax.Array,
-) -> tuple[list[jax.Array], jax.Array]:
-  """Computes exact exclusive prefix sums on boolean `flags` using the MXU."""
+) -> tuple[list[list[jax.Array]], list[jax.Array]]:
+  """Computes exact exclusive prefix sums on boolean `flags_batch` via MXU."""
   sublanes_count = vmem_utils.VREG_SUBLANES
   lanes_count = vmem_utils.VREG_LANES
+  vregs_per_tile = vmem_utils.TILE_ROWS // sublanes_count
   sublanes = sublanes_2d()
   zero_v = jnp.zeros((sublanes_count, lanes_count), jnp.int32)
-  exclusive: list[jax.Array] = []
-  carry = zero_v
-  for flag_reg in flags:
+  num_r = len(flags_batch[0])
+  groups_per_tile = max(1, vregs_per_tile // num_r)
+
+  dst_batch: list[list[jax.Array]] = []
+  totals: list[jax.Array] = []
+  for start in range(0, len(flags_batch), groups_per_tile):
+    chunk = flags_batch[start : start + groups_per_tile]
+    vregs = [
+        flag.astype(jnp.bfloat16)
+        for flag in itertools.chain.from_iterable(chunk)
+    ]
+    tile_bf16 = vregs[0] if len(vregs) == 1 else jnp.concatenate(vregs, axis=0)
     # 0/1 sums across 128 lanes stay <= 128, exact in f32 from bf16.
-    flag_bf16 = flag_reg.astype(jnp.bfloat16)
-    lane_exc = lax.dot_general(
-        flag_bf16,
+    tile_exc = lax.dot_general(
+        tile_bf16,
         triu_exc_bf16,
         (((1,), (0,)), ((), ())),
         preferred_element_type=jnp.float32,
     ).astype(jnp.int32)
-    lane_tot = lax.dot_general(
-        flag_bf16,
+    tile_tot = lax.dot_general(
+        tile_bf16,
         ones_bf16,
         (((1,), (0,)), ((), ())),
         preferred_element_type=jnp.float32,
     ).astype(jnp.int32)
-    sub_inc = lane_tot
-    for dist in (1, 2, 4):
-      sub_inc = sub_inc + jnp.where(
-          sublanes >= dist, pltpu.roll(sub_inc, dist, axis=0), zero_v
-      )
-    sub_exc = jnp.where(sublanes > 0, pltpu.roll(sub_inc, 1, axis=0), zero_v)
-    exclusive.append(lane_exc + sub_exc + carry)
-    carry = carry + vmem_utils.bcast_row_8x128(sub_inc, sublanes_count - 1)
-  return exclusive, carry
+
+    for slot in range(len(chunk)):
+      exclusive: list[jax.Array] = []
+      carry = zero_v
+      for reg in range(num_r):
+        row = (slot * num_r + reg) * sublanes_count
+        lane_exc = tile_exc[row : row + sublanes_count]
+        sub_inc = tile_tot[row : row + sublanes_count]
+        for dist in (1, 2, 4):
+          sub_inc = sub_inc + jnp.where(
+              sublanes >= dist, pltpu.roll(sub_inc, dist, axis=0), zero_v
+          )
+        sub_exc = jnp.where(
+            sublanes > 0, pltpu.roll(sub_inc, 1, axis=0), zero_v
+        )
+        exclusive.append(lane_exc + sub_exc + carry)
+        carry = carry + vmem_utils.bcast_row_8x128(sub_inc, sublanes_count - 1)
+      dst_batch.append(exclusive)
+      totals.append(carry)
+  return dst_batch, totals
 
 
 def extract_span_masks_mxu(
