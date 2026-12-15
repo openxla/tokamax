@@ -202,5 +202,9 @@ def autotuning_tile_bounds(
   row_bytes = max_row_bytes(q, v)
   has_bool = has_bool_mask(mask)
   cap = 1024 if (row_bytes <= 256 and not has_bool) else 512
-  max_tile = 1024 if (row_bytes > 512 or has_bool) else 2048
+  # On TPU gen < 6 (v5e/v5p), 2048-token tiles with row_bytes > 256 (e.g.
+  # bf16 d_qk=192/256) sit on the scoped VMEM cliff and can OOM once forward
+  # residuals stay live inside a combined VJP graph.
+  gen5_wide_row = 0 < tpu_generation() < 6 and row_bytes > 256
+  max_tile = 1024 if (row_bytes > 512 or has_bool or gen5_wide_row) else 2048
   return math.gcd(q.shape[-2], cap), math.gcd(k.shape[-2], cap), max_tile

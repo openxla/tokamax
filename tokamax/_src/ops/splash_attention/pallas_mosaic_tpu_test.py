@@ -711,7 +711,12 @@ class PallasMosaicTpuSplashAttentionTest(parameterized.TestCase):
     mla_cfgs = fwd_op._get_autotuning_configs(
         fwd_op.bind(q=q_mla, k=q_mla, v=v_mla, mask=base.CAUSAL_MASK)
     )
-    self.assertEqual({c.block_q for c in mla_cfgs}, {512, 1024, 2048})
+    expected_mla_block_q = (
+        {512, 1024}
+        if 0 < pltpu.get_tpu_info().generation < 6
+        else {512, 1024, 2048}
+    )
+    self.assertEqual({c.block_q for c in mla_cfgs}, expected_mla_block_q)
 
     local_mask = mask_lib.LocalMask(
         (4096, 4096), window_size=(512, 0), offset=0
