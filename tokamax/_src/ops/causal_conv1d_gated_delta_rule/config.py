@@ -238,6 +238,9 @@ class GDNConfig:
   # intra-step f32 state_updated and state_new live ranges fit tiling.py's
   # single-state working budget when seq_tile_size * num_v_heads reaches 256.
   MAX_BATCHED_RECURRENT_HEADS: ClassVar[int] = 128
+  # Target diagonal block size reached via matrix-unit (MXU) Schur block
+  # doubling (adapting Bao et al., https://arxiv.org/abs/2611.01426).
+  BLOCK_DOUBLING_TARGET_BLOCK_SIZE: ClassVar[int] = 64
 
 
   @classmethod
