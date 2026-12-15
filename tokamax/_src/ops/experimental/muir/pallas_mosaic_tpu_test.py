@@ -32,6 +32,8 @@ class PallasMosaicTpuMuirAttentionTest(test_base.MuirAttentionTestBase):
 
   def setUp(self):
     super().setUp()
+    if jax.default_backend() == "gpu":
+      self.skipTest("Pallas Mosaic TPU kernel test only runs on TPU or CPU.")
     self._use_interpret = jax.default_backend() != "tpu"
     self.op_fn = lambda *args, **kwargs: kernel.muir_pl_chunkwise(
         *args, interpret=self._use_interpret, **kwargs
