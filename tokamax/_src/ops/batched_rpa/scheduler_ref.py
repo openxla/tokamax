@@ -195,7 +195,18 @@ def _fill_tile_slot(
   do_writeback = num_new > 0 and tile.q_block == first_wb_q_block
   new_kv_row = tile.q_end_row - kv_left_new
 
-  _fill_meta_and_q(sched, step, lane, tile, q_pos, k_pos, do_writeback, cfgs)
+  _fill_meta_and_q(
+      sched,
+      step,
+      lane,
+      tile,
+      q_pos,
+      k_pos,
+      num_cached,
+      num_new,
+      do_writeback,
+      cfgs,
+  )
   _fill_cached_kv_dmas(
       sched, step, lane, tile, kv_left_cache, pages, ownership, cfgs
   )
@@ -236,18 +247,36 @@ def _fill_meta_and_q(
     tile: _Tile,
     q_pos: int,
     k_pos: int,
+    num_cached: int,
+    num_new: int,
     do_writeback: bool,
     cfgs: configs.RpaConfigs,
 ) -> None:
   """Writes `TileMeta` and `QFetchDma` for `(step, lane)`."""
   kv_end = tile.kv_cache_len if cfgs.model.causal else tile.kv_len
+  causal_offset = k_pos - q_pos
+  k_min = tile.q_offset - k_pos
+  k_max = kv_end - k_pos
+  is_interior = bool(
+      scheduler_lib.tile_is_interior(
+          causal_offset=causal_offset,
+          q_tokens=tile.q_tokens,
+          num_cached=num_cached,
+          num_new=num_new,
+          k_min=k_min,
+          k_max=k_max,
+          is_last_k=tile.is_last_k,
+          do_writeback=do_writeback,
+          cfgs=cfgs,
+      )
+  )
   meta = sched.tile_meta[step, lane]
   meta.s_idx = tile.seq_idx
   meta.is_last_k = int(tile.is_last_k)
-  meta.do_writeback = int(do_writeback)
-  meta.causal_offset = k_pos - q_pos
-  meta.k_min = tile.q_offset - k_pos
-  meta.k_max = kv_end - k_pos
+  meta.set_flags(do_writeback, is_interior)
+  meta.causal_offset = causal_offset
+  meta.k_min = k_min
+  meta.k_max = k_max
   if cfgs.serve.has_page_bitmask:
     meta.k_idx = tile.k_block
 

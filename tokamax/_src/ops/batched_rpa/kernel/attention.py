@@ -324,7 +324,7 @@ def qk_softmax_step(
     l_prev: jax.Array,  # [H_kv, TQ, 128]
     is_last_k: Sequence[jax.Array | bool],
     *,
-    custom_mask: Sequence[jax.Array],
+    custom_mask: Sequence[jax.Array] | None,
     cfgs: configs.RpaConfigs,
     k_scale: jax.Array | float | None = None,
     attention_sink: jax.Array | None = None,
@@ -369,15 +369,15 @@ def qk_softmax_step(
   qk = _scale_scores(qk, k_scale, cfgs=cfgs)
   exp = jnp.exp2 if cfgs.use_base2_softmax else jnp.exp
 
-  if cfgs.serve.has_page_bitmask:
+  mask_stacked = None
+  if cfgs.serve.has_page_bitmask and custom_mask is not None:
     # A sparse page bitmask can mask every key in a KV tile (or every tile of a
     # sequence). Using -inf prevents finite `mask_value` from giving p = 1.0 on
     # all-masked rows, while guarding the `exp` inputs avoids `(-inf) - (-inf)`
     # NaNs and keeps `exp` inputs finite on TPU.
     mask_stacked = jnp.stack(custom_mask, axis=0)
     qk = jnp.where(mask_stacked, qk, -jnp.inf)
-  else:
-    mask_stacked = None
+  elif custom_mask is not None:
     qk_masked = [
         jnp.where(custom_mask[b_idx], qk[b_idx], cfgs.model.mask_value)
         for b_idx in range(cfgs.block.batch_size)
@@ -410,8 +410,7 @@ def qk_softmax_step(
     m_prev = jnp.where(is_last_k[b_idx], m_reset, m_next_b)
 
   m_next = jnp.stack(m_next_list, axis=0)
-  if cfgs.serve.has_page_bitmask:
-    assert mask_stacked is not None
+  if mask_stacked is not None:
     p = jnp.where(
         mask_stacked,
         exp(

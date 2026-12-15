@@ -264,17 +264,32 @@ def _build_schedule(
         new_kv_row = q_hbm_end - kv_left_new
 
         # 2. Write logical tile metadata & Q fetch descriptor.
-        meta = schedule_ref.tile_meta[step, lane]
-        meta.s_idx = s_idx
-        meta.is_last_k = jnp.where(k_idx == end_k_idx - 1, 1, 0)
-        meta.do_writeback = jnp.where(do_writeback, 1, 0)
-        meta.causal_offset = k_seq_pos - q_seq_pos
-        meta.k_min = q_offset - k_seq_pos
+        is_last_k = k_idx == end_k_idx - 1
+        causal_offset = k_seq_pos - q_seq_pos
+        k_min = q_offset - k_seq_pos
         # CACHE_ONLY attends to the cached prefix. Non-causal attention (FULL
         # scope only) attends to the whole sequence, so its bound also keeps
         # queries off the stale tail of a partial last tile.
         kv_end = kv_cache_len if cfgs.model.causal else kv_len
-        meta.k_max = kv_end - k_seq_pos
+        k_max = kv_end - k_seq_pos
+        is_interior = tile_is_interior(
+            causal_offset=causal_offset,
+            q_tokens=q_tokens,
+            num_cached=num_cached,
+            num_new=num_new,
+            k_min=k_min,
+            k_max=k_max,
+            is_last_k=is_last_k,
+            do_writeback=do_writeback,
+            cfgs=cfgs,
+        )
+        meta = schedule_ref.tile_meta[step, lane]
+        meta.s_idx = s_idx
+        meta.is_last_k = jnp.where(is_last_k, 1, 0)
+        meta.set_flags(do_writeback, is_interior)
+        meta.causal_offset = causal_offset
+        meta.k_min = k_min
+        meta.k_max = k_max
         if cfgs.serve.has_page_bitmask:
           typing.cast(
               schedule.PageBitmaskTileMeta
@@ -318,6 +333,48 @@ def _build_schedule(
       end_seq_idx,
       for_each_seq,
       LoopCarry(jnp.int32(0), jnp.int32(0), jnp.int32(0)),
+  )
+
+
+def tile_is_interior(
+    *,
+    causal_offset: jax.Array | int,
+    q_tokens: jax.Array | int,
+    num_cached: jax.Array | int,
+    num_new: jax.Array | int,
+    k_min: jax.Array | int,
+    k_max: jax.Array | int,
+    is_last_k: jax.Array | bool,
+    do_writeback: jax.Array | bool,
+    cfgs: configs.RpaConfigs,
+) -> jax.Array | bool:
+  """Whether every key is visible with no KV stitch, writeback, or commit."""
+  if not cfgs.enable_interior_step:
+    return False
+  has_boundary: jax.Array | bool = (
+      is_last_k | do_writeback | (num_cached + num_new < cfgs.bkv_sz)
+  )
+  if cfgs.is_seq_along_lane:
+    has_boundary = has_boundary | (num_new > 0)
+  if not cfgs.model.causal:
+    has_boundary = has_boundary | (k_max < cfgs.bkv_sz)
+  else:
+    # Causal: q >= k + causal_offset for all q >= 0, k < bkv_sz
+    # iff causal_offset <= -(bkv_sz - 1).
+    has_boundary = has_boundary | (causal_offset > -(cfgs.bkv_sz - 1))
+    if (sw := cfgs.model.sliding_window) is not None:
+      # Window: q < k + causal_offset + sw for all q < q_tokens, k >= 0
+      # iff causal_offset >= q_tokens - sw.
+      has_boundary = has_boundary | (causal_offset < q_tokens - sw)
+    scope = cfgs.serve.attention_scope
+    if scope == configs.AttentionScope.NEW_TOKENS_ONLY:
+      has_boundary = has_boundary | (k_min > 0)
+    elif scope == configs.AttentionScope.CACHE_ONLY:
+      has_boundary = has_boundary | (k_max < cfgs.bkv_sz)
+  return (
+      not has_boundary
+      if isinstance(has_boundary, bool)
+      else jnp.logical_not(has_boundary)
   )
 
 

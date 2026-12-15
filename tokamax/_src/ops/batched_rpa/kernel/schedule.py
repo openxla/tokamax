@@ -86,10 +86,12 @@ class TileMeta(StructView):
 
   NUM_WORDS = 6
   EMPTY_SEQ_IDX: ClassVar[int] = -1
+  FLAG_WRITEBACK: ClassVar[int] = 1 << 0
+  FLAG_INTERIOR: ClassVar[int] = 1 << 1
 
   s_idx = FieldOffset(0)  # EMPTY_SEQ_IDX (-1) = empty lane; else seq index
   is_last_k = FieldOffset(1)  # 0 = partial K, 1 = final K (commit O / LSE)
-  do_writeback = FieldOffset(2)  # 0 / 1: scatter new KV tokens into kv_cache
+  flags = FieldOffset(2)  # bit 0: writeback new KV; bit 1: interior tile
   causal_offset = FieldOffset(3)  # k_global - q_global (mask: q - k >= offset)
   k_min = FieldOffset(4)  # lower KV tile token bound (NEW_TOKENS_ONLY)
   k_max = FieldOffset(5)  # upper KV tile token bound (CACHE_ONLY, non-causal)
@@ -97,12 +99,23 @@ class TileMeta(StructView):
   @property
   def has_writeback(self) -> Any:
     """Whether this tile scatters new KV tokens back into `kv_cache`."""
-    return self.do_writeback == 1
+    return (self.flags & self.FLAG_WRITEBACK) != 0
+
+  @property
+  def is_interior(self) -> Any:
+    """Whether this tile needs no mask, KV stitch/writeback, or O/LSE commit."""
+    return (self.flags & self.FLAG_INTERIOR) != 0
 
   @property
   def is_final_k(self) -> Any:
     """Whether this is the final KV tile of the Q block (commits O / LSE)."""
     return self.is_last_k == 1
+
+  def set_flags(self, do_writeback: Any, is_interior: Any) -> None:
+    """Packs writeback and interior-tile booleans into `flags`."""
+    self.flags = ((do_writeback != 0) * self.FLAG_WRITEBACK) | (
+        (is_interior != 0) * self.FLAG_INTERIOR
+    )
 
 
 class SeqAlongLaneTileMeta(TileMeta):
@@ -434,6 +447,16 @@ class RpaSchedule:
     for i in range(self.cfgs.bkv_p_new):
       self.dma_kv_new[step, b_idx, i].clear()
     self.waits[step].clear()
+
+  def step_is_interior(self, step: Any) -> Any:
+    """Whether every lane of `step` is an interior tile."""
+    if not self.cfgs.enable_interior_step:
+      return False
+    # TODO: Create scheduler that maximizes batching interior steps together.
+    res = self.tile_meta[step, 0].is_interior
+    for b in range(1, self.cfgs.batch_size):
+      res = jnp.logical_and(res, self.tile_meta[step, b].is_interior)
+    return res
 
   def compute_waits(self, start_step: Any, end_step: Any) -> None:
     """Populates per-step DMA wait row counts over `[start_step, end_step)`."""

@@ -678,6 +678,15 @@ class RpaConfigs:
     return self.mode == RpaCase.DECODE
 
   @property
+  def enable_interior_step(self) -> bool:
+    """Whether the pipeline dispatches interior (unmasked) steps separately."""
+    return (
+        self.mode != RpaCase.DECODE
+        and self.block.bq_sz > 1
+        and not self.serve.has_page_bitmask
+    )
+
+  @property
   def use_fp8_p_scaling(self) -> bool:
     """Whether to scale softmax P and l by 256x before casting P to FP8."""
     kv_dtype = jnp.dtype(self.serve.dtype_kv)
