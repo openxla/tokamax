@@ -600,9 +600,12 @@ SHARDS: ShardMap = {
         compat_minutes=3,
     ),
     'experimental-muir': Spec(
-        paths=('tokamax/_src/ops/experimental/muir/xla_chunked_test.py',),
-        minutes=3,
-        compat_minutes=1,
+        paths=(
+            'tokamax/_src/ops/experimental/muir/pallas_mosaic_tpu_test.py',
+            'tokamax/_src/ops/experimental/muir/xla_chunked_test.py',
+        ),
+        minutes=5,
+        compat_minutes=2,
     ),
     'experimental-dedup-moe': Spec(
         paths=(

@@ -199,6 +199,13 @@ table.ops-table code {
       <td align="center" style="text-align: center;">✅</td>
       <td>Two-stage bounded-slot linear attention with decoupled slot-axis and state-axis exponential decay, implementing <a href="https://arxiv.org/abs/2409.07146">Gated Slot Attention for Efficient Linear-Time Sequence Modeling</a>.</td>
     </tr>
+    <tr>
+      <td colspan="2"><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/muir"><code>muir</code></a> (experimental)</td>
+      <td>TPU</td>
+      <td align="center" style="text-align: center;"></td>
+      <td align="center" style="text-align: center;">✅</td>
+      <td>Computes <a href="https://arxiv.org/abs/2611.08376">Muir</a> channel-wise gated delta-rule linear attention (<code>muir_attention</code>) via a VMEM-fused boundary-pivoted Pallas/Mosaic TPU kernel with optional fused <code>RMSNorm * SiLU</code> epilogue and backward rematerialization.</td>
+    </tr>
   </tbody>
 </table>
 

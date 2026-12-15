@@ -772,6 +772,11 @@ OPS: tuple[Op, ...] = (
                 backend=XLA,
                 module="_src/ops/experimental/muir/xla_chunked.py",
             ),
+            Impl(
+                name="mosaic_tpu",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/muir/pallas_mosaic_tpu.py",
+            ),
         ),
     ),
     Op(

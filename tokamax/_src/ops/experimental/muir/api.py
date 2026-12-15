@@ -31,7 +31,7 @@ from tokamax._src import jaxtyping
 from tokamax._src.ops.experimental.muir import base
 from tokamax._src.ops.experimental.muir import xla_chunked
 
-Implementation: TypeAlias = Literal["xla", "xla_chunked"]
+Implementation: TypeAlias = Literal["xla", "xla_chunked", "mosaic_tpu"]
 _ImplementationArg: TypeAlias = (
     Implementation
     | Callable[..., Any]
@@ -44,9 +44,19 @@ _IMPLEMENTATIONS: dict[str, Callable[..., Any]] = dict(
     xla_chunked=xla_chunked.XlaChunkedMuirAttention(),
 )
 
+try:
+  from tokamax._src.ops.experimental.muir import pallas_mosaic_tpu  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-module-attribute]
+
+  _IMPLEMENTATIONS["mosaic_tpu"] = (
+      pallas_mosaic_tpu.PallasMosaicTpuMuirAttention()
+  )
+except ImportError:
+  pass
+
 _DEFAULT_IMPLEMENTATIONS: Final[tuple[Implementation, ...]] = (
-    "xla_chunked",
-    "xla",
+    ("mosaic_tpu", "xla_chunked", "xla")
+    if "mosaic_tpu" in _IMPLEMENTATIONS
+    else ("xla_chunked", "xla")
 )
 
 IMPLEMENTATIONS: Final[immutabledict.immutabledict[str, Callable[..., Any]]] = (
@@ -102,8 +112,11 @@ def muir_attention(
     out_gate: Optional pre-SiLU output gate matching ``v_hat.shape``.
     head_major: When ``True``, inputs use ``[B, H, T, D]`` layout; when
       ``False``, ``[B, T, H, D]`` layout.
-    implementation: Backend name (``"xla_chunked"`` or ``"xla"``), a sequence of
-      candidates, an ``Op`` callable, or ``None`` for automatic dispatch.
+    implementation: Backend name (``"mosaic_tpu"``, ``"xla_chunked"``, or
+      ``"xla"``), a sequence of candidates, an ``Op`` callable, or ``None`` for
+      automatic dispatch. ``"mosaic_tpu"`` supports ``chunk_size`` in ``{128,
+      256}`` and ``float32``/``bfloat16`` inputs on TPU, falling back to
+      ``"xla_chunked"`` otherwise.
 
   Returns:
     ``(out, s_final)`` where ``out`` matches ``v_hat.shape`` and dtype, and

@@ -27,6 +27,8 @@ from tokamax._src.ops.experimental.mla.pallas_mosaic_tpu import Config as MultiH
 from tokamax._src.ops.experimental.mla.pallas_mosaic_tpu import PallasTpuMultiHeadLatentAttention as MultiHeadLatentAttention
 from tokamax._src.ops.experimental.mla_swa.pallas_mosaic_tpu import Config as MlaSwaConfig
 from tokamax._src.ops.experimental.mla_swa.pallas_mosaic_tpu import PallasTpuMlaSwa as MlaSwa
+from tokamax._src.ops.experimental.muir.pallas_mosaic_tpu import Config as MuirAttentionConfig
+from tokamax._src.ops.experimental.muir.pallas_mosaic_tpu import PallasMosaicTpuMuirAttention as MuirAttention
 from tokamax._src.ops.experimental.routing_moe.adaptor.pallas_mosaic_tpu import Config as RoutingMoeConfig
 from tokamax._src.ops.experimental.routing_moe.adaptor.pallas_mosaic_tpu import PallasMosaicTpuRoutingMoe as RoutingMoe
 
@@ -43,6 +45,8 @@ __all__ = (
     "LightningIndexerScoresConfig",
     "MlaSwa",
     "MlaSwaConfig",
+    "MuirAttention",
+    "MuirAttentionConfig",
     "MultiHeadLatentAttention",
     "MultiHeadLatentAttentionConfig",
     "RoutingMoe",
