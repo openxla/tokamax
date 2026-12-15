@@ -63,7 +63,7 @@ def _prepare_fwd_params(
           .reshape(num_permutations, streams * streams)
       )
       permutations_padded = jnp.pad(permutations_2d, ((2 * streams, 0), (0, 0)))
-    return phi, (phi_scaled, gate_bias, permutations_padded)
+    return phi, (phi_scaled.T, gate_bias, permutations_padded)
 
 
 def _run_fwd_pipeline(
@@ -143,7 +143,7 @@ def _pre_fwd_pipeline_body(
   # reduction on VPU (opcode 81), sharing the bfloat16 vector registers of x.
   with jax.named_scope("mxu_proj_and_rms_norm"):
     with jax.named_scope("mxu_gate_proj"):
-      raw_proj = jnp.dot(x_full, phi, preferred_element_type=jnp.float32)
+      raw_proj = jnp.dot(x_full, phi.T, preferred_element_type=jnp.float32)
     with jax.named_scope("vpu_rms_norm"):
       flattened_f32 = x_full.astype(jnp.float32)
       mean_square = jnp.mean(jnp.square(flattened_f32), axis=-1, keepdims=True)
@@ -332,6 +332,15 @@ def pre_fwd(
   chunk_tokens = common.chunk_tokens(
       tokens, config.block_size, config.fwd_pipeline_blocks
   )
+  if not interpret_flag:
+    chunk_tokens = common.shrink_token_block_for_vmem(
+        tokens,
+        embedding,
+        chunk_tokens,
+        vmem_limit,
+        common.get_tpu_info().num_sublanes,
+        is_bwd=False,
+    )
   phi, param_args = _prepare_fwd_params(weights, permutations)
   layer_input, h_pre, h_post, residual = _run_fwd_pipeline(
       "mhc_pre_fwd_fused",
@@ -448,7 +457,7 @@ def post_fwd(
 ):
   """Forward execution for `post`, returning output and backward residuals."""
   (
-      _,
+      resolved_cfg,
       _,
       _,
       vmem_limit,
@@ -466,6 +475,16 @@ def post_fwd(
       vmem_limit_bytes=vmem_limit_bytes,
       interpret=interpret,
   )
+  if not interpret_flag:
+    chunk = common.shrink_token_block_for_vmem(
+        tokens,
+        embedding,
+        chunk,
+        vmem_limit,
+        common.get_tpu_info().num_sublanes,
+        is_bwd=False,
+    )
+    sub_tokens = math.gcd(chunk, resolved_cfg.fwd_sub_tokens)
   (output,) = _run_fwd_pipeline(
       "mhc_post_apply_fwd",
       functools.partial(
@@ -524,6 +543,18 @@ def post_and_pre_fwd(
       vmem_limit_bytes=vmem_limit_bytes,
       interpret=interpret,
   )
+  strip_tokens = config.fwd_strip_tokens
+  if not interpret_flag:
+    chunk = common.shrink_token_block_for_vmem(
+        tokens,
+        embedding,
+        chunk,
+        vmem_limit,
+        common.get_tpu_info().num_sublanes,
+        is_bwd=False,
+    )
+    sub_tokens = math.gcd(chunk, config.fwd_sub_tokens)
+    strip_tokens = math.gcd(chunk, strip_tokens)
   phi, param_args = _prepare_fwd_params(next_weights, permutations)
   next_layer_input, x_next, next_h_pre, next_h_post, next_residual = (
       _run_fwd_pipeline(
@@ -534,7 +565,7 @@ def post_and_pre_fwd(
               embedding,
               rms_eps,
               pre_eps,
-              config.fwd_strip_tokens,
+              strip_tokens,
               config.fwd_band_width,
               sub_tokens,
               chunk // sub_tokens,
