@@ -317,7 +317,6 @@ def _fill_cached_kv_dmas(
     dma.src_hbm = _phys_page(
         pages, tile.seq_idx, logical_page, ownership, serve
     )
-    dma.dst_vmem = vmem_dst
     dma.length = length
 
 

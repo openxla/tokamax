@@ -160,12 +160,11 @@ class QFetchDma(StructView):
 
 
 class CacheFetchDma(StructView):
-  """Per-`(step, lane, page_slot)` KV-cache fetch descriptor (3 words)."""
+  """Per-`(step, lane, page_slot)` KV-cache fetch descriptor (2 words)."""
 
-  NUM_WORDS = 3
+  NUM_WORDS = 2
   src_hbm = FieldOffset(0)  # physical page ID in HBM kv_cache
-  dst_vmem = FieldOffset(1)  # token offset in VMEM KV slot
-  length = FieldOffset(2)  # token count to fetch (lane-aligned for SEQ)
+  length = FieldOffset(1)  # token count to fetch (lane-aligned for SEQ)
 
 
 class NewKvDma(StructView):

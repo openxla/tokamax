@@ -193,7 +193,7 @@ class KVBufferedRefSeqAlongLane(BypassRef):
       for i in range(self.cfgs.bkv_p_cache):
         cache_dma = schedule_ref.dma_kv_cache[block_idx, b, i]
         hbm_p_idx = cache_dma.src_hbm
-        dst_off = pl.multiple_of(cache_dma.dst_vmem, num_lanes)
+        dst_off = i * self.cfgs.serve.page_size
         sz = pl.multiple_of(jnp.where(is_no_op, 0, cache_dma.length), num_lanes)
         pltpu.make_async_copy(
             kv_cache_hbm.at[hbm_p_idx, :, :, :, pl.ds(0, sz)],
@@ -326,7 +326,7 @@ class KVBufferedRefHeadAlongSublane(BypassRef):
       for i in range(self.cfgs.bkv_p_cache):
         cache_dma = schedule_ref.dma_kv_cache[block_idx, b, i]
         src_off = cache_dma.src_hbm * self.cfgs.serve.page_size
-        dst_off = cache_dma.dst_vmem
+        dst_off = i * self.cfgs.serve.page_size
         sz = jnp.where(is_no_op, 0, cache_dma.length)
         pltpu.make_async_copy(
             kv_cache_hbm_flat.at[pl.ds(src_off, sz)],

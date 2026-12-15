@@ -524,7 +524,6 @@ def _write_kv_seq_along_lane(
       dma_sz = jnp.where(page_buf.owns(logical_p), dma_sz, 0)
     cache_dma = schedule_ref.dma_kv_cache[step, lane, i]
     cache_dma.src_hbm = page_buf.phys_page(seq_page_offset, logical_p)
-    cache_dma.dst_vmem = vmem_dst
     cache_dma.length = utils.align_to(dma_sz, align)
 
   # 2. Coalesced 128-lane new-token fetch (carried on record 0).
@@ -593,7 +592,6 @@ def _write_kv_head_along_sublane(
         dma_sz = jnp.where(page_buf.owns(logical_p), dma_sz, 0)
     cache_dma = schedule_ref.dma_kv_cache[step, lane, i]
     cache_dma.src_hbm = src_hbm
-    cache_dma.dst_vmem = vmem_dst
     cache_dma.length = dma_sz
 
   # 2. Per-page token-exact new-KV fetch & writebacks.
