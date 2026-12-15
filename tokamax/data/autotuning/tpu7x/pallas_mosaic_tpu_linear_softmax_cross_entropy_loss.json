@@ -4798,5 +4798,20 @@
       "metadata": {},
       "peak_memory_mb": 1956.168736
     }
+  },
+  "{\"x\":\"bf16[4096,1024]\",\"labels\":\"i32[4096]\",\"w\":\"bf16[1024,4096]\",\"reduction\":\"sum\",\"return_residuals\":false}": {
+    "{\"b_block_size\":1024,\"h_block_size\":1024,\"v_block_size\":2048,\"buffer_count\":[2,2]}": {
+      "compile_time_ms": 105707.53852099733,
+      "lower_time_ms": 31500.75382900104,
+      "evaluation_times_ms": [
+        0.057,
+        0.057,
+        0.057,
+        0.057,
+        0.057
+      ],
+      "metadata": {},
+      "peak_memory_mb": 16.827392
+    }
   }
 }
