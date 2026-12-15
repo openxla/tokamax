@@ -20,18 +20,18 @@ This document describes the Tokamax operator API, boundary-pivoted chunkwise alg
 
 ## 1. Overview and Recurrence
 
-Muir executes a channel-wise gated delta-rule recurrence over premerged operands $(\hat{\mathbf{q}}_t, \mathbf{k}_t, \hat{\mathbf{k}}_t, \hat{\mathbf{v}}_t, \log\boldsymbol{\alpha}_t)$:
+Muir executes a channel-wise gated delta-rule recurrence over premerged operands $`(\hat{\mathbf{q}}_t, \mathbf{k}_t, \hat{\mathbf{k}}_t, \hat{\mathbf{v}}_t, \log\boldsymbol{\alpha}_t)`$:
 
 $$
-\mathbf{S}_t = \big(\mathbf{I} - \mathbf{k}_t^\top \hat{\mathbf{k}}_t\big)\operatorname{Diag}(\boldsymbol{\alpha}_t)\mathbf{S}_{t-1} + \mathbf{k}_t^\top \hat{\mathbf{v}}_t,
+\mathbf{S}_t = \big(\mathbf{I} - \mathbf{k}_t^\top \hat{\mathbf{k}}_t\big)\mathrm{Diag}(\boldsymbol{\alpha}_t)\mathbf{S}_{t-1} + \mathbf{k}_t^\top \hat{\mathbf{v}}_t,
 \qquad
 \mathbf{o}_t = \hat{\mathbf{q}}_t \mathbf{S}_t,
 $$
 
-with optional per-head VMEM-fused readout normalization and output gating $\operatorname{RMSNorm}(\mathbf{o}_t; \mathbf{w}_{\mathrm{rms}}) \odot \operatorname{SiLU}(\mathbf{g}_t)$.
+with optional per-head VMEM-fused readout normalization and output gating $`\mathrm{RMSNorm}(\mathbf{o}_t; \mathbf{w}_{\mathrm{rms}}) \odot \mathrm{SiLU}(\mathbf{g}_t)`$.
 
-- **Premerged Operands:** Upstream layers (such as MaxText `MuirAttention`) fuse gain-modulated queries $\hat{\mathbf{q}}_t = \boldsymbol{\gamma}_t \odot \mathbf{q}_t$, erase-gated keys $\hat{\mathbf{k}}_t = \mathbf{b}_t \odot \mathbf{k}_t$ (or contractive symmetric keys $\mathbf{k}_t = \hat{\mathbf{k}}_t = \sqrt{\mathbf{b}_t} \odot \mathbf{k}_{\mathrm{norm}}$), and write-gated values $\hat{\mathbf{v}}_t = \mathbf{w}_t \odot \mathbf{v}_t$ before entering the kernel.
-- **State Precision:** Recurrent state accumulation $\mathbf{S}_t \in \mathbb{R}^{K \times V}$ and cumulative log-retention are always maintained in `float32`.
+- **Premerged Operands:** Upstream layers (such as MaxText `MuirAttention`) fuse gain-modulated queries $`\hat{\mathbf{q}}_t = \boldsymbol{\gamma}_t \odot \mathbf{q}_t`$, erase-gated keys $`\hat{\mathbf{k}}_t = \mathbf{b}_t \odot \mathbf{k}_t`$ (or contractive symmetric keys $`\mathbf{k}_t = \hat{\mathbf{k}}_t = \sqrt{\mathbf{b}_t} \odot \mathbf{k}_{\mathrm{norm}}`$), and write-gated values $`\hat{\mathbf{v}}_t = \mathbf{w}_t \odot \mathbf{v}_t`$ before entering the kernel.
+- **State Precision:** Recurrent state accumulation $`\mathbf{S}_t \in \mathbb{R}^{K \times V}`$ and cumulative log-retention are always maintained in `float32`.
 
 ## 2. Public API and Backends
 
@@ -89,7 +89,7 @@ All implementations accept `head_major=True` (`[B, H, T, D]`, zero-copy into the
   - *Tree construction:* Builds the causal readout matrix `M` and strict-lower erasure matrix `L` over `log2(C)` binary merge levels on the MXU, scaling each left/right half relative to the level's midpoint pivot (splitting the top `n = 128` level into `128 x 128` tiles at `C = 256`).
   - *Block-doubling inverse:* Inverts the `8 x 8` diagonal leaves of `T = I + L` exactly via two `float32` Neumann squarings, then merges off-diagonal blocks bottom-up via `2 x 2` block doubling to form `T^-1`.
   - *Packed MXU solve:* Computes `[U, Y] = T^-1 [V_hat, K_hat_pi]` in a single `256 x 256` MXU contraction at 100% tile occupancy.
-- **Clamped Base-2 Decay:** Scales `log_alpha` by `log2(e)` so cumulative log-decays (`lam2`, short for base-2 $\Lambda_2 = \mathrm{cumsum}(\log_2 \alpha)$) feed directly into single-instruction VPU `exp2` clamped to `[-125, 0]`, avoiding underflow `NaN`s on arbitrarily fast-decaying channels.
+- **Clamped Base-2 Decay:** Scales `log_alpha` by `log2(e)` so cumulative log-decays (`lam2`, short for base-2 $`\Lambda_2 = \mathrm{cumsum}(\log_2 \alpha)`$) feed directly into single-instruction VPU `exp2` clamped to `[-125, 0]`, avoiding underflow `NaN`s on arbitrarily fast-decaying channels.
 - **Tiered Precision (Split-`bfloat16` State and Exact 3-Part Exponents):** Because TPU MXUs execute `bfloat16` much faster than native `float32`, each contraction uses the minimum precision needed for numerical stability (with `float32` accumulation throughout):
   - *Exact 3-part `(hi, mid, lo)` `bfloat16` split (24-bit `float32` exact):* Exponent-space MXU prefix sums (`lam2`, `lam2_last_bcast`) and chunk-end retention broadcasts (`pi_end_kv`), where rounding error would amplify exponentially under `exp2`.
   - *Native `float32` (`Precision.HIGHEST`):* Small `8 x 8` diagonal leaf Neumann inverses that seed all subsequent block-doubling merges.

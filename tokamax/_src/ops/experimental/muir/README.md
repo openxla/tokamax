@@ -18,13 +18,15 @@
 
 Implementation of the gated channel-wise delta-rule recurrence and fused output epilogue from [**Muir: Linear Attention with Sensitivity-Allocated Gating and Matched-Filter Readout**](https://arxiv.org/abs/2611.08376) (Gangavarapu, Tabak, and Schaefer, 2026).
 
-For the mathematical derivation, boundary-pivoted decay tree, VMEM layout, numerical precision, and hardware benchmarks, see [Muir Attention Design Doc](../../../../docs/ops/muir/muir_attention_design_doc.md).
+For the mathematical derivation, boundary-pivoted decay tree, VMEM layout, numerical precision, and hardware benchmarks, see [Muir Attention Design Doc](https://github.com/openxla/tokamax/blob/main/docs/ops/muir/muir_attention_design_doc.md).
 
 ## Recurrence
 
-Given gate-folded ("premerged") operands $(\hat{q}_t, k_t, \hat{k}_t, \hat{v}_t, \log \alpha_t)$ with $\log \alpha_t \le 0$, where the caller has already multiplied the per-step query, erase, and write gates into $\hat{q}_t = \gamma_t \odot q_t$, $\hat{k}_t = b_t \odot k_t$ (or contractive symmetric $k_t = \hat{k}_t = \sqrt{b_t} \odot k_{\mathrm{norm}}$), and $\hat{v}_t = w_t \odot v_t$:
+Given gate-folded ("premerged") operands $`(\hat{q}_t, k_t, \hat{k}_t, \hat{v}_t, \log \alpha_t)`$ with $`\log \alpha_t \le 0`$, where the caller has already multiplied the per-step query, erase, and write gates into $`\hat{q}_t = \gamma_t \odot q_t`$, $`\hat{k}_t = b_t \odot k_t`$ (or contractive symmetric $`k_t = \hat{k}_t = \sqrt{b_t} \odot k_{\mathrm{norm}}`$), and $`\hat{v}_t = w_t \odot v_t`$:
 
-$$S_t = (I - k_t^\top \hat{k}_t)\,\operatorname{Diag}(\alpha_t)\,S_{t-1} + k_t^\top \hat{v}_t, \qquad o_t = \hat{q}_t S_t$$
+$$
+S_t = (I - k_t^\top \hat{k}_t)\,\mathrm{Diag}(\alpha_t)\,S_{t-1} + k_t^\top \hat{v}_t, \qquad o_t = \hat{q}_t S_t
+$$
 
 When `rms_scale` and/or `out_gate` are supplied, the optional per-head `RMSNorm(o) * SiLU(out_gate)` epilogue is fused directly into the Pallas TPU kernel (registered under Tokamax's standard `"mosaic_tpu"` backend name), keeping intermediate chunk outputs resident in VMEM without extra HBM round-trips (and matching `reference.apply_output_epilogue` in `xla` / `xla_chunked`).
 
@@ -34,9 +36,9 @@ To keep recurrent dynamics accurate without slow native `float32` MXU passes, `p
 
 | Operation | Precision (`bfloat16` mode) | Why |
 | :--- | :--- | :--- |
-| Exponent prefix sums (`lam2`, `lam2_last_bcast`) & chunk-end retention broadcasts | **Exact 3-part `bf16` split** (full 24-bit `f32` mantissa) | Small rounding errors in $\sum \log_2 \alpha_t$ exponentiate into large relative decay errors across a chunk. |
-| `8x8` diagonal leaf Neumann inverses (`t_inv_f32`) | **`float32` (`Precision.HIGHEST`)** | Small $8\times 8$ leaves seed the full $256\times 256$ block-doubling inverse $T^{-1}$. |
-| Cross-chunk state contractions (`[Y; Q_hat_pi] S_0`, `dS` updates) | **2-part `bf16` split** (~16-bit mantissa) | Recurrent state $S_t$ and cotangent $dS_t$ accumulate across all chunks; plain `bf16` (7-bit mantissa) drifts over long sequences. |
+| Exponent prefix sums (`lam2`, `lam2_last_bcast`) & chunk-end retention broadcasts | **Exact 3-part `bf16` split** (full 24-bit `f32` mantissa) | Small rounding errors in $`\sum \log_2 \alpha_t`$ exponentiate into large relative decay errors across a chunk. |
+| `8x8` diagonal leaf Neumann inverses (`t_inv_f32`) | **`float32` (`Precision.HIGHEST`)** | Small $8 \times 8$ leaves seed the full $256 \times 256$ block-doubling inverse $T^{-1}$. |
+| Cross-chunk state contractions (`[Y; Q_hat_pi] S_0`, `dS` updates) | **2-part `bf16` split** (~16-bit mantissa) | Recurrent state $`S_t`$ and cotangent $`dS_t`$ accumulate across all chunks; plain `bf16` (7-bit mantissa) drifts over long sequences. |
 | Intra-chunk tree Gram products (`M`, `L`), block doubling, & `[M; K_tilde^T] V_tilde` | **Native `bfloat16` MXU** | Bounded local intra-chunk contractions; `high_prec=True` promotes all intermediates to `float32`. |
 
 ## Backends and Files
