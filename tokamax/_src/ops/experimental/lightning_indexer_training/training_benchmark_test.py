@@ -79,9 +79,12 @@ class TrainingBenchmarkTest(parameterized.TestCase):
 
   def tearDown(self):
     super().tearDown()
-    for arr in jax.live_arrays():
-      arr.delete()
-    jax.clear_caches()
+    try:
+      jax.effects_barrier()
+    finally:
+      for arr in jax.live_arrays():
+        arr.delete()
+      jax.clear_caches()
 
   @parameterized.product(
       seq_len=(16384, 32768), heads=(32, 64), num_segments=(1, 4)

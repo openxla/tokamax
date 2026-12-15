@@ -46,9 +46,12 @@ class IndexerKdBenchmarkTest(parameterized.TestCase):
 
   def tearDown(self):
     super().tearDown()
-    for arr in jax.live_arrays():
-      arr.delete()
-    jax.clear_caches()
+    try:
+      jax.effects_barrier()
+    finally:
+      for arr in jax.live_arrays():
+        arr.delete()
+      jax.clear_caches()
 
   @parameterized.named_parameters(
       dict(
