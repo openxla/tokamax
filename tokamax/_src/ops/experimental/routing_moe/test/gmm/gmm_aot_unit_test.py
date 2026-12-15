@@ -14,13 +14,17 @@
 # ==============================================================================
 """CPU-only AOT compilation tests measuring routing_gmm VMEM estimate error."""
 
+from collections.abc import Sequence
 import dataclasses
+from typing import Any
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import sharding
+from jax.experimental import hijax
 from jax.experimental import topologies
+from jax.extend import core as jax_core
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
@@ -780,6 +784,174 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         remote_scatter=remote_scatter,
         custom_plan=gmm_plan.RoutingGmmPlan(tile_n=tile_n),
     )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="direct_io",
+          gather=False,
+          scatter=False,
+          prefetched_x=False,
+          out_format=None,
+          expected_nonzero=frozenset(),
+      ),
+      dict(
+          testcase_name="gather_only",
+          gather=True,
+          scatter=False,
+          prefetched_x=False,
+          out_format=None,
+          expected_nonzero=frozenset(
+              {"get", "dma_dst_loop", "dma_dst_outside_loop"}
+          ),
+      ),
+      dict(
+          testcase_name="gather_and_scatter",
+          gather=True,
+          scatter=True,
+          prefetched_x=False,
+          out_format=None,
+          expected_nonzero=frozenset({
+              "get",
+              "dma_dst_loop",
+              "dma_dst_outside_loop",
+              "dma_src_loop",
+          }),
+      ),
+      dict(
+          testcase_name="prefetched_x_vmem",
+          gather=True,
+          scatter=False,
+          prefetched_x=True,
+          out_format=None,
+          expected_nonzero=frozenset(),
+      ),
+      dict(
+          testcase_name="prefetched_x_and_scatter",
+          gather=True,
+          scatter=True,
+          prefetched_x=True,
+          out_format=None,
+          expected_nonzero=frozenset({"dma_src_loop"}),
+      ),
+      dict(
+          testcase_name="gather_and_quant_scatter",
+          gather=True,
+          scatter=True,
+          prefetched_x=False,
+          out_format=out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn, quant=out_format_lib.LaneStrided()
+          ),
+          expected_nonzero=frozenset(
+              {"get", "dma_dst_loop", "dma_dst_outside_loop"}
+          ),
+      ),
+  )
+  def test_no_hazard_no_deps_annotations(
+      self,
+      *,
+      gather: bool,
+      scatter: bool,
+      prefetched_x: bool,
+      out_format: out_format_lib.ActivationFormat | None,
+      expected_nonzero: frozenset[str],
+  ):
+    helper_util.skip_unless_supported(
+        self, min_devices=1, topology="tpu7x=1x1x1"
+    )
+    mesh = self._make_mesh(ep=1, topology="tpu7x=1x1x1")
+    rows = 256
+    cols = 512
+    x_spec = tensor_spec.ActivationSpec(
+        row_size=rows, col_size=cols, dtype=jnp.bfloat16.dtype, quant=None
+    )
+    x_data = jax.ShapeDtypeStruct(x_spec.physical_compact_shape, x_spec.dtype)
+    w_data = jax.ShapeDtypeStruct((2, cols, cols), jnp.bfloat16)
+    group_sizes = jax.ShapeDtypeStruct((2,), jnp.int32)
+    indices = jax.ShapeDtypeStruct((rows,), jnp.int32)
+    plan = gmm_plan.RoutingGmmPlan(prefetched_x=prefetched_x)
+
+    def _trace_fn(x_arr, w_arr, gs_arr, idx_arr):
+      return kernel.routing_gmm(
+          arg.ActivationWrapper(data=x_arr, scale=None, spec=x_spec),
+          arg.SingleWeightWrapper.create(w_arr),
+          gs_arr,
+          gather=arg.RoutingWrapper.create(idx_arr) if gather else None,
+          scatter=arg.RoutingWrapper.create(idx_arr) if scatter else None,
+          out_format=out_format,
+          custom_plan=plan,
+      ).data
+
+    with jax.set_mesh(mesh):
+      closed = jax.make_jaxpr(_trace_fn)(x_data, w_data, group_sizes, indices)
+    counts = _collect_no_hazard_sites(closed.jaxpr)
+    actual_nonzero = frozenset(k for k, v in counts.items() if v > 0)
+    self.assertEqual(actual_nonzero, expected_nonzero, msg=f"counts={counts}")
+
+
+def _has_no_hazard_no_deps(transforms: Sequence[Any]) -> bool:
+  """Returns whether `transforms` attaches `no_hazard_no_deps=True`."""
+  return any(
+      type(t).__name__ == "AccessAssumptionTransform"
+      and t.assumption.no_hazard_no_deps
+      for t in transforms
+  )
+
+
+def _has_ref_no_hazard(ref: Any) -> bool:
+  """Returns whether `ref` is a `TransformedRef` with `no_hazard_no_deps`."""
+  return isinstance(ref, hijax.TransformedRef) and _has_no_hazard_no_deps(
+      ref.transforms
+  )
+
+
+def _record_eqn_no_hazard(
+    eqn: jax_core.JaxprEqn,
+    counts: dict[str, int],
+    *,
+    in_while: bool,
+) -> None:
+  """Records `no_hazard_no_deps=True` sites on `eqn` into `counts`."""
+  name = eqn.primitive.name
+  if name in ("get", "swap"):
+    tree = eqn.params["tree"]
+    transforms = jax.tree_util.tree_unflatten(tree, [None] * tree.num_leaves)
+    if _has_no_hazard_no_deps(transforms):
+      counts[name] += 1
+    return
+  if name != "dma_start":
+    return
+  tree = eqn.params["tree"]
+  dma_args = jax.tree_util.tree_unflatten(tree, [None] * tree.num_leaves)
+  suffix = "loop" if in_while else "outside_loop"
+  if _has_ref_no_hazard(dma_args[0]):
+    counts[f"dma_src_{suffix}"] += 1
+  if _has_ref_no_hazard(dma_args[1]):
+    counts[f"dma_dst_{suffix}"] += 1
+
+
+def _walk_no_hazard_sites(
+    jaxpr: jax_core.Jaxpr, counts: dict[str, int], *, in_while: bool
+) -> None:
+  """Recursively accumulates `no_hazard_no_deps=True` sites into `counts`."""
+  for eqn in jaxpr.eqns:
+    _record_eqn_no_hazard(eqn, counts, in_while=in_while)
+    next_in_while = in_while or eqn.primitive.name in ("while", "emit_pipeline")
+    for sub in jax_core.jaxprs_in_params(eqn.params):
+      _walk_no_hazard_sites(sub, counts, in_while=next_in_while)
+
+
+def _collect_no_hazard_sites(jaxpr: jax_core.Jaxpr) -> dict[str, int]:
+  """Counts `no_hazard_no_deps=True` sites by primitive and loop position."""
+  counts = {
+      "get": 0,
+      "swap": 0,
+      "dma_src_loop": 0,
+      "dma_dst_loop": 0,
+      "dma_src_outside_loop": 0,
+      "dma_dst_outside_loop": 0,
+  }
+  _walk_no_hazard_sites(jaxpr, counts, in_while=False)
+  return counts
 
 
 if __name__ == "__main__":

@@ -59,6 +59,18 @@ def _matmuls(
   return compute.matmul(cfg.compute2, act, weight2, weight2_scale, weight2_bias)
 
 
+def _annotate_branchless_vmem(
+    ref: hijax.TransformedRef, act_cfg: config.ActivationConfig
+) -> hijax.TransformedRef:
+  """Marks `ref` `no_hazard_no_deps` when branchless DMAs isolate slots."""
+  if (
+      act_cfg.mode != config.RoutingMode.DIRECT
+      and act_cfg.memory_space != pltpu.VMEM
+  ):
+    return pltpu.annotate(ref, no_hazard_no_deps=True)
+  return ref
+
+
 def _inner_pipeline(
     step: pltpu.PipelineStep,
     in_ref: memory_ref.PipelineInputs,
@@ -95,8 +107,7 @@ def _inner_pipeline(
   def _at(gm_offset: int) -> memory_ref.GridIndices:
     return (n_id, gm_id + gm_offset, k2_id, k1_id)
 
-  x_ref = pltpu.annotate(in_ref.x, no_hazard_no_deps=True)
-  out_ref = pltpu.annotate(out_ref, no_hazard_no_deps=True)
+  x_ref = _annotate_branchless_vmem(in_ref.x, cfg.x)
 
   def _bucket_fn(
       bucket_m: int, *, is_first_k2_step: bool, is_last_k2_step: bool
@@ -253,7 +264,9 @@ def _epilogue(
   # at step i + 1. Therefore, output from last compute step had no
   # corresponding copy_out dma performed. Below code ensures that the output
   # from the last step is correctly issued.
-  final_allocs.out.branchless_copy_out(out_hbm_ref, (last_n, num_gm - 1, 0, 0))
+  final_allocs.out.branchless_copy_out(
+      out_hbm_ref, (last_n, num_gm - 1, 0, 0), no_hazard_no_deps=False
+  )
   for buf_idx in range(cfg.plan.num_xo_buffers):
     final_allocs.out.branchless_wait_out(
         out_hbm_ref, (last_n, num_gm - cfg.plan.num_xo_buffers + buf_idx, 0, 0)
