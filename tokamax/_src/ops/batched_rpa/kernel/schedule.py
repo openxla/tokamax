@@ -445,8 +445,6 @@ class RpaSchedule:
       self.dma_kv_cache[step, b_idx, i].clear()
     for i in range(self.cfgs.bkv_p_new):
       self.dma_kv_new[step, b_idx, i].clear()
-    self.waits[step].clear()
-
   def step_is_interior(self, step: Any) -> Any:
     """Whether every lane of `step` is an interior tile."""
     if not self.cfgs.enable_interior_step:
@@ -456,50 +454,6 @@ class RpaSchedule:
     for b in range(1, self.cfgs.batch_size):
       res = jnp.logical_and(res, self.tile_meta[step, b].is_interior)
     return res
-
-  def compute_waits(self, start_step: Any, end_step: Any) -> None:
-    """Populates per-step DMA wait row counts over `[start_step, end_step)`."""
-    cfgs = self.cfgs
-    layout = cfgs.layout
-
-    @jax.named_scope("compute_waits")
-    def body(step, _):
-      kv_in_tokens = 0
-      kv_out_tokens = 0
-      q_in_tokens = 0
-      o_out_tokens = 0
-
-      for b in range(cfgs.batch_size):
-        meta = self.tile_meta[step, b]
-        for i in range(cfgs.bkv_p_cache):
-          kv_in_tokens += self.dma_kv_cache[step, b, i].length
-        for i in range(cfgs.bkv_p_new):
-          new_dma = self.dma_kv_new[step, b, i]
-          kv_in_tokens += new_dma.fetch_len
-          kv_out_tokens += jnp.where(meta.has_writeback, new_dma.wb_len, 0)
-
-        q_sz = self.dma_q[step, b].length
-        q_in_tokens += q_sz
-        o_out_tokens += jnp.where(meta.is_final_k, q_sz, 0)
-
-      waits = self.waits[step]
-      waits.kv_in = layout.tokens_to_wait_rows(
-          kv_in_tokens, layout.kv_bytes_per_token
-      )
-      waits.kv_out = layout.tokens_to_wait_rows(
-          kv_out_tokens, layout.kv_bytes_per_token
-      )
-      waits.q_in = layout.tokens_to_wait_rows(
-          q_in_tokens, layout.q_bytes_per_token
-      )
-      waits.o_out = layout.tokens_to_wait_rows(
-          o_out_tokens, layout.o_bytes_per_token
-      )
-      waits.lse_out = layout.tokens_to_wait_rows(
-          o_out_tokens, layout.lse_bytes_per_token
-      )
-
-    jax.lax.fori_loop(start_step, end_step, body, None)
 
   def write_chunk_to_hbm(
       self,
@@ -590,14 +544,14 @@ class RpaSchedule:
       copy.wait()
     return total_steps
 
-  def flush_to_hbm(
+  def flush_final_chunk_to_hbm(
       self,
       count: Any,
       schedule_hbm_ref: "RpaSchedule",
       hbm_offset: Any,
       dma_sem: jax.Ref,
-  ) -> tuple[Any, int]:
-    """Masks trailing slots, computes wait rows, and flushes chunk to HBM."""
+  ) -> None:
+    """Masks trailing slots and flushes the final chunk to HBM."""
     cfgs = self.cfgs
     max_steps = self.max_steps_ub(cfgs)
     last_step = utils.align_to(count, cfgs.batch_size)
@@ -608,9 +562,7 @@ class RpaSchedule:
       step, b_idx = divmod(idx, cfgs.batch_size)
       self.clear_slot(step, b_idx)
 
-    self.compute_waits(0, last_step // cfgs.batch_size)
     self.write_chunk_to_hbm(schedule_hbm_ref, hbm_offset, max_steps, dma_sem)
-    return hbm_offset + max_steps, 0
 
 
 class SmemPrefetch(NamedTuple):

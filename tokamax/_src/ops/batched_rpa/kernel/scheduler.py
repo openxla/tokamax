@@ -179,6 +179,10 @@ def rpa_metadata_schedule_kernel(
       extra_refs=extra_scalars_ref,
       cfgs=cfgs,
   )
+  @pl.when(carry.lane > 0)
+  def _write_partial_waits():
+    _write_step_waits(schedule_ref, carry.step, carry.tokens, cfgs=cfgs)
+
   count = (
       carry.step
       if cfgs.batch_size == 1
@@ -187,17 +191,65 @@ def rpa_metadata_schedule_kernel(
   schedule_ref.actual_steps[0] = (
       pl.cdiv(count, cfgs.batch_size) + carry.hbm_offset
   )
-  schedule_ref.flush_to_hbm(count, schedule_hbm_ref, carry.hbm_offset, dma_sem)
+  schedule_ref.flush_final_chunk_to_hbm(
+      count, schedule_hbm_ref, carry.hbm_offset, dma_sem
+  )
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class _StepTokens:
+  """Per-step DMA token counts accumulated across lanes."""
+
+  kv_in: jax.Array | int
+  kv_out: jax.Array | int
+  q_in: jax.Array | int
+  o_out: jax.Array | int
+
+  @classmethod
+  def zero(cls) -> "_StepTokens":
+    zero = jnp.int32(0)
+    return cls(zero, zero, zero, zero)
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class LoopCarry:
-  """Planner loop state tracking HBM step offset and current SMEM `(step, lane)`."""
+  """Planner loop state: HBM step offset, SMEM `(step, lane)`, and wait tokens.
+
+  `tokens` accumulates the current step's DMA token counts across lanes and is
+  reset to zero whenever a step completes (including on chunk flush).
+  """
 
   hbm_offset: jax.Array | int
   step: jax.Array | int
   lane: jax.Array | int
+  tokens: _StepTokens
+
+
+def _write_step_waits(
+    schedule_ref: schedule.RpaSchedule,
+    step: Any,
+    tokens: _StepTokens,
+    *,
+    cfgs: configs.RpaConfigs,
+) -> None:
+  """Writes per-step DMA wait row counts to `schedule_ref.waits[step]`."""
+  layout = cfgs.layout
+  waits = schedule_ref.waits[step]
+  waits.kv_in = layout.tokens_to_wait_rows(
+      tokens.kv_in, layout.kv_bytes_per_token
+  )
+  waits.kv_out = layout.tokens_to_wait_rows(
+      tokens.kv_out, layout.kv_bytes_per_token
+  )
+  waits.q_in = layout.tokens_to_wait_rows(tokens.q_in, layout.q_bytes_per_token)
+  waits.o_out = layout.tokens_to_wait_rows(
+      tokens.o_out, layout.o_bytes_per_token
+  )
+  waits.lse_out = layout.tokens_to_wait_rows(
+      tokens.o_out, layout.lse_bytes_per_token
+  )
 
 
 def _build_schedule(
@@ -307,7 +359,7 @@ def _build_schedule(
             if cfgs.is_seq_along_lane
             else _write_kv_head_along_sublane
         )
-        write_kv_fn(
+        lane_kv_fetch_tokens, lane_kv_wb_tokens = write_kv_fn(
             schedule_ref,
             step=step,
             lane=lane,
@@ -320,6 +372,20 @@ def _build_schedule(
             page_buf=page_buf,
             cfgs=cfgs,
         )
+        lane_kv_wb = jnp.where(do_writeback, lane_kv_wb_tokens, 0)
+        lane_o_wb = jnp.where(is_last_k, q_tokens, 0)
+        if cfgs.batch_size == 1:
+          tokens = _StepTokens(
+              lane_kv_fetch_tokens, lane_kv_wb, q_tokens, lane_o_wb
+          )
+        else:
+          tokens = _StepTokens(
+              k_carry.tokens.kv_in + lane_kv_fetch_tokens,
+              k_carry.tokens.kv_out + lane_kv_wb,
+              k_carry.tokens.q_in + q_tokens,
+              k_carry.tokens.o_out + lane_o_wb,
+          )
+        k_carry = LoopCarry(k_carry.hbm_offset, step, lane, tokens)
         return _advance_carry(
             k_carry, schedule_ref, schedule_hbm_ref, dma_sem, cfgs=cfgs
         )
@@ -328,11 +394,12 @@ def _build_schedule(
 
     return jax.lax.fori_loop(0, num_q, for_each_q_tile, seq_carry)
 
+  zero = jnp.int32(0)
   return jax.lax.fori_loop(
       start_seq_idx,
       end_seq_idx,
       for_each_seq,
-      LoopCarry(jnp.int32(0), jnp.int32(0), jnp.int32(0)),
+      LoopCarry(zero, zero, zero, _StepTokens.zero()),
   )
 
 
@@ -436,31 +503,41 @@ def _advance_carry(
     *,
     cfgs: configs.RpaConfigs,
 ) -> LoopCarry:
-  """Increments `(step, lane)` and flushes SMEM schedule to HBM when full."""
+  """Writes waits on step end, advances `(step, lane)`, and flushes if full."""
   max_steps_ub = schedule.RpaSchedule.max_steps_ub(cfgs)
+  zero = jnp.int32(0)
+  zero_tokens = _StepTokens.zero()
   if cfgs.batch_size == 1:
+    _write_step_waits(schedule_ref, carry.step, carry.tokens, cfgs=cfgs)
     next_step = carry.step + 1
-    next_lane = jnp.int32(0)
+    next_lane = zero
+    next_tokens = zero_tokens
   else:
     raw_lane = carry.lane + 1
     wrap = raw_lane == cfgs.batch_size
+
+    @pl.when(wrap)
+    def _write_waits():
+      _write_step_waits(schedule_ref, carry.step, carry.tokens, cfgs=cfgs)
+
     next_step = jnp.where(wrap, carry.step + 1, carry.step)
-    next_lane = jnp.where(wrap, jnp.int32(0), raw_lane)
+    next_lane = jnp.where(wrap, zero, raw_lane)
+    next_tokens = jax.tree.map(lambda t: jnp.where(wrap, zero, t), carry.tokens)
 
   def _flush(c: LoopCarry) -> LoopCarry:
-    new_hbm_offset, _ = schedule_ref.flush_to_hbm(
-        max_steps_ub * cfgs.batch_size,
+    schedule_ref.write_chunk_to_hbm(
         schedule_hbm_ref,
         c.hbm_offset,
+        max_steps_ub,
         dma_sem,
     )
-    return LoopCarry(new_hbm_offset, jnp.int32(0), jnp.int32(0))
+    return LoopCarry(c.hbm_offset + max_steps_ub, zero, zero, zero_tokens)
 
   return jax.lax.cond(
       next_step < max_steps_ub,
       lambda c: c,
       _flush,
-      LoopCarry(carry.hbm_offset, next_step, next_lane),
+      LoopCarry(carry.hbm_offset, next_step, next_lane, next_tokens),
   )
 
 
@@ -508,27 +585,35 @@ def _write_kv_seq_along_lane(
     seq_page_offset: Any,
     page_buf: paging.PageWindowBuffer,
     cfgs: configs.RpaConfigs,
-) -> None:
-  """Writes `SEQ_ALONG_LANE` cache fetches, new-KV fetch, stitch, & writebacks."""
+) -> tuple[jax.Array, jax.Array]:
+  """Writes `SEQ_ALONG_LANE` cache fetches, new-KV fetch, stitch, & writebacks.
+
+  Returns `(kv_in_tokens, unmasked_kv_wb_tokens)`, where the caller gates the
+  second count on `do_writeback`.
+  """
   align = cfgs.kv_token_align
   k_seq_pos = k_idx * cfgs.bkv_sz
   kv_p_start = k_idx * cfgs.bkv_p
   staged_vmem = utils.align_to(num_cached, align)
 
   # 1. Cached page fetches (kept under NEW_TOKENS_ONLY on owned pages for RMW).
+  kv_in_tokens = jnp.int32(0)
   for i in range(cfgs.bkv_p_cache):
     vmem_dst = i << cfgs.serve.page_size_log2
     dma_sz = jnp.clip(kv_left_cache - vmem_dst, 0, cfgs.serve.page_size)
     logical_p = kv_p_start + i
     if page_buf.ownership.is_striped:
       dma_sz = jnp.where(page_buf.owns(logical_p), dma_sz, 0)
+    aligned_sz = utils.align_to(dma_sz, align)
     cache_dma = schedule_ref.dma_kv_cache[step, lane, i]
     cache_dma.src_hbm = page_buf.phys_page(seq_page_offset, logical_p)
-    cache_dma.length = utils.align_to(dma_sz, align)
+    cache_dma.length = aligned_sz
+    kv_in_tokens = kv_in_tokens + aligned_sz
 
   # 2. Coalesced 128-lane new-token fetch (carried on record 0).
   fetch_src, _, raw_fetch_len = utils.align_span(new_kv_row, num_new, align)
   slot0_fetch_len = jnp.where(num_new > 0, raw_fetch_len, 0)
+  kv_in_tokens = kv_in_tokens + slot0_fetch_len
 
   # 3. Stitch offsets (roll staged new tokens back to `num_cached`).
   meta = typing.cast(
@@ -539,6 +624,7 @@ def _write_kv_seq_along_lane(
   meta.stitch_len = num_new
 
   # 4. Per-page RMW writebacks (widened to 128-lane tiles).
+  kv_out_tokens = jnp.int32(0)
   for i, (vmem_dst, dma_sz) in enumerate(
       _new_kv_page_spans(num_cached, num_new, cfgs=cfgs)
   ):
@@ -558,7 +644,10 @@ def _write_kv_seq_along_lane(
     dma_entry.wb_hbm = (phys_page << cfgs.serve.page_size_log2) | dst
     dma_entry.wb_vmem = vmem_dst - lead
     wb_cond = (dma_sz > 0) & page_buf.owns(logical_p)
-    dma_entry.set_lens(fetch_len, jnp.where(wb_cond, wb_len, 0))
+    actual_wb = jnp.where(wb_cond, wb_len, 0)
+    dma_entry.set_lens(fetch_len, actual_wb)
+    kv_out_tokens = kv_out_tokens + actual_wb
+  return kv_in_tokens, kv_out_tokens
 
 
 def _write_kv_head_along_sublane(
@@ -574,12 +663,17 @@ def _write_kv_head_along_sublane(
     seq_page_offset: Any,
     page_buf: paging.PageWindowBuffer,
     cfgs: configs.RpaConfigs,
-) -> None:
-  """Writes `HEAD_ALONG_SUBLANE` cache fetches and token-exact writebacks."""
+) -> tuple[jax.Array, jax.Array]:
+  """Writes `HEAD_ALONG_SUBLANE` cache fetches and token-exact writebacks.
+
+  Returns `(kv_in_tokens, unmasked_kv_wb_tokens)`, where the caller gates the
+  second count on `do_writeback`.
+  """
   k_seq_pos = k_idx * cfgs.bkv_sz
   kv_p_start = k_idx * cfgs.bkv_p
 
-  # 1. Cached page fetches (skipped completely when scope is NEW_TOKENS_ONLY).
+  # 1. Per-page KV-cache fetches.
+  kv_in_tokens = jnp.int32(0)
   for i in range(cfgs.bkv_p_cache):
     vmem_dst = i << cfgs.serve.page_size_log2
     logical_p = kv_p_start + i
@@ -593,8 +687,10 @@ def _write_kv_head_along_sublane(
     cache_dma = schedule_ref.dma_kv_cache[step, lane, i]
     cache_dma.src_hbm = src_hbm
     cache_dma.length = dma_sz
+    kv_in_tokens = kv_in_tokens + dma_sz
 
   # 2. Per-page token-exact new-KV fetch & writebacks.
+  kv_out_tokens = jnp.int32(0)
   for i, (vmem_dst, dma_sz) in enumerate(
       _new_kv_page_spans(num_cached, num_new, cfgs=cfgs)
   ):
@@ -616,3 +712,6 @@ def _write_kv_head_along_sublane(
     dma_entry.wb_hbm = dst_hbm
     dma_entry.wb_vmem = vmem_dst
     dma_entry.set_lens(dma_sz, wb_len)
+    kv_in_tokens = kv_in_tokens + dma_sz
+    kv_out_tokens = kv_out_tokens + wb_len
+  return kv_in_tokens, kv_out_tokens
