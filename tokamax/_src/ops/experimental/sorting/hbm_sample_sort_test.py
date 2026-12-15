@@ -249,10 +249,13 @@ class HbmSampleSortTest(parameterized.TestCase):
     np.testing.assert_array_equal(np.asarray(ok), np.asarray(arr))
 
     with self.assertRaisesRegex(Exception, "bucket capacity overflowed"):
-      out = jax.jit(
-          lambda ovf, a: hbm_sample_sort._check_overflow_or_raise(ovf, a, 3)
-      )(jnp.bool_(True), arr)
-      jax.block_until_ready(out)
+      try:
+        jax.jit(
+            lambda ovf, a: hbm_sample_sort._check_overflow_or_raise(ovf, a, 3)
+        )(jnp.bool_(True), arr)
+      finally:
+        jax.effects_barrier()
+    jax.effects_barrier()
 
   def test_cascaded_bucket_pass1_preserves_elements_and_bounds(self):
     if not test_utils.is_tpu():

@@ -1135,10 +1135,14 @@ class ApiSortTest(parameterized.TestCase):
       with mock.patch.object(
           hbm_pivots, "find_exact_flat_pivots", side_effect=_bad_exact
       ):
-        with self.assertRaisesRegex(Exception, "bucket capacity overflowed"):
-          jax.block_until_ready(
-              hbm_sample_sort.sort_two_level_super_cascade(x16, is_stable=False)
-          )
+        with self.assertRaisesRegex(
+            Exception, "bucket capacity overflowed on N=16777216"
+        ):
+          try:
+            hbm_sample_sort.sort_two_level_super_cascade(x16, is_stable=False)
+          finally:
+            jax.effects_barrier()
+        jax.effects_barrier()
         with mock.patch.object(
             hbm_sample_sort,
             "_max_cascaded_coarse_groups_for_vmem",
@@ -1157,9 +1161,13 @@ class ApiSortTest(parameterized.TestCase):
               )(jnp.stack([x64, x64])),
           ):
             with self.assertRaisesRegex(
-                Exception, "bucket capacity overflowed"
+                Exception, "bucket capacity overflowed on N=67108864"
             ):
-              jax.block_until_ready(fn())
+              try:
+                fn()
+              finally:
+                jax.effects_barrier()
+            jax.effects_barrier()
     finally:
       jax.clear_caches()
 
