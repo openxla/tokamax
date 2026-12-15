@@ -19,21 +19,24 @@ from typing import Any, Final, Literal
 
 import immutabledict
 import jax
+from jax.extend import backend
 from jaxtyping import Array, Float  # pylint: disable=g-multiple-import,g-importing-member
 from tokamax._src.ops.gated_linear_unit import base
 from tokamax._src.ops.gated_linear_unit.base import FusedWeights, UnfusedWeights  # pylint: disable=g-importing-member,g-multiple-import
 
-type Implementation = Literal['cutedsl', 'mosaic', 'triton', 'xla']
+type Implementation = Literal[
+    'cutedsl', 'mosaic', 'mosaic_gpu', 'mosaic_tpu', 'triton', 'xla'
+]
 
 _IMPLEMENTATIONS = dict(xla=base.GatedLinearUnit())
-_DEFAULT_IMPLEMENTATIONS = ('xla',)
+_default_implementations: tuple[Implementation, ...] = ('xla',)
 
 
 try:
   from tokamax._src.ops.gated_linear_unit import triton  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-module-attribute]
 
   _IMPLEMENTATIONS['triton'] = triton.TritonGatedLinearUnit()
-  _DEFAULT_IMPLEMENTATIONS = ('triton',) + _DEFAULT_IMPLEMENTATIONS
+  _default_implementations = ('triton',) + _default_implementations
 except ImportError:
   pass
 
@@ -41,8 +44,20 @@ except ImportError:
 try:
   from tokamax._src.ops.gated_linear_unit import pallas_mosaic_gpu as pallas_mgpu  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-module-attribute]
 
-  _IMPLEMENTATIONS['mosaic'] = pallas_mgpu.PallasMosaicGpuGatedLinearUnit()
-  _DEFAULT_IMPLEMENTATIONS = ('mosaic',) + _DEFAULT_IMPLEMENTATIONS
+  _IMPLEMENTATIONS['mosaic_gpu'] = pallas_mgpu.PallasMosaicGpuGatedLinearUnit()
+  _default_implementations = ('mosaic',) + _default_implementations
+except ImportError:
+  pass
+
+
+try:
+  from tokamax._src.ops.gated_linear_unit import pallas_mosaic_tpu  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-module-attribute]
+
+  _IMPLEMENTATIONS['mosaic_tpu'] = (
+      pallas_mosaic_tpu.PallasMosaicTpuGatedLinearUnit()
+  )
+  if 'mosaic' not in _default_implementations:
+    _default_implementations = ('mosaic',) + _default_implementations
 except ImportError:
   pass
 
@@ -58,7 +73,27 @@ except ImportError:
 IMPLEMENTATIONS: Final[immutabledict.immutabledict[str, Callable[..., Any]]] = (
     immutabledict.immutabledict(_IMPLEMENTATIONS)
 )
-del _IMPLEMENTATIONS
+_DEFAULT_IMPLEMENTATIONS: Final[tuple[Implementation, ...]] = (
+    _default_implementations
+)
+del _IMPLEMENTATIONS, _default_implementations
+
+
+def _resolve_implementation(
+    impl: str, *, allow_missing_mosaic: bool
+) -> Callable[..., Any] | None:
+  """Resolves an implementation name to an op, or `None` if skippable."""
+  if impl == 'mosaic':
+    impl = (
+        'mosaic_gpu'
+        if 'NVIDIA' in backend.get_default_device().device_kind
+        else 'mosaic_tpu'
+    )
+    if allow_missing_mosaic and impl not in IMPLEMENTATIONS:
+      return None
+  if impl not in IMPLEMENTATIONS:
+    raise ValueError(f'Unknown implementation: {impl}')
+  return IMPLEMENTATIONS[impl]
 
 
 def gated_linear_unit(
@@ -88,10 +123,12 @@ def gated_linear_unit(
       `jax.lax.Precision` or `jax.lax.DotAlgorithmPreset` to specify the
       precision.
     implementation: if `None` (default), an implementation is automatically
-      chosen and will work on any platform. 'xla' will use an XLA only
-      implementation and work on any platform, 'triton' will use a fused Triton
-      GPU kernel, and 'cutedsl' will use a CuTeDSL kernel. Only a subset of data
-      types, shapes and GPUs are supported by 'triton', 'mosaic', and 'cutedsl',
+      chosen and will work on any platform. `'xla'` will use an XLA-only
+      implementation and work on any platform, `'triton'` will use a fused
+      Triton GPU kernel, `'mosaic'` dispatches to `'mosaic_gpu'` on NVIDIA GPUs
+      and `'mosaic_tpu'` otherwise, and `'cutedsl'` will use a CuTeDSL kernel.
+      Only a subset of data types, shapes, and devices are supported by
+      `'triton'`, `'mosaic'`, `'mosaic_gpu'`, `'mosaic_tpu'`, and `'cutedsl'`,
       with an exception thrown if the input falls outside of these supported
       cases.
 
@@ -111,12 +148,18 @@ def gated_linear_unit(
     raise ValueError('`implementation` must not be an empty sequence.')
 
   errors = []
-  fn = base.GatedLinearUnit()
   for impl in implementation:
     if isinstance(impl, str):
-      if impl not in IMPLEMENTATIONS:
-        raise ValueError(f'Unknown implementation: {impl}')
-      fn = IMPLEMENTATIONS[impl]
+      fn = _resolve_implementation(
+          impl, allow_missing_mosaic=len(implementation) > 1
+      )
+      if fn is None:
+        errors.append(
+            NotImplementedError(f'Implementation {impl!r} is not available.')
+        )
+        continue
+    else:
+      fn = impl
 
     try:
       return fn(x, weights, activation=activation, precision=precision)
