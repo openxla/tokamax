@@ -776,10 +776,23 @@ class SplashAttentionBaseTest(parameterized.TestCase):
     o, stats = base.attention_reference(
         q, k, v, mask, sinks=sinks, is_mqa=False, save_residuals=True
     )
+    # Pass bfloat16 `o` (matching the splash kernel output dtype) so the test
+    # exercises float32 dsinks accumulation rather than bf16 truncation.
+    o_bf16 = o.astype(jnp.bfloat16)
     _, _, _, dsinks = base.attention_reference_vjp(
-        do, q, k, v, mask, None, sinks, o, stats["logsumexp"], is_mqa=False
+        do, q, k, v, mask, None, sinks, o_bf16, stats["logsumexp"], is_mqa=False
     )
     self.assertEqual(dsinks.dtype, jnp.float32)
+    lse = stats["logsumexp"]
+    sinks_exp = -jnp.exp(
+        sinks[..., None, None].astype(jnp.float32)
+        - lse[..., None].astype(jnp.float32)
+    )
+    expected_dsinks = jnp.sum(
+        sinks_exp * o_bf16.astype(jnp.float32) * do.astype(jnp.float32),
+        axis=(-1, -2),
+    )
+    np.testing.assert_allclose(dsinks, expected_dsinks, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
