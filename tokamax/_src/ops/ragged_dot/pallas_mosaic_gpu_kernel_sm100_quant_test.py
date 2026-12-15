@@ -14,7 +14,9 @@
 # ==============================================================================
 
 import dataclasses
+import functools
 from typing import cast, override
+from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
@@ -368,6 +370,83 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
     )
     expected = test_base.ref(a, b, group_sizes)
     chex.assert_trees_all_close(actual, expected, atol=0.01, rtol=0.005)
+
+  def _precomputed_group_info(self):
+    """Makes group info a constant, as if an earlier kernel had computed it."""
+    group_info_cls = pallas_mosaic_gpu.common.GroupInfo
+    create_aligned = group_info_cls.create_aligned
+
+    def create(*args, **kwargs):
+      with jax.ensure_compile_time_eval():
+        info = create_aligned(*args, **kwargs)
+        return group_info_cls(
+            *dataclasses.astuple(info),
+            precomputed_num_non_empty_blocks=info.num_non_empty_blocks,
+        )
+
+    return mock.patch.object(group_info_cls, "create_aligned", create)
+
+  @parameterized.parameters(False, True)
+  def test_pdl_weight_prefetch(self, collective):
+    num_groups, m, k, n = 8, 1024, 512, 2048
+    sub = 256
+    kwargs = dict(
+        random_groups=True,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, sub),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, sub, 1),
+    )
+    a, w1, group_sizes = self._create_inputs(
+        num_groups, m, k, n, jnp.bfloat16, **kwargs
+    )
+    _, w2, _ = self._create_inputs(num_groups, m, n, k, jnp.bfloat16, **kwargs)
+    config = dataclasses.replace(
+        _CONFIG,
+        block_m=32 if collective else 16,
+        block_k=sub,
+        collective=collective,
+    )
+    kernel = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel
+
+    def chain(a, w1, w2, pdl):
+      h = kernel(a, w1, group_sizes, jnp.bfloat16, config, test_base.relu)
+      # `lhs` of the second kernel is written by the kernel right before it.
+      h = qwix.quantize(
+          cast(jax.Array, h), jnp.float8_e4m3fn, tiled_axes={0: 1, 1: sub}
+      )
+      return kernel(
+          h, w2, group_sizes, jnp.bfloat16, config, pdl_weight_prefetch=pdl
+      )
+
+    count = int(group_sizes.sum())
+    with self._precomputed_group_info():
+      chain_pdl = jax.jit(functools.partial(chain, pdl=True))
+      chain_ref = jax.jit(functools.partial(chain, pdl=False))
+      for shift in range(8):
+        # New data in every call: a read of stale `lhs` shows up as a mismatch.
+        a_i = dataclasses.replace(a, qvalue=jnp.roll(a.qvalue, shift, axis=0))
+        chex.assert_trees_all_equal(
+            chain_pdl(a_i, w1, w2)[:count], chain_ref(a_i, w1, w2)[:count]
+        )
+
+  def test_pdl_weight_prefetch_needs_precomputed_group_info(self):
+    a, b, group_sizes = self._create_inputs(
+        8,
+        512,
+        256,
+        512,
+        jnp.bfloat16,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, 256),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, 256, 1),
+    )
+    config = dataclasses.replace(_CONFIG, block_k=256)
+    with self.assertRaisesRegex(NotImplementedError, "group info"):
+      sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel(
+          a, b, group_sizes, jnp.bfloat16, config, pdl_weight_prefetch=True
+      )
 
   def _offline_permute_inputs(self, m=512):
     num_groups, k, n = 8, 1024, 512

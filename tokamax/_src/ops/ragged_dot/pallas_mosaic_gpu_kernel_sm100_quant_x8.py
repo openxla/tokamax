@@ -216,6 +216,7 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
     activation: base.ActivationFunction | None = None,
     *,
     int4_to_fp8_offline_permute: bool = False,
+    pdl_weight_prefetch: bool = False,
 ) -> Float[Array, "M N"] | qwix.QArray:
   """Returns the Pallas kernel for fp8xint4 ragged dot.
 
@@ -249,6 +250,10 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
     config: The configuration of the ragged dot.
     activation: Optional activation function to apply to the output of the
       ragged dot.
+    pdl_weight_prefetch: Launch as a programmatic dependent of the previous
+      kernel. `rhs` is loaded and dequantized right away, `lhs` only once the
+      previous kernel has finished. `rhs` must not come from that kernel, and
+      group info must come from a custom kernel.
 
   Returns:
     The output of the ragged dot. shape: (m, n)
@@ -434,6 +439,14 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
       pl.cdiv(m, cluster_block_m) + num_groups - 1,
       align_tile,
   )
+  if pdl_weight_prefetch and group_info.cached_num_non_empty_blocks is None:
+    # Group info is read before the wait as well. It is known to be complete by
+    # then only if a kernel that makes no early PDL launch computed it.
+    raise NotImplementedError(
+        "`pdl_weight_prefetch` requires group info that a custom kernel"
+        " computed."
+    )
+
   def kernel(*refs, scoped):
     # Epilogue mode appends an out-scales output; it is the LAST ref/buffer.
     refs = list(refs)
@@ -523,6 +536,9 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
                   collective_axes="x" if collective else None,
               )
 
+            if pdl_weight_prefetch:
+              pl.when(local_index == 0)(plgpu.griddepcontrol_wait)
+
             @pl.loop(0, num_k_iters)
             def _x_tma_loop(ki):
               global_ki = ki + local_index * num_k_iters
@@ -585,6 +601,9 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
                     x_sum_smem.at[slot],
                     xws_barrier.at[slot],
                 )
+
+            if pdl_weight_prefetch:
+              pl.when(local_index == 0)(plgpu.griddepcontrol_wait)
 
             @pl.loop(0, num_k_iters)
             def _tma_ws_loop(ki):
@@ -844,6 +863,11 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
     # Every dequant warpgroup (`wg < _DEQ_WG`) runs the `_deq_wg` loop.
     run_wg(wg < _DEQ_WG, kernel_config.deq_wg_regs, 0)
     run_wg(wg == _STORE_WG, kernel_config.store_wg_regs, _STORE_WG)
+
+    if pdl_weight_prefetch:
+      # The waits above sit inside `warp_map`; this one marks the kernel as a
+      # PDL dependent.
+      plgpu.griddepcontrol_wait()
 
   def kernel_entry(*refs):
     w_tmem = plgpu.TMEM(
