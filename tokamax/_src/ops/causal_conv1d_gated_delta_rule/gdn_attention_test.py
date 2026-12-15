@@ -16,6 +16,7 @@
 
 import dataclasses
 import functools
+import inspect
 import math
 import sys
 from typing import Any
@@ -3942,70 +3943,169 @@ class HeadTiledGDNPrefillTest(parameterized.TestCase):
               rec_out[slot], rec_ref[slot], rtol=3e-2, atol=3e-2
           )
 
-  def test_head_tiled_gdn_prefill_dispatches_two_groups(self):
+  @staticmethod
+  def _lower_and_record_prefill_traces(
+      *,
+      n_kq: int,
+      n_v: int,
+      num_seqs: int,
+      act_dtype: jax.typing.DTypeLike,
+      chunk_size: int,
+  ) -> tuple[
+      list[tuple[bool, list[tuple[int, int]]]],
+      dict[bool, set[bool | None]],
+      dict[bool, set[bool | None]],
+  ]:
+    """Lowers `fused_conv1d_gdn` and records traced GDN compute groups and alignment."""
     d_k, d_v, kernel_size, num_tokens = 128, 128, 4, 256
-    for n_kq, n_v, expected_groups in (
-        (16, 64, [(0, 32), (32, 64)]),
-        (8, 32, [(0, 32)]),
-    ):
-      with self.subTest(n_kq=n_kq, n_v=n_v):
-        dim = 2 * n_kq * d_k + n_v * d_v
-        qkv = jax.ShapeDtypeStruct((num_tokens, dim), jnp.bfloat16)
-        b = jax.ShapeDtypeStruct((num_tokens, n_v), jnp.bfloat16)
-        a = jax.ShapeDtypeStruct((num_tokens, n_v), jnp.bfloat16)
-        conv_state = jax.ShapeDtypeStruct(
-            (2, kernel_size - 1, dim), jnp.float32
-        )
-        rec_state = jax.ShapeDtypeStruct((2, n_v, d_k, d_v), jnp.bfloat16)
-        conv_weight = jax.ShapeDtypeStruct(
-            (dim, 1, kernel_size), jnp.bfloat16
-        )
-        conv_bias = jax.ShapeDtypeStruct((dim,), jnp.bfloat16)
-        a_log = jax.ShapeDtypeStruct((n_v,), jnp.float32)
-        dt_bias = jax.ShapeDtypeStruct((n_v,), jnp.float32)
-        q_loc = jax.ShapeDtypeStruct((2,), jnp.int32)
-        state_indices = jax.ShapeDtypeStruct((1,), jnp.int32)
-        dist = jax.ShapeDtypeStruct((3,), jnp.int32)
-        seq_lens = jax.ShapeDtypeStruct((1,), jnp.int32)
+    dim = 2 * n_kq * d_k + n_v * d_v
+    traced_kernels: list[tuple[bool, list[tuple[int, int]]]] = []
+    aligned_flags_by_2d_out: dict[bool, set[bool | None]] = {}
+    ba_aligned_by_2d_out: dict[bool, set[bool | None]] = {}
+    active_kernel_stack: list[tuple[bool, list[tuple[int, int]]]] = []
 
-        jax.clear_caches()
-        with mock.patch.object(
+    orig_inner = wrapper.inner_kernel
+    inner_sig = inspect.signature(orig_inner)
+    orig_ba = vmem_ldst.load_ba_as_large
+    orig_strip = vmem_ldst.load_2d_bf16_strip
+    orig_compute = compute_gdn.chunked_gdn_head_group_compute
+
+    def _trace_inner(*args, cfg, **kwargs):
+      if cfg.mode != config.GDNMode.PER_SEQ:
+        return orig_inner(*args, cfg=cfg, **kwargs)
+      out_slot_ref = inner_sig.bind(*args, cfg=cfg, **kwargs).arguments[
+          "out_slot_ref"
+      ]
+      # 2D bfloat16 output uses a 3D buffer [seq, chunk, cols] instead of 4D.
+      uses_2d_bf16_out = (
+          out_slot_ref.ndim == 3 and out_slot_ref.dtype == jnp.bfloat16
+      )
+      record = (uses_2d_bf16_out, [])
+      traced_kernels.append(record)
+      active_kernel_stack.append(record)
+      try:
+        return orig_inner(*args, cfg=cfg, **kwargs)
+      finally:
+        active_kernel_stack.pop()
+
+    in_ba_load = False
+
+    def _record_ba_load(*args, aligned=None, **kwargs):
+      nonlocal in_ba_load
+      # Record only top-level calls from `inner_kernel`, not `load_ba_as_large`
+      # recursing inside its own `aligned is None` branch.
+      if active_kernel_stack and not in_ba_load:
+        uses_2d_bf16_out = active_kernel_stack[-1][0]
+        ba_aligned_by_2d_out.setdefault(uses_2d_bf16_out, set()).add(aligned)
+      was_in_ba_load = in_ba_load
+      in_ba_load = True
+      try:
+        return orig_ba(*args, aligned=aligned, **kwargs)
+      finally:
+        in_ba_load = was_in_ba_load
+
+    def _record_strip_load(*args, aligned=None, **kwargs):
+      if active_kernel_stack:
+        uses_2d_bf16_out = active_kernel_stack[-1][0]
+        aligned_flags_by_2d_out.setdefault(uses_2d_bf16_out, set()).add(aligned)
+      return orig_strip(*args, aligned=aligned, **kwargs)
+
+    def _record_group_compute(*args, **kwargs):
+      if active_kernel_stack:
+        active_kernel_stack[-1][1].append(
+            (kwargs["head_start"], kwargs["head_end"])
+        )
+      return orig_compute(*args, **kwargs)
+
+    jax.clear_caches()
+    with (
+        mock.patch.object(wrapper, "inner_kernel", _trace_inner),
+        mock.patch.object(vmem_ldst, "load_ba_as_large", _record_ba_load),
+        mock.patch.object(vmem_ldst, "load_2d_bf16_strip", _record_strip_load),
+        mock.patch.object(
             compute_gdn,
             "chunked_gdn_head_group_compute",
-            wraps=compute_gdn.chunked_gdn_head_group_compute,
-        ) as spy:
-          wrapper.fused_conv1d_gdn.lower(
-              qkv=qkv,
-              b=b,
-              a=a,
-              states=(conv_state, rec_state),
-              conv_weight=conv_weight,
-              conv_bias=conv_bias,
-              a_log=a_log,
-              dt_bias=dt_bias,
-              query_start_loc=q_loc,
-              state_indices=state_indices,
-              distribution=dist,
-              seq_lens=seq_lens,
-              zero_initialize_out=False,
-              n_kq=n_kq,
-              n_v=n_v,
-              d_k=d_k,
-              d_v=d_v,
-              kernel_size=kernel_size,
-          )
-        observed_groups = [
-            (call.kwargs["head_start"], call.kwargs["head_end"])
-            for call in spy.call_args_list
-        ]
-        # JAX tracing may trace the inner kernel body multiple times across
-        # conditional branches, repeating the head-group sequence.
-        self.assertNotEmpty(observed_groups)
-        self.assertEqual(len(observed_groups) % len(expected_groups), 0)
-        self.assertEqual(
-            observed_groups,
-            expected_groups * (len(observed_groups) // len(expected_groups)),
+            _record_group_compute,
+        ),
+    ):
+      wrapper.fused_conv1d_gdn.lower(
+          qkv=jax.ShapeDtypeStruct((num_tokens, dim), act_dtype),
+          b=jax.ShapeDtypeStruct((num_tokens, n_v), act_dtype),
+          a=jax.ShapeDtypeStruct((num_tokens, n_v), act_dtype),
+          states=(
+              jax.ShapeDtypeStruct(
+                  (num_seqs + 1, kernel_size - 1, dim), jnp.float32
+              ),
+              jax.ShapeDtypeStruct((num_seqs + 1, n_v, d_k, d_v), jnp.bfloat16),
+          ),
+          conv_weight=jax.ShapeDtypeStruct((dim, 1, kernel_size), jnp.bfloat16),
+          conv_bias=jax.ShapeDtypeStruct((dim,), jnp.bfloat16),
+          a_log=jax.ShapeDtypeStruct((n_v,), jnp.float32),
+          dt_bias=jax.ShapeDtypeStruct((n_v,), jnp.float32),
+          query_start_loc=jax.ShapeDtypeStruct((num_seqs + 1,), jnp.int32),
+          state_indices=jax.ShapeDtypeStruct((num_seqs,), jnp.int32),
+          distribution=jax.ShapeDtypeStruct((3,), jnp.int32),
+          seq_lens=jax.ShapeDtypeStruct((num_seqs,), jnp.int32),
+          zero_initialize_out=False,
+          n_kq=n_kq,
+          n_v=n_v,
+          d_k=d_k,
+          d_v=d_v,
+          kernel_size=kernel_size,
+          mixed_tile_size=chunk_size,
+      )
+    return traced_kernels, aligned_flags_by_2d_out, ba_aligned_by_2d_out
+
+  def test_head_tiled_gdn_prefill_dispatches_two_groups(self):
+    """Checks traced GDN compute counts so loops are not over-duplicated."""
+    max_two_copy_head_tokens = (
+        wrapper._HEAD_TILE_SIZE * pltpu.get_tpu_info().num_lanes
+    )
+    cases = (
+        (16, 64, 1, jnp.bfloat16, 128, [(0, 32), (32, 64)]),
+        (16, 64, 2, jnp.bfloat16, 128, [(0, 32), (32, 64)]),
+        (16, 64, 2, jnp.bfloat16, 64, [(0, 32), (32, 64)]),
+        (16, 64, 2, jnp.float32, 64, [(0, 32), (32, 64)]),
+        (8, 32, 1, jnp.bfloat16, 128, [(0, 32)]),
+    )
+    for n_kq, n_v, num_seqs, act_dtype, chunk_size, expected_groups in cases:
+      with self.subTest(
+          n_kq=n_kq,
+          n_v=n_v,
+          num_seqs=num_seqs,
+          act_dtype=act_dtype,
+          chunk_size=chunk_size,
+      ):
+        traced_kernels, aligned_flags_by_2d_out, ba_aligned_by_2d_out = (
+            self._lower_and_record_prefill_traces(
+                n_kq=n_kq,
+                n_v=n_v,
+                num_seqs=num_seqs,
+                act_dtype=act_dtype,
+                chunk_size=chunk_size,
+            )
         )
+        self.assertNotEmpty(traced_kernels)
+        expected_2d_out_flags = (
+            {False, True}
+            if num_seqs == 1 and act_dtype == jnp.bfloat16
+            else {False}
+        )
+        self.assertEqual({u for u, _ in traced_kernels}, expected_2d_out_flags)
+        for uses_2d_bf16_out, traced_groups in traced_kernels:
+          expects_two_copies = (
+              act_dtype == jnp.bfloat16
+              and not uses_2d_bf16_out
+              and n_v * chunk_size <= max_two_copy_head_tokens
+          )
+          expected_copies = 2 if expects_two_copies else 1
+          self.assertEqual(traced_groups, expected_groups * expected_copies)
+        self.assertEqual(ba_aligned_by_2d_out.get(False), {None})
+        if act_dtype == jnp.bfloat16:
+          self.assertEqual(aligned_flags_by_2d_out.get(False), {True, False})
+        if num_seqs == 1 and act_dtype == jnp.bfloat16:
+          self.assertEqual(aligned_flags_by_2d_out.get(True), {True})
+          self.assertEqual(ba_aligned_by_2d_out.get(True), {True})
 
   def test_head_tiled_gdn_with_2d_bf16_out(self):
     n_kq, n_v, d_k, d_v, kernel_size = 16, 64, 128, 128, 4

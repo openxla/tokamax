@@ -26,6 +26,7 @@
 # K_prev: convolution state history rows.
 # W: speculative checkpoint window size.
 
+from collections.abc import Callable
 import functools
 
 import jax
@@ -364,8 +365,20 @@ def inner_kernel(
         and _HEAD_TILE_SIZE % cfg.v_per_kq_head == 0
     )
     head_tile = _HEAD_TILE_SIZE if can_head_tile else cfg.num_v_heads
+    num_head_groups = cfg.num_v_heads // head_tile
+    is_2d_bf16_out_ref = (
+        out_slot_ref.ndim == 3 and out_slot_ref.dtype == jnp.bfloat16
+    )
+    # 2D bfloat16 output only runs when each sequence chunk starts on a
+    # `sub_align`-row memory boundary (16 rows on an 8-sublane chip), so
+    # there are no leading padding rows before token 0 (`head_pad == 0`).
+    tile_start_is_aligned = is_2d_bf16_ref and is_2d_bf16_out_ref
     b_large, a_large = vmem_ldst.load_ba_as_large(
-        b_slot_ref, a_slot_ref, cfg, head_pad=head_pad
+        b_slot_ref,
+        a_slot_ref,
+        cfg,
+        head_pad=head_pad,
+        aligned=True if tile_start_is_aligned else None,
     )
     mask_3d, g_cum_sum_log2, beta_seq = compute_gdn.prepare_chunked_gdn_gates(
         real_sizes=real_sizes,
@@ -394,9 +407,7 @@ def inner_kernel(
     v_lane_offset = k_lane_offset * 2
     q_scale = cfg.kq_head_dim**-0.5
 
-    def _load_conv_silu_strip(
-        lane_idx: int, aligned: bool | None = None
-    ) -> jax.Array:
+    def _load_conv_silu_strip(lane_idx: int, *, aligned: bool) -> jax.Array:
       col_start = lane_idx * num_lanes
       col_end = col_start + num_lanes
       if is_2d_bf16_ref:
@@ -415,7 +426,7 @@ def inner_kernel(
       return _conv_silu_strip(col_start, col_end, strip)
 
     def _load_head(
-        base_lane: int, lanes_per_head: int, aligned: bool | None = None
+        base_lane: int, lanes_per_head: int, *, aligned: bool
     ) -> jax.Array:
       if lanes_per_head == 1:
         return _load_conv_silu_strip(base_lane, aligned=aligned)
@@ -427,70 +438,134 @@ def inner_kernel(
           axis=-1,
       )
 
-    num_head_groups = cfg.num_v_heads // head_tile
-    is_2d_bf16_out_ref = (
-        out_slot_ref.ndim == 3 and out_slot_ref.dtype == jnp.bfloat16
-    )
+    def _load_group_qkv(
+        group_idx: int, *, aligned: bool
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+      """Loads Q, K, and V for one head group and applies Conv1D + SiLU."""
+      v_start = group_idx * head_tile
+      v_end = v_start + head_tile
+      kq_start = v_start // cfg.v_per_kq_head
+      kq_end = v_end // cfg.v_per_kq_head
+      q_raw = jnp.stack(
+          [
+              _load_head(
+                  i * kq_lanes_per_head, kq_lanes_per_head, aligned=aligned
+              )
+              for i in range(kq_start, kq_end)
+          ],
+          axis=0,
+      )
+      k_raw = jnp.stack(
+          [
+              _load_head(
+                  k_lane_offset + i * kq_lanes_per_head,
+                  kq_lanes_per_head,
+                  aligned=aligned,
+              )
+              for i in range(kq_start, kq_end)
+          ],
+          axis=0,
+      )
+      v_raw = jnp.stack(
+          [
+              _load_head(
+                  v_lane_offset + i * v_lanes_per_head,
+                  v_lanes_per_head,
+                  aligned=aligned,
+              )
+              for i in range(v_start, v_end)
+          ],
+          axis=0,
+      )
+      return q_raw, k_raw, v_raw
 
-    def _run_groups(
-        use_carry_only: bool, aligned: bool | None = None
+    def _load_group_qkv_with_pad_check(
+        group_idx: int,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+      """Loads one group's Q/K/V, branching on `head_pad == 0` per load."""
+      assert head_pad is not None
+      return jax.lax.cond(
+          head_pad == 0,
+          lambda: _load_group_qkv(group_idx, aligned=True),
+          lambda: _load_group_qkv(group_idx, aligned=False),
+      )
+
+    # Single-group shapes omit the trailing head slice so Pallas indexes the
+    # full state tensor directly instead of slicing along the head axis.
+    def _head_slice(group_idx: int) -> slice:
+      if num_head_groups == 1:
+        return slice(None)
+      return slice(group_idx * head_tile, (group_idx + 1) * head_tile)
+
+    def _hbm_state_index(
+        group_idx: int,
+    ) -> tuple[int, int] | tuple[int, int, slice]:
+      return (0, 0) if num_head_groups == 1 else (0, 0, _head_slice(group_idx))
+
+    def _scratch_state_index(group_idx: int) -> int | tuple[int, slice]:
+      return 0 if num_head_groups == 1 else (0, _head_slice(group_idx))
+
+    def _load_initial_carry_state() -> None:
+      """On tile 0, seeds on-chip carry scratch from HBM one group at a time."""
+      assert carry_recurrent_scratch_ref is not None
+
+      @pl.when(is_first_tile)
+      def _() -> None:
+        # Copying one head group at a time avoids holding every head's float32
+        # state in vector registers at once.
+        for group_idx in range(num_head_groups):
+          carry_recurrent_scratch_ref[_scratch_state_index(group_idx)] = (
+              vmem_ldst.load_recurrent_states(
+                  metadata_ref=metadata_ref,
+                  p_id=p_id,
+                  recurrent_in_slot_ref=recurrent_in_slot_ref,
+                  carry_recurrent_scratch_ref=None,
+                  cfg=cfg,
+                  head_slice=_head_slice(group_idx),
+              )[0]
+          )
+
+    def _flush_final_carry_state() -> None:
+      """On the last tile, writes final carried state back to HBM per group."""
+      assert carry_recurrent_scratch_ref is not None
+
+      @pl.when(is_last_tile)
+      def _() -> None:
+        for group_idx in range(num_head_groups):
+          carry_state = carry_recurrent_scratch_ref[
+              _scratch_state_index(group_idx)
+          ]
+          recurrent_out_slot_ref[_hbm_state_index(group_idx)] = pltpu.bitcast(
+              carry_state.astype(cfg.dtypes.recurrent_state),
+              jnp.uint32,
+          )
+
+    def _run_head_groups(
+        load_group_qkv_fn: Callable[
+            [int], tuple[jax.Array, jax.Array, jax.Array]
+        ],
     ) -> None:
+      """Runs Conv1D+SiLU and chunked GDN math across all value-head groups."""
       for group_idx in range(num_head_groups):
         v_start = group_idx * head_tile
         v_end = v_start + head_tile
-        kq_start = v_start // cfg.v_per_kq_head
-        kq_end = v_end // cfg.v_per_kq_head
-        head_slice = (
-            slice(None) if num_head_groups == 1 else slice(v_start, v_end)
-        )
+        head_slice = _head_slice(group_idx)
 
-        q_raw = jnp.stack(
-            [
-                _load_head(
-                    kq_idx * kq_lanes_per_head,
-                    kq_lanes_per_head,
-                    aligned=aligned,
-                )
-                for kq_idx in range(kq_start, kq_end)
-            ],
-            axis=0,
-        )
-        k_raw = jnp.stack(
-            [
-                _load_head(
-                    k_lane_offset + kq_idx * kq_lanes_per_head,
-                    kq_lanes_per_head,
-                    aligned=aligned,
-                )
-                for kq_idx in range(kq_start, kq_end)
-            ],
-            axis=0,
-        )
+        q_raw, k_raw, v_raw = load_group_qkv_fn(group_idx)
         q_group = compute_gdn.l2_norm(jnp.where(mask_3d, q_raw, 0)) * q_scale
         k_group = compute_gdn.l2_norm(jnp.where(mask_3d, k_raw, 0))
-        v_raw = jnp.stack(
-            [
-                _load_head(
-                    v_lane_offset + v_head * v_lanes_per_head,
-                    v_lanes_per_head,
-                    aligned=aligned,
-                )
-                for v_head in range(v_start, v_end)
-            ],
-            axis=0,
-        )
         v_group = jnp.where(mask_3d, v_raw, 0)
 
-        if use_carry_only:
-          assert carry_recurrent_scratch_ref is not None
-          carry_index = 0 if num_head_groups == 1 else (0, head_slice)
-          state_prev_group = carry_recurrent_scratch_ref[carry_index]
+        if carry_recurrent_scratch_ref is not None:
+          state_prev_group = carry_recurrent_scratch_ref[
+              _scratch_state_index(group_idx)
+          ]
         else:
           state_prev_group = vmem_ldst.load_recurrent_states(
               metadata_ref=metadata_ref,
               p_id=p_id,
               recurrent_in_slot_ref=recurrent_in_slot_ref,
-              carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
+              carry_recurrent_scratch_ref=None,
               cfg=cfg,
               head_slice=head_slice,
           )[0]
@@ -521,51 +596,54 @@ def inner_kernel(
               0, 1
           ).astype(out_slot_ref.dtype)
 
-        if use_carry_only:
-          assert carry_recurrent_scratch_ref is not None
-          carry_index = 0 if num_head_groups == 1 else (0, head_slice)
-          carry_recurrent_scratch_ref[carry_index] = state_new_group
+        if carry_recurrent_scratch_ref is not None:
+          carry_recurrent_scratch_ref[_scratch_state_index(group_idx)] = (
+              state_new_group
+          )
         else:
           _store_recurrent_state(
               state_new_group[None, None, ...],
               recurrent_out_slot_ref,
-              carry_recurrent_scratch_ref,
+              None,
               is_per_seq=True,
               is_last_tile=is_last_tile,
               cfg=cfg,
               head_slice=None if num_head_groups == 1 else head_slice,
           )
 
+    # 1. Seed the on-chip inter-tile state buffer on tile 0 so boundary tiles
+    #    and middle tiles share one compiled copy of GDN math.
     if carry_recurrent_scratch_ref is not None:
-      is_middle_tile = jnp.logical_and(~is_first_tile, ~is_last_tile)
-      if is_2d_bf16_ref:
-        assert head_pad is not None
-        is_aligned_middle = jnp.logical_and(is_middle_tile, head_pad == 0)
-        jax.lax.cond(
-            is_aligned_middle,
-            lambda: _run_groups(use_carry_only=True, aligned=True),
-            lambda: jax.lax.cond(
-                head_pad == 0,
-                lambda: _run_groups(use_carry_only=False, aligned=True),
-                lambda: _run_groups(use_carry_only=False, aligned=False),
-            ),
-        )
-      else:
-        jax.lax.cond(
-            is_middle_tile,
-            lambda: _run_groups(use_carry_only=True),
-            lambda: _run_groups(use_carry_only=False),
-        )
+      _load_initial_carry_state()
+
+    # 2. Run the head-group compute loop. Unaligned 2D bfloat16 chunks start
+    #    with `head_pad` (0..sub_align-1) leading padding rows that must be
+    #    shifted off during Q/K/V loads.
+    #    - Statically aligned chunks (or non-2D inputs): one fast aligned copy.
+    #    - Small 2D bfloat16 shapes (at most one head tile by one hardware lane
+    #      width, e.g. 32 heads x 128 tokens): branch outside `_run_head_groups`
+    #      so loads overlap with matrix math while both copies fit in
+    #      instruction memory.
+    #    - Larger 2D bfloat16 shapes (e.g. 64 heads x 128 tokens): branch only
+    #      around Q/K/V loads so GDN math compiles once.
+    fits_two_copies_in_instruction_mem = (
+        cfg.num_v_heads * cfg.chunk_size <= _HEAD_TILE_SIZE * num_lanes
+    )
+    if not is_2d_bf16_ref or tile_start_is_aligned:
+      _run_head_groups(lambda g: _load_group_qkv(g, aligned=True))
+    elif fits_two_copies_in_instruction_mem:
+      assert head_pad is not None
+      jax.lax.cond(
+          head_pad == 0,
+          lambda: _run_head_groups(lambda g: _load_group_qkv(g, aligned=True)),
+          lambda: _run_head_groups(lambda g: _load_group_qkv(g, aligned=False)),
+      )
     else:
-      if is_2d_bf16_ref:
-        assert head_pad is not None
-        jax.lax.cond(
-            head_pad == 0,
-            lambda: _run_groups(use_carry_only=False, aligned=True),
-            lambda: _run_groups(use_carry_only=False, aligned=False),
-        )
-      else:
-        _run_groups(use_carry_only=False)
+      _run_head_groups(_load_group_qkv_with_pad_check)
+
+    # 3. Flush final state back to off-chip memory (HBM) on the last tile.
+    if carry_recurrent_scratch_ref is not None:
+      _flush_final_carry_state()
 
     _update_per_seq_conv_state(
         real_size=real_sizes[0],
