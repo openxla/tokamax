@@ -26,8 +26,40 @@ concurrency:
   cancel-in-progress: true
 
 # nightly tests for Tokamax use 2 TPUs and 2 GPUs but run for a very long time.
-jobs: 
+jobs:
+  config:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      jax_pin: ${{ steps.read.outputs.jax_pin }}
+      ignore_flags: ${{ steps.read.outputs.ignore_flags }}
+    steps:
+      - name: Checkout Tokamax
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read CI config from shards.py
+        id: read
+        run: |
+          set -o pipefail
+          python3 - << 'EOF' | tee -a "${GITHUB_OUTPUT}"
+          import shlex
+          import sys
+
+          sys.path.insert(0, ".github/ci")
+          import shards
+
+          flags = [
+              f"--ignore-glob={p}"
+              for p in (*shards.IGNORED_GLOBS, *shards.EXCLUDED_TESTS)
+          ]
+          print(f"jax_pin={shards.latest_jax()}")
+          print(f"ignore_flags={shlex.join(flags)}")
+          EOF
+
   tokamax-nightly-attention-tests:
+    needs: config
     strategy:
       matrix:
       # TODO: Re-enable B200 once it is supported.
@@ -54,15 +86,18 @@ jobs:
       - name: Install dependencies
         env:
           DEVICE: ${{ matrix.device }}
-        run: |
-          JAX_PIN=$(python3.12 -c 'import sys; sys.path.insert(0, ".github/ci"); import shards; print(shards.latest_jax())')
-          bash .github/ci/install_deps.sh "${DEVICE}" "${JAX_PIN}"
+          JAX_PIN: ${{ needs.config.outputs.jax_pin }}
+        run: bash .github/ci/install_deps.sh "${DEVICE}" "${JAX_PIN}"
       - name: Test Tokamax ops with pytest
+        env:
+          IGNORE_FLAGS: ${{ needs.config.outputs.ignore_flags }}
         run: |
-          pytest -s --ignore-glob="*/test_base.py" tokamax/_src/ops/attention
+          printf '%s tokamax/_src/ops/attention' "${IGNORE_FLAGS}" \
+            | xargs pytest -s
   # TODO: Re-enable ragged dot on b200 once it is supported.
   # TODO: Re-enable B200 once it is supported.
   tokamax-nightly-ops-tests:
+    needs: config
     strategy:
       matrix:
         runner: ['linux-x86-a3-8g-h100-1gpu', 'linux-x86-ct6e-44-1tpu', 'linux-x86-tpu7x-56-1tpu']
@@ -91,19 +126,18 @@ jobs:
       - name: Install dependencies
         env:
           DEVICE: ${{ matrix.device }}
-        run: |
-          JAX_PIN=$(python3.12 -c 'import sys; sys.path.insert(0, ".github/ci"); import shards; print(shards.latest_jax())')
-          bash .github/ci/install_deps.sh "${DEVICE}" "${JAX_PIN}"
+          JAX_PIN: ${{ needs.config.outputs.jax_pin }}
+        run: bash .github/ci/install_deps.sh "${DEVICE}" "${JAX_PIN}"
       - name: Test Tokamax ops with pytest
         env:
-          # Passed via env rather than interpolated into the run script.
+          IGNORE_FLAGS: ${{ needs.config.outputs.ignore_flags }}
           ADDITIONAL_IGNORE: ${{ matrix.additional_ignore }}
         run: |
-          # Word-split ADDITIONAL_IGNORE via xargs to pass separate arguments to pytest.
-          printf '%s tokamax/_src/ops' "${ADDITIONAL_IGNORE}" \
-            | xargs pytest -s --ignore-glob="*/test_base.py" --ignore=tokamax/_src/ops/attention/ --ignore=tokamax/_src/ops/experimental/sorting/hbm_sample_sort_large_test.py
+          printf '%s %s tokamax/_src/ops' "${IGNORE_FLAGS}" "${ADDITIONAL_IGNORE}" \
+            | xargs pytest -s --ignore=tokamax/_src/ops/attention/
 
   tokamax-nightly-tests:
+    needs: config
     strategy:
       matrix:
         # TODO: Re-enable ragged dot on b200 once it is supported.
@@ -130,9 +164,11 @@ jobs:
       - name: Install dependencies
         env:
           DEVICE: ${{ matrix.device }}
-        run: |
-          JAX_PIN=$(python3.12 -c 'import sys; sys.path.insert(0, ".github/ci"); import shards; print(shards.latest_jax())')
-          bash .github/ci/install_deps.sh "${DEVICE}" "${JAX_PIN}"
+          JAX_PIN: ${{ needs.config.outputs.jax_pin }}
+        run: bash .github/ci/install_deps.sh "${DEVICE}" "${JAX_PIN}"
       - name: Test Tokamax ops with pytest
+        env:
+          IGNORE_FLAGS: ${{ needs.config.outputs.ignore_flags }}
         run: |
-          pytest -s --ignore-glob="*/test_base.py" --ignore-glob="*/torch_tpu/*" --ignore=tokamax/_src/ops/ tokamax
+          printf '%s tokamax' "${IGNORE_FLAGS}" \
+            | xargs pytest -s --ignore=tokamax/_src/ops/
