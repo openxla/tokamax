@@ -26,6 +26,7 @@ from tokamax._src.ops.experimental.qsa import reference
 from tokamax._src.ops.experimental.qsa.common import batch as batch_lib
 from tokamax._src.ops.experimental.qsa.common import config as config_lib
 from tokamax._src.ops.experimental.qsa.index_cache import update
+from tokamax._src.ops.experimental.qsa.layer import qsa
 
 
 _D = 128
@@ -725,6 +726,147 @@ class RopeNormTest(absltest.TestCase):
     y = update.rms_norm(jnp.zeros((2, 16)), eps=1e-6)
     np.testing.assert_array_equal(y, 0)
     self.assertTrue(np.all(np.isfinite(y)))
+
+
+# Per-block compressed-key scores on channels 0 and 1 (10 blocks).
+_HEAD0_SCORES = (9.0, 8.0, 7.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+_HEAD1_SCORES = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 7.0, 8.0, 9.0)
+
+
+class SelectBlocksTest(parameterized.TestCase):
+
+  def _setup(
+      self, block_scores, channel1_scores=None, tables=((2, 0, 3),), rope_dim=0
+  ):
+    """Sets compressed-key channels 0 (and 1) of each block to its scores."""
+    config = _config(
+        topk_blocks=4, index_num_heads=2, index_head_dim=8, rope_dim=rope_dim
+    )
+    # 4 blocks (16 tokens) per index page.
+    pool = jnp.zeros(update.index_pool_shape(4, 4, 8), jnp.bfloat16)
+    tables = jnp.array(tables, jnp.int32)
+    channel1_scores = channel1_scores or [0.0] * len(block_scores)
+    for block, (score0, score1) in enumerate(
+        zip(block_scores, channel1_scores, strict=True)
+    ):
+      page, slot = int(tables[0, block // 4]), block % 4
+      pool = pool.at[page, slot // 2, slot % 2, :2].set([score0, score1])
+    return config, pool, tables
+
+  def _select(
+      self, config, pool, tables, index_q, lengths, index_weights=None
+  ):
+    """Calls `select_blocks` for rows of one request with given lengths."""
+    num_tokens = lengths.shape[0]
+    tokens = batch_lib.TokenMetadata(
+        req_ids=jnp.zeros((num_tokens,), jnp.int32),
+        positions=jnp.where(lengths > 0, lengths - 1, -1),
+        valid=lengths > 0,
+        num_active=jnp.sum(lengths > 0, dtype=jnp.int32),
+    )
+    return qsa.select_blocks(
+        index_q,
+        pool,
+        jnp.max(lengths, keepdims=True),
+        jnp.array([0, num_tokens], jnp.int32),
+        tables.reshape(-1),
+        tokens,
+        config=config,
+        index_weights=index_weights,
+    )
+
+  def test_dense_sparse_padding_and_tie_breaking(self):
+    scores = [1.0, 5.0, 3.0, 5.0, 0.0, 2.0, 5.0, 4.0, 0.0, 0.0]
+    config, pool, tables = self._setup(scores)
+    lengths = jnp.array([41, 10, 0, 23], jnp.int32)
+    index_q = jnp.zeros((4, 2, 8), jnp.bfloat16).at[:, :, 0].set(1.0)
+    blocks = self._select(config, pool, tables, index_q, lengths)
+    np.testing.assert_array_equal(
+        blocks,
+        [
+            [1, 3, 6, 7],  # Sparse: ties at 5.0 resolved towards lower IDs.
+            [0, 1, -1, -1],  # Dense: all completed blocks in order.
+            [-1, -1, -1, -1],  # Padding.
+            [1, 3, 2, 0],  # Sparse over the 5 visible blocks.
+        ],
+    )
+
+  def test_relu_zero_scores_break_ties_by_id(self):
+    config, pool, tables = self._setup([-1.0, 0.0, -2.0, 3.0, -1.0, 0.0])
+    index_q = jnp.zeros((1, 2, 8), jnp.bfloat16).at[:, :, 0].set(1.0)
+    blocks = self._select(
+        config, pool, tables, index_q, jnp.array([24], jnp.int32)
+    )
+    np.testing.assert_array_equal(blocks, [[3, 0, 1, 2]])
+
+  def test_early_dense_return_when_all_blocks_fit(self):
+    # One 16-token page holds 4 blocks == topk_blocks: no scoring at all.
+    config, pool, tables = self._setup([1.0] * 4, tables=((2,),))
+    index_q = jnp.ones((3, 2, 8), jnp.bfloat16)
+    blocks = self._select(
+        config, pool, tables, index_q, jnp.array([16, 9, 0], jnp.int32)
+    )
+    np.testing.assert_array_equal(
+        blocks, [[0, 1, 2, 3], [0, 1, -1, -1], [-1, -1, -1, -1]]
+    )
+
+  @parameterized.named_parameters(
+      ("head0_only", (1.0, 0.0), [0, 1, 2, 3]),
+      ("head1_only", (0.0, 1.0), [9, 8, 7, 6]),
+      # Equal default weights; ties are broken towards lower IDs.
+      ("default_weights", None, [0, 9, 1, 8]),
+  )
+  def test_index_weights_select_heads(self, weights, expected):
+    config, pool, tables = self._setup(_HEAD0_SCORES, _HEAD1_SCORES)
+    # Head h of index_q reads channel h of the compressed keys.
+    index_q = jnp.zeros((1, 2, 8), jnp.bfloat16)
+    index_q = index_q.at[0, 0, 0].set(1.0).at[0, 1, 1].set(1.0)
+    index_weights = None
+    if weights is not None:
+      index_weights = jnp.array([weights], jnp.float32)
+    blocks = self._select(
+        config, pool, tables, index_q, jnp.array([41], jnp.int32), index_weights
+    )
+    np.testing.assert_array_equal(blocks, [expected])
+
+  def test_cond_dense_return_when_num_blocks_exceeds_topk(self):
+    # 12 addressable blocks > topk_blocks=4, but every row has at most 4
+    # completed blocks, so the dense `lax.cond` branch returns without scoring.
+    config, pool, tables = self._setup([1.0] * 12)
+    index_q = jnp.ones((3, 2, 8), jnp.bfloat16)
+    blocks = self._select(
+        config, pool, tables, index_q, jnp.array([16, 9, 0], jnp.int32)
+    )
+    np.testing.assert_array_equal(
+        blocks, [[0, 1, 2, 3], [0, 1, -1, -1], [-1, -1, -1, -1]]
+    )
+
+  def test_out_of_range_index_pages_are_never_selected(self):
+    # Pages -1 and 9 (>= 4 index pages) hold blocks 0-3 and 4-7. Their keys
+    # are masked out even though the clamped gather reads real pages, so only
+    # blocks 8 and 9 (page 3, within `complete = 10`) can be selected and the
+    # remaining top-k slots are `-1`.
+    config, pool, tables = self._setup(
+        [9.0] * 8 + [1.0, 2.0, 3.0, 4.0], tables=((-1, 9, 3),)
+    )
+    index_q = jnp.zeros((1, 2, 8), jnp.bfloat16).at[:, :, 0].set(1.0)
+    blocks = self._select(
+        config, pool, tables, index_q, jnp.array([41], jnp.int32)
+    )
+    np.testing.assert_array_equal(blocks, [[9, 8, -1, -1]])
+
+  def test_rope_rotates_index_q_before_scoring(self):
+    # With rope_dim=2 the query `e0` at position p becomes
+    # `(cos p, sin p)`. At p=40, cos < 0 < sin: blocks keyed on channel 0 get
+    # ReLU-zero scores and blocks keyed on channel 1 win, unlike without RoPE.
+    config, pool, tables = self._setup(
+        _HEAD0_SCORES, _HEAD1_SCORES, rope_dim=2
+    )
+    index_q = jnp.zeros((1, 2, 8), jnp.bfloat16).at[0, :, 0].set(1.0)
+    blocks = self._select(
+        config, pool, tables, index_q, jnp.array([41], jnp.int32)
+    )
+    np.testing.assert_array_equal(blocks, [[9, 8, 7, 6]])
 
 
 class ReferenceTest(absltest.TestCase):

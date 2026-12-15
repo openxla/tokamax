@@ -1,0 +1,592 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""Query-selected sparse attention (QSA) composed over Batched RPA.
+
+One `qsa_attention` call:
+
+1. Writes this step's K/V into the main KV pool in Batched RPA's native layout.
+2. Writes newly completed compressed keys to the index pool and recent raw
+   keys to the per-request raw-key ring.
+3. Selects up to `topk_blocks` completed blocks per query token.
+4. Builds a unified dense + sparse virtual page table, in which every query
+   token is an independent `q_len = 1` row over `compress_ratio`-token virtual
+   pages of the main pool.
+5. Runs Batched RPA with `skip_kv_update=True` over the virtual page view.
+"""
+
+import functools
+
+import jax
+import jax.numpy as jnp
+from tokamax._src.ops.batched_rpa.kernel import wrapper as rpa_wrapper
+from tokamax._src.ops.experimental.qsa.common import batch as batch_lib
+from tokamax._src.ops.experimental.qsa.common import config as config_lib
+from tokamax._src.ops.experimental.qsa.index_cache import update as index_lib
+from tokamax._src.ops.experimental.qsa.page_table import virtual_pages
+
+
+def _quantize(x: jax.Array, scale: float, dtype: jnp.dtype) -> jax.Array:
+  info = jnp.finfo(dtype)
+  y = x.astype(jnp.float32) / scale
+  return jnp.clip(y, float(info.min), float(info.max)).astype(dtype)
+
+
+def pack_kv_rows(
+    k: jax.Array,
+    v: jax.Array,
+    *,
+    layout: config_lib.KvRowLayout,
+    kv_dtype: jax.typing.DTypeLike,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
+) -> jax.Array:
+  """Packs per-token K/V into `[num_tokens, *main_pool.shape[2:]]` rows.
+
+  8-bit pools store `clip(x / scale)` cast to `kv_dtype`; wider pools store `x`
+  cast to `kv_dtype` without scaling. Heads are interleaved as
+  `k0, v0, k1, v1, ...` and, for `layout.num_folds > 1`, folded fold-major to
+  match `batched_rpa`'s `fold_kv_cache_head_dim`.
+
+  Args:
+    k: `[num_tokens, num_kv_heads, head_dim]` keys.
+    v: `[num_tokens, num_kv_heads, head_dim]` values.
+    layout: Per-token row layout of the main pool.
+    kv_dtype: Dtype of the main pool.
+    k_scale: Per-tensor key scale (8-bit pools only).
+    v_scale: Per-tensor value scale (8-bit pools only).
+
+  Returns:
+    `[num_tokens, kv_hbm_stride, kv_packing, storage_head_dim]` rows.
+  """
+  kv_dtype = jnp.dtype(kv_dtype)
+  num_tokens = k.shape[0]
+  # `itemsize` rounds sub-byte dtypes (e.g. `int4`) up to one byte; use bits.
+  bits = jax.dtypes.itemsize_bits(kv_dtype)
+  if bits < 8:
+    raise NotImplementedError(f"Unsupported sub-byte KV dtype {kv_dtype}.")
+  if bits == 8:
+    if not jnp.issubdtype(kv_dtype, jnp.floating):
+      raise NotImplementedError(f"Unsupported 8-bit KV dtype {kv_dtype}.")
+    if k_scale is None or v_scale is None:
+      raise ValueError("8-bit KV pools require k_scale and v_scale.")
+    k = _quantize(k, k_scale, kv_dtype)
+    v = _quantize(v, v_scale, kv_dtype)
+  else:
+    k = k.astype(kv_dtype)
+    v = v.astype(kv_dtype)
+
+  num_heads_x2 = 2 * layout.num_kv_heads
+  kv = jnp.stack([k, v], axis=2).reshape(num_tokens, num_heads_x2, -1)
+  folded_dim = layout.folded_head_dim
+  if layout.num_folds > 1:
+    kv = (
+        kv.reshape(num_tokens, num_heads_x2, layout.num_folds, folded_dim)
+        .transpose(0, 2, 1, 3)
+        .reshape(num_tokens, layout.num_rows, folded_dim)
+    )
+  kv = jnp.pad(
+      kv,
+      (
+          (0, 0),
+          (0, layout.kv_hbm_stride * layout.kv_packing - layout.num_rows),
+          (0, layout.storage_head_dim - folded_dim),
+      ),
+  )
+  return kv.reshape(
+      num_tokens,
+      layout.kv_hbm_stride,
+      layout.kv_packing,
+      layout.storage_head_dim,
+  )
+
+
+@jax.named_scope("write_main_kv")
+def _write_main_kv(
+    main_pool: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    block_tables: jax.Array,
+    tokens: batch_lib.TokenMetadata,
+    *,
+    config: config_lib.QsaConfig,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
+) -> jax.Array:
+  """Writes this step's K/V directly into `main_pool` (padding rows dropped).
+
+  Args:
+    main_pool: `[num_pages, page_size, kv_hbm_stride, kv_packing, lanes]` pool.
+    k: `[num_tokens, num_kv_heads, head_dim]` keys.
+    v: `[num_tokens, num_kv_heads, head_dim]` values.
+    block_tables: `int32[num_seqs, pages_per_seq]` physical page table.
+    tokens: Per-token metadata of this step.
+    config: Static `QsaConfig`.
+    k_scale: Per-tensor key scale (8-bit pools only).
+    v_scale: Per-tensor value scale (8-bit pools only).
+
+  Returns:
+    The updated `main_pool`.
+  """
+  num_pages, page_size = main_pool.shape[:2]
+  layout = config_lib.KvRowLayout.from_pool(
+      main_pool.shape, main_pool.dtype, config.num_kv_heads, config.head_dim
+  )
+  rows = pack_kv_rows(
+      k,
+      v,
+      layout=layout,
+      kv_dtype=main_pool.dtype,
+      k_scale=k_scale,
+      v_scale=v_scale,
+  )
+  pages, slots = virtual_pages.physical_slots(
+      block_tables,
+      tokens.req_ids,
+      tokens.positions,
+      tokens.valid,
+      page_size=page_size,
+      num_pages=num_pages,
+  )
+  return main_pool.at[pages, slots].set(rows, mode="drop")
+
+
+@jax.named_scope("select_blocks")
+def select_blocks(
+    index_q: jax.Array,
+    index_pool: jax.Array,
+    seq_lens: jax.Array,
+    query_start_loc: jax.Array,
+    block_tables: jax.Array,
+    tokens: batch_lib.TokenMetadata,
+    distribution: jax.Array | None = None,
+    *,
+    config: config_lib.QsaConfig,
+    index_weights: jax.Array | None = None,
+) -> jax.Array:
+  """Selects up to `topk_blocks` completed blocks per query token.
+
+  This is the single swap point for block selection. A token with causal
+  length `L` may attend the `L // cr` completed blocks. If they all fit in the
+  budget, they are returned in order. Otherwise the blocks are scored as
+  `sum_h w[h] * relu(rope(index_q[h], L - 1) . compressed_k[b])` and the
+  `topk_blocks` best are returned, breaking ties towards lower block IDs.
+
+  The pure-JAX scoring and `lax.top_k` below are a correctness-only v1
+  placeholder. They are meant to be replaced by a fused `lightning_indexer`
+  kernel, without changing this signature. `index_pool` already uses that
+  kernel's `HEAD_ALONG_SUBLANE` bfloat16 key layout (`[num_index_pages,
+  blocks_per_page // 2, 2, index_head_dim]`), so such a backend consumes it as
+  is, together with the per-request `(seq_lens, query_start_loc,
+  block_tables.reshape(-1), distribution)`, `index_q` with RoPE applied,
+  `page_size = blocks_per_page`, `complete_blocks_only=True` and
+  `sorted=False`.
+
+  Args:
+    index_q: `[num_tokens, index_num_heads, index_head_dim]` indexer queries
+      (before RoPE).
+    index_pool: Compressed-key pool `bfloat16[num_index_pages, blocks_per_page
+      // 2, 2, index_head_dim]`.
+    seq_lens: `int32[max_num_seqs]` total KV length of each request.
+    query_start_loc: `int32[max_num_seqs + 1]` cumulative query lengths.
+    block_tables: `int32` index page tables, `[max_num_seqs,
+      index_pages_per_seq]` or flattened.
+    tokens: Per-token metadata of this step.
+    distribution: Optional `int32[3]` Batched RPA distribution, for fused
+      backends. The v1 placeholder ignores it, so `None` is accepted.
+    config: Static `QsaConfig`.
+    index_weights: Optional `[num_tokens, index_num_heads]` per-head weights.
+      `None` uses `config.default_index_scale` for every head.
+
+  Returns:
+    `int32[num_tokens, topk_blocks]` block IDs, `-1` padded.
+  """
+  # Per-request metadata is consumed by fused backends; the v1 placeholder
+  # works on per-token rows.
+  del query_start_loc, distribution
+  tables = batch_lib.reshape_block_tables(block_tables, seq_lens.shape[0])
+  lengths = jnp.maximum(tokens.query_lengths, 0)
+  cr = config.compress_ratio
+  topk = config.topk_blocks
+  num_tokens = index_q.shape[0]
+  complete = lengths // cr
+  cols = jnp.arange(topk, dtype=jnp.int32)[None, :]
+  dense = jnp.where(cols < complete[:, None], cols, -1)
+  num_blocks = tables.shape[1] * 2 * index_pool.shape[1]
+  if num_blocks <= topk:
+    return dense
+
+  def score_row(
+      req_keys: jax.Array,
+      block_page_valid: jax.Array,
+      args: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+  ) -> jax.Array:
+    q_row, w_row, req, length = args
+    keys = req_keys[req].astype(jnp.float32)
+    q_rot = index_lib.apply_rope(
+        q_row, length - 1, rope_dim=config.rope_dim, theta=config.rope_theta
+    )
+    logits = jnp.einsum(
+        "hd,gd->hg", q_rot, keys, precision=jax.lax.Precision.HIGHEST
+    )
+    scores = jnp.sum(jax.nn.relu(logits) * w_row[:, None], axis=0)
+    # Blocks on out-of-range index pages are never selected; if fewer than
+    # `topk` blocks remain, the extra slots come out as `-1` below.
+    visible = (jnp.arange(num_blocks, dtype=jnp.int32) < length // cr) & (
+        block_page_valid[req]
+    )
+    scores = jnp.where(visible, scores, -jnp.inf)
+    values, ids = jax.lax.top_k(scores, topk)
+    return jnp.where(values > -jnp.inf, ids, -1).astype(jnp.int32)
+
+  def scored(_) -> jax.Array:
+    # Only this branch reads compressed keys, so batches where every row is
+    # dense never materialize them.
+    weights = index_weights
+    if weights is None:
+      weights = jnp.full(
+          (num_tokens, config.index_num_heads),
+          config.default_index_scale,
+          jnp.float32,
+      )
+    # Compressed keys of each request, gathered once per request:
+    # `[max_num_seqs, num_blocks, D]`.
+    req_keys = index_lib.gather_compressed_keys(
+        index_pool, tables, config=config
+    )
+    page_valid = (tables >= 0) & (tables < index_pool.shape[0])
+    block_page_valid = jnp.repeat(page_valid, 2 * index_pool.shape[1], axis=1)
+    # Query rows scored per iteration of the pure-JAX block selection.
+    select_batch_size = 8
+    sparse = jax.lax.map(
+        functools.partial(score_row, req_keys, block_page_valid),
+        (index_q, weights.astype(jnp.float32), tokens.req_ids, lengths),
+        batch_size=select_batch_size,
+    )
+    return jnp.where((complete <= topk)[:, None], dense, sparse)
+
+  return jax.lax.cond(
+      jnp.all(complete <= topk), lambda _: dense, scored, None
+  )
+
+
+def chunk_layout(num_tokens: int, chunk_size: int) -> tuple[int, int]:
+  """Returns `(num_chunks, rows_per_chunk)` for the RPA token chunking."""
+  # Row alignment of single-chunk RPA calls.
+  row_alignment = 8
+  if num_tokens <= chunk_size:
+    rows = min(config_lib.align_to(num_tokens, row_alignment), chunk_size)
+    return 1, rows
+  return config_lib.cdiv(num_tokens, chunk_size), chunk_size
+
+
+def chunk_num_active(
+    num_active: jax.Array, num_chunks: int, rows_per_chunk: int
+) -> jax.Array:
+  """Returns `int32[num_chunks]` number of real rows in each chunk."""
+  starts = jnp.arange(num_chunks, dtype=jnp.int32) * rows_per_chunk
+  return jnp.clip(num_active - starts, 0, rows_per_chunk).astype(jnp.int32)
+
+
+@jax.named_scope("qsa_attend")
+def _attend(
+    q: jax.Array,
+    page_indices: jax.Array,
+    kv_lens: jax.Array,
+    num_active: jax.Array,
+    main_pool: jax.Array,
+    *,
+    config: config_lib.QsaConfig,
+    k_scale: float | None,
+    v_scale: float | None,
+    q_scale: float | None = None,
+    quantize_p: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+  """Runs Batched RPA over virtual pages, chunked along query rows.
+
+  Each chunk holds at most `config.chunk_size` rows. This bounds the number of
+  schedule steps per RPA call, which is capped at a fixed multiple of the
+  per-call capacity, until schedule storage is sized dynamically. The main
+  pool is threaded through the chunks as the RPA `kv_cache` carry. Every row
+  is a `q_len = 1` decode row, so only the decode kernel is compiled and run
+  (`decode_only=True`).
+
+  Args:
+    q: `[num_tokens, num_q_heads, head_dim]` queries.
+    page_indices: `int32[num_tokens, num_virtual_cols]` virtual page table.
+    kv_lens: `int32[num_tokens]` virtual KV lengths.
+    num_active: `int32[]` number of real rows (a contiguous prefix).
+    main_pool: Main KV pool.
+    config: Static `QsaConfig`.
+    k_scale: Per-tensor key scale (8-bit pools only).
+    v_scale: Per-tensor value scale (8-bit pools only).
+    q_scale: Optional per-tensor query scale; quantizes queries to the KV dtype
+      inside the kernel.
+    quantize_p: Whether to cast attention probabilities to the KV dtype before
+      the PV matmul.
+
+  Returns:
+    `(out, main_pool)` with padding rows of `out` zeroed.
+  """
+  num_tokens, num_q_heads, head_dim = q.shape
+  num_chunks, rows = chunk_layout(num_tokens, config.chunk_size)
+  pad = num_chunks * rows - num_tokens
+  q = jnp.pad(q, ((0, pad), (0, 0), (0, 0)))
+  page_indices = jnp.pad(page_indices, ((0, pad), (0, 0)))
+  kv_lens = jnp.pad(kv_lens, (0, pad))
+  active_per_chunk = chunk_num_active(num_active, num_chunks, rows)
+
+  virtual_cache = main_pool.reshape(
+      -1, config.compress_ratio, *main_pool.shape[2:]
+  )
+  # `keys`/`values` only carry the logical unfolded shape for validation; with
+  # `skip_kv_update=True` all KV is read from `kv_cache`.
+  dummy_kv = jnp.zeros(
+      (rows, config.num_kv_heads, config.head_dim), main_pool.dtype
+  )
+  cu_q_lens = jnp.arange(rows + 1, dtype=jnp.int32)
+  row_ids = jnp.arange(rows, dtype=jnp.int32)
+  num_virtual_pages = virtual_cache.shape[0]
+
+  @jax.named_scope("run_chunk")
+  def run_chunk(
+      cache: jax.Array,
+      xs: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+  ) -> tuple[jax.Array, jax.Array]:
+    q_c, pages_c, lens_c, n_active = xs
+    active = row_ids < n_active
+    # Rows past `n_active` (outside `distribution`, which must cover a
+    # contiguous active prefix) and active rows without KV get `kv_len = 1` on
+    # page 0, which keeps `kv_len - q_len` non-negative; their outputs are
+    # zeroed below.
+    has_kv = active & (lens_c > 0)
+    lens_c = jnp.where(has_kv, lens_c, 1)
+    # Safety net: the kernel does not bounds-check its HBM page reads, so
+    # clamp pages into the pool even if a caller passes an out-of-range ID.
+    pages_c = jnp.where(
+        has_kv[:, None], jnp.clip(pages_c, 0, num_virtual_pages - 1), 0
+    )
+    distribution = jnp.array([n_active, n_active, n_active], jnp.int32)
+    out_c, cache = rpa_wrapper.ragged_paged_attention(
+        q_c,
+        dummy_kv,
+        dummy_kv,
+        cache,
+        lens_c,
+        pages_c.reshape(-1),
+        cu_q_lens,
+        distribution,
+        sm_scale=config.sm_scale,
+        q_scale=q_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        quantize_p=quantize_p,
+        decode_block_sizes=config.decode_block_sizes,
+        prefill_block_sizes=config.prefill_block_sizes,
+        skip_kv_update=True,
+        decode_only=True,
+        kv_layout=config.kv_layout,
+    )
+    out_c = jnp.where(has_kv[:, None, None], out_c, 0)
+    return cache, out_c
+
+  if num_chunks == 1:
+    virtual_cache, out = run_chunk(
+        virtual_cache, (q, page_indices, kv_lens, active_per_chunk[0])
+    )
+  else:
+    virtual_cache, out = jax.lax.scan(
+        run_chunk,
+        virtual_cache,
+        (
+            q.reshape(num_chunks, rows, num_q_heads, head_dim),
+            page_indices.reshape(num_chunks, rows, -1),
+            kv_lens.reshape(num_chunks, rows),
+            active_per_chunk,
+        ),
+    )
+    out = out.reshape(num_chunks * rows, num_q_heads, head_dim)
+  return out[:num_tokens], virtual_cache.reshape(main_pool.shape)
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=("config", "k_scale", "v_scale", "q_scale", "quantize_p"),
+    donate_argnames=("main_pool", "index_pool", "raw_ring"),
+)
+def qsa_attention(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    index_q: jax.Array,
+    index_k: jax.Array,
+    main_pool: jax.Array,
+    index_pool: jax.Array,
+    raw_ring: jax.Array,
+    seq_lens: jax.Array,
+    query_start_loc: jax.Array,
+    block_tables: jax.Array,
+    distribution: jax.Array | None = None,
+    index_weights: jax.Array | None = None,
+    index_norm_weight: jax.Array | None = None,
+    index_block_tables: jax.Array | None = None,
+    raw_ring_indices: jax.Array | None = None,
+    *,
+    config: config_lib.QsaConfig,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
+    q_scale: float | None = None,
+    quantize_p: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Runs one QSA layer step over a ragged batch of decode/prefill requests.
+
+  `q` and `k` arrive with RoPE already applied; `index_q` and `index_k` arrive
+  without RoPE (it is applied here). The returned `out` is the attention output
+  before any output gating.
+
+  Args:
+    q: `[num_tokens, num_q_heads, head_dim]` attention queries.
+    k: `[num_tokens, num_kv_heads, head_dim]` attention keys of this step.
+    v: `[num_tokens, num_kv_heads, head_dim]` attention values of this step.
+    index_q: `[num_tokens, index_num_heads, index_head_dim]` indexer queries.
+    index_k: `[num_tokens, index_head_dim]` raw indexer keys of this step.
+    main_pool: Donated `HEAD_ALONG_SUBLANE` main KV pool `[num_pages, page_size,
+      kv_hbm_stride, kv_packing, lanes]`, as produced by `batched_rpa`'s
+      `get_kv_cache_shape` (folded for 8-bit dtypes).
+    index_pool: Donated compressed-key pool `bfloat16[num_index_pages,
+      blocks_per_index_page // 2, 2, index_head_dim]`.
+    raw_ring: Donated raw-key ring `bfloat16[num_ring_slots, ring_size,
+      index_head_dim]`, where `ring_size` is a multiple of `compress_ratio` that
+      covers the open block plus any speculative tokens that may be rejected
+      (e.g. `2 * compress_ratio` with up to `compress_ratio - 1` draft tokens).
+    seq_lens: `int32[max_num_seqs]` total KV length of each request, including
+      this step's tokens.
+    query_start_loc: `int32[max_num_seqs + 1]` cumulative query lengths.
+    block_tables: `int32` physical page table, `[max_num_seqs, pages_per_seq]`
+      or flattened.
+    distribution: Optional `int32[3]` Batched RPA distribution. Only
+      `distribution[2]` (the number of active requests) is used. Defaults to
+      `max_num_seqs`.
+    index_weights: Optional `[num_tokens, index_num_heads]` indexer weights.
+      `None` uses `config.default_index_scale` for every head.
+    index_norm_weight: Optional `[index_head_dim]` multiplicative RMSNorm weight
+      of pooled indexer keys (`x * rsqrt(mean(x^2) + eps) * w`). `None` applies
+      no weight.
+    index_block_tables: Optional `int32` index page tables, `[max_num_seqs,
+      index_pages_per_seq]` or flattened. `None` reuses `block_tables`, which
+      requires `blocks_per_index_page == page_size // compress_ratio`.
+    raw_ring_indices: Optional `int32[max_num_seqs]` ring slot of each request.
+      Out-of-range slots drop the request's ring writes. `None` uses slot `r`
+      for request `r`.
+    config: Static `QsaConfig`.
+    k_scale: Python float key scale for 8-bit pools, `None` otherwise.
+    v_scale: Python float value scale for 8-bit pools, `None` otherwise.
+    q_scale: Optional Python float query scale for 8-bit pools. When set,
+      queries are quantized to the KV dtype inside the attention kernel (`clip(q
+      / q_scale)`); `None` keeps queries in their input dtype.
+    quantize_p: Whether to cast attention probabilities to the KV dtype before
+      the PV matmul. Off by default.
+
+  Returns:
+    `(out, main_pool, index_pool, raw_ring)`, where `out` has the shape of `q`
+    and rows past the last real token are zero.
+  """
+  config.validate_inputs(
+      q=q,
+      k=k,
+      v=v,
+      index_q=index_q,
+      index_k=index_k,
+      main_pool=main_pool,
+      index_pool=index_pool,
+      raw_ring=raw_ring,
+      seq_lens=seq_lens,
+      query_start_loc=query_start_loc,
+      block_tables=block_tables,
+      index_block_tables=index_block_tables,
+      raw_ring_indices=raw_ring_indices,
+      index_weights=index_weights,
+      k_scale=k_scale,
+      v_scale=v_scale,
+      q_scale=q_scale,
+      distribution=distribution,
+      index_norm_weight=index_norm_weight,
+  )
+  max_num_seqs = seq_lens.shape[0]
+  tables = batch_lib.reshape_block_tables(block_tables, max_num_seqs)
+  if index_block_tables is None:
+    index_tables = tables
+  else:
+    index_tables = batch_lib.reshape_block_tables(
+        index_block_tables, max_num_seqs
+    )
+  num_seqs = None if distribution is None else distribution[2]
+  tokens = batch_lib.token_metadata(
+      query_start_loc, seq_lens, q.shape[0], num_seqs
+  )
+
+  main_pool = _write_main_kv(
+      main_pool,
+      k,
+      v,
+      tables,
+      tokens,
+      config=config,
+      k_scale=k_scale,
+      v_scale=v_scale,
+  )
+  index_pool, raw_ring = index_lib.update_index_pool(
+      index_pool,
+      raw_ring,
+      index_k,
+      index_tables,
+      tokens,
+      config=config,
+      raw_ring_indices=raw_ring_indices,
+      norm_weight=index_norm_weight,
+  )
+
+  blocks = select_blocks(
+      index_q,
+      index_pool,
+      seq_lens,
+      query_start_loc,
+      index_tables,
+      tokens,
+      distribution,
+      config=config,
+      index_weights=index_weights,
+  )
+  req_tables = tables[tokens.req_ids]
+  query_lengths = tokens.query_lengths
+  page_indices, kv_lens = virtual_pages.build_virtual_page_table(
+      blocks,
+      query_lengths,
+      req_tables,
+      config=config,
+      page_size=main_pool.shape[1],
+  )
+  out, main_pool = _attend(
+      q,
+      page_indices,
+      kv_lens,
+      tokens.num_active,
+      main_pool,
+      config=config,
+      k_scale=k_scale,
+      v_scale=v_scale,
+      q_scale=q_scale,
+      quantize_p=quantize_p,
+  )
+  return out, main_pool, index_pool, raw_ring
