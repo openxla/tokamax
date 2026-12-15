@@ -113,6 +113,7 @@ def _make_config(
       fuse_act=fuse_act,
       size_ep=size_ep,
       size_row_group=routed_rows,
+      precomputed_metadata=False,
   )
   tpu_info = _tpu_info()
   resolved_plan = gmm_plan.ResolvedGmmPlan.create(
@@ -387,6 +388,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         fuse_act=None,
         size_ep=1,
         size_row_group=0,
+        precomputed_metadata=False,
     )
     resolved_fmt = out_format_lib.ResolvedActivationFormat.create(
         None,
@@ -989,6 +991,7 @@ class PrequantizedXConfigTest(parameterized.TestCase):
         fuse_act="silu" if with_w2 else None,
         size_ep=1,
         size_row_group=routed,
+        precomputed_metadata=False,
     )
 
   def test_prequant_config_single_and_fused_w2(self):
