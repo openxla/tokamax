@@ -563,10 +563,23 @@ class PallasMosaicGpuRaggedDot(base.RaggedDot[Config, None]):
 
     if _is_quantized_input(lhs):
       if _input_qtype(lhs) in [jnp.int8, jnp.float8_e4m3fn]:
+        m = lhs.shape[0]
+        # Larger block_m improves utilization on large-M prefill shapes.
+        quant_block_m_choices = (
+            [16, 32, 48, 64]
+            if isinstance(m, int) and m >= 32768
+            else [8, 16, 32]
+        )
+        # Skip block_k values that do not divide the weight quantization tile.
+        quant_block_k_choices = [
+            bk
+            for bk in [128, 256, 512]
+            if scale_tile_shape == 0 or scale_tile_shape % bk == 0
+        ]
         configs = _generate_configs(
             configs,
-            block_m_choices=[8, 16, 32],
-            block_k_choices=[128, 256, 512],
+            block_m_choices=quant_block_m_choices,
+            block_k_choices=quant_block_k_choices,
             num_stages_choices=[2],
             grid_minor_dim_choices=grid_minor_dim_choices,
             grid_tile_width_choices=grid_tile_width_choices,
@@ -574,6 +587,13 @@ class PallasMosaicGpuRaggedDot(base.RaggedDot[Config, None]):
             collective_choices=[False, True],
             post_scale_choices=[False],
         )
+        # Keep cluster_block_m 64-aligned for TMA scale loads (excludes
+        # block_m=48 with collective=True).
+        configs = {
+            c
+            for c in configs
+            if max(c.block_m * (2 if c.collective else 1), 64) % 64 == 0
+        }
     else:
       # Configs for prefill
       configs = _generate_configs(
