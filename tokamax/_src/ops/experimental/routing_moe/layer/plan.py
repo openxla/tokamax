@@ -34,6 +34,7 @@ from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan_lib
+from tokamax._src.ops.experimental.routing_moe.sort import plan as sort_plan_lib
 
 
 def _auto_scatter_dtype(
@@ -79,6 +80,7 @@ class RoutingMoEPlan:
   pack_plan: pack_plan_lib.InputPackPlan | None = None
   combine_plan: combine_plan_lib.OutputReducePlan | None = None
   collective_plan: collective_plan_lib.InputCollectivePlan | None = None
+  sort_plan: sort_plan_lib.RoutingSortPlan | None = None
   # Minimum global tokens to auto-enable quantized activation all-gather.
   quant_gather_min_global_tokens: int | None = None
 
@@ -154,6 +156,7 @@ class ResolvedMoEPlan:
   pack_plan: pack_plan_lib.InputPackPlan | None
   combine_plan: combine_plan_lib.OutputReducePlan | None
   collective_plan: collective_plan_lib.InputCollectivePlan | None
+  sort_plan: sort_plan_lib.RoutingSortPlan | None
 
   @classmethod
   def create(
@@ -238,4 +241,5 @@ class ResolvedMoEPlan:
         pack_plan=plan.pack_plan,
         combine_plan=plan.combine_plan,
         collective_plan=plan.collective_plan,
+        sort_plan=plan.sort_plan,
     )

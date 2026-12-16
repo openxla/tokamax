@@ -311,6 +311,29 @@ class ExtendedTpuInfoTest(parameterized.TestCase):
     self.assertEqual(info_7x.num_vmem_banks, 32)
     self.assertEqual(info_7x.word_bytes, 4)
     self.assertEqual(info_7x.sublane_bytes, 512)
+    self.assertEqual(info_7x.vreg_elems, 1024)
+    self.assertEqual(info_7x.vreg_bytes, 4096)
+    self.assertEqual(info_7x.sparse_core_lanes, 16)
+    self.assertEqual(info_7x.sparse_core_num_cores, 2)
+    self.assertEqual(info_7x.sparse_core_num_subcores, 16)
+    self.assertEqual(info_7x.sparse_core_vmem_bytes, 16 * 1024 * 1024)
+
+    info_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
+    self.assertEqual(info_8t.vreg_elems, 2048)
+    self.assertEqual(info_8t.vreg_bytes, 8192)
+    self.assertEqual(info_8t.sparse_core_lanes, 16)
+    self.assertEqual(info_8t.sparse_core_num_cores, 2)
+    self.assertEqual(info_8t.sparse_core_vmem_bytes, 8 * 1024 * 1024)
+
+    info_v5e = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V5E
+    )
+    self.assertIsNone(info_v5e.sparse_core_lanes)
+    self.assertEqual(info_v5e.sparse_core_num_cores, 0)
+    self.assertEqual(info_v5e.sparse_core_num_subcores, 0)
+    self.assertEqual(info_v5e.sparse_core_vmem_bytes, 0)
 
   def test_get_sublane_tiling_future_generation(self):
     info_7x = extended_tpu_info.ExtendedTpuInfo.from_chip(
