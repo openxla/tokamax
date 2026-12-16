@@ -25,7 +25,10 @@ import numpy as np
 from tokamax._src.ops.batched_rpa.kernel import wrapper
 from tokamax._src.ops.experimental.qsa.common import batch as batch_lib
 from tokamax._src.ops.experimental.qsa.common import config as config_lib
+from tokamax._src.ops.experimental.qsa.group_union import pallas_tc as group_union_lib
+from tokamax._src.ops.experimental.qsa.group_union import spec as group_union_spec
 from tokamax._src.ops.experimental.qsa.layer import qsa
+from tokamax._src.ops.experimental.qsa.test.group_union import reference as group_union_ref
 
 _HEAD_DIM = 256
 _PAGE_SIZE = 8
@@ -279,36 +282,115 @@ class ChunkingTest(parameterized.TestCase):
       )
 
 
+def _fake_group_union(
+    blocks: jax.Array,
+    first_positions: jax.Array,
+    q_lens: jax.Array,
+    *,
+    compress_ratio: int,
+    max_union_blocks: int | None = None,
+    **_,
+) -> group_union_spec.GroupUnionOutput[jax.Array]:
+  """Traceable CPU stand-in for `group_union_pallas_tc` using NumPy oracle."""
+  union_spec = group_union_spec.GroupUnionSpec.create(
+      blocks,
+      first_positions,
+      q_lens,
+      compress_ratio=compress_ratio,
+      max_union_blocks=max_union_blocks,
+  )
+  g, w = union_spec.num_groups, union_spec.max_union_blocks
+  out_shapes = group_union_spec.GroupUnionOutput(
+      union_blocks=jax.ShapeDtypeStruct((g, w), jnp.int32),
+      page_bitmask=jax.ShapeDtypeStruct((g, w), jnp.int32),
+      kv_lens=jax.ShapeDtypeStruct((g,), jnp.int32),
+      union_counts=jax.ShapeDtypeStruct((g,), jnp.int32),
+  )
+
+  def _run(b, fp, ql):
+    out = group_union_ref.group_union_reference(
+        np.asarray(b),
+        np.asarray(fp),
+        np.asarray(ql),
+        compress_ratio=compress_ratio,
+        max_union_blocks=w,
+    )
+    return group_union_spec.GroupUnionOutput(
+        union_blocks=out.union_blocks.astype(np.int32),
+        page_bitmask=out.page_bitmask.astype(np.int32),
+        kv_lens=out.kv_lens.astype(np.int32),
+        union_counts=out.union_counts.astype(np.int32),
+    )
+
+  return jax.pure_callback(_run, out_shapes, blocks, first_positions, q_lens)
+
+
 class _FakeRpa:
   """Stands in for `ragged_paged_attention` and records per-chunk inputs."""
 
-  def __init__(self):
+  def __init__(self, *, echo_q: bool = False):
     self.chunks = []
+    self.calls = []
+    self._echo_q = echo_q
 
   def __call__(
       self, q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, distribution,
       **kwargs,
   ):
-    del k, v, cu_q_lens, kwargs
-    jax.debug.callback(self._record, kv_lens, page_indices, distribution)
+    del k, v
+    bitmask = kwargs.get("page_bitmask")
+    has_bitmask = bitmask is not None
+    static_kwargs = {k: v for k, v in kwargs.items() if k != "page_bitmask"}
+    jax.debug.callback(
+        lambda kl, pi, cql, dist, bm: self._record(
+            kl, pi, cql, dist, bm, has_bitmask, static_kwargs
+        ),
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        bitmask if has_bitmask else jnp.zeros((0,), jnp.int32),
+    )
+    if self._echo_q:
+      n_tok = cu_q_lens[distribution[2]]
+      active = jnp.arange(q.shape[0], dtype=jnp.int32) < n_tok
+      return jnp.where(active[:, None, None], q, jnp.asarray(-999, q.dtype)), (
+          kv_cache
+      )
     return jnp.ones_like(q), kv_cache
 
-  def _record(self, kv_lens, page_indices, distribution):
+  def _record(
+      self,
+      kv_lens,
+      page_indices,
+      cu_q_lens,
+      distribution,
+      bitmask,
+      has_bitmask,
+      kwargs,
+  ):
     self.chunks.append(
         tuple(np.asarray(x) for x in (kv_lens, page_indices, distribution))
     )
+    call = dict(kwargs)
+    call["cu_q_lens"] = np.asarray(cu_q_lens)
+    if has_bitmask:
+      call["page_bitmask"] = np.asarray(bitmask)
+    self.calls.append(call)
 
 
 class AttendTest(parameterized.TestCase):
-  """CPU tests of the RPA call plumbing, with the kernel mocked out."""
+  """CPU tests of the RPA call plumbing, with the kernels mocked out."""
 
   def setUp(self):
     super().setUp()
-    # `qsa_attention` is jitted: drop cached traces so the mock is traced in.
+    # `qsa_attention` is jitted: drop cached traces so the mocks are traced in.
     jax.clear_caches()
 
-  def _patch_rpa(self) -> tuple[_FakeRpa, mock.MagicMock]:
-    fake = _FakeRpa()
+  def _patch_rpa(
+      self, *, echo_q: bool = False
+  ) -> tuple[_FakeRpa, mock.MagicMock]:
+    fake = _FakeRpa(echo_q=echo_q)
     patcher = mock.patch.object(
         wrapper, "ragged_paged_attention", autospec=True, side_effect=fake
     )
@@ -317,6 +399,18 @@ class AttendTest(parameterized.TestCase):
     self.addCleanup(jax.clear_caches)
     self.addCleanup(patcher.stop)
     return fake, rpa
+
+  def _patch_group_union(self) -> mock.MagicMock:
+    patcher = mock.patch.object(
+        group_union_lib,
+        "group_union_pallas_tc",
+        autospec=True,
+        side_effect=_fake_group_union,
+    )
+    gu = patcher.start()
+    self.addCleanup(jax.clear_caches)
+    self.addCleanup(patcher.stop)
+    return gu
 
   @parameterized.named_parameters(
       ("single_chunk", 10, 7, (7,)),
@@ -437,25 +531,37 @@ class AttendTest(parameterized.TestCase):
     np.testing.assert_array_equal(out[[1, 3]], 0)
 
   @parameterized.named_parameters(
-      ("bf16_shared_tables", jnp.bfloat16, False, {}),
+      ("bf16_grouped_default", jnp.bfloat16, False, {}, 16),
+      ("bf16_ungrouped_decode_only", jnp.bfloat16, False, {}, 1),
       (
-          "fp8_index_tables",
+          "fp8_grouped_index_tables",
           jnp.float8_e4m3fn,
           True,
           dict(k_scale=_K_SCALE, v_scale=_V_SCALE, q_scale=0.5),
+          16,
+      ),
+      (
+          "fp8_ungrouped_index_tables",
+          jnp.float8_e4m3fn,
+          True,
+          dict(k_scale=_K_SCALE, v_scale=_V_SCALE, q_scale=0.5),
+          1,
       ),
   )
   def test_qsa_attention_passes_options_through(
-      self, kv_dtype, decoupled, scales
+      self, kv_dtype, decoupled, scales, prefill_group_size
   ):
-    config = dataclasses.replace(_config(1), topk_blocks=8)
+    config = dataclasses.replace(
+        _config(1), topk_blocks=8, prefill_group_size=prefill_group_size
+    )
     shape = wrapper.get_kv_cache_shape(
         _NUM_PAGES, _PAGE_SIZE, 1, _HEAD_DIM, kv_dtype
     )
     rng = np.random.default_rng(0)
     num_tokens = 6
     # Two requests (3 and 2 new tokens) plus one padding row.
-    fake, rpa = self._patch_rpa()
+    fake, _ = self._patch_rpa()
+    gu = self._patch_group_union()
     if decoupled:
       # 8-block index pages under their own tables; request 0 uses ring slot 1.
       blocks_per_page, ring_slot, index_page = 8, 1, 1
@@ -488,9 +594,9 @@ class AttendTest(parameterized.TestCase):
     )
     jax.effects_barrier()
 
-    kwargs = rpa.call_args.kwargs
+    self.assertLen(fake.chunks, 1)
+    kwargs = fake.calls[0]
     self.assertTrue(kwargs["quantize_p"])
-    self.assertTrue(kwargs["decode_only"])
     self.assertEqual(kwargs["q_scale"], scales.get("q_scale"))
     self.assertEqual(kwargs["k_scale"], scales.get("k_scale"))
     self.assertEqual(kwargs["v_scale"], scales.get("v_scale"))
@@ -501,12 +607,168 @@ class AttendTest(parameterized.TestCase):
     ring = np.asarray(raw_ring[ring_slot], np.float32)
     self.assertTrue(np.all(np.any(ring[2:5] != 0, axis=-1)))
     self.assertFalse(np.any(ring[5:] != 0))
-    self.assertLen(fake.chunks, 1)
-    np.testing.assert_array_equal(fake.chunks[0][2], [5, 5, 5])
+    if prefill_group_size == 1:
+      gu.assert_not_called()
+      self.assertTrue(kwargs["decode_only"])
+      self.assertNotIn("page_bitmask", kwargs)
+      np.testing.assert_array_equal(fake.chunks[0][2], [5, 5, 5])
+    else:
+      self.assertFalse(kwargs["decode_only"])
+      self.assertTrue(kwargs["use_causal_mask"])
+      self.assertIn("page_bitmask", kwargs)
+      self.assertEqual(
+          kwargs["page_bitmask"].shape, (2 * config.effective_max_union_blocks,)
+      )
+      np.testing.assert_array_equal(fake.chunks[0][2], [0, 0, 2])
     np.testing.assert_array_equal(out[:5], 1)
     np.testing.assert_array_equal(out[5:], 0)
     # This step's keys landed in the main pool.
     self.assertTrue(np.any(np.asarray(main_pool, np.float32) != 0))
+
+  @parameterized.named_parameters(
+      ("multi_token_dynamic_cond", 4, [0, 1, 2], 2, False),
+      ("single_token_static_shortcut", 1, [0, 1, 1], 1, True),
+  )
+  def test_qsa_attention_grouped_config_routes_all_decode_to_decode_branch(
+      self, num_tokens, qsl, num_active, expect_static_skip
+  ):
+    config = dataclasses.replace(
+        _config(1), topk_blocks=8, prefill_group_size=16
+    )
+    shape = wrapper.get_kv_cache_shape(
+        _NUM_PAGES, _PAGE_SIZE, 1, _HEAD_DIM, jnp.bfloat16
+    )
+    rng = np.random.default_rng(1)
+    fake, _ = self._patch_rpa()
+    gu = self._patch_group_union()
+    out, _, _, _ = qsa.qsa_attention(
+        jnp.asarray(rng.normal(size=(num_tokens, 4, _HEAD_DIM)), jnp.bfloat16),
+        jnp.asarray(rng.normal(size=(num_tokens, 1, _HEAD_DIM)), jnp.bfloat16),
+        jnp.asarray(rng.normal(size=(num_tokens, 1, _HEAD_DIM)), jnp.bfloat16),
+        jnp.asarray(rng.normal(size=(num_tokens, 4, 128)), jnp.bfloat16),
+        jnp.asarray(rng.normal(size=(num_tokens, 128)), jnp.bfloat16),
+        jnp.zeros(shape, jnp.bfloat16),
+        jnp.zeros((_NUM_PAGES, 1, 2, 128), jnp.bfloat16),
+        jnp.zeros((2, 8, 128), jnp.bfloat16),
+        jnp.array([5, 3], jnp.int32),
+        jnp.array(qsl, jnp.int32),
+        jnp.array([[0, 1], [2, 3]], jnp.int32),
+        jnp.array([num_active, num_active, num_active], jnp.int32),
+        config=config,
+    )
+    jax.effects_barrier()
+    self.assertLen(fake.chunks, 1)
+    if expect_static_skip:
+      gu.assert_not_called()
+    self.assertTrue(fake.calls[0]["decode_only"])
+    self.assertNotIn("page_bitmask", fake.calls[0])
+    # `run_decode` pads `kv_lens` to a multiple of 8 (`8` rows).
+    self.assertEqual(fake.chunks[0][0].shape, (8,))
+    np.testing.assert_array_equal(
+        fake.chunks[0][2], [num_active, num_active, num_active]
+    )
+    np.testing.assert_array_equal(out[:num_active], 1)
+    np.testing.assert_array_equal(out[num_active:], 0)
+
+  @parameterized.named_parameters(
+      ("single_chunk", None, (3,)),
+      # 5 max groups split into 3 chunks of 2 (2 active, 1 active, 0 active).
+      ("multi_chunk_with_empty_tail", 2, (2, 1, 0)),
+  )
+  def test_attend_grouped_chunks_and_clips_pages(
+      self, prefill_chunk_groups, expected_active
+  ):
+    config = dataclasses.replace(
+        _config(1),
+        topk_blocks=8,
+        prefill_group_size=4,
+        max_union_blocks=8,
+        prefill_chunk_groups=prefill_chunk_groups,
+    )
+    shape = wrapper.get_kv_cache_shape(
+        _NUM_PAGES, _PAGE_SIZE, 1, _HEAD_DIM, jnp.bfloat16
+    )
+    main_pool = jnp.zeros(shape, jnp.bfloat16)
+    num_virtual_pages = _NUM_PAGES * _PAGE_SIZE // config.compress_ratio
+    # 1 decode + 1 prefill of 6 tokens (splits into groups of 1, 4, 2) + pad.
+    # `max_num_groups(14, 2, 4) = 5` gives 3 active and 2 padding groups.
+    num_tokens = 14
+    groups = batch_lib.group_metadata(
+        jnp.array([0, 1, 7], jnp.int32),
+        jnp.array([5, 10], jnp.int32),
+        num_tokens=num_tokens,
+        group_size=4,
+    )
+    num_groups = groups.q_lens.shape[0]
+    width = config.effective_max_union_blocks
+    q = jnp.broadcast_to(
+        jnp.arange(1, num_tokens + 1, dtype=jnp.bfloat16)[:, None, None],
+        (num_tokens, 4, _HEAD_DIM),
+    )
+    base_pages = np.array(
+        [-2, num_virtual_pages + 5, 3, 1, 0, 0, 0, 0], np.int32
+    )
+    page_indices = (
+        base_pages[None, :] + np.arange(num_groups, dtype=np.int32)[:, None]
+    )
+    bitmask = np.arange(1, num_groups + 1, dtype=np.int32)[:, None] * np.ones(
+        (1, width), np.int32
+    )
+    # Group 1 has `kv_len=2 < q_len=4` to verify `maximum(kv_lens, q_lens)`.
+    kv_lens = jnp.array([8, 2, 8, 0, 0], jnp.int32)
+    fake, _ = self._patch_rpa(echo_q=True)
+
+    # pylint: disable-next=protected-access  # Unit under test.
+    out, pool = qsa._attend_grouped(
+        q,
+        jnp.asarray(page_indices, jnp.int32),
+        jnp.asarray(bitmask, jnp.int32),
+        kv_lens,
+        groups,
+        jnp.int32(7),
+        main_pool,
+        config=config,
+        k_scale=None,
+        v_scale=None,
+    )
+    jax.effects_barrier()
+
+    self.assertEqual(pool.shape, main_pool.shape)
+    prefill = config.effective_prefill_block_sizes
+    want_unused_decode = dataclasses.replace(
+        config.decode_block_sizes,
+        bq_sz=1,
+        bq_c_sz=1,
+        bkv_sz=512,  # Matches prefill.bkv_sz.
+        batch_size=1,
+    )
+    # Every group is a MIXED sequence, so no chunk has decode sequences.
+    got_dists = [tuple(int(x) for x in dist) for _, _, dist in fake.chunks]
+    self.assertEqual(got_dists, [(0, 0, n) for n in expected_active])
+    clipped = np.clip(page_indices, 0, num_virtual_pages - 1)
+    want_kv_lens = np.array([8, 4, 8, 0, 0], np.int32)
+    want_q_lens = np.asarray(groups.q_lens)
+    offset = 0
+    for (lens, pages, dist), call in zip(fake.chunks, fake.calls, strict=True):
+      self.assertFalse(call["decode_only"])
+      self.assertTrue(call["use_causal_mask"])
+      self.assertEqual(call["prefill_block_sizes"], prefill)
+      self.assertEqual(call["decode_block_sizes"], want_unused_decode)
+      n_active = int(dist[2])
+      end = offset + n_active
+      np.testing.assert_array_equal(lens[:n_active], want_kv_lens[offset:end])
+      np.testing.assert_array_equal(
+          call["cu_q_lens"][: n_active + 1],
+          np.concatenate([[0], np.cumsum(want_q_lens[offset:end])]),
+      )
+      pages_2d = pages.reshape(-1, width)
+      bm_2d = call["page_bitmask"].reshape(-1, width)
+      np.testing.assert_array_equal(pages_2d[:n_active], clipped[offset:end])
+      np.testing.assert_array_equal(bm_2d[:n_active], bitmask[offset:end])
+      self.assertTrue(np.all((pages >= 0) & (pages < num_virtual_pages)))
+      offset = end
+    np.testing.assert_array_equal(out[:7], q[:7])
+    np.testing.assert_array_equal(out[7:], 0)
 
 
 if __name__ == "__main__":
