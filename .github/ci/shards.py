@@ -741,6 +741,15 @@ SHARDS: ShardMap = {
         minutes=1,
         compat_minutes=1,
     ),
+    'experimental-qsa-group-union': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/qsa/test/group_union/spec_test.py',
+            'tokamax/_src/ops/experimental/qsa/test/group_union/pallas_tc_primitives_test.py',
+            'tokamax/_src/ops/experimental/qsa/test/group_union/pallas_tc_test.py',
+        ),
+        minutes=4,
+        compat_minutes=2,
+    ),
     'experimental-ragged-causal-conv1d': Spec(
         paths=(
             'tokamax/_src/ops/experimental/ragged_causal_conv1d/causal_conv1d_test.py',

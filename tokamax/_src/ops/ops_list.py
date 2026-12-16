@@ -984,11 +984,10 @@ OPS: tuple[Op, ...] = (
         name="qsa",
         apis=(),
         impls=(
-            # TODO: Retarget to pallas_tc.py once the kernel lands.
             Impl(
                 name="group_union_mosaic_tpu",
                 backend=MOSAIC_TPU,
-                module="_src/ops/experimental/qsa/group_union/spec.py",
+                module="_src/ops/experimental/qsa/group_union/pallas_tc.py",
             ),
         ),
     ),
