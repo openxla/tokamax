@@ -35,6 +35,7 @@ from tokamax._src.ops.experimental.routing_moe.layer import modular
 from tokamax._src.ops.experimental.routing_moe.layer import monolithic
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan_lib
+from tokamax._src.ops.experimental.routing_moe.sort import plan as sort_plan_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_hlo
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
@@ -615,6 +616,9 @@ class MoEAotUnitTest(parameterized.TestCase):
             gmm_plan=gmm_plan_lib.RoutingGmmPlan(tile_m=32),
             pack_plan=pack_plan_lib.InputPackPlan(tile_rows=16),
             combine_plan=combine_plan_lib.OutputReducePlan(tokens_per_batch=16),
+            sort_plan=sort_plan_lib.RoutingSortPlan(
+                sort_backend=sort_plan_lib.RoutingSortBackend.ALL_PAIRS
+            ),
         )
     )
     self.assertIn("tpu_custom_call", lowered.as_text("hlo"))
@@ -635,6 +639,19 @@ class MoEAotUnitTest(parameterized.TestCase):
               remote_scatter=remote_scatter,
               combine_plan=combine_plan_lib.OutputReducePlan(
                   num_input_buffers=1
+              ),
+          )
+      )
+
+    with self.assertRaisesRegex(ValueError, "FUSED_MXU histogram requires"):
+      _lower(
+          moe_plan_lib.RoutingMoEPlan(
+              remote_scatter=remote_scatter,
+              sort_plan=sort_plan_lib.RoutingSortPlan(
+                  sort_backend=sort_plan_lib.RoutingSortBackend.XLA,
+                  histogram_backend=(
+                      sort_plan_lib.RoutingHistogramBackend.FUSED_MXU
+                  ),
               ),
           )
       )

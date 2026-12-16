@@ -913,25 +913,47 @@ def _resolve_dtypes(
   return matmul_dtype, acc_dtype, x_quant_block_size
 
 
+def should_use_live_group_walk(
+    plan: RoutingGmmPlan | None,
+    *,
+    size_out_m: int,
+    num_global_groups: int,
+) -> bool:
+  """Returns whether metadata walks only the groups with rows.
+
+  Args:
+    plan: Optional GMM plan override, or `None` to fall back to the
+      `size_out_m < num_global_groups` heuristic.
+    size_out_m: Total routed rows across shards (`num_tokens * topk`).
+    num_global_groups: Total global expert groups.
+  """
+  if plan is not None and plan.live_group_walk is not None:
+    return plan.live_group_walk
+  # The walk pays off while most of this shard's groups are empty.
+  # size_out_m counts the routed rows of all shards, i.e. (token, pick)
+  # pairs, num_tokens * top-k. A shard gets size_out_m * group_size /
+  # num_global_groups of them on average, which is fewer than its
+  # group_size groups exactly when size_out_m < num_global_groups, under TP
+  # or EP alike. This also keeps row_group, one int32 per routed row in
+  # SMEM, small.
+  return size_out_m < num_global_groups
+
+
 def _resolve_live_group_walk(
     plan: RoutingGmmPlan, *, spec: gmm_spec_lib.RoutingGmmSpec
 ) -> bool:
   """Resolves whether metadata walks only the groups with rows."""
-  live_group_walk = plan.live_group_walk
-  if live_group_walk is None:
-    # The walk pays off while most of this shard's groups are empty.
-    # size_out_m counts the routed rows of all shards, i.e. (token, pick)
-    # pairs, num_tokens * top-k. A shard gets size_out_m * group_size /
-    # num_global_groups of them on average, which is fewer than its
-    # group_size groups exactly when size_out_m < num_global_groups, under TP
-    # or EP alike. This also keeps row_group, one int32 per routed row in
-    # SMEM, small.
-    return spec.size_row_group > 0 and spec.size_out_m < spec.num_global_groups
-  if not live_group_walk:
+  if not should_use_live_group_walk(
+      plan,
+      size_out_m=spec.size_out_m,
+      num_global_groups=spec.num_global_groups,
+  ):
     return False
-  if not spec.size_row_group:
+  if spec.size_row_group > 0:
+    return True
+  if plan.live_group_walk:
     raise ValueError("live_group_walk requires the row_group input.")
-  return True
+  return False
 
 
 def _resolve_stash(
