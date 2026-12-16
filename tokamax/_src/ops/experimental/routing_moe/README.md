@@ -84,6 +84,11 @@ routing_moe/
 │   ├── modular.py: Modular MoE entry point for pre-computed top-k routing.
 │   ├── monolithic.py: Monolithic MoE entry point computing routing + MoE.
 │   └── plan.py: Tunable MoE execution parameters with no impact on outputs.
+├── sort/
+│   ├── config.py: Compile-time static configuration object.
+│   ├── kernel.py: Routing sort and expert-count kernels.
+│   ├── plan.py: Tunable execution parameters and hardware-derived heuristics.
+│   └── spec.py: Validated problem specification of routing_sort.
 └── test/
     ├── ast/
     │   ├── ast_test_lib.py: Shared source discovery and AST helpers.

@@ -130,6 +130,42 @@ class ExtendedTpuInfo:
     """The byte size of one vector register sublane."""
     return self.word_bytes * self.num_lanes
 
+  @property
+  def vreg_elems(self) -> int:
+    """The number of 32-bit elements in one vector register."""
+    return self.num_sublanes * self.num_lanes
+
+  @property
+  def vreg_bytes(self) -> int:
+    """The byte size of one vector register."""
+    return self.vreg_elems * self.word_bytes
+
+  @property
+  def sparse_core_lanes(self) -> int | None:
+    """SparseCore vector lane count, or `None` if absent on this chip."""
+    sc = self.tpu_info.sparse_core
+    return None if sc is None else sc.num_lanes
+
+  @property
+  def sparse_core_num_cores(self) -> int:
+    """Number of SparseCores per logical TensorCore (`0` if absent)."""
+    sc = self.tpu_info.sparse_core
+    return 0 if sc is None else sc.num_cores
+
+  @property
+  def sparse_core_num_subcores(self) -> int:
+    """Number of SparseCore subcores per SparseCore (`0` if absent)."""
+    sc = self.tpu_info.sparse_core
+    return 0 if sc is None else sc.num_subcores
+
+  @property
+  def sparse_core_vmem_bytes(self) -> int:
+    """Total SparseCore subcore VMEM bytes per logical TensorCore."""
+    sc = self.tpu_info.sparse_core
+    if sc is None:
+      return 0
+    return sc.num_cores * sc.num_subcores * sc.vmem_capacity_bytes
+
   def get_sublane_tiling(self, dtype: jax.typing.DTypeLike) -> int:
     """Returns the hardware 2nd-minor sublane tiling for `dtype`."""
     resolved_dtype = jnp.dtype(dtype)
@@ -147,11 +183,8 @@ class ExtendedTpuInfo:
     # - TPU >= 8: SparseCore subcore SPMEM mirrored in TensorCore VMEM (e.g.
     #   2 MiB on 8i, 8 MiB on 8t).
     if self.generation >= 8:
-      sc = self.tpu_info.sparse_core
-      if sc is None:
-        return 0
-      return sc.num_cores * sc.num_subcores * sc.vmem_capacity_bytes
-    return 16 * self.num_sublanes * self.sublane_bytes
+      return self.sparse_core_vmem_bytes
+    return 16 * self.vreg_bytes
 
   @property
   def vmem_budget_bytes(self) -> int:
