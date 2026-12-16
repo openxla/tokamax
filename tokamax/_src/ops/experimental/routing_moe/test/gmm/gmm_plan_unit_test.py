@@ -2133,8 +2133,14 @@ class PrefetchedXTest(parameterized.TestCase):
           expected=True,
       ),
       dict(
-          testcase_name="above_threshold",
-          num_tokens=17,
+          testcase_name="medium_batch_fits_vmem",
+          num_tokens=256,
+          routed=True,
+          expected=True,
+      ),
+      dict(
+          testcase_name="large_batch_exceeds_vmem",
+          num_tokens=8192,
           routed=True,
           expected=False,
       ),
@@ -2162,6 +2168,98 @@ class PrefetchedXTest(parameterized.TestCase):
   def test_prefetched_x_disabled_when_smem_indices_disabled(self) -> None:
     custom_plan = gmm_plan.RoutingGmmPlan(smem_indices=False)
     self.assertFalse(_resolve(8, custom_plan).prefetched_x)
+
+  def test_prefetched_x_not_auto_expanded_with_explicit_vmem_limit(
+      self,
+  ) -> None:
+    budget = _tpu_info().vmem_budget_bytes
+    custom_plan = gmm_plan.RoutingGmmPlan(vmem_limit_bytes=budget)
+    self.assertTrue(_resolve(8, custom_plan).prefetched_x)
+    self.assertFalse(_resolve(256, custom_plan).prefetched_x)
+
+  def test_prefetched_x_preserves_tiling_and_fusion(self) -> None:
+    expanded = []
+    skipped = []
+    for num_tokens in (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192):
+      auto = _resolve(num_tokens)
+      base = _resolve(num_tokens, gmm_plan.RoutingGmmPlan(prefetched_x=False))
+      if auto.prefetched_x:
+        expanded.append(num_tokens)
+        self.assertEqual(auto.fuse_up_and_down, base.fuse_up_and_down)
+        self.assertEqual(auto.tile_m, base.tile_m)
+        self.assertEqual(auto.tile_k, base.tile_k)
+        self.assertEqual(auto.tile_k2, base.tile_k2)
+        self.assertEqual(auto.tile_n, base.tile_n)
+        self.assertEqual(auto.num_w_buffers, base.num_w_buffers)
+        self.assertEqual(auto.num_xo_buffers, base.num_xo_buffers)
+      else:
+        skipped.append(num_tokens)
+    self.assertNotEmpty(expanded)
+    self.assertNotEmpty(skipped)
+
+  def test_prefetched_x_preserves_v8_xo_buffers(self) -> None:
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
+    for num_tokens in (256, 1024, 4096, 8192, 16384):
+      auto = _resolve(
+          num_tokens, with_down=True, tpu_info=tpu_8t, remote_scatter=True
+      )
+      base = _resolve(
+          num_tokens,
+          gmm_plan.RoutingGmmPlan(prefetched_x=False),
+          with_down=True,
+          tpu_info=tpu_8t,
+          remote_scatter=True,
+      )
+      self.assertGreaterEqual(auto.num_xo_buffers, base.num_xo_buffers)
+
+  def test_prefetched_x_skipped_when_xo_buffers_would_shrink(self) -> None:
+    tpu_8i = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8I
+    )
+    out_fmt = out_format_lib.ActivationFormat(dtype=jnp.bfloat16)
+
+    def _resolve_case(prefetched_x: bool | None) -> gmm_plan.ResolvedGmmPlan:
+      # Pin tiling/fusion so the tighter VMEM limit with prefetched_x only
+      # reduces grown activation buffers; auto-expansion must decline it.
+      return _resolve(
+          2048,
+          gmm_plan.RoutingGmmPlan(
+              tile_m=128,
+              tile_k=2560,
+              tile_k2=768,
+              tile_n=2560,
+              num_w_buffers=2,
+              fuse_up_and_down=True,
+              smem_indices=True,
+              vmem_usage_fraction=0.15,
+              prefetched_x=prefetched_x,
+          ),
+          with_down=True,
+          ep_size=4,
+          top_k=8,
+          num_experts=512,
+          size_k=2560,
+          size_k2=768,
+          w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+          out_format=out_fmt,
+          tpu_info=tpu_8i,
+          remote_scatter=True,
+      )
+
+    base = _resolve_case(False)
+    forced = _resolve_case(True)
+    auto = _resolve_case(None)
+    self.assertEqual(forced.tile_m, base.tile_m)
+    self.assertEqual(forced.tile_k, base.tile_k)
+    self.assertEqual(forced.tile_k2, base.tile_k2)
+    self.assertEqual(forced.tile_n, base.tile_n)
+    self.assertEqual(forced.num_w_buffers, base.num_w_buffers)
+    self.assertEqual(forced.fuse_up_and_down, base.fuse_up_and_down)
+    self.assertLess(forced.num_xo_buffers, base.num_xo_buffers)
+    self.assertFalse(auto.prefetched_x)
+    self.assertEqual(auto.num_xo_buffers, base.num_xo_buffers)
 
   @parameterized.parameters((32, True), (8, False))
   def test_explicit_prefetched_x_is_kept(

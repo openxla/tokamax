@@ -73,7 +73,7 @@ class RoutingGmmPlan:
   smem_indices: bool | None = None
   # Scan ahead in weight BufferedRefs to deduplicate consecutive expert tiles.
   weight_lookahead: bool | None = None
-  # Keep small x in VMEM outside the kernel so rows gather in VMEM.
+  # Keep x in VMEM outside the kernel when it fits so rows gather in VMEM.
   prefetched_x: bool | None = None
 
   # Meta tuning fields that influence how other tuning fields are chosen.
@@ -212,6 +212,24 @@ def _resolve_smem_indices(
   return sum(allocs.values()) <= tpu_info.smem_budget_bytes
 
 
+def _can_prefetch_x(
+    plan: RoutingGmmPlan,
+    *,
+    spec: gmm_spec_lib.RoutingGmmSpec,
+    smem_indices: bool,
+) -> bool:
+  """Returns whether `x` satisfies structural requirements for VMEM gather."""
+  x, gather = spec.x, spec.gather
+  return (
+      gather is not None
+      and gather.remote_axis is None
+      and smem_indices
+      and not isinstance(x.quant, tensor_spec.LaneStridedQuantSpec)
+      and x.row_size > 0
+      and (plan.tile_k is None or plan.tile_k == spec.size_k)
+  )
+
+
 def _resolve_prefetched_x(
     plan: RoutingGmmPlan,
     *,
@@ -219,16 +237,8 @@ def _resolve_prefetched_x(
     smem_indices: bool,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> bool:
-  """Resolves whether `x` is constrained to VMEM for in-VMEM gathering."""
-  x, gather = spec.x, spec.gather
-  has_local_gather = gather is not None and gather.remote_axis is None
-  can_prefetch_x = (
-      has_local_gather
-      and smem_indices
-      and not isinstance(x.quant, tensor_spec.LaneStridedQuantSpec)
-      and x.row_size > 0
-      and (plan.tile_k is None or plan.tile_k == spec.size_k)
-  )
+  """Resolves initial `prefetched_x` before budget-aware expansion."""
+  can_prefetch_x = _can_prefetch_x(plan, spec=spec, smem_indices=smem_indices)
   if plan.prefetched_x is not None:
     if plan.prefetched_x and not can_prefetch_x:
       raise ValueError(
@@ -236,7 +246,20 @@ def _resolve_prefetched_x(
           " non-empty x without LaneStrided quantization, and untiled K."
       )
     return plan.prefetched_x
-  return can_prefetch_x and x.row_size <= 2 * tpu_info.num_sublanes
+  return can_prefetch_x and spec.x.row_size <= 2 * tpu_info.num_sublanes
+
+
+def _prefetched_x_vmem_limit(
+    spec: gmm_spec_lib.RoutingGmmSpec,
+    *,
+    vmem_budget: int,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> int:
+  """Returns scoped VMEM limit leaving headroom for XLA to stage `x` in VMEM."""
+  sublanes = tpu_info.num_sublanes
+  padded_m = pl.cdiv(spec.x.row_size, sublanes) * sublanes
+  x_bytes = padded_m * spec.x.num_physical_chunks * tpu_info.sublane_bytes
+  return (vmem_budget - 2 * x_bytes) & ~4095
 
 
 def _resolve_vmem_limit_bytes(
@@ -249,11 +272,10 @@ def _resolve_vmem_limit_bytes(
   """Resolves the kernel VMEM limit in bytes."""
   vmem_budget = tpu_info.vmem_budget_bytes
   if prefetched_x and plan.vmem_limit_bytes is None:
-    sublanes = tpu_info.num_sublanes
-    padded_m = pl.cdiv(spec.x.row_size, sublanes) * sublanes
-    x_bytes = padded_m * spec.x.num_physical_chunks * tpu_info.sublane_bytes
     # Leave headroom outside scoped VMEM so XLA can stage `x` in VMEM.
-    return (vmem_budget - 2 * x_bytes) & ~4095
+    return _prefetched_x_vmem_limit(
+        spec, vmem_budget=vmem_budget, tpu_info=tpu_info
+    )
   return min(plan.vmem_limit_bytes or vmem_budget, vmem_budget)
 
 
@@ -389,11 +411,8 @@ class ResolvedGmmPlan:
         if plan.vmem_usage_fraction is None
         else plan.vmem_usage_fraction
     )
-    vmem_limit_bytes = _resolve_vmem_limit_bytes(
-        plan, spec=spec, prefetched_x=prefetched_x, tpu_info=tpu_info
-    )
-    effective_vmem_limit_bytes = int(vmem_usage_fraction * vmem_limit_bytes)
-    tiling, fuse_up_and_down = resolve_tiling_and_fusion(
+    resolve_tiling = functools.partial(
+        resolve_tiling_and_fusion,
         plan,
         defaults=defaults,
         spec=spec,
@@ -403,8 +422,14 @@ class ResolvedGmmPlan:
         out_quant=out_format.quant,
         num_stash_buffers=num_stash_buffers,
         stash_dtype=stash_dtype,
-        vmem_limit_bytes=effective_vmem_limit_bytes,
         tpu_info=tpu_info,
+    )
+    vmem_limit_bytes = _resolve_vmem_limit_bytes(
+        plan, spec=spec, prefetched_x=prefetched_x, tpu_info=tpu_info
+    )
+    effective_vmem_limit_bytes = int(vmem_usage_fraction * vmem_limit_bytes)
+    tiling, fuse_up_and_down = resolve_tiling(
+        vmem_limit_bytes=effective_vmem_limit_bytes
     )
     if not fuse_up_and_down and plan.w2_matmul_dtype is not None:
       raise ValueError("w2_matmul_dtype requires fuse_up_and_down=True.")
@@ -430,24 +455,39 @@ class ResolvedGmmPlan:
         tile_m=tiling.tile_m,
         num_w_buffers=tiling.num_w_buffers,
     )
+    grow_xo = functools.partial(
+        _grow_num_xo_buffers,
+        plan,
+        defaults=defaults,
+        tiling=tiling,
+        matmul_dtype=matmul_dtype,
+        w2_matmul_dtype=w2_matmul_dtype,
+        acc_dtype=acc_dtype,
+        num_stash_buffers=num_stash_buffers,
+        stash_dtype=stash_dtype,
+        fuse_up_and_down=fuse_up_and_down,
+        smem_indices=smem_indices,
+        spec=spec,
+        out_format=out_format,
+        tpu_info=tpu_info,
+    )
     num_xo_buffers = tiling.num_xo_buffers
     if spec.w2 is None or fuse_up_and_down:
-      num_xo_buffers = _grow_num_xo_buffers(
-          plan,
-          defaults=defaults,
-          tiling=tiling,
-          matmul_dtype=matmul_dtype,
-          w2_matmul_dtype=w2_matmul_dtype,
-          acc_dtype=acc_dtype,
-          num_stash_buffers=num_stash_buffers,
-          stash_dtype=stash_dtype,
-          fuse_up_and_down=fuse_up_and_down,
-          smem_indices=smem_indices,
-          spec=spec,
-          out_format=out_format,
-          vmem_limit_bytes=effective_vmem_limit_bytes,
-          tpu_info=tpu_info,
-      )
+      num_xo_buffers = grow_xo(vmem_limit_bytes=effective_vmem_limit_bytes)
+    prefetched_x, vmem_limit_bytes = _try_expand_prefetched_x(
+        plan,
+        spec=spec,
+        tpu_info=tpu_info,
+        vmem_usage_fraction=vmem_usage_fraction,
+        smem_indices=smem_indices,
+        prefetched_x=prefetched_x,
+        vmem_limit_bytes=vmem_limit_bytes,
+        tiling=tiling,
+        fuse_up_and_down=fuse_up_and_down,
+        num_xo_buffers=num_xo_buffers,
+        resolve_tiling=resolve_tiling,
+        grow_xo=grow_xo,
+    )
     return cls(
         tile_m=tiling.tile_m,
         tile_k=tiling.tile_k,
@@ -504,6 +544,49 @@ class Tiling:
   bucket_base: int
   num_xo_buffers: int
   num_w_buffers: int
+
+
+def _try_expand_prefetched_x(
+    plan: RoutingGmmPlan,
+    *,
+    spec: gmm_spec_lib.RoutingGmmSpec,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+    vmem_usage_fraction: float,
+    smem_indices: bool,
+    prefetched_x: bool,
+    vmem_limit_bytes: int,
+    tiling: Tiling,
+    fuse_up_and_down: bool,
+    num_xo_buffers: int,
+    resolve_tiling: Callable[..., tuple[Tiling, bool]],
+    grow_xo: Callable[..., int],
+) -> tuple[bool, int]:
+  """Keeps larger `x` in VMEM when 2x headroom preserves tiling and buffers."""
+  if (
+      plan.prefetched_x is not None
+      or plan.vmem_limit_bytes is not None
+      or prefetched_x
+      or tiling.tile_k != spec.size_k
+      or not _can_prefetch_x(plan, spec=spec, smem_indices=smem_indices)
+  ):
+    return prefetched_x, vmem_limit_bytes
+  cand_limit = _prefetched_x_vmem_limit(
+      spec, vmem_budget=tpu_info.vmem_budget_bytes, tpu_info=tpu_info
+  )
+  cand_eff = int(vmem_usage_fraction * cand_limit)
+  if cand_eff <= 0:
+    return prefetched_x, vmem_limit_bytes
+  try:
+    cand_tiling, cand_fused = resolve_tiling(vmem_limit_bytes=cand_eff)
+  except ValueError:
+    return prefetched_x, vmem_limit_bytes
+  if cand_tiling != tiling or cand_fused != fuse_up_and_down:
+    return prefetched_x, vmem_limit_bytes
+  if (spec.w2 is None or fuse_up_and_down) and grow_xo(
+      vmem_limit_bytes=cand_eff
+  ) < num_xo_buffers:
+    return prefetched_x, vmem_limit_bytes
+  return True, cand_limit
 
 
 def resolve_tiling_and_fusion(

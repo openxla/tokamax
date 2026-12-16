@@ -1079,7 +1079,15 @@ class PrequantizedXConfigTest(parameterized.TestCase):
     )
     assert prefill_cfg.compute2 is not None
     self.assertEqual(prefill_cfg.x.mode, gmm_config.RoutingMode.LOCAL)
-    self.assertEqual(prefill_cfg.x.memory_space, pltpu.HBM)
+    self.assertEqual(prefill_cfg.x.memory_space, pltpu.VMEM)
+    large_spec = self._make_prequant_spec(16384, with_w2=True)
+    large_plan = gmm_plan.ResolvedGmmPlan.create(
+        None, spec=large_spec, out_format=out_fmt, tpu_info=tpu
+    )
+    large_cfg = gmm_config.RoutingGmmConfig.create(
+        spec=large_spec, out_format=out_fmt, plan=large_plan, tpu_info=tpu
+    )
+    self.assertEqual(large_cfg.x.memory_space, pltpu.HBM)
     self.assertEqual(
         prefill_cfg.compute2.matmul_mode, gmm_config.MatmulMode.QUANTIZED
     )
