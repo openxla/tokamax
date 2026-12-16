@@ -636,6 +636,7 @@ def _build_fused_ep_moe_kernel(
     lane_blocks = host.row_lane_blocks(hidden)
     has_scales = form.has_scales
     has_act_scale = form.quantized_activations
+    has_wire_scales = form.has_wire_scales
     # The prefetch schedule this build can afford: the deepest runway whose
     # nbuf copies of one expert still leave the rest of the buffers inside
     # the budget, walked down from the ceiling one slot at a time. Every
@@ -848,11 +849,11 @@ def _build_fused_ep_moe_kernel(
             w1_hbm = w1_hbm.bitcast(jnp.uint32)
             w2_hbm = w2_hbm.bitcast(jnp.uint32)
         recv_hbm = next(it)
-        rscl_hbm = next(it)
+        rscl_hbm = next(it) if has_wire_scales else None
         # A `push_from_vmem` build writes neither of these: they stay operands
         # for their row geometry, which the send waits count bytes against.
         contrib_hbm = next(it)
-        cscl_hbm = next(it)
+        cscl_hbm = next(it) if has_wire_scales else None
         # Two independent refs (rather than a leading slot dimension) let the
         # scalar core branch once per activation tile and then use static SMEM
         # indexing for all of that tile's token rows.
@@ -868,7 +869,7 @@ def _build_fused_ep_moe_kernel(
         w2b_vm = next(it) if has_w2_bias else None
         ls_vm = next(it) if has_act_scale else None
         out_vm = next(it)
-        oscl_vm = next(it)  # [parities, tile blocks, ROWBLK] f32
+        oscl_vm = next(it) if has_wire_scales else None  # [parities, 1, capacity] f32
         token_gather_sem0, token_gather_sem1 = (next(it) for _ in range(2))
         lhs_sems, w1_sems, w2_sems = (next(it) for _ in range(3))
         w1s_sems = next(it) if has_scales else None
@@ -885,15 +886,23 @@ def _build_fused_ep_moe_kernel(
             # what the reuse guard needs, and only this parity signals it.
             send_sems, recv_sem = (next(it) for _ in range(2))
             # Scale-mirror DMAs need their own sems: waits are per-buffer.
-            send_scl_sems, recv_scl_sem = (next(it) for _ in range(2))
+            if has_wire_scales:
+                send_scl_sems, recv_scl_sem = (next(it) for _ in range(2))
+            else:
+                send_scl_sems = recv_scl_sem = None
             commit_sems = commit_scl_sems = None
             mehop_sem = mehop_scl_sem = None
         else:
             commit_sems, send_sem, recv_sem = (next(it) for _ in range(3))
-            (commit_scl_sems, send_scl_sem, recv_scl_sem) = (next(it) for _ in range(3))
+            if has_wire_scales:
+                (commit_scl_sems, send_scl_sem, recv_scl_sem) = (
+                    next(it) for _ in range(3)
+                )
+            else:
+                commit_scl_sems = send_scl_sem = recv_scl_sem = None
             # Never cp_sem: its start+wait users must not consume these.
             mehop_sem = next(it)
-            mehop_scl_sem = next(it)
+            mehop_scl_sem = next(it) if has_wire_scales else None
 
         me = rank_sm[0, 0]
 
@@ -1197,7 +1206,8 @@ def _build_fused_ep_moe_kernel(
             """Wait one tile's commits on `parity`: data rows, then scales."""
             _rows_wait(commit_sems.at[parity], contrib_hbm, live_blocks * ROWBLK)
             # One tile committed one mirror sublane, whatever its row count.
-            _rows_wait(commit_scl_sems.at[parity], cscl_hbm, 1)
+            if has_wire_scales:
+                _rows_wait(commit_scl_sems.at[parity], cscl_hbm, 1)
 
         def wait_shipped(parity, rows, subs):
             """Wait until the wire has read `parity`'s staging slot.
@@ -1214,9 +1224,11 @@ def _build_fused_ep_moe_kernel(
             def _():
                 _rows_wait(send_sems.at[parity], contrib_hbm, rows)
 
-            @pl.when(subs > 0)
-            def _():
-                _rows_wait(send_scl_sems.at[parity], cscl_hbm, subs)
+            if has_wire_scales:
+
+                @pl.when(subs > 0)
+                def _():
+                    _rows_wait(send_scl_sems.at[parity], cscl_hbm, subs)
 
         def prime_expert(e, lhs_slot, wslot, window_started):
             """Prime expert ``e``'s metadata and first activation tile.
@@ -1342,11 +1354,12 @@ def _build_fused_ep_moe_kernel(
 
                 # The tile's scales are one sublane wherever its rows
                 # went, so they commit once, outside the per-dest loop.
-                pltpu.make_async_copy(
-                    oscl_vm.at[parity],
-                    cscl_hbm.at[pl.ds(_mirror_base(e) + t, 1)],
-                    commit_scl_sems.at[parity],
-                ).start()
+                if has_wire_scales:
+                    pltpu.make_async_copy(
+                        oscl_vm.at[parity],
+                        cscl_hbm.at[pl.ds(_mirror_base(e) + t, 1)],
+                        commit_scl_sems.at[parity],
+                    ).start()
 
             def ship_tile(parity, t, tile_block_base, live_blocks):
                 """Ship the tile straight out of `out_vm`, no slab in between.
@@ -1382,14 +1395,6 @@ def _build_fused_ep_moe_kernel(
                         true_rows_sm[e, d] - into_run, 0, overlap * ROWBLK
                     )
                     is_me = jnp.int32(d) == me
-                    # One sublane per tile a run spans, at the destination
-                    # base that run's own arrival rows give it.
-                    dst_sub = (
-                        jnp.right_shift(push_dst_sm[e, d], tile_block_shift)
-                        + 2 * (me * g_local + e)
-                        + t
-                        - jnp.right_shift(run_start, tile_block_shift)
-                    )
 
                     @pl.when(_and_nonempty(jnp.logical_not(is_me), true_here))
                     def _(
@@ -1421,26 +1426,36 @@ def _build_fused_ep_moe_kernel(
                             send_sems.at[parity],
                         ).start()
 
-                    @pl.when(_and_nonempty(jnp.logical_not(is_me), overlap))
-                    def _(dst_sub=dst_sub, parity=parity, d=d):
-                        pltpu.make_async_remote_copy(
-                            src_ref=oscl_vm.at[parity],
-                            dst_ref=rscl_hbm.at[pl.ds(dst_sub, 1)],
-                            send_sem=send_scl_sems.at[parity],
-                            recv_sem=recv_scl_sem,
-                            device_id={ep_axis_name: jnp.int32(d)},
-                        ).start()
+                    if has_wire_scales:
+                        # One sublane per tile a run spans, at the destination
+                        # base that run's own arrival rows give it.
+                        dst_sub = (
+                            jnp.right_shift(push_dst_sm[e, d], tile_block_shift)
+                            + 2 * (me * g_local + e)
+                            + t
+                            - jnp.right_shift(run_start, tile_block_shift)
+                        )
 
-                    @pl.when(_and_nonempty(is_me, overlap))
-                    def _(dst_sub=dst_sub, parity=parity):
-                        pltpu.make_async_copy(
-                            oscl_vm.at[parity],
-                            rscl_hbm.at[pl.ds(dst_sub, 1)],
-                            send_scl_sems.at[parity],
-                        ).start()
+                        @pl.when(_and_nonempty(jnp.logical_not(is_me), overlap))
+                        def _(dst_sub=dst_sub, parity=parity, d=d):
+                            pltpu.make_async_remote_copy(
+                                src_ref=oscl_vm.at[parity],
+                                dst_ref=rscl_hbm.at[pl.ds(dst_sub, 1)],
+                                send_sem=send_scl_sems.at[parity],
+                                recv_sem=recv_scl_sem,
+                                device_id={ep_axis_name: jnp.int32(d)},
+                            ).start()
 
+                        @pl.when(_and_nonempty(is_me, overlap))
+                        def _(dst_sub=dst_sub, parity=parity):
+                            pltpu.make_async_copy(
+                                oscl_vm.at[parity],
+                                rscl_hbm.at[pl.ds(dst_sub, 1)],
+                                send_scl_sems.at[parity],
+                            ).start()
+
+                        subs_out = subs_out + jnp.where(overlap > 0, 1, 0)
                     rows_out = rows_out + jnp.where(is_me, overlap * ROWBLK, true_here)
-                    subs_out = subs_out + jnp.where(overlap > 0, 1, 0)
                 return rows_out, subs_out
 
             def tile_body(t, carried):
@@ -1618,19 +1633,23 @@ def _build_fused_ep_moe_kernel(
                     wire_rows_staged = wire_rows.reshape(
                         height, lane_blocks, HIDDEN_LANE_BLOCK
                     )
-                    wire_scales_staged = wire_scales.reshape(1, height)
+                    wire_scales_staged = (
+                        wire_scales.reshape(1, height) if has_wire_scales else None
+                    )
 
                     def store_parity(static_parity):
                         """Stage the tile's rows and scales in one out_vm
                         slot."""
                         if full:
                             out_vm[static_parity] = wire_rows_staged
-                            oscl_vm[static_parity] = wire_scales_staged
+                            if has_wire_scales:
+                                oscl_vm[static_parity] = wire_scales_staged
                         else:
                             out_vm[static_parity, pl.ds(0, height)] = wire_rows_staged
-                            oscl_vm[static_parity, :, pl.ds(0, height)] = (
-                                wire_scales_staged
-                            )
+                            if has_wire_scales:
+                                oscl_vm[static_parity, :, pl.ds(0, height)] = (
+                                    wire_scales_staged
+                                )
 
                     # Store slots must be static, so these branches stay
                     # static.
@@ -1776,14 +1795,15 @@ def _build_fused_ep_moe_kernel(
                     # Scale mirror: the source tiles this run's rows
                     # fall in, landing at the base the destination's own
                     # plan gave the run.
-                    src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
-                    pltpu.make_async_remote_copy(
-                        src_ref=cscl_hbm.at[pl.ds(src_sub, n_sub)],
-                        dst_ref=rscl_hbm.at[pl.ds(dst_sub, n_sub)],
-                        send_sem=send_scl_sem,
-                        recv_sem=recv_scl_sem,
-                        device_id={ep_axis_name: jnp.int32(d)},
-                    ).start()
+                    if has_wire_scales:
+                        src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                        pltpu.make_async_remote_copy(
+                            src_ref=cscl_hbm.at[pl.ds(src_sub, n_sub)],
+                            dst_ref=rscl_hbm.at[pl.ds(dst_sub, n_sub)],
+                            send_sem=send_scl_sem,
+                            recv_sem=recv_scl_sem,
+                            device_id={ep_axis_name: jnp.int32(d)},
+                        ).start()
 
                 # Safe to defer: recv is read only after the drain.
                 @pl.when(_and_nonempty(is_me, region_blocks))
@@ -1795,12 +1815,13 @@ def _build_fused_ep_moe_kernel(
                         recv_hbm.at[pl.ds(dst_block * ROWBLK, region_blocks * ROWBLK)],
                         mehop_sem,
                     ).start()
-                    src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
-                    pltpu.make_async_copy(
-                        cscl_hbm.at[pl.ds(src_sub, n_sub)],
-                        rscl_hbm.at[pl.ds(dst_sub, n_sub)],
-                        mehop_scl_sem,
-                    ).start()
+                    if has_wire_scales:
+                        src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                        pltpu.make_async_copy(
+                            cscl_hbm.at[pl.ds(src_sub, n_sub)],
+                            rscl_hbm.at[pl.ds(dst_sub, n_sub)],
+                            mehop_scl_sem,
+                        ).start()
 
         def visit_step(visit_i, carry):
             """One step of the visit list: compute, then drain and push."""
@@ -1824,7 +1845,8 @@ def _build_fused_ep_moe_kernel(
                 # because a peer signals them whatever parity it sent from.
                 drain_shipped(carry_end)
                 _rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
-                _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
+                if has_wire_scales:
+                    _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
                 return
             # The per-tile head waits consume every commit but the last one
             # per parity; the drains below consume those.
@@ -1833,15 +1855,17 @@ def _build_fused_ep_moe_kernel(
             # The mirror moves whole sublanes, one per tile a run spans,
             # so its counts are their own rows of the count table rather
             # than a division of the row counts.
-            _rows_wait(send_scl_sem, cscl_hbm, count(host.COUNT_SEND_MIRROR))
-            _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
+            if has_wire_scales:
+                _rows_wait(send_scl_sem, cscl_hbm, count(host.COUNT_SEND_MIRROR))
+                _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
             # Deferred own-destination drain: the total sums my own-dest
             # region lengths, and a skipped pair owes exactly zero rows.
             self_blocks = commit_len_sm[0, me]
             for g in range(1, g_local):
                 self_blocks = self_blocks + commit_len_sm[g, me]
             _rows_wait(mehop_sem, recv_hbm, self_blocks * ROWBLK)
-            _rows_wait(mehop_scl_sem, rscl_hbm, count(host.COUNT_SELF_MIRROR))
+            if has_wire_scales:
+                _rows_wait(mehop_scl_sem, rscl_hbm, count(host.COUNT_SELF_MIRROR))
 
         drain_transport()
         _all_pairs_barrier(ep, ep_axis_name)
@@ -1850,7 +1874,8 @@ def _build_fused_ep_moe_kernel(
     # The VMEM buffers come from the same list the VMEM accounting sums, in
     # the order the kernel body unpacks them: lhs_vm, w1_vm, w2_vm, the scale
     # tables where the format has them, the bias tables each build asked for,
-    # ls_vm where the activations are quantized, out_vm, oscl_vm.
+    # ls_vm where the activations are quantized, out_vm, and oscl_vm where the
+    # format carries wire scales.
     scratch = (
         [
             # Two independent scalar-memory windows keep dynamic slot selection
@@ -1896,23 +1921,43 @@ def _build_fused_ep_moe_kernel(
             pltpu.SemaphoreType.DMA,  # cp_sem
         ]
         + (
-            [
-                pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # send_sems
-                pltpu.SemaphoreType.DMA,  # recv_sem
-                pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # send_scl_sems
-                pltpu.SemaphoreType.DMA,  # recv_scl_sem
-            ]
+            (
+                [
+                    pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # send_sems
+                    pltpu.SemaphoreType.DMA,  # recv_sem
+                ]
+                + (
+                    [
+                        pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # send_scl_sems
+                        pltpu.SemaphoreType.DMA,  # recv_scl_sem
+                    ]
+                    if has_wire_scales
+                    else []
+                )
+            )
             if push_from_vmem
-            else [
-                pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # commit_sems
-                pltpu.SemaphoreType.DMA,  # send_sem
-                pltpu.SemaphoreType.DMA,  # recv_sem
-                pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # commit_scl_sems
-                pltpu.SemaphoreType.DMA,  # send_scl_sem
-                pltpu.SemaphoreType.DMA,  # recv_scl_sem
-                pltpu.SemaphoreType.DMA,  # mehop_sem
-                pltpu.SemaphoreType.DMA,  # mehop_scl_sem
-            ]
+            else (
+                [
+                    pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # commit_sems
+                    pltpu.SemaphoreType.DMA,  # send_sem
+                    pltpu.SemaphoreType.DMA,  # recv_sem
+                ]
+                + (
+                    [
+                        pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # commit_scl_sems
+                        pltpu.SemaphoreType.DMA,  # send_scl_sem
+                        pltpu.SemaphoreType.DMA,  # recv_scl_sem
+                    ]
+                    if has_wire_scales
+                    else []
+                )
+                + [pltpu.SemaphoreType.DMA]  # mehop_sem
+                + (
+                    [pltpu.SemaphoreType.DMA]  # mehop_scl_sem
+                    if has_wire_scales
+                    else []
+                )
+            )
         )
     )
     # The staging buffer and the two weight slabs are always operands; the
@@ -1942,18 +1987,28 @@ def _build_fused_ep_moe_kernel(
         # contrib and cscl are sized for the no-drop worst case.
         contrib_rows = ragged_rows_alloc
         wire = form.wire_dtype
-        out_shape = [
-            jax.ShapeDtypeStruct((recv_rows, lane_blocks, HIDDEN_LANE_BLOCK), wire),
-            jax.ShapeDtypeStruct(
-                (host.arrival_mirror_rows(recv_rows, ep * g_local, tile_m), tile_m),
-                jnp.float32,
-            ),
-            jax.ShapeDtypeStruct((contrib_rows, lane_blocks, HIDDEN_LANE_BLOCK), wire),
-            jax.ShapeDtypeStruct(
-                (host.contrib_mirror_rows(contrib_rows, g_local, tile_m), tile_m),
-                jnp.float32,
-            ),
-        ]
+        if has_wire_scales:
+            out_shape = [
+                jax.ShapeDtypeStruct((recv_rows, lane_blocks, HIDDEN_LANE_BLOCK), wire),
+                jax.ShapeDtypeStruct(
+                    (host.arrival_mirror_rows(recv_rows, ep * g_local, tile_m), tile_m),
+                    jnp.float32,
+                ),
+                jax.ShapeDtypeStruct(
+                    (contrib_rows, lane_blocks, HIDDEN_LANE_BLOCK), wire
+                ),
+                jax.ShapeDtypeStruct(
+                    (host.contrib_mirror_rows(contrib_rows, g_local, tile_m), tile_m),
+                    jnp.float32,
+                ),
+            ]
+        else:
+            out_shape = [
+                jax.ShapeDtypeStruct((recv_rows, lane_blocks, HIDDEN_LANE_BLOCK), wire),
+                jax.ShapeDtypeStruct(
+                    (contrib_rows, lane_blocks, HIDDEN_LANE_BLOCK), wire
+                ),
+            ]
         # Each suffix appears only when its feature is on, so a kernel that
         # fuses silu on eight-bit float weights with no biases keeps the name
         # it had before any of those operands existed, and every fingerprint
@@ -2012,7 +2067,7 @@ def _build_fused_ep_moe_kernel(
         counts,
         rank,
     ):
-        """The served ragged transport form; returns arrivals and scales."""
+        """The served ragged transport form; returns arrivals and scales (or None)."""
         # tables = the block-unit transport tuple and the row-unit push
         # tuple, (rows, base) from shard_expert_slabs, act_scales the
         # activation scale slab in the dense lane-block view
@@ -2078,7 +2133,11 @@ def _build_fused_ep_moe_kernel(
             *scale_args,
             *biases,
         )
-        recv, rscl, _contrib, _contrib_scl = res
+        if has_wire_scales:
+            recv, rscl, _contrib, _contrib_scl = res
+        else:
+            recv, _contrib = res
+            rscl = None
         return recv, rscl
 
     return fn
