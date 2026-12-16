@@ -957,7 +957,7 @@ class VirtualPageTableTest(parameterized.TestCase):
     tables = rng.integers(0, 2**31 - 1, size=(num_rows, 64)).astype(np.int32)
     logical = rng.integers(0, 64, size=(num_rows, 8)).astype(np.int32)
     # pylint: disable-next=protected-access  # Unit under test.
-    got = virtual_pages._lookup_pages(
+    got = virtual_pages._xla_lookup_pages(
         jnp.asarray(tables), jnp.asarray(logical), max_elements=max_elements
     )
     np.testing.assert_array_equal(
@@ -1073,7 +1073,7 @@ class VirtualPageTableTest(parameterized.TestCase):
         wraps=virtual_pages._one_hot_lookup,
     ) as one_hot:
       # pylint: disable-next=protected-access  # Unit under test.
-      got = virtual_pages._lookup_pages(
+      got = virtual_pages._xla_lookup_pages(
           jnp.asarray(tables),
           jnp.asarray(logical),
           max_elements=8 * 128 * 64,
@@ -1085,6 +1085,145 @@ class VirtualPageTableTest(parameterized.TestCase):
     self.assertEqual(call_shapes, expected_shapes)
     want = np.take_along_axis(tables, logical, axis=1)
     np.testing.assert_array_equal(np.asarray(got), want)
+
+  @parameterized.named_parameters(
+      ("empty_rows", 0, 16, 8),
+      ("empty_cols", 4, 16, 0),
+      ("tiny_unaligned", 1, 16, 5),
+      ("single_chunk_exact", 8, 128, 128),
+      ("chunk_boundary_unaligned", 7, 129, 130),
+      ("single_col_tile_exact", 8, 256, 512),
+      ("single_col_tile_with_rem", 16, 256, 640),
+      ("multi_col_tile_with_rem", 13, 300, 1152),
+      ("wide_grouped_256k", 16, 2048, 8320),
+      ("row_tile_16_small", 5, 256, 130, 16),
+      ("row_tile_16_unaligned", 17, 300, 640, 16),
+  )
+  def test_pallas_lookup_pages_matches_numpy(
+      self, num_rows, pages_per_seq, cols, row_tile=8
+  ):
+    rng = np.random.default_rng(100 + num_rows * 13 + pages_per_seq + cols)
+    # Full int32 range (including > 2**24) verifies exact 32-bit VMEM gather.
+    tables = rng.integers(
+        0, 2**31 - 1, size=(num_rows, pages_per_seq), dtype=np.int32
+    )
+    logical = rng.integers(
+        0, pages_per_seq, size=(num_rows, cols), dtype=np.int32
+    )
+    if num_rows > 0 and cols > 0:
+      # Explicitly exercise chunk boundaries 0, 127, 128, 255, and tail.
+      boundary = [
+          idx
+          for idx in (0, 127, 128, 255, 256, pages_per_seq - 1)
+          if idx < pages_per_seq
+      ]
+      for i, idx in enumerate(boundary[:cols]):
+        logical[0, i] = idx
+    # pylint: disable-next=protected-access  # Unit under test.
+    lookup_fn = jax.jit(
+        virtual_pages._pallas_lookup_pages,
+        static_argnames=("row_tile", "interpret"),
+    )
+    got = lookup_fn(
+        jnp.asarray(tables),
+        jnp.asarray(logical),
+        row_tile=row_tile,
+        interpret=(jax.default_backend() != "tpu"),
+    )
+    want = np.take_along_axis(tables, logical, axis=1)
+    np.testing.assert_array_equal(np.asarray(got), want)
+
+  def test_lookup_pages_matches_numpy(self):
+    rng = np.random.default_rng(202)
+    tables = rng.integers(0, 2**31 - 1, size=(13, 300), dtype=np.int32)
+    logical = rng.integers(0, 300, size=(13, 640), dtype=np.int32)
+    # pylint: disable-next=protected-access  # Unit under test.
+    got = jax.jit(virtual_pages._lookup_pages)(
+        jnp.asarray(tables), jnp.asarray(logical)
+    )
+    want = np.take_along_axis(tables, logical, axis=1)
+    np.testing.assert_array_equal(np.asarray(got), want)
+
+  @parameterized.named_parameters(
+      ("tpu7x", "TPU7x", 8),
+      ("tpu8t", "TPU8t", 16),
+  )
+  def test_lookup_pages_dispatches_to_pallas_on_tpu(
+      self, device_kind, expected_row_tile
+  ):
+    tables_sds = jax.ShapeDtypeStruct((5, 256), jnp.int32)
+    logical_sds = jax.ShapeDtypeStruct((5, 640), jnp.int32)
+    tpu_mesh = jax.sharding.AbstractMesh(
+        (),
+        (),
+        abstract_device=jax.sharding.AbstractDevice(device_kind, 1, "tpu"),
+    )
+    with jax.sharding.use_abstract_mesh(tpu_mesh):
+      # pylint: disable-next=protected-access  # Unit under test.
+      hlo_text = (
+          jax.jit(virtual_pages._lookup_pages)
+          .trace(tables_sds, logical_sds)
+          .lower(lowering_platforms=("tpu",))
+          .as_text()
+      )
+    self.assertIn("tpu_custom_call", hlo_text)
+    self.assertIn("qsa_lookup_pages", hlo_text)
+    self.assertIn(f"tensor<{expected_row_tile}x256xi32>", hlo_text)
+
+  def test_lookup_pages_falls_back_to_xla_on_cpu(self):
+    tables_sds = jax.ShapeDtypeStruct((16, 256), jnp.int32)
+    logical_sds = jax.ShapeDtypeStruct((16, 640), jnp.int32)
+    cpu_mesh = jax.sharding.AbstractMesh(
+        (), (), abstract_device=jax.sharding.AbstractDevice("cpu", 1, "cpu")
+    )
+    with jax.sharding.use_abstract_mesh(cpu_mesh):
+      # pylint: disable-next=protected-access  # Unit under test.
+      cpu_jaxpr = jax.make_jaxpr(virtual_pages._lookup_pages)(
+          tables_sds, logical_sds
+      )
+    prims = [eqn.primitive.name for eqn in cpu_jaxpr.jaxpr.eqns]
+    self.assertNotIn("pallas_call", prims)
+
+  @parameterized.named_parameters(
+      ("non_empty_int16", 9, 130, 200),
+      ("empty_rows_int16", 0, 16, 8),
+  )
+  def test_pallas_lookup_pages_casts_tables_to_int32(
+      self, num_rows, pages_per_seq, cols
+  ):
+    rng = np.random.default_rng(303 + num_rows)
+    tables = rng.integers(
+        0, 1000, size=(num_rows, pages_per_seq), dtype=np.int16
+    )
+    logical = rng.integers(
+        0, pages_per_seq, size=(num_rows, cols), dtype=np.int32
+    )
+    # pylint: disable-next=protected-access  # Unit under test.
+    got = virtual_pages._pallas_lookup_pages(
+        jnp.asarray(tables),
+        jnp.asarray(logical),
+        interpret=(jax.default_backend() != "tpu"),
+    )
+    self.assertEqual(got.dtype, jnp.int32)
+    want = np.take_along_axis(tables, logical, axis=1).astype(np.int32)
+    np.testing.assert_array_equal(np.asarray(got), want)
+
+  @parameterized.named_parameters(
+      ("tables_1d", (16,), (16, 8), "2D"),
+      ("logical_1d", (16, 128), (16,), "2D"),
+      ("row_mismatch", (16, 128), (8, 128), "matching row counts"),
+      ("zero_pages_per_seq", (4, 0), (4, 8), "pages_per_seq > 0"),
+  )
+  def test_pallas_lookup_pages_rejects_invalid_shapes(
+      self, tables_shape, logical_shape, regex
+  ):
+    with self.assertRaisesRegex(ValueError, regex):
+      # pylint: disable-next=protected-access  # Unit under test.
+      virtual_pages._pallas_lookup_pages(
+          jnp.zeros(tables_shape, jnp.int32),
+          jnp.zeros(logical_shape, jnp.int32),
+          interpret=True,
+      )
 
 
 class GroupMetadataTest(parameterized.TestCase):
