@@ -38,6 +38,9 @@ from tokamax._src.ops.experimental.routing_moe.layer import spec as layer_spec
 from tokamax._src.ops.experimental.routing_moe.pack import config as pack_config
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
 from tokamax._src.ops.experimental.routing_moe.pack import spec as pack_spec
+from tokamax._src.ops.experimental.routing_moe.sort import config as sort_config
+from tokamax._src.ops.experimental.routing_moe.sort import plan as sort_plan
+from tokamax._src.ops.experimental.routing_moe.sort import spec as sort_spec
 
 # Construction boundaries invoked by hot code or external callers. Each class
 # entry seeds that entry, `__post_init__`, and all `@property`s on a frozen
@@ -55,12 +58,16 @@ COLD_ENTRIES: tuple[Callable[..., Any], ...] = (
     gmm_spec.RoutingGmmSpec.__init__,
     layer_spec.RoutingMoESpec.create,
     pack_spec.InputPackSpec.create,
+    # New `sort` subpackage cold boundary, matching sibling subpackages.
+    sort_spec.RoutingSortSpec.create,
     # Plan.
     collective_plan.ResolvedInputCollectivePlan.create,
     combine_plan.ResolvedOutputReducePlan.create,
     gmm_plan.ResolvedGmmPlan.create,
     layer_plan.ResolvedMoEPlan.create,
     pack_plan.ResolvedInputPackPlan.create,
+    # New `sort` subpackage cold boundary, matching sibling subpackages.
+    sort_plan.ResolvedRoutingSortPlan.create,
     # Config.
     collective_config.InputCollectiveConfig.create,
     combine_config.Config.create,
@@ -68,11 +75,15 @@ COLD_ENTRIES: tuple[Callable[..., Any], ...] = (
     layer_config.RoutingMoEConfig.__init__,
     pack_config.InputPackConfig.create,
     sc_config.ScAll2AllConfig.create,
+    # New `sort` subpackage cold boundary, matching sibling subpackages.
+    sort_config.RoutingSortConfig.create,
     # Format.
     out_format.ResolvedActivationFormat.create,
     # Hardware info.
     extended_tpu_info.ExtendedTpuInfo.from_chip,
     extended_tpu_info.get_extended_tpu_info,
+    # Optional TPU probe for routing_sort's CPU XLA fallback.
+    sort_plan.get_active_tpu_info,
     # Import-time decorators.
     dataclass_util.defaults_for,
     dataclass_util.require_no_default,
