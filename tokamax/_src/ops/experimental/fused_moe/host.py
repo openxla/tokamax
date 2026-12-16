@@ -315,6 +315,15 @@ class WeightForm(NamedTuple):
         """Whether token rows are quantized, and so carry a row scale."""
         return self.act_max is not None
 
+    @property
+    def has_wire_scales(self) -> bool:
+        """Whether transported output rows carry a per-row scale mirror."""
+        return (
+            self.quantized_activations
+            or self.has_scales
+            or jnp.dtype(self.wire_dtype) == jnp.dtype(FP8)
+        )
+
 
 # The accepted (weight dtype, weight-scale layout) pairs. A weight element
 # type outside this table is refused by name rather than reinterpreted, and
@@ -1798,6 +1807,11 @@ def vmem_scratch_arrays(
         if form.quantized_activations
         else []
     )
+    wire_scale = (
+        [("oscl_vm", (OUT_PARITIES, 1, capacity), jnp.float32)]
+        if form.has_wire_scales
+        else []
+    )
     return [
         # The indirect form keeps each token row as one lane-block row.
         # Parity-deep for the same reason ls_vm is.
@@ -1814,7 +1828,7 @@ def vmem_scratch_arrays(
             (OUT_PARITIES, tile_m, lane_blocks, HIDDEN_LANE_BLOCK),
             form.wire_dtype,
         ),
-        ("oscl_vm", (OUT_PARITIES, 1, capacity), jnp.float32),
+        *wire_scale,
     ]
 
 
