@@ -27,7 +27,9 @@ from tokamax._src.ops.attention import jax_nn
 from tokamax._src.ops.attention import xla_chunked
 
 QArray = qwix.QArray
-type Implementation = Literal["mosaic", "triton", "cudnn", "xla", "xla_chunked"]
+type Implementation = Literal[
+    "mosaic", "triton", "cudnn", "xla", "xla_chunked"
+]
 
 # TODO: Investigate if `_XLA_CHUNK_SIZE` should be larger on TPU.
 _XLA_CHUNK_SIZE: Final[tuple[int, int]] = (512, 1024)
