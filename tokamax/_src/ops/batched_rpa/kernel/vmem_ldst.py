@@ -50,10 +50,14 @@ class SoftmaxScratch:
       cfgs: configs.RpaConfigs,
   ) -> None:
     """Initializes `m`, `l`, and `acc` VMEM scratches before execution."""
-    sink = None if attention_sink_ref is None else attention_sink_ref[...]
-    m_ref[...], l_ref[...], acc_ref[...] = attention.init_softmax_values(
-        sink, cfgs=cfgs
-    )
+    if attention_sink_ref is None:
+      utils.fill_rows(m_ref, -jnp.inf, row_axis=1)
+      utils.fill_rows(l_ref, 0.0, row_axis=1)
+    else:
+      scaled_sink = attention.scaled_sink(attention_sink_ref[...], cfgs=cfgs)
+      m_ref[...] = jnp.concat([scaled_sink] * cfgs.bq_sz, axis=1)
+      utils.fill_rows(l_ref, cfgs.fp8_p_scale, row_axis=1)
+    utils.fill_rows(acc_ref, 0.0, row_axis=1)
 
 
 def _stitch_decode_lane(
@@ -242,50 +246,68 @@ def load_q_tile(q_vref: Any, *, cfgs: configs.RpaConfigs) -> jax.Array:
   return q[..., : cfgs.compute_kv_head_dim]
 
 
-def _extract_per_token_scales(
-    k: jax.Array,
-    v: jax.Array,
+def _extract_per_token_scale(
+    x: jax.Array,
+    default_scale: jax.Array | float | None,
     *,
+    expand_q_dim: bool,
     cfgs: configs.RpaConfigs,
-) -> tuple[
-    jax.Array,
-    jax.Array,
-    jax.Array | float | None,
-    jax.Array | float | None,
-]:
-  """Slices trailing per-token scale channels from `SEQ_ALONG_LANE` K and V."""
+) -> tuple[jax.Array, jax.Array | float | None]:
+  """Slices trailing per-token scale channels from `SEQ_ALONG_LANE` K or V."""
   if not cfgs.serve.per_token_scale:
-    return k, v, cfgs.serve.scale_k, cfgs.serve.scale_v
+    return x, default_scale
 
   scale_dtype = cfgs.serve.per_token_scale_dtype
   assert scale_dtype is not None
-  b, num_heads = k.shape[0], k.shape[1]
-  # Use unpacked `k.dtype` (e.g. fp4 after uint8 bitcast) to count channels.
+  b, num_heads = x.shape[0], x.shape[1]
+  # Use unpacked `x.dtype` (e.g. fp4 after uint8 bitcast) to count channels.
   scale_bits = jax.dtypes.itemsize_bits(scale_dtype)
-  kv_bits = jax.dtypes.itemsize_bits(k.dtype)
+  kv_bits = jax.dtypes.itemsize_bits(x.dtype)
   scale_channels = max(1, scale_bits // kv_bits)
 
-  k_scale_slice = k[
+  scale_slice = x[
       :, :, cfgs.model.head_dim : cfgs.model.head_dim + scale_channels, :
   ]
-  v_scale_slice = v[
-      :, :, cfgs.model.head_dim : cfgs.model.head_dim + scale_channels, :
-  ]
-
   if scale_channels > 1:
-    k_scale = pltpu.bitcast(k_scale_slice, scale_dtype)
-    v_scale = pltpu.bitcast(v_scale_slice, scale_dtype)
+    scale = pltpu.bitcast(scale_slice, scale_dtype)
   else:
-    k_scale = k_scale_slice.astype(scale_dtype)
-    v_scale = v_scale_slice.astype(scale_dtype)
+    scale = scale_slice.astype(scale_dtype)
 
-  k_scale = k_scale.reshape(b, num_heads, cfgs.bkv_sz).astype(jnp.float32)
-  k_scale = k_scale[:, :, jnp.newaxis, :]
-  v_scale = v_scale.reshape(b, num_heads, cfgs.bkv_sz)
+  scale = scale.reshape(b, num_heads, cfgs.bkv_sz)
+  if expand_q_dim:
+    scale = scale.astype(jnp.float32)[:, :, jnp.newaxis, :]
 
-  k = k[:, :, : cfgs.compute_kv_head_dim, :]
-  v = v[:, :, : cfgs.compute_kv_head_dim, :]
-  return k, v, k_scale, v_scale
+  x = x[:, :, : cfgs.compute_kv_head_dim, :]
+  return x, scale
+
+
+def _load_kv_component_seq_along_lane(
+    kv_in_vref: Any, offset: int, *, cfgs: configs.RpaConfigs
+) -> jax.Array:
+  """Loads K (`offset=0`) or V (`offset=1`) from `SEQ_ALONG_LANE` VMEM."""
+  comp_b = []
+  pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
+  target_shape = (-1, cfgs.kv_vmem_lanes)
+
+  for b_idx in range(cfgs.batch_size):
+    heads = []
+    for kv_head in range(cfgs.model.num_kv_heads):
+      head_ref = (
+          kv_in_vref.at[b_idx, kv_head * 2 + offset]
+          .bitcast(jnp.uint32)
+          .reshape(target_shape)
+      )
+      head_u32 = utils.strided_load(head_ref, 0, pack_dim, 1)
+      if cfgs.serve.dtype_kv == jnp.uint8:
+        head = pltpu.bitcast(head_u32, jnp.float4_e2m1fn)[:, : cfgs.bkv_sz]
+      else:
+        head = pltpu.bitcast(head_u32, cfgs.serve.dtype_kv)[
+            :, : cfgs.bkv_sz
+        ].reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz)
+      heads.append(head)
+    comp_b.append(jnp.stack(heads, axis=0))
+
+  return jnp.stack(comp_b, axis=0)
 
 
 def load_kv_seq_along_lane(
@@ -297,51 +319,15 @@ def load_kv_seq_along_lane(
     jax.Array | float | None,
 ]:
   """Loads `SEQ_ALONG_LANE` KV into `[B, H_kv, D_compute, bkv_sz]` + scales."""
-  k_b = []
-  v_b = []
-  pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
-  target_shape = (-1, cfgs.kv_vmem_lanes)
-
-  for b_idx in range(cfgs.batch_size):
-    ks = []
-    vs = []
-    for kv_head in range(cfgs.model.num_kv_heads):
-      k_head_ref = (
-          kv_in_vref.at[b_idx, kv_head * 2]
-          .bitcast(jnp.uint32)
-          .reshape(target_shape)
-      )
-      v_head_ref = (
-          kv_in_vref.at[b_idx, kv_head * 2 + 1]
-          .bitcast(jnp.uint32)
-          .reshape(target_shape)
-      )
-
-      k_head_u32 = utils.strided_load(k_head_ref, 0, pack_dim, 1)
-      v_head_u32 = utils.strided_load(v_head_ref, 0, pack_dim, 1)
-
-      if cfgs.serve.dtype_kv == jnp.uint8:
-        fp4 = jnp.float4_e2m1fn
-        k_head = pltpu.bitcast(k_head_u32, fp4)[:, : cfgs.bkv_sz]
-        v_head = pltpu.bitcast(v_head_u32, fp4)[:, : cfgs.bkv_sz]
-        ks.append(k_head)
-        vs.append(v_head)
-      else:
-        k_head = pltpu.bitcast(k_head_u32, cfgs.serve.dtype_kv)[
-            :, : cfgs.bkv_sz
-        ]
-        v_head = pltpu.bitcast(v_head_u32, cfgs.serve.dtype_kv)[
-            :, : cfgs.bkv_sz
-        ]
-        ks.append(k_head.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz))
-        vs.append(v_head.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz))
-
-    k_b.append(jnp.stack(ks, axis=0))
-    v_b.append(jnp.stack(vs, axis=0))
-
-  k = jnp.stack(k_b, axis=0)
-  v = jnp.stack(v_b, axis=0)
-  return _extract_per_token_scales(k, v, cfgs=cfgs)
+  k = _load_kv_component_seq_along_lane(kv_in_vref, 0, cfgs=cfgs)
+  v = _load_kv_component_seq_along_lane(kv_in_vref, 1, cfgs=cfgs)
+  k, k_scale = _extract_per_token_scale(
+      k, cfgs.serve.scale_k, expand_q_dim=True, cfgs=cfgs
+  )
+  v, v_scale = _extract_per_token_scale(
+      v, cfgs.serve.scale_v, expand_q_dim=False, cfgs=cfgs
+  )
+  return k, v, k_scale, v_scale
 
 
 def _strided_load_bkv(
@@ -350,7 +336,9 @@ def _strided_load_bkv(
     start: int,
     *,
     cfgs: configs.RpaConfigs,
-) -> list[tuple[jax.Array, jax.Array]]:
+    load_k: bool = True,
+    load_v: bool = True,
+) -> list[tuple[jax.Array | None, jax.Array | None]]:
   """Loads interleaved `(k, v)` head pairs from `HEAD_ALONG_SUBLANE` VMEM."""
   assert start % cfgs.serve.packing_kv == 0
   start //= cfgs.serve.packing_kv
@@ -359,22 +347,29 @@ def _strided_load_bkv(
   kv_ref = pltpu.annotate(kv_ref, no_hazard_no_deps=True)
 
   if cfgs.serve.packing_kv == 1:
-    k = utils.strided_load(
-        kv_ref,
-        start,
-        cfgs.bkv_sz * cfgs.bkv_stride,
-        cfgs.bkv_stride,
-        dtype=cfgs.serve.dtype_kv,
-    )
-    v = utils.strided_load(
-        kv_ref,
-        start + 1,
-        cfgs.bkv_sz * cfgs.bkv_stride,
-        cfgs.bkv_stride,
-        dtype=cfgs.serve.dtype_kv,
-    )
+    k = None
+    if load_k:
+      k = utils.strided_load(
+          kv_ref,
+          start,
+          cfgs.bkv_sz * cfgs.bkv_stride,
+          cfgs.bkv_stride,
+          dtype=cfgs.serve.dtype_kv,
+      )
+    v = None
+    if load_v:
+      v = utils.strided_load(
+          kv_ref,
+          start + 1,
+          cfgs.bkv_sz * cfgs.bkv_stride,
+          cfgs.bkv_stride,
+          dtype=cfgs.serve.dtype_kv,
+      )
     return [(k, v)]
 
+  assert load_k and load_v, (
+      "Packed KV loads (`packing_kv > 1`) require both `load_k` and `load_v`."
+  )
   kv = utils.strided_load(
       kv_ref, start, cfgs.bkv_sz * cfgs.bkv_stride, cfgs.bkv_stride
   )
@@ -382,6 +377,55 @@ def _strided_load_bkv(
   return utils.convert_to_target_bitwidth(
       kv, target_bitwidth=bitwidth, kv_dtype=cfgs.serve.dtype_kv
   )
+
+
+def _load_kv_component_head_along_sublane(
+    kv_in_vref: Any,
+    *,
+    load_k: bool,
+    load_v: bool,
+    cfgs: configs.RpaConfigs,
+) -> tuple[jax.Array | None, jax.Array | None]:
+  """Loads K, V, or both from `HEAD_ALONG_SUBLANE` VMEM."""
+  k_b = []
+  v_b = []
+  heads_per_load = pl.cdiv(cfgs.serve.packing_kv, 2)
+  num_kv_heads = cfgs.model.num_kv_heads
+  num_kv_chunks = num_kv_heads * cfgs.num_lane_folds_in_head_dim
+
+  def _assemble_batch(parts: list[jax.Array]) -> jax.Array:
+    x = jnp.concat(parts, axis=0).reshape(
+        -1, cfgs.bkv_sz, cfgs.aligned_kv_head_dim
+    )[:num_kv_chunks]
+    if cfgs.num_lane_folds_in_head_dim > 1:
+      chunk_starts = range(0, num_kv_chunks, num_kv_heads)
+      x = jnp.concat([x[i : i + num_kv_heads] for i in chunk_starts], axis=-1)
+    return x
+
+  for b_idx in range(cfgs.batch_size):
+    ks = []
+    vs = []
+    for kv_chunk_start in range(0, num_kv_chunks, heads_per_load):
+      bkv_lst = _strided_load_bkv(
+          kv_in_vref,
+          b_idx,
+          kv_chunk_start * 2,
+          cfgs=cfgs,
+          load_k=load_k,
+          load_v=load_v,
+      )
+      if load_k:
+        ks.append(jnp.stack([k for k, _ in bkv_lst if k is not None], axis=0))
+      if load_v:
+        vs.append(jnp.stack([v for _, v in bkv_lst if v is not None], axis=0))
+    if load_k:
+      k_b.append(_assemble_batch(ks))
+    if load_v:
+      v_b.append(_assemble_batch(vs))
+
+  k = jnp.stack(k_b, axis=0) if load_k else None
+  v = jnp.stack(v_b, axis=0) if load_v else None
+  return k, v
 
 
 def load_kv_head_along_sublane(
@@ -393,39 +437,43 @@ def load_kv_head_along_sublane(
     jax.Array | float | None,
 ]:
   """Loads `HEAD_ALONG_SUBLANE` KV into `[B, H_kv, bkv_sz, D_compute]`."""
-  k_b = []
-  v_b = []
-  heads_per_load = pl.cdiv(cfgs.serve.packing_kv, 2)
-  num_kv_heads = cfgs.model.num_kv_heads
-  num_kv_chunks = num_kv_heads * cfgs.num_lane_folds_in_head_dim
-
-  for b_idx in range(cfgs.batch_size):
-    ks = []
-    vs = []
-    for kv_chunk_start in range(0, num_kv_chunks, heads_per_load):
-      bkv_lst = _strided_load_bkv(
-          kv_in_vref, b_idx, kv_chunk_start * 2, cfgs=cfgs
-      )
-      ks.append(jnp.stack([k for k, _ in bkv_lst], axis=0))
-      vs.append(jnp.stack([v for _, v in bkv_lst], axis=0))
-    k = jnp.concat(ks, axis=0).reshape(
-        -1, cfgs.bkv_sz, cfgs.aligned_kv_head_dim
-    )
-    v = jnp.concat(vs, axis=0).reshape(
-        -1, cfgs.bkv_sz, cfgs.aligned_kv_head_dim
-    )
-    k = k[:num_kv_chunks]
-    v = v[:num_kv_chunks]
-    if cfgs.num_lane_folds_in_head_dim > 1:
-      chunk_starts = range(0, num_kv_chunks, num_kv_heads)
-      k = jnp.concat([k[i : i + num_kv_heads] for i in chunk_starts], axis=-1)
-      v = jnp.concat([v[i : i + num_kv_heads] for i in chunk_starts], axis=-1)
-    k_b.append(k)
-    v_b.append(v)
-
-  k = jnp.stack(k_b, axis=0)
-  v = jnp.stack(v_b, axis=0)
+  k, v = _load_kv_component_head_along_sublane(
+      kv_in_vref, load_k=True, load_v=True, cfgs=cfgs
+  )
+  assert k is not None and v is not None
   return k, v, cfgs.serve.scale_k, cfgs.serve.scale_v
+
+
+def load_k_tile(
+    kv_in_vref: Any, *, cfgs: configs.RpaConfigs
+) -> tuple[jax.Array, jax.Array | float | None]:
+  """Loads only K (and its scale) from VMEM into VREGs."""
+  if cfgs.is_seq_along_lane:
+    k = _load_kv_component_seq_along_lane(kv_in_vref, 0, cfgs=cfgs)
+    return _extract_per_token_scale(
+        k, cfgs.serve.scale_k, expand_q_dim=True, cfgs=cfgs
+    )
+  k, _ = _load_kv_component_head_along_sublane(
+      kv_in_vref, load_k=True, load_v=False, cfgs=cfgs
+  )
+  assert k is not None
+  return k, cfgs.serve.scale_k
+
+
+def load_v_tile(
+    kv_in_vref: Any, *, cfgs: configs.RpaConfigs
+) -> tuple[jax.Array, jax.Array | float | None]:
+  """Loads only V (and its scale) from VMEM into VREGs."""
+  if cfgs.is_seq_along_lane:
+    v = _load_kv_component_seq_along_lane(kv_in_vref, 1, cfgs=cfgs)
+    return _extract_per_token_scale(
+        v, cfgs.serve.scale_v, expand_q_dim=False, cfgs=cfgs
+    )
+  _, v = _load_kv_component_head_along_sublane(
+      kv_in_vref, load_k=False, load_v=True, cfgs=cfgs
+  )
+  assert v is not None
+  return v, cfgs.serve.scale_v
 
 
 def load_kv_tile(kv_in_vref: Any, *, cfgs: configs.RpaConfigs) -> tuple[

@@ -25,7 +25,7 @@ from tokamax._src.ops.batched_rpa.kernel import configs
 from tokamax._src.ops.batched_rpa.kernel import utils
 
 
-def _scaled_sink(sink: jax.Array, *, cfgs: configs.RpaConfigs) -> jax.Array:
+def scaled_sink(sink: jax.Array, *, cfgs: configs.RpaConfigs) -> jax.Array:
   """Scales sink into softmax_log_scale units, rounded to the score dtype."""
   # Keep `m_next` representable in `score_dtype` so `m_next.astype(qk.dtype)` in
   # `qk_softmax_step` is lossless and `alpha` and `p` use the exact same shift.
@@ -47,7 +47,7 @@ def init_softmax_values(
     m = jnp.full(cfgs.lm_scratch_shape, -jnp.inf, dtype=dtype)
     l = jnp.zeros(cfgs.lm_scratch_shape, dtype=dtype)
   else:
-    m = jnp.concat([_scaled_sink(sink, cfgs=cfgs)] * cfgs.bq_sz, axis=1)
+    m = jnp.concat([scaled_sink(sink, cfgs=cfgs)] * cfgs.bq_sz, axis=1)
     l = jnp.full(cfgs.lm_scratch_shape, cfgs.fp8_p_scale, dtype=dtype)
   acc = jnp.zeros(cfgs.acc_scratch_shape, dtype=dtype)
   return m, l, acc
@@ -282,6 +282,22 @@ def build_qk_mask(
         for b_idx in range(b)
     ]
 
+  if tq <= cfgs.aligned_num_q_heads_per_kv_head:
+    # Single-query-token subchunk: every query row has token index 0, so compute
+    # the 1D key mask once on `(1, 1, s)` and broadcast across query rows.
+    masks = []
+    for b_idx in range(b):
+      offset = causal_offset[b_idx] - bq_start
+      mask_b = kv_iota <= -offset
+      if (sliding_window := cfgs.model.sliding_window) is not None:
+        mask_b = jnp.logical_and(mask_b, kv_iota > -(offset + sliding_window))
+      if k_min is not None:
+        mask_b = jnp.logical_and(mask_b, kv_iota >= k_min[b_idx])
+      if k_max is not None:
+        mask_b = jnp.logical_and(mask_b, kv_iota < k_max[b_idx])
+      masks.append(jnp.broadcast_to(mask_b, (1, tq, s)))
+    return masks
+
   q_iota = lax.broadcasted_iota(jnp.int32, (1, tq, 1), 1)
   q_iota //= cfgs.aligned_num_q_heads_per_kv_head
 
@@ -400,7 +416,7 @@ def qk_softmax_step(
   m_reset = (
       -jnp.inf
       if attention_sink is None
-      else _scaled_sink(attention_sink, cfgs=cfgs)
+      else scaled_sink(attention_sink, cfgs=cfgs)
   )
 
   for b_idx in range(cfgs.block.batch_size):
