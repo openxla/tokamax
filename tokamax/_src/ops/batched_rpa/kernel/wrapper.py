@@ -389,13 +389,14 @@ def ragged_paged_attention(
         extra_scalars=extra_scalars,
     )
     # Prefetch the first schedule chunk into SMEM before the RPA kernel starts.
-    # Multi-element sources are pinned to HBM so XLA keeps them alive until the
-    # RPA kernel waits on these DMAs.
-    schedule_hbm = jax.tree.map(
-        lambda x: pltpu.with_memory_space_constraint(x, memory_space=pltpu.HBM)
-        if x.size > 1
-        else x,
-        schedule_hbm,
+    # Pin the HBM schedule payload so XLA keeps it alive until the RPA kernel
+    # waits on these DMAs, while leaving `actual_steps` unconstrained for SMEM.
+    schedule_hbm = schedule.RpaSchedule.from_buffers(
+        pltpu.with_memory_space_constraint(
+            schedule_hbm.data, memory_space=pltpu.HBM
+        ),
+        schedule_hbm.actual_steps,
+        cfgs,
     )
     smem_prefetch = schedule.smem_prefetch_start(schedule_hbm, cfgs=cfgs)
     result = kernel.rpa_kernel(

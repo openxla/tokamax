@@ -44,10 +44,9 @@ class _MaskParams:
 def _attend_subchunks(
     q: jax.Array,
     k: jax.Array,
-    v: jax.Array,
+    load_v: Callable[[], tuple[jax.Array, jax.Array | float | None]],
     *,
     k_scale: jax.Array | float | None,
-    v_scale: jax.Array | float | None,
     mask_params: _MaskParams | None = None,
     is_last_k: Sequence[jax.Array | bool],
     m_scratch_ref: jax.Ref,
@@ -58,6 +57,8 @@ def _attend_subchunks(
 ) -> tuple[jax.Array, jax.Array, jax.Array | None] | None:
   """Pipelines `QK[c]` with `PV[c - 1]` across `bq_c_sz` sub-chunks.
 
+  Defers calling `load_v()` until right before the first `pv_step` so V is not
+  kept live in VREGs across the initial `qk_softmax_step` and scratch stores.
   When `mask_params` is `None` (interior step), skips QK masking and returns
   `None` because interior steps never commit O/LSE.
   """
@@ -76,6 +77,8 @@ def _attend_subchunks(
   m_new_list = []
   acc_new_list = []
 
+  v = None
+  v_scale = None
   prev_p = prev_alpha_list = prev_q_slice = None
   for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
     bq_end = min(bq_start + cfgs.bq_c_sz, cfgs.bq_sz)
@@ -124,6 +127,8 @@ def _attend_subchunks(
 
     if prev_p is not None:
       assert prev_alpha_list is not None and prev_q_slice is not None
+      if v is None:
+        v, v_scale = load_v()
       o_next_chunk, o_carry = attention.pv_step(
           prev_p,
           v,
@@ -147,6 +152,8 @@ def _attend_subchunks(
       and prev_alpha_list is not None
       and prev_q_slice is not None
   )
+  if v is None:
+    v, v_scale = load_v()
   o_next_chunk, o_carry = attention.pv_step(
       prev_p,
       v,
@@ -225,6 +232,33 @@ def _store_outputs(
       )
 
 
+def _load_k_and_deferred_v(
+    kv_in_vref: typing.Any, *, cfgs: configs.RpaConfigs
+) -> tuple[
+    jax.Array,
+    jax.Array | float | None,
+    Callable[[], tuple[jax.Array, jax.Array | float | None]],
+]:
+  """Loads K eagerly and returns a deferred V loader when K and V are disjoint.
+
+  When `HEAD_ALONG_SUBLANE` packs K and V into the same 32-bit VMEM words
+  (`packing_kv > 1`), loads and unpacks both once to avoid redundant VMEM reads
+  and bit-unpacking work.
+
+  Args:
+    kv_in_vref: Current slot's KV VMEM ref.
+    cfgs: Kernel configuration.
+
+  Returns:
+    `(k, k_scale, load_v)` where `load_v()` returns `(v, v_scale)`.
+  """
+  if cfgs.is_seq_along_lane or cfgs.serve.packing_kv == 1:
+    k, k_scale = vmem_ldst.load_k_tile(kv_in_vref, cfgs=cfgs)
+    return k, k_scale, lambda: vmem_ldst.load_v_tile(kv_in_vref, cfgs=cfgs)
+  k, v, k_scale, v_scale = vmem_ldst.load_kv_tile(kv_in_vref, cfgs=cfgs)
+  return k, k_scale, lambda: (v, v_scale)
+
+
 def rpa_body(
     step: int | jax.Array,
     slot: int | jax.Array,
@@ -250,13 +284,12 @@ def rpa_body(
   if is_interior:
     start_next_fetch()
     q = vmem_ldst.load_q_tile(q_vref, cfgs=cfgs)
-    k, v, k_scale, v_scale = vmem_ldst.load_kv_tile(kv_in_vref, cfgs=cfgs)
+    k, k_scale, load_v = _load_k_and_deferred_v(kv_in_vref, cfgs=cfgs)
     _attend_subchunks(
         q,
         k,
-        v,
+        load_v,
         k_scale=k_scale,
-        v_scale=v_scale,
         is_last_k=(False,) * cfgs.batch_size,
         m_scratch_ref=m_scratch_ref,
         l_scratch_ref=l_scratch_ref,
@@ -315,7 +348,7 @@ def rpa_body(
   is_last_k_done = [m.is_final_k for m in metas]
 
   q = vmem_ldst.load_q_tile(q_vref, cfgs=cfgs)
-  k, v, k_scale, v_scale = vmem_ldst.load_kv_tile(kv_in_vref, cfgs=cfgs)
+  k, k_scale, load_v = _load_k_and_deferred_v(kv_in_vref, cfgs=cfgs)
 
   # 3. Run FlashAttention over the loaded Q/KV tile.
   mask_params = _MaskParams(
@@ -328,9 +361,8 @@ def rpa_body(
   res = _attend_subchunks(
       q,
       k,
-      v,
+      load_v,
       k_scale=k_scale,
-      v_scale=v_scale,
       mask_params=mask_params,
       is_last_k=is_last_k_any,
       m_scratch_ref=m_scratch_ref,
@@ -482,16 +514,21 @@ def rpa_kernel(
           page_bitmask_alloc,
       ) = final_allocs
 
-      def zero_input_slot(slot: int, is_first):
-        @pl.when(is_first)
+      def zero_input_slot(slot: int, is_first, total_steps):
+        # Slot 0 is zeroed before waiting on `smem_prefetch`; remaining slots
+        # are only zeroed when reachable within `total_steps`.
+        if slot == 0:
+          return
+
+        @pl.when(jnp.logical_and(is_first, total_steps > slot))
         def _():
           memory_ref.zero_initialize_slot(
               q_alloc, kv_cache_alloc, slot, num_lanes=cfgs.layout.num_lanes
           )
 
-      def post_init(is_first):
+      def post_init(is_first, total_steps):
         for slot in range(2, cfgs.num_input_slots):
-          zero_input_slot(slot, is_first)
+          zero_input_slot(slot, is_first, total_steps)
 
         @pl.when(is_first)
         def _():
@@ -565,14 +602,19 @@ def rpa_kernel(
             lse_bref=lse_bound,
             page_bitmask_bref=page_bitmask_bound,
             is_interior_step=schedule_ref.step_is_interior,
-            init_slot_fn=lambda slot: zero_input_slot(slot, is_first),
-            post_init_fn=lambda: post_init(is_first),
+            init_slot_fn=lambda slot: zero_input_slot(
+                slot, is_first, total_steps
+            ),
+            post_init_fn=lambda: post_init(is_first, total_steps),
         )
 
-      # Wait for the DMAs issued by `smem_prefetch_start` before this kernel
-      # started, so by now they should have landed.
+      # Overlap slot-0 VMEM zeroing with the `smem_prefetch_start` DMAs, then
+      # wait for chunk 0 before issuing the first Q/KV fetches.
       @pl.when(actual_steps > 0)
       def _():
+        memory_ref.zero_initialize_slot(
+            q_alloc, kv_cache_alloc, 0, num_lanes=cfgs.layout.num_lanes
+        )
         for copy in schedule.smem_prefetch_copies(
             schedule_hbm_ref,
             schedule_smem_ref,
