@@ -3480,6 +3480,273 @@ class SplashAttentionDropoutTest(test_utils.SplashAttentionTestCase):
     """Verifies dq ring sizing across G=3, q_steps=1, MQA, segments, static."""
     self._check_dq_ring_sizing(**kwargs)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="mha_dq3_segments",
+          num_q_heads=2,
+          num_kv_heads=2,
+          dq_reduction_steps=3,
+          mask_kind="full",
+          use_segments=True,
+          expected_slots=3,
+      ),
+      dict(
+          testcase_name="gqa4_dq3_causal",
+          num_q_heads=4,
+          num_kv_heads=1,
+          dq_reduction_steps=3,
+          mask_kind="causal",
+          use_segments=False,
+          expected_slots=1,
+      ),
+      dict(
+          testcase_name="mha_dq1_causal",
+          num_q_heads=2,
+          num_kv_heads=2,
+          dq_reduction_steps=1,
+          mask_kind="causal",
+          use_segments=False,
+          expected_slots=1,
+      ),
+      dict(
+          testcase_name="gqa4_dq1_causal",
+          num_q_heads=4,
+          num_kv_heads=1,
+          dq_reduction_steps=1,
+          mask_kind="causal",
+          use_segments=False,
+          expected_slots=1,
+      ),
+      dict(
+          testcase_name="static_short_dq_none",
+          num_q_heads=2,
+          num_kv_heads=2,
+          dq_reduction_steps=None,
+          mask_kind="full",
+          use_segments=False,
+          expected_slots=4,
+      ),
+  )
+  def test_dq_accum_float32(
+      self,
+      num_q_heads,
+      num_kv_heads,
+      dq_reduction_steps,
+      mask_kind,
+      use_segments,
+      expected_slots,
+  ):
+    seq_len, bq, bkv, head_dim = 1024, 256, 256, 128
+    k1, k2, k3, k4 = random.split(random.key(23), 4)
+    q = (
+        random.normal(k1, (num_q_heads, seq_len, head_dim), jnp.float32)
+        * head_dim**-0.5
+    ).astype(jnp.bfloat16)
+    k = random.normal(k2, (num_kv_heads, seq_len, head_dim), jnp.bfloat16)
+    v = random.normal(k3, (num_kv_heads, seq_len, head_dim), jnp.bfloat16)
+    do = random.normal(k4, (num_q_heads, seq_len, head_dim), jnp.bfloat16)
+    mask = (
+        mask_lib.CausalMask(shape=(seq_len, seq_len))
+        if mask_kind == "causal"
+        else mask_lib.FullMask(_shape=(seq_len, seq_len))
+    )
+    segment_ids = None
+    if use_segments:
+      seg = jnp.concatenate([
+          jnp.zeros(384, dtype=jnp.int32),
+          jnp.ones(seq_len - 384, dtype=jnp.int32),
+      ])
+      segment_ids = base.SegmentIds(q=seg, kv=seg)
+
+    def make_bwd(dq_accum_float32):
+      config = splash.SplashConfig(
+          block_q=bq,
+          block_kv=bkv,
+          block_kv_compute=bkv,
+          block_q_dkv=bq,
+          block_kv_dkv=bkv,
+          block_kv_dkv_compute=bkv,
+          use_fused_bwd_kernel=True,
+          dq_reduction_steps=dq_reduction_steps,
+          dq_accum_float32=dq_accum_float32,
+          interpret=self.INTERPRET,
+      )
+      attn = splash.make_splash_mha_single_device(mask, config=config)
+
+      def bwd(q_, k_, v_, do_):
+        out_, vjp_ = jax.vjp(
+            lambda qq, kk, vv: attn(qq, kk, vv, segment_ids=segment_ids),
+            q_,
+            k_,
+            v_,
+        )
+        return (out_, *vjp_(do_))
+
+      return bwd
+
+    bwd_bf16 = make_bwd(False)
+    bwd_f32 = make_bwd(True)
+
+    eqn_bf16 = self._dkv_pallas_eqn(bwd_bf16, q, k, v, do)
+    eqn_f32 = self._dkv_pallas_eqn(bwd_f32, q, k, v, do)
+    aval_bf16 = eqn_bf16.outvars[0].aval
+    aval_f32 = eqn_f32.outvars[0].aval
+    self.assertIsInstance(aval_bf16, jax.core.ShapedArray)
+    self.assertIsInstance(aval_f32, jax.core.ShapedArray)
+    expected_shape = (
+        q.shape if expected_slots == 1 else (expected_slots, *q.shape)
+    )
+    self.assertEqual(aval_bf16.shape, expected_shape)
+    self.assertEqual(aval_f32.shape, expected_shape)
+    self.assertEqual(aval_bf16.dtype, jnp.bfloat16)
+    self.assertEqual(aval_f32.dtype, jnp.float32)
+    aliases_bf16 = dict(eqn_bf16.params["input_output_aliases"])
+    aliases_f32 = dict(eqn_f32.params["input_output_aliases"])
+    self.assertEqual(aliases_bf16, aliases_f32)
+    if dq_reduction_steps is None:
+      self.assertNotIn(0, aliases_f32.values())
+    else:
+      self.assertIn(0, aliases_f32.values())
+
+    out_bf16, dq_bf16, dk_bf16, dv_bf16 = jax.jit(bwd_bf16)(q, k, v, do)
+    out_f32, dq_f32, dk_f32, dv_f32 = jax.jit(bwd_f32)(q, k, v, do)
+    self.assertEqual(dq_bf16.dtype, jnp.bfloat16)
+    self.assertEqual(dq_f32.dtype, jnp.bfloat16)
+    for actual, expected in (
+        (out_f32, out_bf16),
+        (dk_f32, dk_bf16),
+        (dv_f32, dv_bf16),
+    ):
+      self.assertEqual(actual.dtype, expected.dtype)
+      self._assert_array_equal(actual, expected)
+
+    _, ref_vjp = jax.vjp(
+        lambda q_, k_, v_: base.attention_reference(
+            q_, k_, v_, mask[:, :], segment_ids=segment_ids, is_mqa=False
+        ),
+        q.astype(jnp.float32),
+        k.astype(jnp.float32),
+        v.astype(jnp.float32),
+    )
+    ref_dq, _, _ = ref_vjp(do.astype(jnp.float32))
+    self.assertLess(_rel_l2(dq_f32, ref_dq), 1e-2)
+
+  def test_dq_accum_float32_matches_unreduced_fp32_on_long_kv(self):
+    seq_len, bq, bkv, head_dim = 8192, 256, 256, 128
+    k1, k2, k3, k4 = random.split(random.key(29), 4)
+    q = (
+        random.normal(k1, (1, seq_len, head_dim), jnp.float32) * head_dim**-0.5
+    ).astype(jnp.bfloat16)
+    k = random.normal(k2, (1, seq_len, head_dim), jnp.bfloat16)
+    v = random.normal(k3, (1, seq_len, head_dim), jnp.bfloat16)
+    do = random.normal(k4, (1, seq_len, head_dim), jnp.bfloat16)
+    mask = mask_lib.FullMask(_shape=(seq_len, seq_len))
+    seg = jnp.zeros(seq_len, dtype=jnp.int32)
+    segment_ids = base.SegmentIds(q=seg, kv=seg)
+
+    def run_dq(dq_reduction_steps, dq_accum_float32, seg_ids):
+      config = splash.SplashConfig(
+          block_q=bq,
+          block_kv=bkv,
+          block_kv_compute=bkv,
+          block_q_dkv=bq,
+          block_kv_dkv=bkv,
+          block_kv_dkv_compute=bkv,
+          use_fused_bwd_kernel=True,
+          dq_reduction_steps=dq_reduction_steps,
+          dq_accum_float32=dq_accum_float32,
+          interpret=self.INTERPRET,
+      )
+      attn = splash.make_splash_mha_single_device(mask, config=config)
+      return jax.jit(
+          lambda q_, k_, v_, do_: jax.vjp(
+              lambda qq, kk, vv: attn(qq, kk, vv, segment_ids=seg_ids),
+              q_,
+              k_,
+              v_,
+          )[1](do_)[0]
+      )(q, k, v, do)
+
+    # Static grid with kv_steps=32 > 4 accumulates dQ in float32 without
+    # ring-buffer bf16 rounding, providing a kernel-level reference that
+    # isolates HBM accumulation rounding from matmul/softmax precision.
+    dq_static_f32 = run_dq(None, False, None)
+    dq_ring_bf16 = run_dq(3, False, segment_ids)
+    dq_ring_f32 = run_dq(3, True, segment_ids)
+
+    err_bf16 = _rel_l2(dq_ring_bf16, dq_static_f32)
+    err_f32 = _rel_l2(dq_ring_f32, dq_static_f32)
+    self.assertLess(err_f32, err_bf16 / 10.0)
+    self.assertLess(err_f32, 1e-4)
+
+  def test_dq_accum_float32_fp8_static(self):
+    seq_len, bq, bkv, head_dim = 1280, 256, 256, 128  # kv_steps=5 > 4
+    k1, k2, k3, k4 = random.split(random.key(31), 4)
+    q_bf16 = (
+        random.normal(k1, (2, seq_len, head_dim), jnp.float32) * head_dim**-0.5
+    ).astype(jnp.bfloat16)
+    q_fp8, _ = base.apply_quantization(
+        q_bf16,
+        quant_dtype=jnp.float8_e4m3fn,
+        strategy=base.QuantizationStrategy.CAST,
+        contract_axis=-1,
+        apply_log2e_scaling=False,
+    )
+    k = random.normal(k2, (2, seq_len, head_dim), jnp.bfloat16)
+    v = random.normal(k3, (2, seq_len, head_dim), jnp.bfloat16)
+    do = random.normal(k4, (2, seq_len, head_dim), jnp.bfloat16)
+    mask = mask_lib.FullMask(_shape=(seq_len, seq_len))
+
+    def make_bwd(dq_accum_float32):
+      config = splash.SplashConfig(
+          block_q=bq,
+          block_kv=bkv,
+          block_kv_compute=bkv,
+          block_q_dkv=bq,
+          block_kv_dkv=bkv,
+          block_kv_dkv_compute=bkv,
+          use_fused_bwd_kernel=True,
+          use_base2_exp=False,
+          dq_reduction_steps=None,
+          dq_accum_float32=dq_accum_float32,
+          interpret=self.INTERPRET,
+      )
+      attn = splash.make_splash_mha_single_device(mask, config=config)
+
+      def bwd(q_, k_, v_, do_):
+        out_, vjp_ = jax.vjp(attn, q_, k_, v_)
+        return (out_, *vjp_(do_))
+
+      return bwd
+
+    bwd_bf16 = make_bwd(False)
+    bwd_f32 = make_bwd(True)
+
+    eqn_bf16 = self._dkv_pallas_eqn(bwd_bf16, q_fp8, k, v, do)
+    eqn_f32 = self._dkv_pallas_eqn(bwd_f32, q_fp8, k, v, do)
+    aval_bf16 = eqn_bf16.outvars[0].aval
+    aval_f32 = eqn_f32.outvars[0].aval
+    self.assertIsInstance(aval_bf16, jax.core.ShapedArray)
+    self.assertIsInstance(aval_f32, jax.core.ShapedArray)
+    self.assertEqual(aval_bf16.shape, (5, *q_fp8.shape))
+    self.assertEqual(aval_f32.shape, (5, *q_fp8.shape))
+    self.assertEqual(aval_bf16.dtype, jnp.bfloat16)
+    self.assertEqual(aval_f32.dtype, jnp.float32)
+
+    out_bf16, dq_bf16, dk_bf16, dv_bf16 = jax.jit(bwd_bf16)(q_fp8, k, v, do)
+    out_f32, dq_f32, dk_f32, dv_f32 = jax.jit(bwd_f32)(q_fp8, k, v, do)
+    self.assertEqual(dq_bf16.dtype, jnp.bfloat16)
+    self.assertEqual(dq_f32.dtype, jnp.bfloat16)
+    self.assertTrue(jnp.isfinite(dq_bf16).all())
+    self.assertTrue(jnp.isfinite(dq_f32).all())
+    for actual, expected in (
+        (out_f32, out_bf16),
+        (dk_f32, dk_bf16),
+        (dv_f32, dv_bf16),
+    ):
+      self.assertEqual(actual.dtype, expected.dtype)
+      self._assert_array_equal(actual, expected)
+
 
 if __name__ == "__main__":
   absltest.main()
