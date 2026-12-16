@@ -59,6 +59,7 @@ class _PallasMosaicTpuPleGateConv(torch_op.TorchOp[None]):
       w_norm_query: jax.Array,
       w_norm_conv: jax.Array,
       w_conv: jax.Array,
+      write_block_ids: jax.Array,
       checkpoint_block_ids: jax.Array,
       checkpoint_offsets: jax.Array,
       has_checkpoints: bool,
@@ -66,6 +67,7 @@ class _PallasMosaicTpuPleGateConv(torch_op.TorchOp[None]):
       eos_token_id: int,
       conv_dilation: int,
       rms_norm_eps: float,
+      rms_norm_offset: float,
   ) -> tuple[jax.Array, jax.Array]:
     assert self.op_impl_jax is not None, "Forward op module not set."
     lib = self.op_impl_jax
@@ -79,13 +81,18 @@ class _PallasMosaicTpuPleGateConv(torch_op.TorchOp[None]):
         has_history,
         query_start_loc,
         lib.GateConvWeights.prepare(
-            w_norm_key, w_norm_query, w_norm_conv, w_conv
+            w_norm_key,
+            w_norm_query,
+            w_norm_conv,
+            w_conv,
+            rms_norm_offset=rms_norm_offset,
         ),
         eos_token_id=eos_token_id,
         num_streams=w_norm_key.shape[0],
         conv_dilation=conv_dilation,
         rms_norm_eps=rms_norm_eps,
         pages_per_block=pages_per_block,
+        write_block_ids=write_block_ids,
         checkpoint_block_ids=checkpoint_block_ids if has_checkpoints else None,
         checkpoint_offsets=checkpoint_offsets if has_checkpoints else None,
     )
@@ -120,7 +127,9 @@ class _PallasMosaicTpuPleGateConv(torch_op.TorchOp[None]):
       eos_token_id: int,
       conv_dilation: int = 3,
       rms_norm_eps: float = 1e-6,
+      rms_norm_offset: float = 1.0,
       pages_per_block: int = 1,
+      write_block_ids: torch.Tensor | None = None,
       checkpoint_block_ids: torch.Tensor | None = None,
       checkpoint_offsets: torch.Tensor | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -132,11 +141,26 @@ class _PallasMosaicTpuPleGateConv(torch_op.TorchOp[None]):
     [num_streams * D, K]. `pool` (argument 4) is donated: use the returned pool,
     not the input handle.
     """
+    if write_block_ids is None:
+      write_block_ids = block_ids
+    elif write_block_ids.shape != block_ids.shape:
+      raise ValueError(
+          f"write_block_ids must have shape {tuple(block_ids.shape)}, got"
+          f" {tuple(write_block_ids.shape)}."
+      )
     has_checkpoints = checkpoint_block_ids is not None
     if has_checkpoints != (checkpoint_offsets is not None):
       raise ValueError("Pass both checkpoint_block_ids and checkpoint_offsets.")
     if not has_checkpoints:  # Placeholders; the kernel ignores them.
       checkpoint_block_ids = checkpoint_offsets = block_ids
+    else:
+      assert checkpoint_block_ids is not None and checkpoint_offsets is not None
+      if checkpoint_block_ids.shape != checkpoint_offsets.shape:
+        raise ValueError(
+            "checkpoint_block_ids and checkpoint_offsets must have the same"
+            f" shape, got {tuple(checkpoint_block_ids.shape)} and"
+            f" {tuple(checkpoint_offsets.shape)}."
+        )
     assert self._torch_tokamax_op is not None, "Forward op not registered."
     return self._torch_tokamax_op(
         key,
@@ -149,6 +173,7 @@ class _PallasMosaicTpuPleGateConv(torch_op.TorchOp[None]):
         query_start_loc,
         *norm_weights,
         conv_weight,
+        write_block_ids,
         checkpoint_block_ids,
         checkpoint_offsets,
         has_checkpoints,
@@ -156,6 +181,7 @@ class _PallasMosaicTpuPleGateConv(torch_op.TorchOp[None]):
         eos_token_id,
         conv_dilation,
         rms_norm_eps,
+        rms_norm_offset,
     )
 
 

@@ -56,6 +56,7 @@ def _inputs(
     num_streams=4,
     hidden_size=2560,
     conv_taps=4,
+    blocks_per_req=2,
 ):
   """Random activations and weights, and a random-bit pool."""
   num_tokens, num_reqs, hidden = sum(lens), len(lens), hidden_size
@@ -67,7 +68,7 @@ def _inputs(
     return arr.astype(jnp.bfloat16)
 
   pages = (
-      (2 * num_reqs + 1) * pages_per_block,
+      (blocks_per_req * num_reqs + 1) * pages_per_block,
       400 // pages_per_block,
       1,
       4,
@@ -84,7 +85,7 @@ def _inputs(
           next(keys), (num_tokens,), 0, 248320, jnp.int32
       ),
       pool=pool,
-      block_ids=jnp.arange(num_reqs, dtype=jnp.int32) * 2 + 1,
+      block_ids=jnp.arange(num_reqs, dtype=jnp.int32) * blocks_per_req + 1,
       has_history=jnp.arange(num_reqs) % 3 != 1,
       query_start_loc=jnp.asarray([0, *np.cumsum(lens)], jnp.int32),
       norm_weights=(
@@ -280,17 +281,142 @@ class PallasMosaicTpuPleTest(parameterized.TestCase):
     ):
       np.testing.assert_array_equal(_np(got_val), _np(want_val))
 
+  def test_write_block_ids_and_2d_checkpoints_match_jax(self):
+    # Mixes MTP verify requests (write_block_ids=-1, 4 checkpoint slots with
+    # slot 0 aliasing block_ids[r]), separate write blocks, and an empty req.
+    lens = [5, 4, 4, 4, 1, 0, 14]
+    num_slots = 4
+    jax_inputs = _inputs(
+        lens,
+        pages_per_block=2,
+        pool_dtype=jnp.float8_e4m3fn,
+        blocks_per_req=6,
+    )
+    eos_token_id = 248044
+    num_reqs = len(lens)
+    base = np.asarray(jax_inputs.block_ids)
+    write_ids = base + 1
+    ckpt_ids = np.full((num_reqs, num_slots), -1, dtype=np.int32)
+    ckpt_offs = np.zeros((num_reqs, num_slots), dtype=np.int32)
+    for req_idx in (1, 2, 3):
+      write_ids[req_idx] = -1
+      ckpt_ids[req_idx] = base[req_idx] + np.arange(num_slots, dtype=np.int32)
+      ckpt_offs[req_idx] = np.arange(1, num_slots + 1, dtype=np.int32)
+    ckpt_ids[0, 0] = base[0] + 2
+    ckpt_offs[0, 0] = 2
+    write_ids[4] = -1
+    ckpt_ids[4, 0] = base[4] + 2
+    ckpt_offs[4, 0] = 1
+    write_ids_jax = jnp.asarray(write_ids, jnp.int32)
+    ckpt_ids_jax = jnp.asarray(ckpt_ids, jnp.int32)
+    ckpt_offs_jax = jnp.asarray(ckpt_offs, jnp.int32)
+
+    norm_key, norm_query, norm_conv = jax_inputs.norm_weights
+    want = ple_gate_conv.ple_gate_conv_pallas(
+        jax_inputs.key,
+        jax_inputs.value,
+        jax_inputs.hidden_states,
+        jax_inputs.input_ids,
+        jax_inputs.pool,
+        jax_inputs.block_ids,
+        jax_inputs.has_history,
+        jax_inputs.query_start_loc,
+        ple_gate_conv.GateConvWeights.prepare(
+            norm_key, norm_query, norm_conv, jax_inputs.conv_weight
+        ),
+        eos_token_id=eos_token_id,
+        pages_per_block=2,
+        write_block_ids=write_ids_jax,
+        checkpoint_block_ids=ckpt_ids_jax,
+        checkpoint_offsets=ckpt_offs_jax,
+    )
+    got = _GateConv(
+        *_torch(jax_inputs),
+        eos_token_id=eos_token_id,
+        pages_per_block=2,
+        write_block_ids=_torch(write_ids_jax),
+        checkpoint_block_ids=_torch(ckpt_ids_jax),
+        checkpoint_offsets=_torch(ckpt_offs_jax),
+    )
+    for want_val, got_val in zip(want, got, strict=True):
+      np.testing.assert_array_equal(_np(got_val), _np(want_val))
+
+    @torch.compile(fullgraph=True, dynamic=False)
+    def compiled_mtp(
+        key,
+        value,
+        hidden_states,
+        input_ids,
+        pool,
+        block_ids,
+        has_history,
+        query_start_loc,
+        t_norm_key,
+        t_norm_query,
+        t_norm_conv,
+        conv_weight,
+        t_write_ids,
+        t_ckpt_ids,
+        t_ckpt_offs,
+    ):
+      return _GateConv(
+          key,
+          value,
+          hidden_states,
+          input_ids,
+          pool,
+          block_ids,
+          has_history,
+          query_start_loc,
+          (t_norm_key, t_norm_query, t_norm_conv),
+          conv_weight,
+          eos_token_id=eos_token_id,
+          pages_per_block=2,
+          write_block_ids=t_write_ids,
+          checkpoint_block_ids=t_ckpt_ids,
+          checkpoint_offsets=t_ckpt_offs,
+      )
+
+    torch_inputs = _torch(jax_inputs)
+    t_norm_key, t_norm_query, t_norm_conv = torch_inputs.norm_weights
+    compiled_got = compiled_mtp(
+        torch_inputs.key,
+        torch_inputs.value,
+        torch_inputs.hidden_states,
+        torch_inputs.input_ids,
+        torch_inputs.pool,
+        torch_inputs.block_ids,
+        torch_inputs.has_history,
+        torch_inputs.query_start_loc,
+        t_norm_key,
+        t_norm_query,
+        t_norm_conv,
+        torch_inputs.conv_weight,
+        _torch(write_ids_jax),
+        _torch(ckpt_ids_jax),
+        _torch(ckpt_offs_jax),
+    )
+    for want_val, got_val in zip(want, compiled_got, strict=True):
+      np.testing.assert_array_equal(_np(got_val), _np(want_val))
+
   def test_fake_impl_shapes(self):
     lens = [5, 11]
-    jax_inputs = _inputs(lens, pages_per_block=1)
-    real = _torch((jax_inputs, _checkpoints(jax_inputs, lens)))
+    jax_inputs = _inputs(lens, pages_per_block=1, blocks_per_req=4)
+    ckpt_ids_2d = jnp.stack(
+        [jax_inputs.block_ids + 1, jax_inputs.block_ids + 2], axis=1
+    )
+    ckpt_offs_2d = jnp.asarray([[1, 5], [3, 11]], jnp.int32)
+    real = _torch(
+        (jax_inputs, jax_inputs.block_ids + 3, (ckpt_ids_2d, ckpt_offs_2d))
+    )
     with fake_tensor.FakeTensorMode() as mode:
-      fake_inputs, (ckpt_ids, ckpt_offsets) = jax.tree.map(
+      fake_inputs, fake_write_ids, (ckpt_ids, ckpt_offsets) = jax.tree.map(
           mode.from_tensor, real
       )
       hidden, pool = _GateConv(
           *fake_inputs,
           eos_token_id=0,
+          write_block_ids=fake_write_ids,
           checkpoint_block_ids=ckpt_ids,
           checkpoint_offsets=ckpt_offsets,
       )
@@ -320,6 +446,19 @@ class PallasMosaicTpuPleTest(parameterized.TestCase):
           *torch_inputs,
           eos_token_id=0,
           checkpoint_offsets=_torch(ckpt_offsets),
+      )
+    with self.assertRaisesRegex(ValueError, "same shape"):
+      _GateConv(
+          *torch_inputs,
+          eos_token_id=0,
+          checkpoint_block_ids=_torch(ckpt_ids[:, None]),
+          checkpoint_offsets=_torch(ckpt_offsets),
+      )
+    with self.assertRaisesRegex(ValueError, "write_block_ids must have shape"):
+      _GateConv(
+          *torch_inputs,
+          eos_token_id=0,
+          write_block_ids=_torch(jnp.zeros(3, jnp.int32)),
       )
 
 

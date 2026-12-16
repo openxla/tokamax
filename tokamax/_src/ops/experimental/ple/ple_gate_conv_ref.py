@@ -47,6 +47,7 @@ def ple_gate_conv_jax(
     w_conv: Float[Array, "SD K"],
     *,
     rms_norm_eps: float = 1e-6,
+    rms_norm_offset: float = 1.0,
 ) -> tuple[Float[Array, "T SD"], Float[Array, "R W SD"]]:
   """Plain-XLA reference of ple_gate_conv_pallas.
 
@@ -71,7 +72,7 @@ def ple_gate_conv_jax(
     inv_rms = jax.lax.rsqrt(
         jnp.mean(x * x, axis=-1, keepdims=True) + rms_norm_eps
     )
-    out = x * inv_rms * (1.0 + w.astype(work_dtype))
+    out = x * inv_rms * (rms_norm_offset + w.astype(work_dtype))
     return out.reshape(T, SD).astype(dtype).astype(work_dtype)
 
   # Per-stream signed-sqrt sigmoid gate on dot(norm(key), norm(query)).
