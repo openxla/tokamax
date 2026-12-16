@@ -19,6 +19,7 @@ from typing import Any
 
 from tokamax._src.ops.experimental.routing_moe.collective import config as collective_config
 from tokamax._src.ops.experimental.routing_moe.collective import plan as collective_plan
+from tokamax._src.ops.experimental.routing_moe.collective import small_collectives
 from tokamax._src.ops.experimental.routing_moe.collective import spec as collective_spec
 from tokamax._src.ops.experimental.routing_moe.collective.sc import config as sc_config
 from tokamax._src.ops.experimental.routing_moe.combine import config as combine_config
@@ -61,6 +62,9 @@ COLD_ENTRIES: tuple[Callable[..., Any], ...] = (
     gmm_plan.ResolvedGmmPlan.create,
     layer_plan.ResolvedMoEPlan.create,
     pack_plan.ResolvedInputPackPlan.create,
+    # Static byte-threshold and dtype/chip backend selection for small output
+    # collectives; accepts only shape/dtype/tpu_info metadata.
+    small_collectives.OutputCollectivePlan.create,
     # Config.
     collective_config.InputCollectiveConfig.create,
     combine_config.Config.create,
@@ -68,6 +72,11 @@ COLD_ENTRIES: tuple[Callable[..., Any], ...] = (
     layer_config.RoutingMoEConfig.__init__,
     pack_config.InputPackConfig.create,
     sc_config.ScAll2AllConfig.create,
+    # Static validation, padding, form resolution, and peer-index tables for
+    # small ICI output collectives; accepts no JAX arrays.
+    small_collectives.SmallAllGatherConfig.create,
+    small_collectives.SmallAllReduceConfig.create,
+    small_collectives.SmallReduceScatterConfig.create,
     # Format.
     out_format.ResolvedActivationFormat.create,
     # Hardware info.
