@@ -98,6 +98,16 @@ def _check_lhs_not_narrower(lhs_dtype: jnp.dtype, w_dtype: jnp.dtype) -> None:
     )
 
 
+def _check_acc_not_narrower(
+    acc_dtype: jnp.dtype, dst_dtype: jnp.dtype, dst_name: str
+) -> None:
+  if not extended_tpu_info.fits_in(dst_dtype, acc_dtype):
+    raise ValueError(
+        f"acc_dtype ({acc_dtype}) must not be narrower than {dst_name}"
+        f" ({dst_dtype})."
+    )
+
+
 def _is_prequantized_matmul_supported(
     x_dtype: jnp.dtype,
     w_dtype: jnp.dtype,
@@ -522,6 +532,11 @@ class RoutingGmmConfig:
       raise NotImplementedError(
           "Unquantized output dtype conversion is not supported yet."
       )
+    if out_spec.dtype not in (jnp.bfloat16.dtype, jnp.float32.dtype):
+      raise NotImplementedError(
+          "Unquantized output dtype must be bfloat16 or float32. Got"
+          f" {out_spec.dtype}."
+      )
     if self.plan.num_stash_buffers is not None:
       raise ValueError(
           "plan.num_stash_buffers has no effect when output is not quantized."
@@ -536,8 +551,15 @@ class RoutingGmmConfig:
     out_spec = self.out.spec
     if out_spec.quant is None:
       self._validate_unquantized_out(out_spec)
+      _check_acc_not_narrower(
+          self.plan.acc_dtype, out_spec.dtype, "output dtype"
+      )
     else:
       self._validate_quantized_out(out_spec)
+      assert self.plan.stash_dtype is not None
+      _check_acc_not_narrower(
+          self.plan.acc_dtype, self.plan.stash_dtype, "stash_dtype"
+      )
 
     if self.out.mode == RoutingMode.REMOTE:
       # Ensure a single positive integer (31-bits) can house both
@@ -708,6 +730,12 @@ class RoutingGmmConfig:
           "prefetched_x=True requires LOCAL input routing in VMEM,"
           " smem_indices=True, and size_m > 0."
       )
+    if self.defer_out_to_stash:
+      if self.plan.num_stash_buffers is None or self.plan.num_stash_buffers < 2:
+        raise ValueError(
+            "num_stash_buffers must be larger than 2. Got"
+            f" {self.plan.num_stash_buffers}"
+        )
 
   @property
   def idx_window(self) -> IndexWindow:
@@ -753,6 +781,11 @@ class RoutingGmmConfig:
   def contiguous_fused_w(self) -> bool:
     """Whether fused gate and up weights are fetched as one `[K, 2*N]` block."""
     return self.spec.is_fused_act and self.num_n == 1 and self.num_k2 == 1
+
+  @property
+  def defer_out_to_stash(self) -> bool:
+    """Whether output VMEM writes are deferred to `out_stash` until copy-out."""
+    return self.out.spec.quant is not None
 
   @property
   def kernel_name(self) -> str:

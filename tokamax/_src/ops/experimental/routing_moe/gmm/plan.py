@@ -362,7 +362,12 @@ class ResolvedGmmPlan:
     defaults = GmmPlanDefaults.create(tpu_info)
 
     matmul_dtype, acc_dtype, x_quant_block_size = _resolve_dtypes(
-        plan, defaults=defaults, x=spec.x, w=spec.w, tpu_info=tpu_info
+        plan,
+        defaults=defaults,
+        x=spec.x,
+        w=spec.w,
+        out_format=out_format,
+        tpu_info=tpu_info,
     )
     num_stash_buffers, stash_dtype = _resolve_stash(
         plan, defaults=defaults, out_quant=out_format.quant
@@ -821,6 +826,7 @@ def _resolve_dtypes(
     defaults: GmmPlanDefaults,
     x: tensor_spec.ActivationSpec,
     w: tensor_spec.WeightSpec,
+    out_format: out_format_lib.ResolvedActivationFormat,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
 ) -> tuple[jnp.dtype, jnp.dtype, int | None]:
   """Resolves execution dtypes and `x` quantization block size."""
@@ -855,11 +861,14 @@ def _resolve_dtypes(
       defaults=defaults,
   )
 
-  acc_dtype = (
-      defaults.acc_dtype
-      if plan.acc_dtype is None
-      else jnp.dtype(plan.acc_dtype)
-  )
+  if plan.acc_dtype is not None:
+    acc_dtype = jnp.dtype(plan.acc_dtype)
+  elif out_format.quant is None and not extended_tpu_info.fits_in(
+      out_format.dtype, defaults.acc_dtype
+  ):
+    acc_dtype = jnp.float32.dtype
+  else:
+    acc_dtype = defaults.acc_dtype
   return matmul_dtype, acc_dtype, x_quant_block_size
 
 

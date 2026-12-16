@@ -45,7 +45,11 @@ def _tpu_info() -> extended_tpu_info.ExtendedTpuInfo:
 
 
 def _make_x_spec(
-    rows: int, cols: int, *, prequantized: bool
+    rows: int,
+    cols: int,
+    *,
+    prequantized: bool,
+    x_dtype: jax.typing.DTypeLike = jnp.bfloat16,
 ) -> spec.ActivationSpec:
   if prequantized:
     return spec.ActivationSpec(
@@ -57,7 +61,7 @@ def _make_x_spec(
         ),
     )
   return spec.ActivationSpec(
-      row_size=rows, col_size=cols, dtype=jnp.dtype(jnp.bfloat16), quant=None
+      row_size=rows, col_size=cols, dtype=jnp.dtype(x_dtype), quant=None
   )
 
 
@@ -72,6 +76,7 @@ def _make_spec(
     num_experts: int = 512,
     ep_size: int = 4,
     top_k: int = 10,
+    x_dtype: jax.typing.DTypeLike = jnp.bfloat16,
     w_dtype: jnp.dtype | None = None,
     row_group: bool = True,
     with_scatter: bool = True,
@@ -97,6 +102,7 @@ def _make_spec(
       num_tokens if with_gather else routed_rows,
       size_k,
       prequantized=prequantized_x,
+      x_dtype=x_dtype,
   )
   w_dtype = (
       w_dtype
@@ -695,6 +701,56 @@ class MatmulDtypeTest(parameterized.TestCase):
     custom_plan = gmm_plan.RoutingGmmPlan(matmul_dtype=jnp.float8_e4m3fn)
     resolved = _resolve(8, custom_plan, num_w_q_blocks=20)
     self.assertEqual(resolved.matmul_dtype, jnp.float8_e4m3fn)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unquantized_bf16_defaults_to_bf16",
+          x_dtype=jnp.bfloat16,
+          out_format=None,
+          custom_plan=None,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="unquantized_f32_promotes_default_to_f32",
+          x_dtype=jnp.float32,
+          out_format=None,
+          custom_plan=None,
+          expected=jnp.float32,
+      ),
+      dict(
+          testcase_name="quantized_out_with_f32_x_keeps_bf16",
+          x_dtype=jnp.float32,
+          out_format=out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
+          ),
+          custom_plan=None,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="explicit_bf16_on_f32_is_preserved",
+          x_dtype=jnp.float32,
+          out_format=None,
+          custom_plan=gmm_plan.RoutingGmmPlan(acc_dtype=jnp.bfloat16),
+          expected=jnp.bfloat16,
+      ),
+  )
+  def test_acc_dtype_resolution(
+      self,
+      x_dtype: jax.typing.DTypeLike,
+      out_format: out_format_lib.ActivationFormat | None,
+      custom_plan: gmm_plan.RoutingGmmPlan | None,
+      expected: jax.typing.DTypeLike,
+  ):
+    resolved = _resolve(
+        8,
+        custom_plan,
+        quantized=False,
+        x_dtype=x_dtype,
+        w_dtype=jnp.dtype(x_dtype),
+        out_format=out_format,
+        size_n=1024,
+    )
+    self.assertEqual(resolved.acc_dtype, jnp.dtype(expected))
 
 
 class NumWBuffersTest(parameterized.TestCase):

@@ -41,10 +41,13 @@ def _random_bits(shape: tuple[int, ...], dtype: jnp.dtype) -> jax.Array:
   return helper_bitcast.bitcast(jnp.asarray(bits), dtype)
 
 
-def _store_and_load(x: jax.Array, stride: int) -> tuple[jax.Array, jax.Array]:
+def _store_and_load(
+    x: jax.Array, stride: int, *, out_dtype: jnp.dtype | None = None
+) -> tuple[jax.Array, jax.Array]:
   """Stores `x` in compact layout with `stride` chunks, then loads it back."""
   rows, cols = x.shape
-  packing = layout_util.get_packing(x.dtype)
+  target_dtype = x.dtype if out_dtype is None else out_dtype
+  packing = layout_util.get_packing(target_dtype)
 
   def _kernel(
       x_ref: hijax.TransformedRef,
@@ -58,8 +61,8 @@ def _store_and_load(x: jax.Array, stride: int) -> tuple[jax.Array, jax.Array]:
       _kernel,
       mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=1),
       out_type=(
-          pltpu.VMEM((rows, stride, packing, _LANES), x.dtype),
-          pltpu.VMEM((rows, cols), x.dtype),
+          pltpu.VMEM((rows, stride, packing, _LANES), target_dtype),
+          pltpu.VMEM((rows, cols), target_dtype),
       ),
   )(pltpu.with_memory_space_constraint(x, pltpu.VMEM))
 
@@ -113,6 +116,66 @@ class CompactLayoutTest(parameterized.TestCase):
     expected = padded.reshape(rows, blocks, packing, _LANES)
     helper_assert.assert_bit_exact(np.asarray(compact)[:, :blocks], expected)
     helper_assert.assert_bit_exact(large, x)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="rows8_exact", rows=8, cols=512),
+      dict(testcase_name="rows16_padded", rows=16, cols=384),
+  )
+  def test_store_f32_to_bf16_matches_cast(self, rows: int, cols: int):
+    x = jax.random.normal(jax.random.key(0), (rows, cols), jnp.float32)
+    dst_dtype = jnp.dtype(jnp.bfloat16)
+    packing = layout_util.get_packing(dst_dtype)
+    chunk_cols = packing * _LANES
+    blocks = (cols + chunk_cols - 1) // chunk_cols
+
+    compact, large = jax.jit(
+        lambda a: _store_and_load(a, blocks + 1, out_dtype=dst_dtype)
+    )(x)
+
+    expected_large = x.astype(dst_dtype)
+    pad_cols = blocks * chunk_cols - cols
+    padded = np.pad(np.asarray(expected_large), ((0, 0), (0, pad_cols)))
+    expected_compact = padded.reshape(rows, blocks, packing, _LANES)
+    helper_assert.assert_bit_exact(
+        np.asarray(compact)[:, :blocks], expected_compact
+    )
+    helper_assert.assert_bit_exact(large, expected_large)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="s32_to_s8",
+          src_dtype=jnp.int32,
+          dst_dtype=jnp.int8,
+          cols=512,
+      ),
+      dict(
+          testcase_name="bf16_to_f32",
+          src_dtype=jnp.bfloat16,
+          dst_dtype=jnp.float32,
+          cols=256,
+      ),
+      dict(
+          testcase_name="f32_to_fp8",
+          src_dtype=jnp.float32,
+          dst_dtype=jnp.float8_e4m3fn,
+          cols=512,
+      ),
+  )
+  def test_store_unsupported_dtype_conversion_raises(
+      self,
+      src_dtype: jax.typing.DTypeLike,
+      dst_dtype: jax.typing.DTypeLike,
+      cols: int,
+  ):
+    src_dtype, dst_dtype = jnp.dtype(src_dtype), jnp.dtype(dst_dtype)
+    x = jnp.zeros((8, cols), src_dtype)
+    packing = layout_util.get_packing(dst_dtype)
+    blocks = (cols + packing * _LANES - 1) // (packing * _LANES)
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        "store_large_to_compact only supports matching dtypes",
+    ):
+      jax.jit(lambda a: _store_and_load(a, blocks, out_dtype=dst_dtype))(x)
 
 
 class LanePackingTest(parameterized.TestCase):

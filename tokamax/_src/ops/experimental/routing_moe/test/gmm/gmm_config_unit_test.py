@@ -42,6 +42,7 @@ def _make_config(
     num_tokens: int,
     custom_plan: gmm_plan.RoutingGmmPlan | None = None,
     *,
+    x_dtype: jax.typing.DTypeLike = jnp.bfloat16,
     out_format: out_format_lib.ActivationFormat | None = None,
     size_ep: int = 1,
     size_k: int = 2560,
@@ -56,10 +57,11 @@ def _make_config(
   """Builds a RoutingGmmConfig for a 512-expert, top-`top_k` MoE layer."""
   num_experts, ep_size = 512, 4
   w_q_block_size = w_q_block_size if w_q_block_size is not None else size_k
+  resolved_x_dtype = jnp.dtype(x_dtype)
   x = spec.ActivationSpec(
       row_size=num_tokens,
       col_size=size_k,
-      dtype=jnp.dtype(jnp.bfloat16),
+      dtype=resolved_x_dtype,
       quant=None,
   )
   w_quant = None
@@ -67,11 +69,12 @@ def _make_config(
     w_quant = spec.SubchannelQuantSpec(
         block_size=w_q_block_size, is_replicated_scale=False
     )
+  w_dtype = jnp.dtype(jnp.float8_e4m3fn) if quantize_w else resolved_x_dtype
   w = spec.WeightSpec(
       group_size=num_experts // ep_size,
       in_size=size_k,
       out_size=size_n,
-      dtype=jnp.dtype(jnp.float8_e4m3fn if quantize_w else jnp.bfloat16),
+      dtype=w_dtype,
       quant=w_quant,
       has_bias=False,
       fused_gate_up=fuse_act is not None,
@@ -83,7 +86,7 @@ def _make_config(
         group_size=num_experts // ep_size,
         in_size=size_n // 2,
         out_size=size_k,
-        dtype=jnp.dtype(jnp.float8_e4m3fn if quantize_w else jnp.bfloat16),
+        dtype=w_dtype,
         quant=w_quant,
         has_bias=False,
         fused_gate_up=False,
@@ -178,15 +181,24 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     self.assertEqual(cfg.compute.matmul_mode, expected)
 
   def test_default_out_format_uses_input_dtype_and_unquantized(self):
-    out_spec = _make_config(8).out.spec
+    cfg = _make_config(8)
+    self.assertFalse(cfg.defer_out_to_stash)
     self.assertEqual(
-        out_spec,
+        cfg.out.spec,
         spec.ActivationSpec(
             row_size=80,
             col_size=1280,
             dtype=jnp.dtype(jnp.bfloat16),
             quant=None,
         ),
+    )
+
+  def test_quantized_out_enables_defer_out_to_stash(self):
+    fmt = out_format_lib.ActivationFormat(
+        dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
+    )
+    self.assertTrue(
+        _make_config(8, out_format=fmt, size_n=1024).defer_out_to_stash
     )
 
   def test_remote_scatter_divides_out_rows_by_size_ep(self):
@@ -301,6 +313,31 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     )
     with self.assertRaisesRegex(NotImplementedError, expected_regex):
       _make_config(8, custom_plan, out_format=fmt, size_n=1024)
+
+  def test_unquantized_f32_default_plan_promotes_acc_dtype_to_f32(self):
+    cfg = _make_config(8, x_dtype=jnp.float32, quantize_w=False)
+    self.assertEqual(cfg.out.spec.dtype, jnp.dtype(jnp.float32))
+    self.assertEqual(cfg.plan.acc_dtype, jnp.dtype(jnp.float32))
+
+  def test_acc_dtype_narrower_than_unquantized_out_raises(self):
+    with self.assertRaisesRegex(
+        ValueError,
+        r"acc_dtype \(bfloat16\) must not be narrower than output dtype"
+        r" \(float32\)",
+    ):
+      _make_config(
+          8,
+          gmm_plan.RoutingGmmPlan(acc_dtype=jnp.bfloat16),
+          x_dtype=jnp.float32,
+          quantize_w=False,
+      )
+
+  def test_unsupported_unquantized_out_dtype_raises(self):
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        "Unquantized output dtype must be bfloat16 or float32",
+    ):
+      _make_config(8, x_dtype=jnp.float16, quantize_w=False)
 
   @parameterized.named_parameters(
       dict(

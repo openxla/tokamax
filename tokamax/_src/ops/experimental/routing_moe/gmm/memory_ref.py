@@ -28,7 +28,6 @@ from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
-from tokamax._src.ops.experimental.routing_moe.common import quant_util
 from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
 from tokamax._src.ops.experimental.routing_moe.gmm import config
 from tokamax._src.ops.experimental.routing_moe.gmm import metadata
@@ -209,22 +208,19 @@ class RoutingBufferedRef(pltpu.BufferedRef):
     )
 
   def read_vmem(
-      self,
-      vmem_ref: hijax.TransformedRef,
-      grid_indices: GridIndices,
+      self, vmem_ref: hijax.TransformedRef
   ) -> tuple[jax.Array, list[jax.Array] | None]:
-    """Loads the input tile at `grid_indices` from VMEM into the large layout.
+    """Loads an input tile from compact VMEM into the large layout.
 
     Args:
       vmem_ref: VMEM slot reference for the tile's active rows.
-      grid_indices: Grid coordinates `(n_id, gm_id, k2_id, k1_id)` of the tile.
 
     Returns:
       A tuple `(act, act_scales)` with `act` in `[rows, tile_k]` large layout
       and optional split/broadcast static quantization scales `act_scales`.
     """
-    del grid_indices
     assert self.is_input
+    vmem_ref = pltpu.annotate(vmem_ref, no_hazard_no_deps=True)
     act = layout_util.load_compact_to_large(vmem_ref, self.cfg.plan.tile_k)
     if self.cfg.compute.static_quant is None:
       return act, None
@@ -249,23 +245,27 @@ class RoutingBufferedRef(pltpu.BufferedRef):
     return act, act_scales
 
   def write_vmem(
+      self, vmem_ref: hijax.TransformedRef, value: jax.Array
+  ) -> None:
+    """Stores `[rows, tile_n]` large-layout output into compact VMEM."""
+    assert self.is_output
+    vmem_ref = pltpu.annotate(vmem_ref, no_hazard_no_deps=True)
+    layout_util.store_large_to_compact(vmem_ref, value)
+
+  def write_quant_vmem(
       self,
       vmem_ref: hijax.TransformedRef,
       value: jax.Array,
-      grid_indices: GridIndices,
+      scale: jax.Array,
   ) -> None:
-    """Stores the computed tile at `grid_indices` into VMEM for copy-out.
-
-    The written tile is copied out to HBM at the next pipeline step.
-
-    Args:
-      vmem_ref: VMEM slot reference for the tile's `value.shape[0]` active rows.
-      value: Computed tile result in `[rows, tile_n]` large layout.
-      grid_indices: Grid coordinates `(n_id, gm_id, k2_id, k1_id)` of the tile.
-    """
-    del grid_indices
+    """Stores quantized compact chunks and trailing f32 scales into VMEM."""
     assert self.is_output
-    layout_util.store_large_to_compact(vmem_ref, value.astype(vmem_ref.dtype))
+    packed = pltpu.bitcast(value, jnp.uint32)
+    layout_util.store_compact_chunk(
+        vmem_ref, 0, packed.shape[0], pltpu.bitcast(scale, jnp.uint32)
+    )
+    for chunk in range(packed.shape[0]):
+      layout_util.store_compact_chunk(vmem_ref, 0, chunk, packed[chunk])
 
   @abc.abstractmethod
   def branchless_copy_in(
@@ -281,9 +281,20 @@ class RoutingBufferedRef(pltpu.BufferedRef):
 
   @abc.abstractmethod
   def branchless_copy_out(
-      self, dst_ref: hijax.TransformedRef, grid_indices: GridIndices
+      self,
+      dst_ref: hijax.TransformedRef,
+      grid_indices: GridIndices,
+      *,
+      preprocess: Callable[[hijax.TransformedRef, int], None] | None = None,
   ) -> None:
-    ...
+    """Copies an output tile to `dst_ref`.
+
+    Args:
+      dst_ref: Destination HBM reference.
+      grid_indices: Grid coordinates of the output tile.
+      preprocess: Optional callback invoked as `preprocess(vmem_ref, row)` on
+        the tile's VMEM slot before issuing row `row`'s DMA.
+    """
 
   @abc.abstractmethod
   def branchless_wait_out(
@@ -311,8 +322,8 @@ class BranchedBufferedRef(RoutingBufferedRef):
     assert act_cfg.spec.quant is None
     return super().output(*args, act_cfg=act_cfg, **kwargs)
 
-  def _no_op(self, ref, grid_indices) -> None:
-    del ref, grid_indices
+  def _no_op(self, ref, grid_indices, **kwargs) -> None:
+    del ref, grid_indices, kwargs
 
   branchless_copy_in = branchless_wait_in = branchless_copy_out = (
       branchless_wait_out
@@ -507,15 +518,10 @@ class IndexBufferedRef(pltpu.BufferedRef):
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class QuantStash:
-  """VMEM staging buffers that quantize output tiles before copy-out DMA.
+  """VMEM staging buffers for deferred output quantization.
 
-  `store` computes quantization scales as the result leaves the MXU and
-  stashes the result (in `plan.stash_dtype`) and scales in VMEM. At the next
-  step, `load_and_quantize_rows` loads and quantizes `num_sublanes` rows at a
-  time into VREGs for the caller to pack into the output slot before DMA.
-
-  Each output chunk is stashed as its own compact `plan.stash_dtype` tile, so
-  loading `num_sublanes` rows of it and casting them packs them directly into
+  Each output chunk is stashed as its own compact `plan.stash_dtype` tile so
+  loading `num_sublanes` rows and quantizing them packs directly into
   `num_sublanes` compact output rows.
 
   Attributes:
@@ -523,41 +529,44 @@ class QuantStash:
       stash_packing, lanes]` of stashed results, one compact tile per chunk.
     scale: VMEM buffer `f32[num_stash_buffers, tile_m, lanes]` of per-lane
       quantization scales.
-    inv_scale: VMEM buffer `u32[num_stash_buffers, ratio * tile_m, lanes]` of
-      packed reciprocal scales.
-    act_cfg: Resolved spec and routing mode for the quantized output.
+    inv_scale: VMEM buffer `[num_stash_buffers, out_packing * tile_m, lanes]` of
+      replicated reciprocal scales in `stash_dtype`.
+    metadata_ref: SMEM metadata reference for ring-slot indexing.
     ratio: Number of u32 words of `stash_dtype` per u32 word of output dtype.
   """
 
   stash: hijax.TransformedRef
   scale: hijax.TransformedRef
   inv_scale: hijax.TransformedRef
-  act_cfg: config.ActivationConfig = dataclasses.field(
+  metadata_ref: metadata.AbstractMetadataRef = dataclasses.field(
       metadata=dict(static=True)
   )
   ratio: int = dataclasses.field(metadata=dict(static=True))
 
   @classmethod
   def create(
-      cls, cfg: config.RoutingGmmConfig, act_cfg: config.ActivationConfig
+      cls,
+      cfg: config.RoutingGmmConfig,
+      metadata_ref: metadata.AbstractMetadataRef,
   ) -> Self:
     """Allocates VMEM staging buffers for quantized output tiles."""
-    assert isinstance(act_cfg.spec.quant, spec_lib.LaneStridedQuantSpec)
+    out_spec = cfg.out.spec
+    assert isinstance(out_spec.quant, spec_lib.LaneStridedQuantSpec)
     count = cfg.plan.num_stash_buffers
     stash_dtype = cfg.plan.stash_dtype
     assert count is not None and stash_dtype is not None
     lanes, tile_m = cfg.tpu_info.num_lanes, cfg.plan.tile_m
-    out_packing = layout_util.get_packing(act_cfg.spec.dtype)
+    out_packing = layout_util.get_packing(out_spec.dtype)
     ratio = out_packing // layout_util.get_packing(stash_dtype)
     chunk_shape = layout_util.to_compact_shape(
         (tile_m, out_packing * lanes), stash_dtype, lanes=lanes
     )
-    num_chunks = act_cfg.spec.num_logical_chunks // cfg.num_n
+    num_chunks = out_spec.num_logical_chunks // cfg.num_n
     return cls(
         stash=pltpu.VMEM((count, num_chunks, *chunk_shape), stash_dtype),
         scale=pltpu.VMEM((count, tile_m, lanes), jnp.float32),
-        inv_scale=pltpu.VMEM((count, ratio * tile_m, lanes), jnp.uint32),
-        act_cfg=act_cfg,
+        inv_scale=pltpu.VMEM((count, out_packing * tile_m, lanes), stash_dtype),
+        metadata_ref=metadata_ref,
         ratio=ratio,
     )
 
@@ -566,78 +575,84 @@ class QuantStash:
     """Number of VMEM stash ring slots."""
     return int(self.stash.shape[0])
 
-  def store(self, value: jax.Array, slot: jax.Array | int) -> None:
-    """Computes quantization scales and stashes `value` and scales in VMEM."""
-    quant = self.act_cfg.spec.quant
-    assert isinstance(quant, spec_lib.LaneStridedQuantSpec)
-    value = value.astype(jnp.float32)
-    scale, inv_scale = quant_util.compute_scale(
-        value, self.act_cfg.spec.dtype, quant
+  def slot(self, grid_indices: GridIndices) -> jax.Array:
+    """Returns the stash ring-slot index for `grid_indices`."""
+    return self.metadata_ref.slot(*grid_indices, self.buffer_count)
+
+  def _slot_refs(
+      self, slot: jax.Array | int
+  ) -> tuple[hijax.TransformedRef, hijax.TransformedRef, hijax.TransformedRef]:
+    """Returns `(stash, scale, inv_scale)` refs for `slot`."""
+    return (
+        self.stash.at[slot],
+        self.scale.at[slot],
+        self.inv_scale.at[slot],
     )
+
+  def store(
+      self,
+      value: jax.Array,
+      scale: jax.Array,
+      inv_scale: jax.Array,
+      grid_indices: GridIndices,
+  ) -> None:
+    """Stashes `value` and its precomputed quantization scales in VMEM."""
+    slot = self.slot(grid_indices)
+    stash_ref, scale_ref, inv_scale_ref = self._slot_refs(slot)
     rows, cols = value.shape
     stash_dtype = self.stash.dtype
     _, num_chunks, *chunk_shape = map(int, self.stash.shape)
     total = num_chunks * layout_util.to_large_shape(chunk_shape)[1]
-    padded = jnp.pad(value.astype(stash_dtype), ((0, 0), (0, total - cols)))
+    padded = jnp.pad(value, ((0, 0), (0, total - cols)))
     chunks = jnp.split(padded, num_chunks, axis=-1)
     for chunk, chunk_value in enumerate(chunks):
       layout_util.store_large_to_compact(
-          self.stash.at[slot, chunk, :rows], chunk_value
+          stash_ref.at[chunk, :rows], chunk_value
       )
-    self.scale[slot, :rows] = scale
+    scale_ref[:rows] = scale
     packed_inv = pltpu.pack_elementwise(
         [inv_scale, inv_scale], packed_dtype=stash_dtype
     )
+    inv_u32_ref = inv_scale_ref.bitcast(jnp.uint32)
     for word in range(self.ratio):
-      self.inv_scale[slot, pl.ds(word, rows, stride=self.ratio)] = packed_inv
+      inv_u32_ref[pl.ds(word, rows, stride=self.ratio)] = packed_inv
 
-  def load_and_quantize_rows(
+  def load_rows(
       self, slot: jax.Array | int, first_row: int, num_rows: int
-  ) -> tuple[list[jax.Array], jax.Array]:
-    """Loads and quantizes `num_rows` stashed rows starting at `first_row`."""
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Loads `num_rows` stashed chunks, scales, and reciprocal scales."""
+    stash_ref, scale_ref, inv_scale_ref = self._slot_refs(slot)
+    num_chunks = self.stash.shape[1]
     lanes = self.scale.shape[-1]
     stash_dtype = self.stash.dtype
     stash_rows = pl.ds(self.ratio * first_row, self.ratio * num_rows)
+    out_packing = self.ratio * layout_util.get_packing(stash_dtype)
+    inv_rows = pl.ds(out_packing * first_row, out_packing * num_rows)
+    stash_u32_ref = stash_ref.bitcast(jnp.uint32)
 
-    inv_scale = pltpu.bitcast(self.inv_scale[slot, stash_rows], stash_dtype)
-    q_chunks = []
-    for chunk in range(self.stash.shape[1]):
-      words = self.stash.at[slot, chunk].bitcast(jnp.uint32).reshape(-1, lanes)
-      stashed = pltpu.bitcast(words[stash_rows], stash_dtype)
-      q_chunks.append(
-          quant_util.quantize(stashed, inv_scale, self.act_cfg.spec.dtype)
-      )
-
-    return q_chunks, self.scale[slot, pl.ds(first_row, num_rows)]
+    words = stash_u32_ref.reshape(num_chunks, -1, lanes)
+    stashed = pltpu.bitcast(words[:, stash_rows], stash_dtype)
+    return (
+        stashed,
+        scale_ref[pl.ds(first_row, num_rows)],
+        inv_scale_ref[inv_rows],
+    )
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class BranchlessBufferedRef(RoutingBufferedRef):
-  """BufferedRef that performs branchless DMAs (or VMEM gathers) for overlap.
-
-  Attributes:
-    quant_stash: VMEM stash that quantizes output tiles before copy-out DMAs, or
-      None when unquantized or for inputs.
-  """
-
-  quant_stash: QuantStash | None
+  """BufferedRef that performs branchless DMAs (or VMEM gathers) for overlap."""
 
   @classmethod
   @override
   def input(
-      cls,
-      *args: Any,
-      cfg: config.RoutingGmmConfig,
-      act_cfg: config.ActivationConfig,
-      **kwargs: Any,
+      cls, *args: Any, act_cfg: config.ActivationConfig, **kwargs: Any
   ) -> Self:
     assert act_cfg.spec.quant is None or isinstance(
         act_cfg.spec.quant, spec_lib.SubchannelQuantSpec
     )
-    bref = super().input(
-        *args, cfg=cfg, act_cfg=act_cfg, quant_stash=None, **kwargs
-    )
+    bref = super().input(*args, act_cfg=act_cfg, **kwargs)
     if act_cfg.memory_space == pltpu.VMEM:
       return dataclasses.replace(bref, sem_recvs=None)
     return bref
@@ -645,22 +660,11 @@ class BranchlessBufferedRef(RoutingBufferedRef):
   @classmethod
   @override
   def output(
-      cls,
-      *args: Any,
-      cfg: config.RoutingGmmConfig,
-      act_cfg: config.ActivationConfig,
-      **kwargs: Any,
+      cls, *args: Any, act_cfg: config.ActivationConfig, **kwargs: Any
   ) -> Self:
     if act_cfg.memory_space == pltpu.VMEM:
       raise NotImplementedError("VMEM scatter is not supported yet.")
-    quant_stash = (
-        QuantStash.create(cfg, act_cfg)
-        if act_cfg.spec.quant is not None
-        else None
-    )
-    return super().output(
-        *args, cfg=cfg, act_cfg=act_cfg, quant_stash=quant_stash, **kwargs
-    )
+    return super().output(*args, act_cfg=act_cfg, **kwargs)
 
   def _idx_offset(
       self, grid_indices: GridIndices, rows_ds: pl.Slice
@@ -683,22 +687,6 @@ class BranchlessBufferedRef(RoutingBufferedRef):
     if self.cfg.plan.smem_indices:
       idx = jnp.minimum(idx, jnp.uint32(self.cfg.spec.size_out_m - 1))
     return self.idx_ref[idx]
-
-  @override
-  def write_vmem(
-      self,
-      vmem_ref: hijax.TransformedRef,
-      value: jax.Array,
-      grid_indices: GridIndices,
-  ) -> None:
-    """Stashes `value` when `quant_stash` is set, or writes `vmem_ref`."""
-    if self.quant_stash is None:
-      super().write_vmem(vmem_ref, value, grid_indices)
-    else:
-      slot = self.metadata_ref.slot(
-          *grid_indices, self.quant_stash.buffer_count
-      )
-      self.quant_stash.store(value, slot)
 
   def _copy_in_row(
       self,
@@ -748,7 +736,11 @@ class BranchlessBufferedRef(RoutingBufferedRef):
 
   @override
   def branchless_copy_out(
-      self, dst_ref: hijax.TransformedRef, grid_indices: GridIndices
+      self,
+      dst_ref: hijax.TransformedRef,
+      grid_indices: GridIndices,
+      *,
+      preprocess: Callable[[hijax.TransformedRef, int], None] | None = None,
   ) -> None:
     assert self.idx_ref is not None
 
@@ -757,32 +749,14 @@ class BranchlessBufferedRef(RoutingBufferedRef):
     offset = self._idx_offset(grid_indices, rows_ds)
 
     vmem_src = self._window_ref_at(slot)
-    if self.quant_stash is None:
-      # Unquantized outputs were written in the previous step, whereas
-      # quant_stash writes vmem_src right before the row DMAs below.
+    if preprocess is None:
+      # Without a preprocessor, `vmem_src` was written in the previous step.
+      # Otherwise `preprocess` writes it right before the row DMAs below.
       vmem_src = pltpu.annotate(vmem_src, no_hazard_no_deps=True)
 
-    stash_slot = None
-    if self.quant_stash is not None:
-      stash_slot = self.metadata_ref.slot(
-          *grid_indices, self.quant_stash.buffer_count
-      )
-    sublanes = self.cfg.tpu_info.num_sublanes
     for r in range(self.cfg.plan.tile_m):
-      if self.quant_stash is not None and r % sublanes == 0:
-        assert stash_slot is not None
-        # Quantizing sublanes rows at a time bounds the VREG live range and
-        # lets row DMAs start before the full tile is quantized.
-        q_chunks, scale = self.quant_stash.load_and_quantize_rows(
-            stash_slot, r, sublanes
-        )
-        layout_util.store_compact_chunk(
-            vmem_src, r, len(q_chunks), pltpu.bitcast(scale, jnp.uint32)
-        )
-        for chunk, q_chunk in enumerate(q_chunks):
-          layout_util.store_compact_chunk(
-              vmem_src, r, chunk, pltpu.bitcast(q_chunk, jnp.uint32)
-          )
+      if preprocess is not None:
+        preprocess(vmem_src, r)
       live = r < rows_ds.size
       size = jnp.where(live, 1, 0)
       row = self._read_idx(offset, r)
@@ -1453,11 +1427,14 @@ class PipelineAllocs:
     out: Output activation BufferedRef.
     out_acc: Optional VMEM accumulator of the output tile across intermediate
       (k2) slices. Allocated only when the fused down projection is sliced.
+    out_stash: Optional VMEM staging buffers for deferred output quantization.
+      Allocated only when `cfg.defer_out_to_stash` is True.
   """
 
   inputs: PipelineInputs[pltpu.BufferedRef]
   out: RoutingBufferedRef
   out_acc: hijax.TransformedRef | None = None
+  out_stash: QuantStash | None = None
 
   @property
   def x_bref(self) -> RoutingBufferedRef:
@@ -1550,6 +1527,9 @@ class PipelineAllocs:
       out_acc = pltpu.VMEM(
           (cfg.plan.tile_m, cfg.spec.size_out_n), cfg.plan.acc_dtype
       )
+    out_stash = (
+        QuantStash.create(cfg, metadata_ref) if cfg.defer_out_to_stash else None
+    )
 
     return cls(
         inputs=PipelineInputs(
@@ -1561,6 +1541,7 @@ class PipelineAllocs:
         ),
         out=out_bref,
         out_acc=out_acc,
+        out_stash=out_stash,
     )
 
   def bind_idx_refs(

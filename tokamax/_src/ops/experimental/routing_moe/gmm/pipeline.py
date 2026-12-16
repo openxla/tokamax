@@ -14,6 +14,7 @@
 # ==============================================================================
 """Main kernel module for orchestrating DMA and computation pipeline."""
 
+from collections.abc import Callable
 import dataclasses
 import functools
 
@@ -23,6 +24,7 @@ from jax.experimental import hijax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.common import quant_util
 from tokamax._src.ops.experimental.routing_moe.gmm import compute
 from tokamax._src.ops.experimental.routing_moe.gmm import config
 from tokamax._src.ops.experimental.routing_moe.gmm import memory_ref
@@ -59,121 +61,196 @@ def _matmuls(
   return compute.matmul(cfg.compute2, act, weight2, weight2_scale, weight2_bias)
 
 
+def _deferred_out_to_stash_vmem(
+    out_stash_ref: memory_ref.QuantStash,
+    value: jax.Array,
+    grid_indices: memory_ref.GridIndices,
+    *,
+    cfg: config.RoutingGmmConfig,
+) -> None:
+  """Computes quantization scales and stashes `value` in VMEM."""
+  assert cfg.out.spec.quant is not None
+  scale, inv_scale = quant_util.compute_scale(
+      value.astype(jnp.float32), cfg.out.spec.dtype, cfg.out.spec.quant
+  )
+  out_stash_ref.store(value, scale, inv_scale, grid_indices)
+
+
+def _deferred_stash_vmem_to_out_vmem(
+    out_stash_ref: memory_ref.QuantStash,
+    out_bref: memory_ref.RoutingBufferedRef,
+    grid_indices: memory_ref.GridIndices,
+    *,
+    cfg: config.RoutingGmmConfig,
+) -> Callable[[hijax.TransformedRef, int], None]:
+  """Returns a per-row copy-out preprocessor that quantizes stashed strips."""
+  stash_slot = out_stash_ref.slot(grid_indices)
+  sublanes = cfg.tpu_info.num_sublanes
+
+  def _preprocess(vmem_ref: hijax.TransformedRef, r: int) -> None:
+    if r % sublanes != 0:
+      return
+    # Quantizing sublanes rows at a time bounds the VREG live range and lets
+    # row DMAs start before the full tile is quantized.
+    stashed, scale, inv_scale = out_stash_ref.load_rows(stash_slot, r, sublanes)
+    q = quant_util.quantize(stashed, inv_scale, cfg.out.spec.dtype)
+    out_bref.write_quant_vmem(vmem_ref.at[pl.ds(r, sublanes)], q, scale)
+
+  return _preprocess
+
+
+def _shift_gm(
+    grid_indices: memory_ref.GridIndices, gm_offset: int
+) -> memory_ref.GridIndices:
+  """Returns `grid_indices` shifted along `gm_id` by `gm_offset`."""
+  n_id, gm_id, k2_id, k1_id = grid_indices
+  return (n_id, gm_id + gm_offset, k2_id, k1_id)
+
+
+def _core_kernel(
+    in_ref: memory_ref.PipelineInputs,
+    out_ref: hijax.TransformedRef,
+    final_allocs: memory_ref.PipelineAllocs,
+    in_hbm_ref: memory_ref.PipelineInputs[hijax.TransformedRef],
+    out_hbm_ref: hijax.TransformedRef,
+    grid_indices: memory_ref.GridIndices,
+    *,
+    bucket_m: int,
+    is_first_k2_step: bool,
+    is_last_k2_step: bool,
+    cfg: config.RoutingGmmConfig,
+) -> None:
+  """Runs one static-bucket step, overlapping manual DMAs with MXU compute.
+
+  All operations in this function are intentionally devoid of dynamic control
+  branches to maximize instruction-level parallelism with MXU compute. When
+  dynamic branching is needed, the decision is offloaded to the caller and
+  passed into this function as a static value.
+
+  Args:
+    in_ref: Current VMEM slot references for the pipelined inputs.
+    out_ref: Current VMEM slot reference for the output activation.
+    final_allocs: Allocated pipeline BufferedRefs and staging buffers.
+    in_hbm_ref: HBM references for kernel inputs.
+    out_hbm_ref: HBM reference for the output activation.
+    grid_indices: Grid coordinates `(n_id, gm_id, k2_id, k1_id)` of the step.
+    bucket_m: Static number of rows to compute.
+    is_first_k2_step: Whether this is the first accumulation slice of the tile.
+    is_last_k2_step: Whether this is the last accumulation slice of the tile.
+    cfg: Static configuration for the routing GMM kernel.
+  """
+  num_xo_buffers = cfg.plan.num_xo_buffers
+  x_bref, out_bref = final_allocs.x_bref, final_allocs.out
+  out_acc_ref = final_allocs.out_acc
+  out_stash_ref = final_allocs.out_stash
+
+  # Step 1: Wait DMA for the current step slot.
+  if is_first_k2_step:
+    x_bref.branchless_wait_in(in_hbm_ref.x, grid_indices)
+  if is_last_k2_step:
+    # The out slot is only written on the last slice, so wait for its
+    # previous copy-out as late as possible to give the DMA more slack.
+    out_bref.branchless_wait_out(
+        out_hbm_ref, _shift_gm(grid_indices, -num_xo_buffers)
+    )
+
+  # Step 2: Start input DMA for the next prefetch slot.
+  # NOTE: While we typically issue DMA for the other slots before waiting for
+  # current slot, that will prevent DMA instructions to be pipelined with
+  # compute. Therefore, DMA is issued after the waiting.
+  if is_first_k2_step:
+    x_bref.branchless_copy_in(
+        in_hbm_ref.x, _shift_gm(grid_indices, num_xo_buffers - 1)
+    )
+
+  # Step 3: Read input from VMEM.
+  act, act_scale = x_bref.read_vmem(in_ref.x.at[:bucket_m])
+
+  # Step 4: Perform computation.
+  act = _matmuls(
+      act,
+      in_ref,
+      act_scale=act_scale,
+      act_dtype=cfg.inter_dtype,
+      cfg=cfg,
+      is_last_k2_step=is_last_k2_step,
+  )
+
+  # Start output DMA for previous step slot after the loads because a remote
+  # DMA is a global memory barrier, so issuing it earlier would hold every
+  # load and the matmul behind it instead of sharing bundles with the matmul.
+  if is_first_k2_step:
+    prev_grid = _shift_gm(grid_indices, -1)
+    preprocess = None
+    if cfg.defer_out_to_stash:
+      assert out_stash_ref is not None
+      preprocess = _deferred_stash_vmem_to_out_vmem(
+          out_stash_ref, out_bref, prev_grid, cfg=cfg
+      )
+    out_bref.branchless_copy_out(out_hbm_ref, prev_grid, preprocess=preprocess)
+
+  # Later slices accumulate onto the partial sum of earlier slices.
+  if not is_first_k2_step:
+    assert out_acc_ref is not None
+    act += out_acc_ref[:bucket_m]
+
+  # Step 5: Write output into VMEM, or save the partial sum across slices.
+  if is_last_k2_step:
+    if cfg.defer_out_to_stash:
+      assert out_stash_ref is not None
+      _deferred_out_to_stash_vmem(out_stash_ref, act, grid_indices, cfg=cfg)
+    else:
+      out_bref.write_vmem(out_ref.at[:bucket_m], act)
+  else:
+    assert out_acc_ref is not None
+    out_acc_ref[:bucket_m] = act
+
+
 def _inner_pipeline(
     step: pltpu.PipelineStep,
     in_ref: memory_ref.PipelineInputs,
     out_ref: hijax.TransformedRef,
     *,
-    x_bref: memory_ref.RoutingBufferedRef,
-    out_bref: memory_ref.RoutingBufferedRef,
-    x_hbm_ref: hijax.TransformedRef,
+    final_allocs: memory_ref.PipelineAllocs,
+    in_hbm_ref: memory_ref.PipelineInputs[hijax.TransformedRef],
     out_hbm_ref: hijax.TransformedRef,
     metadata_ref: metadata.AbstractMetadataRef,
     cfg: config.RoutingGmmConfig,
-    out_acc_ref: hijax.TransformedRef | None = None,
 ) -> None:
-  """Orchestrates DMA and computation for a single pipeline step.
-
-  Args:
-    step: Current pipeline step.
-    in_ref: Current VMEM slot references for the pipelined inputs.
-    out_ref: Current VMEM slot reference for the output activation.
-    x_bref: BufferedRef for the input activation used for manual DMA scheduling.
-    out_bref: BufferedRef for the output activation used for manual DMA
-      scheduling.
-    x_hbm_ref: HBM reference of the input activation.
-    out_hbm_ref: HBM reference of the output activation.
-    metadata_ref: SMEM metadata reference for routing and tile row counts.
-    cfg: Static configuration for the routing GMM kernel.
-    out_acc_ref: Optional VMEM accumulator of the output tile across
-      intermediate (k2) slices. Required when `cfg.num_k2 > 1`.
-  """
-
+  """Dispatches one pipeline step into `_core_kernel`."""
   n_id, gm_id, k2_id, k1_id = step.index
-  num_xo_buffers = cfg.plan.num_xo_buffers
-
-  def _at(gm_offset: int) -> memory_ref.GridIndices:
-    return (n_id, gm_id + gm_offset, k2_id, k1_id)
-
-  x_ref = pltpu.annotate(in_ref.x, no_hazard_no_deps=True)
-  out_ref = pltpu.annotate(out_ref, no_hazard_no_deps=True)
-
-  def _bucket_fn(
-      bucket_m: int, *, is_first_k2_step: bool, is_last_k2_step: bool
-  ) -> None:
-    """Runs one k2 slice of a tile. Without k2 tiling, the only slice is both.
-
-    The x and out tiles stay resident across k2 slices, so x is awaited and
-    prefetched on the first slice, the previous tile is copied out on the first
-    slice, and the out slot is awaited and written on the last slice.
-
-    Args:
-      bucket_m: Static number of rows to compute.
-      is_first_k2_step: Whether this is the first k2 slice of the tile.
-      is_last_k2_step: Whether this is the last k2 slice of the tile.
-    """
-    # Step 1: Wait DMA for the current step slot.
-    if is_first_k2_step:
-      x_bref.branchless_wait_in(x_hbm_ref, _at(0))
-    if is_last_k2_step:
-      # The out slot is only written on the last slice, so wait for its
-      # previous copy-out as late as possible to give the DMA more slack.
-      out_bref.branchless_wait_out(out_hbm_ref, _at(-num_xo_buffers))
-
-    # Step 2: Start DMA for previous step slot.
-    # NOTE: While we typically issue DMA for the other slots before waiting for
-    # current slot, that will prevent DMA instructions to be pipelined with
-    # compute. Therefore, DMA is issued after the waiting.
-    if is_first_k2_step:
-      x_bref.branchless_copy_in(x_hbm_ref, _at(num_xo_buffers - 1))
-
-    # Step 3: Read input from VMEM.
-    act, act_scale = x_bref.read_vmem(x_ref.at[:bucket_m], _at(0))
-
-    # Step 4: Perform computation.
-    act = _matmuls(
-        act,
-        in_ref,
-        act_scale=act_scale,
-        act_dtype=cfg.inter_dtype,
-        cfg=cfg,
-        is_last_k2_step=is_last_k2_step,
-    )
-
-    # Start output DMA for previous step slot after the loads because a remote
-    # DMA is a global memory barrier, so issuing it earlier would hold every
-    # load and the matmul behind it instead of sharing bundles with the matmul.
-    if is_first_k2_step:
-      out_bref.branchless_copy_out(out_hbm_ref, _at(-1))
-
-    # Later k2 slices accumulate onto the partial sum of earlier slices.
-    if not is_first_k2_step:
-      assert out_acc_ref is not None
-      act += out_acc_ref[:bucket_m]
-
-    # Step 5: Write output into VMEM, or stash the partial sum across k2 slices.
-    if is_last_k2_step:
-      out_bref.write_vmem(out_ref.at[:bucket_m], act, _at(0))
-    else:
-      assert out_acc_ref is not None
-      out_acc_ref[:bucket_m] = act
+  grid_indices = (n_id, gm_id, k2_id, k1_id)
 
   def bucket_fn(bucket_m: int) -> None:
+    def _call_kernel(*, is_first_k2_step: bool, is_last_k2_step: bool) -> None:
+      _core_kernel(
+          in_ref,
+          out_ref,
+          final_allocs,
+          in_hbm_ref,
+          out_hbm_ref,
+          grid_indices,
+          bucket_m=bucket_m,
+          is_first_k2_step=is_first_k2_step,
+          is_last_k2_step=is_last_k2_step,
+          cfg=cfg,
+      )
+
     @jax.named_scope(f"bm{bucket_m}_first_last")
     def bucket_fn_first_last():
-      _bucket_fn(bucket_m, is_first_k2_step=True, is_last_k2_step=True)
+      _call_kernel(is_first_k2_step=True, is_last_k2_step=True)
 
     @jax.named_scope(f"bm{bucket_m}_first")
     def bucket_fn_first():
-      _bucket_fn(bucket_m, is_first_k2_step=True, is_last_k2_step=False)
+      _call_kernel(is_first_k2_step=True, is_last_k2_step=False)
 
     @jax.named_scope(f"bm{bucket_m}_mid")
     def bucket_fn_mid():
-      _bucket_fn(bucket_m, is_first_k2_step=False, is_last_k2_step=False)
+      _call_kernel(is_first_k2_step=False, is_last_k2_step=False)
 
     @jax.named_scope(f"bm{bucket_m}_last")
     def bucket_fn_last():
-      _bucket_fn(bucket_m, is_first_k2_step=False, is_last_k2_step=True)
+      _call_kernel(is_first_k2_step=False, is_last_k2_step=True)
 
     # Only compile the variants that can run for the given num_k2.
     is_first_k2 = k2_id == 0
@@ -183,11 +260,8 @@ def _inner_pipeline(
     elif cfg.num_k2 == 2:
       lax.cond(is_first_k2, bucket_fn_first, bucket_fn_last)
     else:
-      lax.cond(
-          is_first_k2,
-          bucket_fn_first,
-          lambda: lax.cond(is_last_k2, bucket_fn_last, bucket_fn_mid),
-      )
+      k2_idx = jnp.where(is_first_k2, 0, jnp.where(is_last_k2, 2, 1))
+      lax.switch(k2_idx, [bucket_fn_first, bucket_fn_mid, bucket_fn_last])
 
   # Select which bucket to choose based on number of active rows of given tile.
   num_rows = metadata_ref.gm_id_to_num_rows[gm_id]
@@ -253,7 +327,16 @@ def _epilogue(
   # at step i + 1. Therefore, output from last compute step had no
   # corresponding copy_out dma performed. Below code ensures that the output
   # from the last step is correctly issued.
-  final_allocs.out.branchless_copy_out(out_hbm_ref, (last_n, num_gm - 1, 0, 0))
+  last_grid = (last_n, num_gm - 1, 0, 0)
+  preprocess = None
+  if cfg.defer_out_to_stash:
+    assert final_allocs.out_stash is not None
+    preprocess = _deferred_stash_vmem_to_out_vmem(
+        final_allocs.out_stash, final_allocs.out, last_grid, cfg=cfg
+    )
+  final_allocs.out.branchless_copy_out(
+      out_hbm_ref, last_grid, preprocess=preprocess
+  )
   for buf_idx in range(cfg.plan.num_xo_buffers):
     final_allocs.out.branchless_wait_out(
         out_hbm_ref, (last_n, num_gm - cfg.plan.num_xo_buffers + buf_idx, 0, 0)
@@ -306,11 +389,9 @@ def outer_pipeline(
             _inner_pipeline,
             cfg=cfg,
             metadata_ref=metadata_ref,
-            x_bref=final_allocs.x_bref,
-            out_bref=final_allocs.out,
-            x_hbm_ref=in_hbm_ref.x,
+            final_allocs=final_allocs,
+            in_hbm_ref=in_hbm_ref,
             out_hbm_ref=out_hbm_ref,
-            out_acc_ref=final_allocs.out_acc,
         ),
         in_specs=(allocs.in_specs,),
         out_specs=allocs.out_spec,

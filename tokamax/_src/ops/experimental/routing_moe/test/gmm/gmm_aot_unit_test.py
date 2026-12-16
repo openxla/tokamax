@@ -14,13 +14,17 @@
 # ==============================================================================
 """CPU-only AOT compilation tests measuring routing_gmm VMEM estimate error."""
 
+from collections.abc import Iterator
 import dataclasses
+import itertools
+import re
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import sharding
 from jax.experimental import topologies
+import jax.extend.core as jax_core
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
@@ -39,6 +43,42 @@ from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 jax.config.parse_flags_with_absl()
 
 _WeightTuple = tuple[jax.Array, jax.Array | None, jax.Array | None]
+_CORE_KERNEL_SCOPE_RE = re.compile(r"bm\d+_(?:first_last|first|mid|last)")
+_DYNAMIC_CONTROL_FLOW_PRIMITIVES = frozenset({"cond", "while", "scan"})
+
+
+def _core_kernel_scope(eqn: jax_core.JaxprEqn) -> str | None:
+  """Returns the `_core_kernel` scope segment on `eqn`, if any."""
+  for seg in str(eqn.source_info.name_stack).split("/"):
+    if _CORE_KERNEL_SCOPE_RE.fullmatch(seg):
+      return seg
+  return None
+
+
+def _iter_scoped_eqns(
+    jaxpr: jax_core.Jaxpr, active_scope: str | None = None
+) -> Iterator[tuple[str | None, jax_core.JaxprEqn]]:
+  """Yields `(active_scope, eqn)` for every equation in `jaxpr`."""
+  for eqn in jaxpr.eqns:
+    scope = active_scope or _core_kernel_scope(eqn)
+    yield scope, eqn
+    for sub in jax_core.jaxprs_in_params(eqn.params):
+      yield from _iter_scoped_eqns(sub, scope)
+
+
+def _find_core_kernel_control_flow(
+    jaxpr: jax_core.Jaxpr,
+) -> tuple[set[str], list[tuple[str, str]]]:
+  """Scans `jaxpr` for dynamic control flow inside `_core_kernel` scopes."""
+  seen_scopes: set[str] = set()
+  violations: list[tuple[str, str]] = []
+  for scope, eqn in _iter_scoped_eqns(jaxpr):
+    if scope is None:
+      continue
+    seen_scopes.add(scope)
+    if eqn.primitive.name in _DYNAMIC_CONTROL_FLOW_PRIMITIVES:
+      violations.append((scope, eqn.primitive.name))
+  return seen_scopes, violations
 
 
 def _with_sharding(tree, mesh: sharding.Mesh, spec: sharding.PartitionSpec):
@@ -780,6 +820,185 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         remote_scatter=remote_scatter,
         custom_plan=gmm_plan.RoutingGmmPlan(tile_n=tile_n),
     )
+
+
+class CoreKernelBranchlessTest(parameterized.TestCase):
+  """Verifies `_core_kernel` traces contain no dynamic control flow."""
+
+  def test_scanner_catches_cond_inside_core_kernel_scope(self):
+    def _bad(x: jax.Array, pred: jax.Array) -> jax.Array:
+      with jax.named_scope("bm128_first_last"):
+        return jax.lax.cond(pred, lambda a: a + 1.0, lambda a: a - 1.0, x)
+
+    closed = jax.make_jaxpr(_bad)(
+        jax.ShapeDtypeStruct((8,), jnp.float32),
+        jax.ShapeDtypeStruct((), jnp.bool_),
+    )
+    seen, violations = _find_core_kernel_control_flow(closed.jaxpr)
+    self.assertEqual(seen, {"bm128_first_last"})
+    self.assertEqual(violations, [("bm128_first_last", "cond")])
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="local_unquantized",
+          ep=1,
+          topology="tpu7x=1x1x1",
+          fused=False,
+          remote_scatter=False,
+          out_format=None,
+          custom_plan=None,
+      ),
+      dict(
+          testcase_name="local_prefetched_x",
+          ep=1,
+          topology="tpu7x=1x1x1",
+          fused=False,
+          remote_scatter=False,
+          out_format=None,
+          custom_plan=gmm_plan.RoutingGmmPlan(prefetched_x=True),
+      ),
+      dict(
+          testcase_name="local_streamed_indices",
+          ep=1,
+          topology="tpu7x=1x1x1",
+          fused=False,
+          remote_scatter=False,
+          out_format=None,
+          custom_plan=gmm_plan.RoutingGmmPlan(smem_indices=False),
+      ),
+      dict(
+          testcase_name="remote_fp8_fused_k2_2",
+          ep=4,
+          topology="tpu7x=2x2x1",
+          fused=True,
+          remote_scatter=True,
+          out_format=out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn, quant=out_format_lib.LaneStrided()
+          ),
+          custom_plan=gmm_plan.RoutingGmmPlan(
+              fuse_up_and_down=True, tile_k2=512
+          ),
+      ),
+      dict(
+          testcase_name="remote_fp8_fused_k2_3",
+          ep=4,
+          topology="tpu7x=2x2x1",
+          fused=True,
+          remote_scatter=True,
+          out_format=out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn, quant=out_format_lib.LaneStrided()
+          ),
+          custom_plan=gmm_plan.RoutingGmmPlan(
+              fuse_up_and_down=True, tile_k2=256
+          ),
+      ),
+  )
+  def test_core_kernel_has_no_dynamic_control_flow(
+      self,
+      ep: int,
+      topology: str,
+      fused: bool,
+      remote_scatter: bool,
+      out_format: out_format_lib.ActivationFormat | None,
+      custom_plan: gmm_plan.RoutingGmmPlan | None,
+  ):
+    case = helper_cases.Case(
+        "branchless_check",
+        dataclasses.replace(
+            helper_shapes.BASIC,
+            name="branchless_check",
+            hidden_size=2048,
+            intermediate_size=1024 if fused else 2048,
+        ),
+        256,
+        helper_cases.MoESharding(ep=ep),
+    )
+    helper_util.skip_unless_supported(
+        self, min_devices=ep, topology=topology, case=case
+    )
+    topo = topologies.get_topology_desc(topology, platform="tpu")
+    mesh = helper_inputs.make_mesh(
+        helper_cases.MoESharding(ep=ep), devices=topo.devices
+    )
+    w1, w2, routing = _make_abstract_weights_and_routing(case, mesh=mesh)
+    x = _make_abstract_x(case.num_tokens, case.shape.hidden_size, None, mesh)
+    remote_axis = (helper_cases.EP_AXIS,) if remote_scatter else None
+    replicated = sharding.PartitionSpec()
+    ep_spec = sharding.PartitionSpec(helper_cases.EP_AXIS)
+
+    with jax.set_mesh(mesh):
+      gmm_spec = gmm_spec_lib.RoutingGmmSpec(
+          x=x.spec,
+          w=_weight_spec(w1, ep=ep, fused_gate_up=True),
+          w2=_weight_spec(w2, ep=ep) if fused else None,
+          gather=tensor_spec.RoutingSpec(
+              num_indices=case.num_rows, remote_axis=None
+          ),
+          scatter=tensor_spec.RoutingSpec(
+              num_indices=case.num_rows, remote_axis=remote_axis
+          ),
+          num_global_groups=case.shape.num_experts,
+          fuse_act=case.shape.activation,
+          size_ep=ep if remote_scatter else 1,
+          size_row_group=case.num_rows,
+      )
+      cfg = _resolve_config(
+          gmm_spec=gmm_spec,
+          out_format=out_format,
+          custom_plan=custom_plan,
+          tpu_info=extended_tpu_info.get_extended_tpu_info(),
+      )
+
+      def _run(x_in, w_in, w2_in, routing_in, offset_in):
+        w_wrap = arg.SingleWeightWrapper.create(*w_in, fused_gate_up=True)
+        w2_wrap = None if w2_in is None else arg.SingleWeightWrapper.create(
+            *w2_in
+        )
+        scatter_wrap = arg.RoutingWrapper.create(
+            routing_in.sorted_to_flat, remote_axis=remote_axis
+        )
+        return kernel.routing_gmm(
+            x_in,
+            w_wrap,
+            routing_in.group_sizes,
+            w2=w2_wrap,
+            row_group=routing_in.row_group,
+            group_offset=offset_in,
+            gather=routing_in.gather,
+            scatter=scatter_wrap,
+            fuse_act=case.shape.activation,
+            out_format=out_format,
+            custom_plan=custom_plan,
+        ).data
+
+      def _sharded_run(x_in, w_in, w2_in, routing_in):
+        group_offset = jnp.arange(
+            0, case.shape.num_experts, case.num_local_experts
+        )
+        return jax.shard_map(
+            _run,
+            mesh=mesh,
+            in_specs=(replicated, ep_spec, ep_spec, replicated, ep_spec),
+            out_specs=ep_spec,
+            check_vma=False,
+        )(x_in, w_in, w2_in, routing_in, group_offset)
+
+      closed = jax.make_jaxpr(_sharded_run)(
+          x, w1, w2 if fused else None, routing
+      )
+
+    suffixes = (
+        ("first_last",)
+        if cfg.num_k2 == 1
+        else ("first", "last") if cfg.num_k2 == 2 else ("first", "mid", "last")
+    )
+    expected_scopes = {
+        f"bm{bm}_{s}"
+        for bm, s in itertools.product(cfg.plan.bucket_rows, suffixes)
+    }
+    seen_scopes, violations = _find_core_kernel_control_flow(closed.jaxpr)
+    self.assertEqual(seen_scopes, expected_scopes)
+    self.assertEmpty(violations)
 
 
 if __name__ == "__main__":
