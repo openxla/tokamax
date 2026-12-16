@@ -337,7 +337,9 @@ class SegmentBlockOverlapTest(parameterized.TestCase):
 class RefineMaskInfoWithSegmentsTest(parameterized.TestCase):
   """Schedule tests for `_refine_mask_info_with_segments` (fwd and dkv)."""
 
-  def _refine(self, mask_info, segment_ids, *, seq_len, bq, bkv, is_dkv=False):
+  def _refine(
+      self, mask_info, segment_ids, *, seq_len, bq, bkv, is_dkv=False, **kw
+  ):
     return splash._refine_mask_info_with_segments(  # pylint: disable=protected-access
         mask_info,
         segment_ids,
@@ -346,6 +348,7 @@ class RefineMaskInfoWithSegmentsTest(parameterized.TestCase):
         bq=bq,
         bkv=bkv,
         is_dkv=is_dkv,
+        **kw,
     )
 
   @parameterized.named_parameters(
@@ -486,6 +489,61 @@ class RefineMaskInfoWithSegmentsTest(parameterized.TestCase):
     self.assertCountEqual({r for r, _ in tiles}, range(seq_len // bkv))
     self.assertTrue(all(m == 0 for m in tiles.values()))
 
+  def test_dkv_omits_empty_rows(self):
+    info = _causal_mask_info(256, 256, 128, 128, is_dkv=True, dynamic=True)
+    seg = base.SegmentIds(jnp.zeros(256, jnp.int32), jnp.ones(256, jnp.int32))
+    kw = dict(
+        seq_len=256, bq=128, bkv=128, is_dkv=True, omit_empty_dkv_rows=True
+    )
+    self.assertEqual(_num_active(self._refine(info, seg, **kw)[0]), 0)
+
+  def test_dkv_compacted_with_omitted_row0_pads_from_present_rows(self):
+    # Static mask omits empty KV row 0 (retaining KV rows 1..4) and includes
+    # trailing -1 padding slots. When segment_ids prunes rows 2..4, dKV padding
+    # draws 2 empty rows from {2, 3} (omitting row 4, missing row 0, and -1s).
+    bq, seq_len = 128, 640
+    mask_np = np.zeros((seq_len, seq_len), dtype=bool)
+    mask_np[:, 128:] = True
+    dkv_info, _ = mask_info_lib.process_mask_dkv(
+        mask_lib.NumpyMask(mask_np),
+        (bq, bq),
+        return_dynamic_grid=True,
+        omit_empty_dkv_rows=True,
+    )
+    pad = (
+        lambda x: None
+        if x is None
+        else jnp.asarray(np.pad(np.asarray(x), (0, 2), constant_values=-1))
+    )
+    padded = dkv_info._replace(
+        active_rows=pad(dkv_info.active_rows),
+        active_cols=pad(dkv_info.active_cols),
+        block_mask=pad(dkv_info.block_mask),
+        mask_next=pad(dkv_info.mask_next),
+    )
+    seg = base.SegmentIds(
+        jnp.zeros(seq_len, jnp.int32),
+        jnp.array([0] * 256 + [9] * 384, jnp.int32),
+    )
+    refined, b_start, b_end = self._refine(
+        padded,
+        seg,
+        seq_len=seq_len,
+        bq=bq,
+        bkv=bq,
+        is_dkv=True,
+        omit_empty_dkv_rows=True,
+    )
+    n = _num_active(refined)
+    rows = np.asarray(refined.active_rows)[:n]
+    bmask = np.asarray(refined.block_mask)[:n]
+    self.assertCountEqual(set(rows.tolist()), {1, 2, 3})
+    self.assertTrue((np.diff(rows) >= 0).all(), f"rows not sorted: {rows}")
+    np.testing.assert_array_equal(bmask, np.where(rows == 1, 2, 0))
+    diff = rows[1:] != rows[:-1]
+    for arr, exp in ((b_start, [True, *diff]), (b_end, [*diff, True])):
+      np.testing.assert_array_equal(np.asarray(arr)[:n].astype(bool), exp)
+
   @parameterized.named_parameters(
       ("fwd_dense", False, False),
       ("fwd_compacted", True, False),
@@ -505,7 +563,13 @@ class RefineMaskInfoWithSegmentsTest(parameterized.TestCase):
     hlo = (
         jax.jit(
             lambda s: self._refine(
-                mask_info, s, seq_len=seq_len, bq=bq, bkv=bkv, is_dkv=is_dkv
+                mask_info,
+                s,
+                seq_len=seq_len,
+                bq=bq,
+                bkv=bkv,
+                is_dkv=is_dkv,
+                omit_empty_dkv_rows=is_dkv,
             )
         )
         .lower(_segment_ids(lengths))
