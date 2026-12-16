@@ -766,30 +766,6 @@ class VirtualPageTableTest(parameterized.TestCase):
       else:
         np.testing.assert_array_equal(pages[row, 512:], 0)
 
-  def test_sparse_rows_exclude_suffix_padding(self):
-    # Row 0 selected only blocks 9 and 8 (suffix `-1` padding): it attends
-    # them and its tail block 10, never block 0. Row 1 is a full selection.
-    config = _config(topk_blocks=4)
-    lengths = np.array([42, 41], np.int32)  # complete = 10, tails 2 and 1.
-    blocks = np.array([[9, 8, -1, -1], [3, 1, 7, 5]], np.int32)
-    tables = _random_tables(2, pages_per_seq=4, seed=6)
-    pages, kv_lens = virtual_pages.build_virtual_page_table(
-        jnp.asarray(blocks),
-        jnp.asarray(lengths),
-        jnp.asarray(tables),
-        config=config,
-        page_size=_PAGE_SIZE,
-    )
-    np.testing.assert_array_equal(kv_lens, [2 * 4 + 2, 4 * 4 + 1])
-    pages = np.asarray(pages)
-    vp = lambda row, b: _virtual_page(tables[row], b, 4)
-    np.testing.assert_array_equal(pages[0, :3], [vp(0, 9), vp(0, 8), vp(0, 10)])
-    np.testing.assert_array_equal(pages[0, 3:], 0)
-    np.testing.assert_array_equal(
-        pages[1, :5], [vp(1, b) for b in (3, 1, 7, 5, 10)]
-    )
-    np.testing.assert_array_equal(pages[1, 5:], 0)
-
   def test_padding_rows_are_empty(self):
     config = _config(topk_blocks=8)
     tables = _random_tables(2, pages_per_seq=4)
@@ -1021,9 +997,9 @@ class VirtualPageTableTest(parameterized.TestCase):
     config = _config(topk_blocks=8)
     tables = _random_tables(2, pages_per_seq=4, seed=7)
     # Row 0 has a negative causal length (treated as padding). Row 1 is
-    # sparse (10 complete blocks > 8) with 7 non-negative selections, so it
-    # attends a 7-block prefix; the stray `-1` inside that prefix reads
-    # block 0's page instead of out-of-bounds memory.
+    # sparse (10 complete blocks > 8), so all `topk_blocks` entries are
+    # attended (clamping the `-1` entry to block 0) with the tail block at
+    # column 8 (`kv_len = 8 * 4 + 2`).
     blocks = np.array([[0] * 8, [5, -1, 2, 9, 0, 7, 1, 3]], np.int32)
     pages, kv_lens = virtual_pages.build_virtual_page_table(
         jnp.asarray(blocks),
@@ -1032,13 +1008,50 @@ class VirtualPageTableTest(parameterized.TestCase):
         config=config,
         page_size=_PAGE_SIZE,
     )
-    np.testing.assert_array_equal(kv_lens, [0, 7 * 4 + 2])
+    np.testing.assert_array_equal(kv_lens, [0, 8 * 4 + 2])
     pages = np.asarray(pages)
     np.testing.assert_array_equal(pages[0], 0)
-    expected = [_virtual_page(tables[1], max(b, 0), 4) for b in blocks[1, :7]]
+    expected = [_virtual_page(tables[1], max(b, 0), 4) for b in blocks[1]]
     expected.append(_virtual_page(tables[1], 10, 4))
-    np.testing.assert_array_equal(pages[1, :8], expected)
-    np.testing.assert_array_equal(pages[1, 8:], 0)
+    np.testing.assert_array_equal(pages[1, :9], expected)
+    np.testing.assert_array_equal(pages[1, 9:], 0)
+
+  def test_kv_lens_depends_only_on_query_lengths(self):
+    config = _config(topk_blocks=4)
+    lengths = jnp.array([-3, 0, 5, 16, 17, 42], jnp.int32)
+    tables = jnp.asarray(_random_tables(len(lengths), pages_per_seq=4, seed=8))
+    sample_blocks = jnp.zeros((len(lengths), 4), jnp.int32)
+
+    closed = jax.make_jaxpr(
+        lambda blocks, query_lengths, req_tables: (
+            virtual_pages.build_virtual_page_table(
+                blocks,
+                query_lengths,
+                req_tables,
+                config=config,
+                page_size=_PAGE_SIZE,
+            )[1]
+        )
+    )(sample_blocks, lengths, tables)
+    blocks_var, lengths_var, tables_var = closed.jaxpr.invars
+    needed = {id(v) for v in closed.jaxpr.outvars}
+    for eqn in reversed(closed.jaxpr.eqns):
+      if any(id(v) in needed for v in eqn.outvars):
+        needed.update(id(v) for v in eqn.invars)
+    self.assertIn(id(lengths_var), needed)
+    self.assertNotIn(id(blocks_var), needed)
+    self.assertNotIn(id(tables_var), needed)
+
+    expected_kv_lens = [0, 0, 5, 16, 4 * 4 + 1, 4 * 4 + 2]
+    for blocks in (
+        -jnp.ones_like(sample_blocks),
+        jnp.broadcast_to(jnp.array([9, 8, -1, -1], jnp.int32), (6, 4)),
+        jnp.broadcast_to(jnp.array([3, 1, 7, 5], jnp.int32), (6, 4)),
+    ):
+      _, kv_lens = virtual_pages.build_virtual_page_table(
+          blocks, lengths, tables, config=config, page_size=_PAGE_SIZE
+      )
+      np.testing.assert_array_equal(kv_lens, expected_kv_lens)
 
   @parameterized.named_parameters(
       # max_elements=65536, pages_per_seq=64 -> col_chunk=512 (2 full + 128).

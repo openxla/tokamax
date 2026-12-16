@@ -398,10 +398,10 @@ def build_virtual_page_table(
 
   * Dense rows (`complete <= topk_blocks`) attend blocks `0 .. complete - 1` in
     order (ignoring `blocks`), followed by the tail block. `kv_len = L`.
-  * Sparse rows attend their `n` selected `blocks` (`n = topk_blocks` unless
-    the selection carries suffix `-1` padding), followed by the tail block
-    right after them. `kv_len = n * cr + tail`; `-1` slots are excluded from
-    `kv_len` and attention.
+  * Sparse rows (`complete > topk_blocks`) always supply `topk_blocks` block IDs
+    (any negative entries clamp to block 0), followed by the tail block at
+    column `topk_blocks`. `kv_len = topk_blocks * cr + tail` depends solely on
+    `query_lengths` so XLA can CSE the attention schedule across layers.
 
   The tail block is always placed last, so the only partially filled virtual
   page of a row is its final page. Columns are padded to
@@ -417,10 +417,8 @@ def build_virtual_page_table(
     blocks: `int32[num_tokens, topk_blocks]` selected block IDs. Dense rows
       (`complete <= topk_blocks`) and padding rows ignore `blocks`, which may be
       `-1` padded there. Sparse rows (`complete > topk_blocks`) supply
-      non-negative block IDs as a prefix, optionally followed by `-1` padding
-      when fewer than `topk_blocks` blocks were selected; the number of
-      non-negative entries sets the prefix length, and a negative entry inside
-      that prefix is clamped to block 0.
+      `topk_blocks` block IDs; any negative entries are clamped to block 0 so
+      `kv_lens` depends solely on `query_lengths`.
     query_lengths: `int32[num_tokens]` causal length `L` (`0` for padding).
     req_tables: `int32[num_tokens, pages_per_seq]` page table of each token's
       request.
@@ -449,8 +447,11 @@ def build_virtual_page_table(
   tail = lengths % cr
   is_dense = complete <= topk
   cols = jnp.arange(active_cols, dtype=jnp.int32)[None, :]
+  count = jnp.minimum(complete, topk)
+  num_used = count + (tail > 0)
+  valid = cols < num_used[:, None]
 
-  def _dense_pages(_) -> tuple[jax.Array, jax.Array]:
+  def _dense_pages(_) -> jax.Array:
     # Dense rows read block `c` in column `c`: page `c // B`, slot `c % B`.
     blocks_per_page = page_size // cr
     needed = config_lib.cdiv(active_cols, blocks_per_page)
@@ -466,14 +467,11 @@ def build_virtual_page_table(
         jnp.maximum(prefix, 0), blocks_per_page, axis=1
     )[:, :active_cols]
     pages = phys_page * blocks_per_page + cols % blocks_per_page
-    return pages.astype(jnp.int32), complete
+    return pages.astype(jnp.int32)
 
-  def _sparse_pages(_) -> tuple[jax.Array, jax.Array]:
-    # Sparse rows attend their valid prefix of selected blocks; suffix `-1`
-    # padding (fewer than `topk_blocks` selectable blocks) is excluded.
-    sparse_count = jnp.sum(blocks >= 0, axis=-1, dtype=jnp.int32)
-    count = jnp.where(is_dense, complete, jnp.minimum(complete, sparse_count))
-    valid = cols < (count + (tail > 0))[:, None]
+  def _sparse_pages(_) -> jax.Array:
+    # Sparse rows place all `topk` selected blocks at `0 .. topk - 1` and the
+    # tail block at column `count` (`topk`), clamping negative block IDs to 0.
     padded_blocks = jnp.pad(blocks, ((0, 0), (0, 1)))
     groups = jnp.where(is_dense[:, None], cols, padded_blocks)
     groups = jnp.where(cols == count[:, None], complete[:, None], groups)
@@ -481,17 +479,17 @@ def build_virtual_page_table(
     pages = logical_blocks_to_virtual_pages(
         safe_groups, req_tables, page_size=page_size, compress_ratio=cr
     )
-    return pages.astype(jnp.int32), count
+    return pages.astype(jnp.int32)
 
-  pages, count = jax.lax.cond(
+  pages = jax.lax.cond(
       jnp.all(is_dense), _dense_pages, _sparse_pages, None
   )
-  num_used = count + (tail > 0)
-  valid = cols < num_used[:, None]
   page_indices = jnp.where(valid, pages, 0).astype(jnp.int32)
   if num_cols > active_cols:
     page_indices = jnp.pad(
         page_indices, ((0, 0), (0, num_cols - active_cols))
     )
+  # Compute `kv_lens` from `query_lengths` alone (independent of `blocks` and
+  # the `lax.cond`) so XLA CSEs `rpa_metadata_schedule` across layers.
   kv_lens = (count * cr + tail).astype(jnp.int32)
   return page_indices, kv_lens
