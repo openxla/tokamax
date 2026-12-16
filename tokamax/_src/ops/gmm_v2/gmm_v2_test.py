@@ -4549,6 +4549,182 @@ class GmmV2CalculateTilingTest(parameterized.TestCase):
     self.assertEqual(tiles.bucket_base, 128)
     self.assertEqual(tiles.tile_m, v5e_tile_m if chip_version else 512)
 
+  @parameterized.named_parameters(
+      # Deep-K multi-subblock accumulation on TPU8+ caps tile_m at 256.
+      dict(testcase_name="rhs_qbs_256_gate_up", want_tile_m=256),
+      dict(
+          testcase_name="lhs_qbs_none",
+          size_k=4096,
+          lhs_qbs=None,
+          want_tile_m=256,
+      ),
+      dict(
+          testcase_name="rhs_qbs_768_coarser",
+          size_k=4608,
+          fuse_act=None,
+          rhs_qbs=768,
+          want_tile_m=256,
+      ),
+      dict(testcase_name="tpu_gen9", generation=9, want_tile_m=256),
+      # Shallow-K tiles (< 4096) keep tile_m=512 to amortize weight pushes.
+      dict(
+          testcase_name="shallow_k_2048",
+          size_k=2048,
+          size_n=7168,
+          fuse_act=None,
+          want_tile_m=512,
+      ),
+      dict(
+          testcase_name="multi_k_tile_3584",
+          vmem_limit_bytes=18 * 1024 * 1024,
+          want_tile_k=3584,
+          want_tile_n=256,
+          want_tile_m=512,
+      ),
+      # Single subblock per LHS quant block: keep tile_m=512.
+      dict(
+          testcase_name="rhs_qbs_512", size_n=6144, rhs_qbs=512, want_tile_m=512
+      ),
+      dict(
+          testcase_name="rhs_qbs_4096",
+          size_k=4096,
+          rhs_qbs=4096,
+          want_tile_m=512,
+      ),
+      dict(testcase_name="lhs_qbs_256", lhs_qbs=256, want_tile_m=512),
+      dict(
+          testcase_name="tail_single_subblock",
+          size_k=4096,
+          lhs_qbs=3840,
+          want_tile_m=512,
+      ),
+      # Full-K dynamic LHS quant (`lhs_qbs=0`) has a single k_range.
+      dict(testcase_name="full_k_lhs_qbs_0", lhs_qbs=0, want_tile_m=512),
+      # Pre-matmul or VMEM RHS dequantization does not split sub_k.
+      dict(
+          testcase_name="rhs_qbs_128_pre_dequant",
+          size_k=4096,
+          rhs_qbs=128,
+          want_tile_m=512,
+      ),
+      dict(
+          testcase_name="rhs_dequant_in_vmem",
+          size_k=4096,
+          dequant_in_vmem=True,
+          want_tile_m=512,
+      ),
+      dict(
+          testcase_name="rhs_qbs_none",
+          size_k=4096,
+          rhs_qbs=None,
+          want_tile_m=512,
+      ),
+      # External LHS scale accumulates directly into acc_n.
+      dict(
+          testcase_name="external_lhs_scale",
+          lhs_has_scale=True,
+          want_tile_m=512,
+      ),
+      # Non-online-quantized paths only hold one accumulator.
+      dict(
+          testcase_name="prequant_fp8",
+          lhs_dtype=jnp.float8_e4m3fn,
+          want_tile_m=512,
+      ),
+      dict(
+          testcase_name="w8a16",
+          size_k=4096,
+          lhs_quant_dtype=None,
+          lhs_qbs=None,
+          want_bucket_base=128,
+          want_tile_m=256,
+      ),
+      dict(
+          testcase_name="bf16",
+          size_k=4096,
+          fuse_act=None,
+          lhs_quant_dtype=None,
+          lhs_qbs=None,
+          rhs_dtype=jnp.bfloat16,
+          rhs_qbs=None,
+          rhs_has_scale=False,
+          want_tile_m=512,
+      ),
+      # Pre-gen8 chips keep their existing bucket growth.
+      dict(
+          testcase_name="tpu_gen7",
+          generation=7,
+          want_bucket_base=128,
+          want_tile_m=512,
+      ),
+  )
+  def test_calculate_tiling_tpu_gen8_multi_subblock_caps_tile_m(
+      self,
+      *,
+      want_tile_m: int,
+      size_k: int = 7168,
+      size_n: int = 4096,
+      fuse_act: str | None = "silu",
+      lhs_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+      lhs_quant_dtype: jax.typing.DTypeLike | None = jnp.float8_e4m3fn,
+      lhs_qbs: int | None = 512,
+      lhs_has_scale: bool = False,
+      rhs_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
+      rhs_qbs: int | None = 256,
+      rhs_has_scale: bool = True,
+      dequant_in_vmem: bool = False,
+      generation: int = 8,
+      vmem_limit_bytes: int = 256 * 1024 * 1024,
+      want_tile_k: int | None = None,
+      want_tile_n: int | None = None,
+      want_bucket_base: int = 256,
+  ) -> None:
+    mock_tpu_info = _mock_tpu_info(num_cores=1, generation=generation)
+    mock_tpu_info.mxu_column_size = 256
+    mock_tpu_info.is_matmul_supported.return_value = True
+    dims = _make_dims(size_m=65536, size_k=size_k, size_n=size_n)
+    lhs_cfgs = gmm_v2.InputConfigs(
+        dtype=jnp.dtype(lhs_dtype),
+        quant_dtype=(
+            jnp.dtype(lhs_quant_dtype) if lhs_quant_dtype is not None else None
+        ),
+        has_scale=lhs_has_scale,
+        quant_block_size=lhs_qbs,
+    )
+    rhs_cfgs = gmm_v2.InputConfigs(
+        dtype=jnp.dtype(rhs_dtype),
+        quant_dtype=(
+            jnp.dtype(rhs_dtype) if rhs_dtype == jnp.float8_e4m3fn else None
+        ),
+        has_scale=rhs_has_scale,
+        quant_block_size=rhs_qbs,
+        dequant_in_vmem=dequant_in_vmem,
+    )
+    with mock.patch.object(
+        gmm_v2.pltpu,
+        "get_tpu_info",
+        return_value=mock_tpu_info,
+        autospec=True,
+    ):
+      tiles = gmm_v2.calculate_tiling(
+          dims=dims,
+          lhs_cfgs=lhs_cfgs,
+          rhs_cfgs=rhs_cfgs,
+          vmem_limit_bytes=vmem_limit_bytes,
+          fuse_act=fuse_act,
+      )
+    expected_tile_k = size_k if want_tile_k is None else want_tile_k
+    expected_tile_n = (
+        (size_n // 2 if fuse_act else size_n)
+        if want_tile_n is None
+        else want_tile_n
+    )
+    self.assertEqual(
+        (tiles.tile_k, tiles.tile_n), (expected_tile_k, expected_tile_n)
+    )
+    self.assertEqual(tiles.bucket_base, want_bucket_base)
+    self.assertEqual(tiles.tile_m, want_tile_m)
+
 
 class SplitForCoresTest(parameterized.TestCase):
 
