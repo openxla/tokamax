@@ -334,7 +334,8 @@ def estimate_vmem_bytes(
   Returns:
     Estimated peak VMEM usage in bytes.
   """
-  sm_bits = utils.get_dtype_bits(layout.softmax_dtype)
+  sm_bits = utils.get_dtype_bits(layout.softmax_acc_dtype)
+  score_bits = utils.get_dtype_bits(layout.score_dtype)
   k_bits, v_bits = _kv_matmul_bits(layout, serve_cfgs)
   num_chunks = block.bq_sz // block.bq_c_sz
   q_chunk_rows = utils.align_to(
@@ -352,7 +353,7 @@ def estimate_vmem_bytes(
       * live_qk_chunks
       * q_chunk_rows
       * aligned_bkv
-      * sm_bits
+      * score_bits
   ) // 8
   acc_out_bytes = (
       layout.num_kv_heads * q_rows * layout.aligned_q_head_dim * sm_bits
@@ -403,7 +404,7 @@ def _persistent_vmem_bytes(
       layout.lm_scratch_shape(block.bq_sz)
   ) + math.prod(layout.acc_scratch_shape(block.bq_sz))
   softmax_scratch = (
-      softmax_scratch_elems * utils.get_dtype_bits(layout.softmax_dtype)
+      softmax_scratch_elems * utils.get_dtype_bits(layout.softmax_acc_dtype)
   ) // 8
   return softmax_scratch + block.batch_size * buffers_per_lane
 
@@ -567,9 +568,9 @@ def _kv_matmul_bits(
       utils.get_dtype_bits(layout.dtype_kv) * layout.physical_kv_head_dim
   ) // layout.head_dim
   q_bits = utils.get_dtype_bits(layout.dtype_q)
-  sm_bits = utils.get_dtype_bits(layout.softmax_dtype)
+  score_bits = utils.get_dtype_bits(layout.score_dtype)
   # `qk_softmax_step` casts `q` to `k.dtype` when `scale_q` is set; else `k`
   # upcasts to `max(kv_bits, q_bits)` (likewise `pv_step` for `p` and `v`).
   k_bits = kv_bits if serve_cfgs.scale_q is not None else max(kv_bits, q_bits)
-  v_bits = kv_bits if serve_cfgs.quantize_p else max(kv_bits, sm_bits)
+  v_bits = kv_bits if serve_cfgs.quantize_p else max(kv_bits, score_bits)
   return k_bits, v_bits

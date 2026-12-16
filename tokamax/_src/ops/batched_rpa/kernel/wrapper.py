@@ -46,6 +46,7 @@ from tokamax._src.ops.batched_rpa.kernel import utils
         "vmem_limit_bytes",
         "debug_mode",
         "out_dtype",
+        "softmax_acc_dtype",
         "use_causal_mask",
         "skip_kv_update",
         "update_kv_cache",
@@ -91,6 +92,7 @@ def ragged_paged_attention(
     vmem_limit_bytes: int | None = None,
     debug_mode: bool = False,
     out_dtype: jnp.dtype | None = None,
+    softmax_acc_dtype: jax.typing.DTypeLike | None = None,
     use_causal_mask: bool = True,
     skip_kv_update: bool = False,
     update_kv_cache: bool | None = None,
@@ -149,6 +151,8 @@ def ragged_paged_attention(
       size of the hardware.
     debug_mode: Not used.
     out_dtype: Dtype of output. Defaults to dtype of queries.
+    softmax_acc_dtype: Dtype of online softmax accumulators (m, l, acc) and
+      returned lse (when return_lse is True). Defaults to out_dtype.
     use_causal_mask: If False, every query attends to all of its sequence's KV,
       including later tokens of the same step. Not supported with
       sliding_window, or with a scheduler that uses Context Parallel or a
@@ -204,6 +208,10 @@ def ragged_paged_attention(
 
   if out_dtype is None:
     out_dtype = queries.dtype
+  if softmax_acc_dtype is None:
+    softmax_acc_dtype = jnp.dtype(out_dtype)
+  else:
+    softmax_acc_dtype = jnp.dtype(softmax_acc_dtype)
   if mask_value is None:
     mask_value = jnp.finfo(out_dtype).min
   if vmem_limit_bytes is None:
@@ -249,6 +257,7 @@ def ragged_paged_attention(
       dtype_q=queries.dtype,
       dtype_kv=kv_cache.dtype,
       dtype_out=out_dtype,
+      dtype_softmax_acc=softmax_acc_dtype,
       page_size=page_size,
       per_token_scale=use_per_token_scale,
       per_token_scale_dtype=per_token_scale_dtype,
@@ -301,7 +310,7 @@ def ragged_paged_attention(
     lse_hbm_init = jnp.full(
         layout.lse_hbm_shape(queries.shape[0]),
         -jnp.inf,
-        dtype=layout.softmax_dtype,
+        dtype=layout.softmax_acc_dtype,
     )
 
   q_lens = cu_q_lens[1:] - cu_q_lens[:-1]

@@ -103,6 +103,7 @@ def ref_ragged_paged_attention(
     q_scale: float | None = None,
     k_scale: float | None = None,
     v_scale: float | None = None,
+    return_lse: bool = False,
 ):
   if out_dtype is None:
     out_dtype = jnp.float32 if queries.dtype == jnp.float32 else jnp.bfloat16
@@ -132,6 +133,7 @@ def ref_ragged_paged_attention(
   assert num_page_indices % max_num_seqs == 0
   pages_per_seq = num_page_indices // max_num_seqs
   outputs = []
+  lses = []
 
   for i in range(distribution[-1]):
     q_start = cu_q_lens[i]
@@ -196,9 +198,13 @@ def ref_ragged_paged_attention(
       sink = attention_sink.astype(attn.dtype).reshape(-1, 1, 1)
       sink = jnp.broadcast_to(sink, (attn.shape[0], attn.shape[1], 1))
       attn = jnp.concat([sink, attn], axis=2)
+      if return_lse:
+        lses.append(jax.nn.logsumexp(attn, axis=-1).T)
       attn = jax.nn.softmax(attn, axis=-1).astype(v.dtype)
       attn = attn[..., 1:]
     else:
+      if return_lse:
+        lses.append(jax.nn.logsumexp(attn, axis=-1).T)
       attn = jax.nn.softmax(attn, axis=-1).astype(v.dtype)
 
     out = jnp.einsum("hqk,khd->qhd", attn, v).astype(out_dtype)
@@ -208,6 +214,8 @@ def ref_ragged_paged_attention(
     outputs.append(out)
 
   result = jnp.concatenate(outputs, axis=0)
+  if return_lse:
+    return result, kv_cache, jnp.concatenate(lses, axis=0)
   return result, kv_cache
 
 
@@ -1859,6 +1867,121 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         sm_scale=sm_scale,
     )
     self.assertAllClose(out.astype(jnp.float32), ref_out, atol=0.03, rtol=0.03)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="no_sink", use_sink=False),
+      dict(testcase_name="with_sink", use_sink=True),
+  )
+  def test_bf16_output_with_fp32_softmax(self, use_sink: bool):
+    if not jtu.is_device_tpu_at_least(version=5):
+      self.skipTest("Expect TPUv5+")
+    num_q_heads, num_kv_heads, head_dim = 16, 1, 256
+    page_size = 128
+    q_len, ctx_len = 64, 16384
+    kv_len = q_len + ctx_len
+    num_pages = cdiv(kv_len, page_size)
+    sm_scale = head_dim**-0.5
+    # Force small KV tiles (~128 tiles) to reproduce long-context bf16 softmax
+    # accumulator drift without allocating a 128k dense reference.
+    prefill_blocks = configs.BlockSizes(
+        bq_sz=64, bq_c_sz=64, bkv_sz=128, batch_size=1
+    )
+
+    key = jax.random.PRNGKey(0)
+    k1, k2, k3, k4 = jax.random.split(key, 4)
+    q = jax.random.normal(
+        k1, (q_len, num_q_heads, head_dim), dtype=jnp.bfloat16
+    )
+    k = jax.random.normal(
+        k2, (q_len, num_kv_heads, head_dim), dtype=jnp.bfloat16
+    )
+    v = jax.random.normal(
+        k3, (q_len, num_kv_heads, head_dim), dtype=jnp.bfloat16
+    )
+    kv_init = jax.random.normal(
+        k4, (num_pages, page_size, num_kv_heads * 2, head_dim), jnp.bfloat16
+    )
+    kv_packing = utils.get_dtype_packing(jnp.bfloat16)
+    kv_cache = kv_init.reshape(
+        num_pages,
+        page_size,
+        num_kv_heads * 2 // kv_packing,
+        kv_packing,
+        head_dim,
+    )
+    kv_lens = jnp.array([kv_len], dtype=jnp.int32)
+    page_indices = jnp.arange(num_pages, dtype=jnp.int32)
+    cu_q_lens = jnp.array([0, q_len], dtype=jnp.int32)
+    distribution = jnp.array([0, 0, 1], dtype=jnp.int32)
+    sink = (
+        jnp.linspace(0.1, 3.3, num_q_heads, dtype=jnp.float32)
+        if use_sink
+        else None
+    )
+    ref_sink = (
+        None if sink is None else sink.astype(jnp.bfloat16).astype(jnp.float32)
+    )
+
+    ref_out, _, ref_lse = ref_ragged_paged_attention(
+        q,
+        k,
+        v,
+        kv_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        attention_sink=ref_sink,
+        sm_scale=sm_scale,
+        out_dtype=jnp.float32,
+        return_lse=True,
+    )
+    out_bf16, _ = wrapper.ragged_paged_attention(
+        q,
+        k,
+        v,
+        kv_cache.copy(),
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        attention_sink=sink,
+        sm_scale=sm_scale,
+        prefill_block_sizes=prefill_blocks,
+        out_dtype=jnp.bfloat16,
+    )
+    out_fp32, _, lse = wrapper.ragged_paged_attention(
+        q,
+        k,
+        v,
+        kv_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        attention_sink=sink,
+        sm_scale=sm_scale,
+        prefill_block_sizes=prefill_blocks,
+        out_dtype=jnp.bfloat16,
+        softmax_acc_dtype=jnp.float32,
+        return_lse=True,
+    )
+    self.assertEqual(out_fp32.dtype, jnp.bfloat16)
+    self.assertEqual(lse.dtype, jnp.float32)
+    self.assertTrue(jnp.all(jnp.isfinite(lse)))
+    lse_err = float(jnp.max(jnp.abs(lse - ref_lse)))
+    self.assertLess(lse_err, 0.05, msg=f"{lse_err=:.5f}")
+    ref_norm = jnp.linalg.norm(ref_out)
+    rel_err_bf16 = float(
+        jnp.linalg.norm(out_bf16.astype(jnp.float32) - ref_out) / ref_norm
+    )
+    rel_err_fp32 = float(
+        jnp.linalg.norm(out_fp32.astype(jnp.float32) - ref_out) / ref_norm
+    )
+    msg = f"{rel_err_bf16=:.5f}, {rel_err_fp32=:.5f}"
+    self.assertLess(rel_err_fp32, 0.01, msg=msg)
+    self.assertLess(rel_err_fp32, rel_err_bf16, msg=msg)
+    self.assertGreater(rel_err_bf16, 0.03, msg=msg)
 
 
 if __name__ == "__main__":

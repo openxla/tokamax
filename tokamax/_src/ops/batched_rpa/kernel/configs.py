@@ -185,6 +185,7 @@ class ServingConfigs:
   dtype_q: jnp.dtype
   dtype_kv: jnp.dtype
   dtype_out: jnp.dtype
+  dtype_softmax_acc: jnp.dtype | None = None
   per_token_scale: bool | None = None
   per_token_scale_dtype: jnp.dtype | None = None
   scale_q: int | float | None = None
@@ -274,6 +275,29 @@ class LayoutConfig:
   per_token_scale_dtype: jnp.dtype | None = None
   _num_lanes: int | None = None
   _num_sublanes: int | None = None
+  _dtype_softmax_acc: jnp.dtype | None = None
+
+  def __post_init__(self) -> None:
+    if self._dtype_softmax_acc is not None:
+      acc_dtype = jnp.dtype(self._dtype_softmax_acc)
+      if not jnp.issubdtype(acc_dtype, jnp.floating):
+        raise ValueError(
+            f"Expected floating-point softmax_acc_dtype, got {acc_dtype}."
+        )
+      min_bits = max(
+          utils.get_dtype_bits(self.dtype_q),
+          utils.get_dtype_bits(self.dtype_out),
+      )
+      if utils.get_dtype_bits(acc_dtype) < min_bits:
+        raise ValueError(
+            f"Expected softmax_acc_dtype ({acc_dtype}) to be at least as wide"
+            f" as dtype_q ({self.dtype_q}) and dtype_out ({self.dtype_out})."
+        )
+      if jnp.promote_types(self.dtype_out, acc_dtype) != acc_dtype:
+        raise ValueError(
+            f"Expected softmax_acc_dtype ({acc_dtype}) to be able to represent"
+            f" all values of dtype_out ({self.dtype_out})."
+        )
 
   @classmethod
   def from_configs(
@@ -297,6 +321,7 @@ class LayoutConfig:
         per_token_scale_dtype=serve.per_token_scale_dtype,
         _num_lanes=num_lanes,
         _num_sublanes=num_sublanes,
+        _dtype_softmax_acc=serve.dtype_softmax_acc,
     )
 
   @property
@@ -316,8 +341,16 @@ class LayoutConfig:
     return pltpu.get_tpu_info().num_sublanes
 
   @property
-  def softmax_dtype(self) -> jnp.dtype:
+  def score_dtype(self) -> jnp.dtype:
     return jnp.dtype(self.dtype_out)
+
+  @property
+  def softmax_acc_dtype(self) -> jnp.dtype:
+    return jnp.dtype(
+        self._dtype_softmax_acc
+        if self._dtype_softmax_acc is not None
+        else self.dtype_out
+    )
 
   @property
   def packing_q(self) -> int:
@@ -443,7 +476,7 @@ class LayoutConfig:
 
   @property
   def lse_bytes_per_token(self) -> int:
-    lse_dtype_bits = utils.get_dtype_bits(self.softmax_dtype)
+    lse_dtype_bits = utils.get_dtype_bits(self.softmax_acc_dtype)
     return int(self.aligned_num_q_heads * self.num_lanes * lse_dtype_bits) >> 3
 
   @property

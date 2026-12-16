@@ -25,19 +25,29 @@ from tokamax._src.ops.batched_rpa.kernel import configs
 from tokamax._src.ops.batched_rpa.kernel import utils
 
 
+def _scaled_sink(sink: jax.Array, *, cfgs: configs.RpaConfigs) -> jax.Array:
+  """Scales sink into softmax_log_scale units, rounded to the score dtype."""
+  # Keep `m_next` representable in `score_dtype` so `m_next.astype(qk.dtype)` in
+  # `qk_softmax_step` is lossless and `alpha` and `p` use the exact same shift.
+  return (
+      (sink * cfgs.softmax_log_scale)
+      .astype(cfgs.layout.score_dtype)
+      .astype(cfgs.layout.softmax_acc_dtype)
+  )
+
+
 def init_softmax_values(
     sink: jax.Array | None,
     *,
     cfgs: configs.RpaConfigs,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
   """Returns initial `(m, l, acc)` arrays prior to schedule execution."""
-  dtype = cfgs.layout.softmax_dtype
+  dtype = cfgs.layout.softmax_acc_dtype
   if sink is None:
     m = jnp.full(cfgs.lm_scratch_shape, -jnp.inf, dtype=dtype)
     l = jnp.zeros(cfgs.lm_scratch_shape, dtype=dtype)
   else:
-    m = jnp.concat([sink * cfgs.softmax_log_scale] * cfgs.bq_sz, axis=1)
-    m = m.astype(dtype)
+    m = jnp.concat([_scaled_sink(sink, cfgs=cfgs)] * cfgs.bq_sz, axis=1)
     l = jnp.full(cfgs.lm_scratch_shape, cfgs.fp8_p_scale, dtype=dtype)
   acc = jnp.zeros(cfgs.acc_scratch_shape, dtype=dtype)
   return m, l, acc
@@ -297,13 +307,13 @@ def _scale_scores(
     *,
     cfgs: configs.RpaConfigs,
 ) -> jax.Array:
-  """Scales f32 scores into cfgs.softmax_log_scale units, in the softmax dtype.
+  """Scales f32 scores into cfgs.softmax_log_scale units, in the output dtype.
 
   One static multiply applies every scale. With an 8-bit qk it runs after the
-  cast to the softmax dtype, which is cheaper than an f32 multiply on the full
+  cast to the output dtype, which is cheaper than an f32 multiply on the full
   score tile; the extra rounding is small next to the 8-bit quantization error.
   """
-  softmax_dtype = cfgs.layout.softmax_dtype
+  score_dtype = cfgs.layout.score_dtype
   if cfgs.serve.per_token_scale:
     assert isinstance(k_scale, jax.Array)
     qk *= k_scale
@@ -311,10 +321,10 @@ def _scale_scores(
   if cfgs.model.soft_cap is not None:
     soft_cap = cfgs.model.soft_cap
     qk = (soft_cap * log_scale) * jnp.tanh(qk * (cfgs.score_scale / soft_cap))
-    return qk.astype(softmax_dtype)
+    return qk.astype(score_dtype)
   if cfgs.serve.qk_is_8bit:
-    return qk.astype(softmax_dtype) * (cfgs.score_scale * log_scale)
-  return (qk * (cfgs.score_scale * log_scale)).astype(softmax_dtype)
+    return qk.astype(score_dtype) * (cfgs.score_scale * log_scale)
+  return (qk * (cfgs.score_scale * log_scale)).astype(score_dtype)
 
 
 def qk_softmax_step(
@@ -338,7 +348,7 @@ def qk_softmax_step(
 ]:
   """Computes `QK^T`, applies masking/scaling, and advances online `(m, l)`."""
   b, k_heads, tq, h_size = q.shape
-  softmax_dtype = cfgs.layout.softmax_dtype
+  softmax_acc_dtype = cfgs.layout.softmax_acc_dtype
 
   if cfgs.serve.scale_q is not None:
     if float(cfgs.serve.scale_q) != 1.0:
@@ -384,13 +394,13 @@ def qk_softmax_step(
     ]
     qk = jnp.stack(qk_masked, axis=0)
 
-  m_curr = jnp.max(qk, axis=-1, keepdims=True)
+  m_curr = jnp.max(qk, axis=-1, keepdims=True).astype(softmax_acc_dtype)
   alpha_list = []
   m_next_list = []
   m_reset = (
       -jnp.inf
       if attention_sink is None
-      else attention_sink * cfgs.softmax_log_scale
+      else _scaled_sink(attention_sink, cfgs=cfgs)
   )
 
   for b_idx in range(cfgs.block.batch_size):
@@ -410,22 +420,28 @@ def qk_softmax_step(
     m_prev = jnp.where(is_last_k[b_idx], m_reset, m_next_b)
 
   m_next = jnp.stack(m_next_list, axis=0)
+  # Keep the full [B, H_kv, TQ, S] score tile and its `exp` in `score_dtype`
+  # to avoid doubling score-tile VREGs; `m`/`l`/`acc` and `alpha` stay in
+  # `softmax_acc_dtype`.
+  m_next_score = m_next.astype(qk.dtype)
   if mask_stacked is not None:
     p = jnp.where(
         mask_stacked,
         exp(
             jnp.where(
-                mask_stacked, qk - utils.broadcast_minor(m_next, qk.shape), 0.0
+                mask_stacked,
+                qk - utils.broadcast_minor(m_next_score, qk.shape),
+                0.0,
             )
         ),
         0.0,
     )
   else:
-    p = exp(qk - utils.broadcast_minor(m_next, qk.shape))
+    p = exp(qk - utils.broadcast_minor(m_next_score, qk.shape))
   if cfgs.use_fp8_p_scaling:
     # Scales P and l by 256x to avoid FP8 underflow; cancels in o / l.
     p = p * jnp.asarray(cfgs.fp8_p_scale, dtype=p.dtype)
-  p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=softmax_dtype)
+  p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=softmax_acc_dtype)
 
   l_next_list = []
   l_reset = 0.0 if attention_sink is None else cfgs.fp8_p_scale
@@ -454,7 +470,7 @@ def pv_step(
 ) -> tuple[jax.Array, jax.Array]:
   """Computes `PV` and rescales/accumulates into `o_prev` across batch lanes."""
   b, k_heads, tq, s = p.shape
-  softmax_dtype = cfgs.layout.softmax_dtype
+  softmax_acc_dtype = cfgs.layout.softmax_acc_dtype
 
   if cfgs.serve.per_token_scale:
     assert isinstance(v_scale, jax.Array)
@@ -480,7 +496,7 @@ def pv_step(
         dimension_numbers=(([2], [1]), ([0], [0])),
         preferred_element_type=jnp.float32,
     )
-  pv = pv.astype(softmax_dtype).reshape(b, k_heads, tq, h_size)
+  pv = pv.astype(softmax_acc_dtype).reshape(b, k_heads, tq, h_size)
 
   if not cfgs.serve.per_token_scale and cfgs.serve.scale_v is not None:
     pv *= cfgs.serve.scale_v
@@ -510,13 +526,15 @@ def normalize_out(
     # A query with zero selected pages across all KV tiles has `batch_acc == 0`
     # and `batch_l == 0`; divide by 1 so it returns finite zeros instead of NaN.
     batch_l_bcast = jnp.where(batch_l_bcast > 0.0, batch_l_bcast, 1.0)
+  # ~12-bit f32 reciprocal suffices for lower-precision outputs (and
+  # `reciprocal(..., approx=True)` only accepts f32).
   if (
-      cfgs.serve.dtype_out == jnp.float32
-      or cfgs.serve.dtype_out == batch_l_bcast.dtype == jnp.bfloat16
+      batch_l_bcast.dtype == jnp.float32
+      and cfgs.serve.dtype_out != jnp.float32
   ):
-    result = lax.div(batch_acc, batch_l_bcast)
-  else:
     result = batch_acc * pltpu.reciprocal(batch_l_bcast, approx=True)
+  else:
+    result = lax.div(batch_acc, batch_l_bcast)
   return result.astype(cfgs.serve.dtype_out)
 
 

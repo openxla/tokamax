@@ -681,7 +681,7 @@ def rpa_kernel(
       lse_hbm if return_lse else None,
       None
       if attention_sink_hbm is None
-      else attention_sink_hbm.astype(cfgs.layout.softmax_dtype),
+      else attention_sink_hbm.astype(cfgs.layout.softmax_acc_dtype),
       smem_prefetch.sem,
       page_bitmask_hbm if has_page_bitmask else None,
   )

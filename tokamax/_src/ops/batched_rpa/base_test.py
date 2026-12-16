@@ -732,6 +732,51 @@ class BatchedRpaBaseTest(parameterized.TestCase):
     self.assertTrue(jnp.all(out_quant > 0.0))
     self.assertTrue(jnp.allclose(out_quant, out_unquant, rtol=0.1, atol=1e-4))
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="non_floating",
+          dtype_q=jnp.bfloat16,
+          dtype_out=jnp.bfloat16,
+          dtype_softmax_acc=jnp.int32,
+          error_regex="floating-point",
+      ),
+      dict(
+          testcase_name="narrower_than_q",
+          dtype_q=jnp.float32,
+          dtype_out=jnp.bfloat16,
+          dtype_softmax_acc=jnp.bfloat16,
+          error_regex="at least as wide",
+      ),
+      dict(
+          testcase_name="narrower_than_out",
+          dtype_q=jnp.bfloat16,
+          dtype_out=jnp.float32,
+          dtype_softmax_acc=jnp.bfloat16,
+          error_regex="at least as wide",
+      ),
+      dict(
+          testcase_name="fp16_with_bf16_out",
+          dtype_q=jnp.bfloat16,
+          dtype_out=jnp.bfloat16,
+          dtype_softmax_acc=jnp.float16,
+          error_regex="represent all values",
+      ),
+  )
+  def test_layout_config_rejects_invalid_softmax_acc_dtype(
+      self, dtype_q, dtype_out, dtype_softmax_acc, error_regex
+  ):
+    with self.assertRaisesRegex(ValueError, error_regex):
+      configs.LayoutConfig(
+          num_q_heads=4,
+          num_kv_heads=1,
+          head_dim=64,
+          page_size=16,
+          dtype_q=jnp.dtype(dtype_q),
+          dtype_kv=jnp.dtype(jnp.bfloat16),
+          dtype_out=jnp.dtype(dtype_out),
+          _dtype_softmax_acc=jnp.dtype(dtype_softmax_acc),
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

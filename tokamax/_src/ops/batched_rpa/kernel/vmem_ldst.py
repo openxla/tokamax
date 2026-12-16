@@ -33,7 +33,7 @@ class SoftmaxScratch:
   @staticmethod
   def scratch_shapes(cfgs: configs.RpaConfigs) -> tuple[Any, Any, Any]:
     # m is in the units of cfgs.softmax_log_scale.
-    dtype = cfgs.layout.softmax_dtype
+    dtype = cfgs.layout.softmax_acc_dtype
     return (
         pltpu.VMEM(cfgs.lm_scratch_shape, dtype=dtype),
         pltpu.VMEM(cfgs.lm_scratch_shape, dtype=dtype),
@@ -468,6 +468,6 @@ def store_lse_lane(
   lse_u32 = lse_vref.at[b_idx].bitcast(jnp.uint32)
   lse_ref = lse_u32.reshape(-1, lse_vref.shape[-1])
   lse_packed = pltpu.bitcast(
-      lse_val.astype(cfgs.layout.softmax_dtype), jnp.uint32
+      lse_val.astype(cfgs.layout.softmax_acc_dtype), jnp.uint32
   ).reshape(lse_ref.shape)
   utils.strided_store(lse_ref, 0, lse_ref.shape[0], 1, lse_packed)
