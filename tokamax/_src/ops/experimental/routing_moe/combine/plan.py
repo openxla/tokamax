@@ -44,7 +44,8 @@ class OutputReducePlan:
   # fetched into its own buffer. Must be at least 2, since the kernel fetches
   # the next batch while it reduces the current one.
   num_input_buffers: int | None = None
-  # Accumulator dtype of the weighted sum across a token's top-k picks.
+  # Accumulator dtype of the weighted sum across a token's top-k picks:
+  # bfloat16 or float32.
   acc_dtype: jax.typing.DTypeLike | None = None
   vmem_limit_bytes: int | None = None
   # This field bounds the heuristic search and is omitted once resolved.
@@ -91,10 +92,8 @@ def _resolve_acc_dtype(plan: OutputReducePlan) -> jnp.dtype:
   if plan.acc_dtype is None:
     return jnp.dtype(jnp.bfloat16)
   acc_dtype = jnp.dtype(plan.acc_dtype)
-  if acc_dtype != jnp.bfloat16:
-    raise NotImplementedError(
-        f"Only bfloat16 acc_dtype is supported, got {acc_dtype}."
-    )
+  if acc_dtype not in (jnp.bfloat16.dtype, jnp.float32.dtype):
+    raise ValueError(f"acc_dtype must be bfloat16 or float32. Got {acc_dtype}.")
   return acc_dtype
 
 

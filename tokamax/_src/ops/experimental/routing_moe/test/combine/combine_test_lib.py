@@ -19,6 +19,7 @@ from typing import Self
 
 import jax
 import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.combine import plan as plan_lib
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
@@ -92,7 +93,11 @@ class ReduceCase:
     valid = self.local_weights.reshape(-1) != 0
     return poison_invalid_rows(self.rows_clean_compact, valid)
 
-  def expected(self, out_dtype: jax.typing.DTypeLike) -> jax.Array:
+  def expected(
+      self,
+      out_dtype: jax.typing.DTypeLike,
+      plan: plan_lib.OutputReducePlan | None = None,
+  ) -> jax.Array:
     """Computes the reference weighted top-k sum in `out_dtype`."""
     return helper_reference.reference_output_reduce_unpack(
         self.rows_compact,
@@ -101,12 +106,17 @@ class ReduceCase:
         self.group_offset,
         self.num_local_experts,
         out_dtype=out_dtype,
+        plan=plan,
     )
 
-  def assert_close(self, actual: jax.Array) -> None:
+  def assert_close(
+      self,
+      actual: jax.Array,
+      plan: plan_lib.OutputReducePlan | None = None,
+  ) -> None:
     """Asserts that `actual` has no NaNs and matches `expected(actual.dtype)`."""
     assert not bool(jnp.isnan(actual).any())
-    helper_assert.assert_bit_exact(actual, self.expected(actual.dtype))
+    helper_assert.assert_bit_exact(actual, self.expected(actual.dtype, plan))
 
   @classmethod
   def make_case(

@@ -84,8 +84,9 @@ def _resolve_config(
     num_tokens: int,
     topk: int,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
+    plan: plan_lib.OutputReducePlan | None = None,
 ) -> config.Config:
-  """Resolves the `Config` that `output_reduce_unpack` compiles by default."""
+  """Resolves the `Config` that `output_reduce_unpack` compiles for `plan`."""
   reduce_spec = spec_lib.OutputReduceSpec(
       rows=rows,
       num_tokens=num_tokens,
@@ -93,14 +94,14 @@ def _resolve_config(
       out_dtype=jnp.dtype(jnp.bfloat16),
   )
   resolved_plan = plan_lib.ResolvedOutputReducePlan.create(
-      None, spec=reduce_spec, tpu_info=tpu_info
+      plan, spec=reduce_spec, tpu_info=tpu_info
   )
   return config.Config.create(
       spec=reduce_spec, plan=resolved_plan, tpu_info=tpu_info
   )
 
 
-@jax.jit(static_argnames=("mesh", "num_local_experts"))
+@jax.jit(static_argnames=("mesh", "num_local_experts", "plan"))
 def called_with_shard_map(
     data: Any,
     weight: Any,
@@ -109,6 +110,7 @@ def called_with_shard_map(
     num_local_experts: int | None = None,
     *,
     mesh: sharding.Mesh,
+    plan: plan_lib.OutputReducePlan | None = None,
 ) -> jax.Array:
   replicated = sharding.PartitionSpec()
 
@@ -116,6 +118,7 @@ def called_with_shard_map(
       functools.partial(
           kernel.output_reduce_unpack,
           num_local_experts=num_local_experts,
+          plan=plan,
       ),
       in_specs=(
           jax.tree.map(lambda _: replicated, data),
@@ -161,6 +164,7 @@ class OutputReduceAotTest(parameterized.TestCase):
       topk: int,
       act_format: out_format.ResolvedActivationFormat,
       topology_name: str,
+      plan: plan_lib.OutputReducePlan | None = None,
   ) -> None:
     """Compiles the dense kernel and checks the planner's VMEM estimate."""
     mesh = self._make_mesh(topology_name)
@@ -173,11 +177,14 @@ class OutputReduceAotTest(parameterized.TestCase):
           num_tokens=rows,
           topk=topk,
           tpu_info=extended_tpu_info.get_extended_tpu_info(),
+          plan=plan,
       )
       # The compile raises RESOURCE_EXHAUSTED if the planned batching does not
       # fit in VMEM.
       compiled = (
-          jax.jit(functools.partial(called_with_shard_map, mesh=mesh))
+          jax.jit(
+              functools.partial(called_with_shard_map, mesh=mesh, plan=plan)
+          )
           .lower(data, weight)
           .compile()
       )
@@ -216,6 +223,26 @@ class OutputReduceAotTest(parameterized.TestCase):
       topology_name: str,
   ):
     self._compile_and_check_vmem(rows, cols, topk, act_format, topology_name)
+
+  @parameterized.product(
+      cols=[4096, 4224],
+      act_format=[_BF16_FORMAT, _FP8_FORMAT],
+      topology_name=["tpu7x=1x1x1", "tpu8t=1x1x1"],
+  )
+  def test_aot_float32_acc_dtype(
+      self,
+      cols: int,
+      act_format: out_format.ResolvedActivationFormat,
+      topology_name: str,
+  ):
+    self._compile_and_check_vmem(
+        128,
+        cols,
+        10,
+        act_format,
+        topology_name,
+        plan=plan_lib.OutputReducePlan(acc_dtype=jnp.float32),
+    )
 
   @parameterized.product(
       cols=[2048, 4096],

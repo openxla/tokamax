@@ -21,6 +21,7 @@ from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.combine import kernel
+from tokamax._src.ops.experimental.routing_moe.combine import plan as plan_lib
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.test.combine import combine_test_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
@@ -44,6 +45,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
       out_dtype: jax.typing.DTypeLike,
       *,
       in_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+      plan: plan_lib.OutputReducePlan | None = None,
   ) -> None:
     helper_util.check_reference_hbm(case_spec)
     case = combine_test_lib.ReduceCase.make_case(
@@ -51,7 +53,10 @@ class OutputReduceUnitTest(parameterized.TestCase):
     )
     if case_spec.sharding.ep == 1:
       actual = kernel.output_reduce_unpack(
-          case.rows_compact, case.topk_weights, out_dtype=out_dtype
+          case.rows_compact,
+          case.topk_weights,
+          out_dtype=out_dtype,
+          plan=plan,
       )
     else:
       actual = kernel.output_reduce_unpack(
@@ -61,8 +66,9 @@ class OutputReduceUnitTest(parameterized.TestCase):
           case.group_offset,
           case.num_local_experts,
           out_dtype=out_dtype,
+          plan=plan,
       )
-    case.assert_close(actual)
+    case.assert_close(actual, plan)
 
   @parameterized.product(
       case_spec=helper_cases.UNIT_CASES,
@@ -97,6 +103,32 @@ class OutputReduceUnitTest(parameterized.TestCase):
         "edge", shape, num_tokens, helper_cases.MoESharding(ep=ep_size)
     )
     self._assert_matches_reference(case_spec, out_dtype, in_dtype=in_dtype)
+
+  @parameterized.product(
+      num_tokens=[48, 300],
+      top_k=[1, 4, 10],
+      ep_size=[1, 8],
+      in_dtype=[jnp.bfloat16, jnp.float8_e4m3fn],
+      out_dtype=[jnp.bfloat16, jnp.float32],
+  )
+  def test_float32_acc_dtype_matches_reference(
+      self,
+      num_tokens: int,
+      top_k: int,
+      ep_size: int,
+      in_dtype: jax.typing.DTypeLike,
+      out_dtype: jax.typing.DTypeLike,
+  ):
+    shape = dataclasses.replace(helper_shapes.BASIC, top_k=top_k)
+    case_spec = helper_cases.Case(
+        "edge", shape, num_tokens, helper_cases.MoESharding(ep=ep_size)
+    )
+    self._assert_matches_reference(
+        case_spec,
+        out_dtype,
+        in_dtype=in_dtype,
+        plan=plan_lib.OutputReducePlan(acc_dtype=jnp.float32),
+    )
 
   @parameterized.product(
       num_tokens=[512, 16384],
@@ -201,6 +233,30 @@ class OutputReduceUnitTest(parameterized.TestCase):
     )
     expected = helper_reference.reference_output_reduce_unpack(
         rows, case.topk_weights, out_dtype=jnp.bfloat16
+    )
+    helper_assert.assert_bit_exact(actual, expected)
+
+  @parameterized.parameters(512, 1024)
+  def test_sub_row_lane_strided_float32_acc_dtype(self, block_col_size: int):
+    shape = helper_shapes.MoEShape("tiled", 512, 10, 2048, 1024)
+    case = combine_test_lib.ReduceCase.make_case(
+        helper_cases.Case("tiled", shape, num_tokens=256),
+        in_dtype=jnp.float8_e4m3fn,
+        seed=77,
+    )
+    rows = helper_reference.reference_input_pack(
+        case.rows,
+        out_format.ActivationFormat(
+            dtype=jnp.float8_e4m3fn,
+            quant=out_format.LaneStrided(block_col_size=block_col_size),
+        ),
+    )
+    plan = plan_lib.OutputReducePlan(acc_dtype=jnp.float32)
+    actual = kernel.output_reduce_unpack(
+        rows, case.topk_weights, out_dtype=jnp.float32, plan=plan
+    )
+    expected = helper_reference.reference_output_reduce_unpack(
+        rows, case.topk_weights, out_dtype=jnp.float32, plan=plan
     )
     helper_assert.assert_bit_exact(actual, expected)
 

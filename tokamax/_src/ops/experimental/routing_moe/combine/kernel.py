@@ -36,8 +36,8 @@ class TokenWeights:
   """A token's `[k_lo, span, w[0], ..., w[topk - 1]]` record in SMEM.
 
   `k_lo` / `span` bound the token's non-zero weights so its rows are fetched
-  with one contiguous DMA; `w[k]` is the weight of pick k (packed bf16 in both
-  16-bit halves).
+  with one contiguous DMA; `w[k]` is the weight of pick k as one 32-bit word of
+  `acc_dtype` (bf16 in both 16-bit halves, or one f32).
   """
 
   smem: hijax.TransformedRef
@@ -58,7 +58,9 @@ class TokenWeights:
 def _unpack_quant_scale(
     scale_u32: jax.Array, acc_chunks: int, *, cfg: config.Config
 ) -> jax.Array:
-  """Packs a single `f32[1, lanes]` scale chunk to `u32[acc_chunks, lanes]`."""
+  """Converts an `f32[1, lanes]` scale chunk to `acc_dtype` words."""
+  if cfg.plan.acc_dtype == jnp.float32:
+    return jnp.broadcast_to(scale_u32, (acc_chunks, cfg.lanes))
   scale_f32 = pltpu.bitcast(scale_u32, jnp.float32)
   packed_u32 = pltpu.pack_elementwise(
       [scale_f32, scale_f32], packed_dtype=jnp.bfloat16
@@ -104,7 +106,7 @@ def _reduce_token(
     *,
     cfg: config.Config,
 ) -> jax.Array:
-  """Weighted sum across a token's top-k picks, as packed bf16 words."""
+  """Weighted sum across a token's top-k picks in `acc_dtype`."""
   acc = None
   input_rows_u32 = input_rows.bitcast(jnp.uint32).reshape(
       cfg.plan.tokens_per_batch, cfg.spec.topk, -1, cfg.lanes
@@ -375,14 +377,17 @@ def output_reduce_unpack(
   span = jnp.maximum(k_hi - k_lo + 1, 0)
   k_lo = jnp.where(span > 0, k_lo, 0)
 
-  # Duplicate each bf16 weight into both 16-bit halves of int32 so a
-  # single 32-bit SMEM broadcast populates both packed bf16 sublanes.
-  w16 = lax.bitcast_convert_type(
-      w_padded.astype(jnp.bfloat16), jnp.uint16
-  ).astype(jnp.int32)
-  # Pack [w16, w16] into bits [31:16] and [15:0] of each int32 element.
-  # Avoids per-pick SALU unpack/repack overhead from 16-bit SMEM loads.
-  w_i32 = (w16 << 16) | w16
+  if cfg.plan.acc_dtype == jnp.float32:
+    w_i32 = lax.bitcast_convert_type(w_padded.astype(jnp.float32), jnp.int32)
+  else:
+    # Duplicate each bf16 weight into both 16-bit halves of int32 so a
+    # single 32-bit SMEM broadcast populates both packed bf16 sublanes.
+    w16 = lax.bitcast_convert_type(
+        w_padded.astype(jnp.bfloat16), jnp.uint16
+    ).astype(jnp.int32)
+    # Pack [w16, w16] into bits [31:16] and [15:0] of each int32 element.
+    # Avoids per-pick SALU unpack/repack overhead from 16-bit SMEM loads.
+    w_i32 = (w16 << 16) | w16
   # One `TokenWeights` record per token, [k_lo, span, w[0..topk)], grouped
   # into per-batch blocks streamed HBM -> SMEM (see Config.topk_weights_size).
   num_weights_batches = cfg.num_batches + cfg.plan.num_input_buffers - 1
