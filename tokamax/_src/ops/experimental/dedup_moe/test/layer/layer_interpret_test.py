@@ -15,7 +15,7 @@
 """End-to-end tests of the monolithic layer: CPU interpret mode or TPU v8i.
 
 On CPU (default) the layer (dedup_ep_moe with wave dispatch) runs on eight CPU
-devices: every Pallas kernel (router top-k, fused EP MoE kernel, combine,
+devices: every Pallas kernel (router top-k, fused dedup_moe kernel, combine,
 token-gather assembly) is interpreted with simulated TPU memory, DMAs and
 semaphores (interpret_util.interpret_pallas), against the TPU v8i chip record.
 The split-phase exchange is emulated (interpret_util.emulate_wave_exchange).
@@ -149,6 +149,7 @@ class LayerInterpretTest(parameterized.TestCase):
       x=None,
       gating=None,
       capacity=None,
+      **extra_kw,
   ):
     if capacity is None:
       capacity = _shapes().capacity
@@ -174,6 +175,7 @@ class LayerInterpretTest(parameterized.TestCase):
           weight_format=WeightFormat(fmt),
           hash_topk_ids=hash_ids,
           waves=waves,
+          **extra_kw,
       )
 
     start = time.perf_counter()
@@ -286,6 +288,144 @@ class LayerInterpretTest(parameterized.TestCase):
     )
     np.testing.assert_array_equal(got, want)
     self._assert_close_to_reference(got, "fp8", x=x, gating=gating)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="chunked_epilogue_and_pipeline_knobs",
+          extra_kw=dict(
+              kernel_options={
+                  "chunked_epilogue": True,
+                  "branchless_gather_window": True,
+                  "progressive_push_lag": 1,
+                  "epilogue_barrier": False,
+                  "prologue_full_prefetch": True,
+                  "early_weight_refill": True,
+                  "split_weight_waits": True,
+              },
+          ),
+      ),
+      dict(
+          testcase_name="fuse_tg_assemble_and_copy",
+          extra_kw=dict(
+              kernel_options={
+                  "fuse_tg_assemble": True,
+                  "fuse_tg_copy": True,
+              },
+          ),
+      ),
+      dict(
+          testcase_name="combine_fuse_scale_gather_vmem",
+          extra_kw=dict(
+              combine_options={"fuse_scale_gather": "vmem"},
+          ),
+      ),
+  )
+  def test_kernel_and_combine_options_are_bit_exact_with_gate(self, extra_kw):
+    want = self._gate("fp8", "router")
+    got = self._layer("fp8", waves=GATE_WAVES, **extra_kw)
+    np.testing.assert_array_equal(got, want)
+
+  def test_row_routes_masks_nonfinite_padded_tokens(self):
+    """Rows with all -inf gating logits are masked out and return exact 0."""
+    ep = _shapes().ep
+    t_local = _shapes().tokens // ep
+    x_np = np.asarray(self.inputs[0])
+    g_np = np.asarray(self.inputs[1]).copy()
+    mask = np.ones(ep * t_local, dtype=bool)
+    for s in range(ep):
+      mask[s * t_local + t_local - 2 : (s + 1) * t_local] = False
+    g_np[~mask] = -np.inf
+
+    x_a = x_np.copy()
+    x_b = x_np.copy()
+    x_b[~mask] = 123.0  # Garbage on masked rows must not leak to unmasked rows.
+
+    out_a = self._layer(
+        "fp8",
+        waves=GATE_WAVES,
+        x=moe_inputs.shard_rows(self.mesh, jnp.asarray(x_a)),
+        gating=moe_inputs.shard_rows(self.mesh, jnp.asarray(g_np)),
+    )
+    out_b = self._layer(
+        "fp8",
+        waves=GATE_WAVES,
+        x=moe_inputs.shard_rows(self.mesh, jnp.asarray(x_b)),
+        gating=moe_inputs.shard_rows(self.mesh, jnp.asarray(g_np)),
+    )
+    np.testing.assert_array_equal(out_a[~mask], 0.0)
+    np.testing.assert_array_equal(out_b[~mask], 0.0)
+    np.testing.assert_array_equal(out_a[mask], out_b[mask])
+
+  def test_fused_shared_expert_overlaps_and_legacy_split_guard(self):
+    hidden = _shapes().hidden
+    inter = _shapes().inter
+    rng = np.random.default_rng(77)
+    ws1 = jnp.asarray(
+        rng.normal(0.0, 0.05, (hidden, 2 * inter)), jnp.bfloat16
+    )
+    ws2 = jnp.asarray(rng.normal(0.0, 0.05, (inter, hidden)), jnp.bfloat16)
+    out_dispatch = self._layer(
+        "fp8",
+        waves=GATE_WAVES,
+        ws1=ws1,
+        ws2=ws2,
+        shared_expert_act_fn="silu",
+        shared_expert_overlap="dispatch",
+    )
+    out_split = self._layer(
+        "fp8",
+        waves=GATE_WAVES,
+        ws1=ws1,
+        ws2=ws2,
+        shared_expert_act_fn="silu",
+        shared_expert_overlap="split",
+    )
+    out_rag = self._layer(
+        "fp8",
+        waves=GATE_WAVES,
+        ws1=ws1,
+        ws2=ws2,
+        shared_expert_act_fn="silu",
+        shared_expert_overlap="routing_ag",
+    )
+    np.testing.assert_array_equal(out_split, out_dispatch)
+    np.testing.assert_array_equal(out_rag, out_dispatch)
+    # Legacy shared expert (shared_expert_act_fn=None) rejects overlap='split'.
+    with self.assertRaisesRegex(ValueError, "legacy shared"):
+      self._layer(
+          "fp8",
+          waves=GATE_WAVES,
+          ws1=ws1,
+          ws2=ws2,
+          shared_expert_overlap="split",
+      )
+    # Sharded shared expert requires multi-device token_replica_groups.
+    with self.assertRaisesRegex(ValueError, "token_replica_groups"):
+      self._layer(
+          "fp8",
+          waves=GATE_WAVES,
+          ws1=ws1,
+          ws2=ws2,
+          shared_expert_sharded=True,
+      )
+    # Out-of-range 1-D expert_placement raises ValueError.
+    bad_placement = np.arange(_shapes().e_total, dtype=np.int32)
+    bad_placement[0] = _shapes().e_total
+    with self.assertRaisesRegex(ValueError, "expert_placement entries"):
+      self._layer(
+          "fp8",
+          waves=GATE_WAVES,
+          expert_placement=bad_placement,
+      )
+    # Out-of-range 2-D expert_placement raises ValueError.
+    bad_2d = np.zeros((_shapes().e_total, 2), dtype=np.int32)
+    bad_2d[0, 1] = _shapes().e_total
+    with self.assertRaisesRegex(ValueError, "expert_placement entries"):
+      self._layer(
+          "fp8",
+          waves=GATE_WAVES,
+          expert_placement=bad_2d,
+      )
 
   def test_native_split_phase_is_tpu_only(self):
     """CPU canary / hardware check of the native split-phase exchange.

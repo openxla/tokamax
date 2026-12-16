@@ -654,7 +654,3 @@ def build_dedup_moe_kernel(**kwargs):
             ", ".join(f"{k}={v}" for k, v in key),
         )
   return fn
-
-
-# Temporary alias for callers until layer/monolithic.py migrates in the next CL.
-build_fused_ep_moe_kernel = build_dedup_moe_kernel
