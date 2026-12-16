@@ -21,6 +21,8 @@ from typing import ClassVar, Self
 import jax
 import jax.numpy as jnp
 from tokamax._src.ops.batched_rpa.kernel import configs as rpa_configs
+from tokamax._src.ops.experimental.qsa.group_union import pallas_tc_config as group_union_config
+from tokamax._src.ops.experimental.qsa.group_union import spec as group_union_spec
 
 
 def align_to(x: int, alignment: int) -> int:
@@ -80,7 +82,21 @@ class QsaConfig:
       decode schedule steps.
     page_alignment: Column alignment of the virtual page table.
     decode_block_sizes: `batched_rpa` tiling of the decode branch.
-    prefill_block_sizes: `batched_rpa` tiling of the (unused) mixed branch.
+    prefill_block_sizes: Optional `batched_rpa` tiling of the grouped prefill
+      branch. `None` uses `bq_sz=prefill_group_size`, `bq_c_sz=min(8,
+      prefill_group_size)`, `bkv_sz=min(512, 128 * compress_ratio)`,
+      `batch_size=2` when grouping is enabled (`prefill_group_size > 1`), or a
+      placeholder tiling when grouping is disabled.
+    prefill_group_size: Maximum consecutive tokens from one request grouped into
+      a shared union page table (`1` disables grouping and runs every token
+      through the decode-only path; `2..32` runs grouped prefill with
+      `page_bitmask`).
+    max_union_blocks: Static virtual-page width per grouped prefill sequence.
+      `None` uses the lossless width for `(prefill_group_size, topk_blocks,
+      compress_ratio)`. A narrower width is lossy: a group whose block union
+      exceeds it silently loses its highest-ID selected blocks.
+    prefill_chunk_groups: Maximum grouped sequences per `batched_rpa` call.
+      `None` uses the largest count that fits `MAX_SCHEDULE_STEPS`.
   """
 
   # Lane width of the `HEAD_ALONG_SUBLANE` KV cache minor dimension.
@@ -117,14 +133,10 @@ class QsaConfig:
           bq_sz=1, bq_c_sz=1, bkv_sz=512, batch_size=2
       )
   )
-  # QSA never runs the MIXED branch (all rows are decode rows and `decode_only`
-  # is set). The tiles are still passed explicitly so Batched RPA never falls
-  # back to automatic block-size tuning for this unused path.
-  prefill_block_sizes: rpa_configs.BlockSizes = dataclasses.field(
-      default_factory=lambda: rpa_configs.BlockSizes(
-          bq_sz=16, bq_c_sz=16, bkv_sz=128, batch_size=1
-      )
-  )
+  prefill_block_sizes: rpa_configs.BlockSizes | None = None
+  prefill_group_size: int = 16
+  max_union_blocks: int | None = None
+  prefill_chunk_groups: int | None = None
 
   def __post_init__(self):
     positive = {
@@ -137,9 +149,16 @@ class QsaConfig:
         "topk_blocks": self.topk_blocks,
         "chunk_size": self.chunk_size,
         "page_alignment": self.page_alignment,
+        "prefill_group_size": self.prefill_group_size,
     }
     for name, value in positive.items():
       if value <= 0:
+        raise ValueError(f"Expected {name} > 0, got {value}.")
+    for name, value in (
+        ("max_union_blocks", self.max_union_blocks),
+        ("prefill_chunk_groups", self.prefill_chunk_groups),
+    ):
+      if value is not None and value <= 0:
         raise ValueError(f"Expected {name} > 0, got {value}.")
     if self.compress_ratio & (self.compress_ratio - 1) != 0:
       # The virtual page size equals `compress_ratio`, and Batched RPA derives
@@ -164,11 +183,22 @@ class QsaConfig:
       raise NotImplementedError(
           f"Only HEAD_ALONG_SUBLANE is supported, got {self.kv_layout=}."
       )
+    if self.prefill_group_size > 1:
+      # Validates group size, union width, and the kernel's input VREG budget.
+      union_spec = group_union_spec.GroupUnionSpec(
+          num_groups=0,
+          group_size=self.prefill_group_size,
+          topk=self.topk_blocks,
+          compress_ratio=self.compress_ratio,
+          max_union_blocks=self.effective_max_union_blocks,
+      )
+      group_union_config.GroupUnionConfig.create(union_spec=union_spec)
     self._validate_tiling()
 
   def _validate_tiling(self) -> None:
     """Validates RPA tile sizes and the per-call schedule step bound."""
-    for blocks in (self.decode_block_sizes, self.prefill_block_sizes):
+    prefill = self.effective_prefill_block_sizes
+    for blocks in (self.decode_block_sizes, prefill):
       sizes = (blocks.bq_sz, blocks.bq_c_sz, blocks.bkv_sz, blocks.batch_size)
       if min(sizes) <= 0:
         raise ValueError(
@@ -191,6 +221,81 @@ class QsaConfig:
           f"{self.chunk_size=} needs up to {max_steps} decode schedule steps"
           f" per call (>= {self.MAX_SCHEDULE_STEPS}); reduce chunk_size."
       )
+    if self.prefill_group_size > 1:
+      if prefill.bkv_sz > self.NUM_LANES * self.compress_ratio:
+        raise ValueError(
+            "Expected prefill_block_sizes.bkv_sz <="
+            f" {self.NUM_LANES * self.compress_ratio} for page_bitmask, got"
+            f" {prefill.bkv_sz=}."
+        )
+      tiles_per_group = self._prefill_tiles_per_group(prefill)
+      single_group_steps = cdiv(tiles_per_group, prefill.batch_size)
+      if single_group_steps >= self.MAX_SCHEDULE_STEPS:
+        raise ValueError(
+            f"A single grouped prefill row needs {single_group_steps} schedule"
+            f" steps (>= {self.MAX_SCHEDULE_STEPS}); increase"
+            " prefill_block_sizes.bkv_sz or reduce max_union_blocks."
+        )
+      groups = self.effective_prefill_chunk_groups
+      max_prefill_steps = cdiv(groups * tiles_per_group, prefill.batch_size)
+      if max_prefill_steps >= self.MAX_SCHEDULE_STEPS:
+        raise ValueError(
+            f"{self.prefill_chunk_groups=} needs up to {max_prefill_steps}"
+            f" prefill schedule steps per call (>= {self.MAX_SCHEDULE_STEPS});"
+            " reduce prefill_chunk_groups."
+        )
+
+  def _prefill_tiles_per_group(self, prefill: rpa_configs.BlockSizes) -> int:
+    """Worst-case MIXED schedule tiles for one grouped sequence."""
+    q_blocks = cdiv(self.prefill_group_size, prefill.bq_sz)
+    kv_tiles = cdiv(
+        self.effective_max_union_blocks * self.compress_ratio, prefill.bkv_sz
+    )
+    return q_blocks * kv_tiles
+
+  @property
+  def effective_prefill_block_sizes(self) -> rpa_configs.BlockSizes:
+    """`batched_rpa` tiling used for the MIXED (grouped prefill) branch."""
+    if self.prefill_block_sizes is not None:
+      return self.prefill_block_sizes
+    if self.prefill_group_size == 1:
+      # Placeholder MIXED tiling when grouping is disabled (`decode_only=True`)
+      # so Batched RPA never falls back to auto-tuning for an unused branch.
+      return rpa_configs.BlockSizes(
+          bq_sz=16,
+          bq_c_sz=16,
+          bkv_sz=max(128, self.compress_ratio),
+          batch_size=1,
+      )
+    bkv_sz = max(
+        self.compress_ratio, min(512, self.NUM_LANES * self.compress_ratio)
+    )
+    return rpa_configs.BlockSizes(
+        bq_sz=self.prefill_group_size,
+        bq_c_sz=min(8, self.prefill_group_size),
+        bkv_sz=bkv_sz,
+        batch_size=2,
+    )
+
+  @property
+  def effective_max_union_blocks(self) -> int:
+    """Static virtual-page column width per grouped prefill sequence."""
+    if self.max_union_blocks is not None:
+      return self.max_union_blocks
+    return group_union_spec.GroupUnionSpec.default_max_union_blocks(
+        self.prefill_group_size, self.topk_blocks, self.compress_ratio
+    )
+
+  @property
+  def effective_prefill_chunk_groups(self) -> int:
+    """Maximum grouped sequences per `batched_rpa` call."""
+    if self.prefill_chunk_groups is not None:
+      return self.prefill_chunk_groups
+    prefill = self.effective_prefill_block_sizes
+    tiles_per_group = self._prefill_tiles_per_group(prefill)
+    return (
+        (self.MAX_SCHEDULE_STEPS - 1) * prefill.batch_size
+    ) // tiles_per_group
 
   @property
   def sm_scale(self) -> float:

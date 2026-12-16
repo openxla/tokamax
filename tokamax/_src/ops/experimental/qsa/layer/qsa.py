@@ -393,7 +393,7 @@ def _attend(
         v_scale=v_scale,
         quantize_p=quantize_p,
         decode_block_sizes=config.decode_block_sizes,
-        prefill_block_sizes=config.prefill_block_sizes,
+        prefill_block_sizes=config.effective_prefill_block_sizes,
         skip_kv_update=True,
         decode_only=True,
         kv_layout=config.kv_layout,

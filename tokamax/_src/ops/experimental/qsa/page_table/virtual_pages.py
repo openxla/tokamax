@@ -87,6 +87,28 @@ def _lookup_pages(
   if chunk >= num_rows:
     return _one_hot_lookup(tables, logical_page)
   if chunk < min_rows:
+    min_cols = 128
+    col_chunk = max_elements // max(1, min(num_rows, min_rows) * pages_per_seq)
+    col_chunk = (col_chunk // min_cols) * min_cols
+    if min_cols <= col_chunk < cols:
+      full_cols = (cols // col_chunk) * col_chunk
+      lp_chunks = logical_page[:, :full_cols].reshape(num_rows, -1, col_chunk)
+      out = jax.lax.map(
+          lambda lp: _lookup_pages(
+              tables, lp, max_elements=max_elements, min_rows=min_rows
+          ),
+          jnp.swapaxes(lp_chunks, 0, 1),
+      )
+      out = jnp.swapaxes(out, 0, 1).reshape(num_rows, full_cols)
+      if full_cols < cols:
+        rest = _lookup_pages(
+            tables,
+            logical_page[:, full_cols:],
+            max_elements=max_elements,
+            min_rows=min_rows,
+        )
+        out = jnp.concatenate([out, rest], axis=1)
+      return out
     row_offset = jnp.arange(num_rows, dtype=jnp.int32)[:, None] * pages_per_seq
     return jnp.take(tables.reshape(-1), row_offset + logical_page, axis=0)
   full_rows = num_rows // chunk * chunk
