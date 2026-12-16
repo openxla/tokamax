@@ -23,6 +23,7 @@ from absl.testing import absltest
 PACKAGES = (
     "collective",
     "collective/sc",
+    "collective/small_output",
     "collective/tc",
     "combine",
     "common",
