@@ -234,6 +234,13 @@ class GDNConfig:
   # descriptors and register spills without reducing per-slot compute.
   DECODE_TILE_SIZES: ClassVar[tuple[int, ...]] = (16, 8, 4, 2, 1)
   MIXED_TILE_SIZES: ClassVar[tuple[int, ...]] = (128, 64, 32, 16, 8, 4, 2, 1)
+  # In a mixed batch, use C = 128 only if at least 256 prefill tokens (two
+  # 128-token chunks) remain once every other active slot is assumed to be a
+  # decode or verify window. Bigger chunks amortize per-chunk setup, but each
+  # prefill sequence pads up to a whole chunk; below 256 prefill tokens, that
+  # ragged-tail padding outweighs the setup saving.
+  MIN_MIXED_PREFILL_TOKENS: ClassVar[int] = 256
+  CAPPED_MIXED_TILE_SIZE: ClassVar[int] = 64
   # Cap each batched recurrent contraction at 128 (seq, v_head) slices so
   # intra-step f32 state_updated and state_new live ranges fit tiling.py's
   # single-state working budget when seq_tile_size * num_v_heads reaches 256.

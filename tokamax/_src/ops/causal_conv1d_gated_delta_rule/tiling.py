@@ -102,6 +102,62 @@ def decode_tile_target(
   return next((t for t in tile_sizes if t * t * n_v <= budget), 1)
 
 
+def _has_prefill_tokens(
+    batch_size: int, active_num_seqs: int, window_size: int
+) -> bool:
+  """Whether a batch holds more tokens than `active_num_seqs` decode windows."""
+  return batch_size > active_num_seqs * window_size
+
+
+def _min_prefill_tokens_in_batch(
+    batch_size: int, active_num_seqs: int, window_size: int
+) -> int:
+  """Lower bound on the prefill tokens of a mixed batch."""
+  return batch_size - (active_num_seqs - 1) * window_size
+
+
+def mixed_tile_target(
+    batch_size: int,
+    active_num_seqs: int,
+    window_size: int = 1,
+    tile_sizes: tuple[int, ...] = GDNConfig.MIXED_TILE_SIZES,
+) -> int:
+  """Returns the speed-optimal upper bound (64 or 128) on the mixed chunk size.
+
+  `calculate_mixed_tile_size` only checks whether a chunk fits in VMEM. On
+  fragmented mixed steps, up to `active_num_seqs - 1` slots hold
+  `window_size`-token decodes, leaving
+  `batch_size - (active_num_seqs - 1) * window_size` prefill tokens; below
+  256 of them, 128-token ragged-tail padding costs more than the per-chunk
+  overhead it saves, so this caps the chunk at 64.
+
+  Single-sequence prefills and pure decode/verify buckets (no prefill tokens,
+  see `_has_prefill_tokens`) are left uncapped at 128.
+
+  Args:
+    batch_size: Token count of the compiled batch bucket (`qkv.shape[0]`), which
+      the caller has already padded; not the number of live tokens.
+    active_num_seqs: Upper bound on active sequences in the batch.
+    window_size: Tokens per decode or speculative-verify sequence.
+    tile_sizes: Candidate chunk tile sizes in descending order.
+
+  Returns:
+    Upper bound on the prefill/mixed chunk size (64 or 128).
+  """
+  max_chunk = tile_sizes[0]
+
+  if active_num_seqs > 1 and _has_prefill_tokens(
+      batch_size, active_num_seqs, window_size
+  ):
+    effective_prefill_tokens = _min_prefill_tokens_in_batch(
+        batch_size, active_num_seqs, window_size
+    )
+    if effective_prefill_tokens < GDNConfig.MIN_MIXED_PREFILL_TOKENS:
+      return GDNConfig.CAPPED_MIXED_TILE_SIZE
+
+  return max_chunk
+
+
 def align_to(x: int, alignment: int) -> int:
   """Aligns an integer upward to the nearest multiple of alignment."""
   return pl.cdiv(x, alignment) * alignment
@@ -450,7 +506,7 @@ def calculate_mixed_tile_size(
 ) -> int:
   """Largest prefill chunk whose VMEM estimate fits the limit.
 
-  Searches candidate tile sizes within maximum VMEM capacity limits.
+  The speed optimum is mixed_tile_target; this is the feasibility ceiling.
 
   Args:
     seq_len: Upper bound on the longest prefill sequence, in tokens.
@@ -597,10 +653,7 @@ def get_tile_sizes(
     decode_tile_size = min(decode_tile_target(active_num_seqs, n_v), vmem_fit)
 
   if mixed_tile_size is None or mixed_tile_size <= 0:
-    # Size C from the token bucket: a static (B, N, W) shape cannot tell a
-    # decode step from a prefill, and an empty PER_SEQ launch costs the
-    # same at any C.
-    mixed_tile_size = calculate_mixed_tile_size(
+    vmem_fit = calculate_mixed_tile_size(
         seq_len=batch_size,
         n_kq=n_kq,
         n_v=n_v,
@@ -618,6 +671,17 @@ def get_tile_sizes(
         is_2d_bf16_out=is_2d_bf16_out,
         num_sublanes=num_sublanes,
     )
+    if attention_mode == config.AttentionMode.GDN:
+      mixed_tile_size = min(
+          mixed_tile_target(
+              batch_size=batch_size,
+              active_num_seqs=active_num_seqs,
+              window_size=window_size,
+          ),
+          vmem_fit,
+      )
+    else:
+      mixed_tile_size = vmem_fit
   elif mixed_tile_size & (mixed_tile_size - 1):
     raise ValueError(
         f"mixed_tile_size must be a power of 2; got {mixed_tile_size}."

@@ -2460,6 +2460,125 @@ class GDNAttentionTest(parameterized.TestCase):
           mixed_tile_size=48,
       )
 
+  def test_mixed_tile_target_caps_fragmented_mixed_steps(self):
+    """Caps C at 64 on fragmented multi-sequence mixed batches."""
+    # Exact 255 / 256 and active_num_seqs * window_size boundaries.
+    target_cases = [
+        ("threshold_255_caps", 270, 16, 1, 64),
+        ("threshold_256_uncapped", 271, 16, 1, 128),
+        ("decode_exact_w1", 16, 16, 1, 128),
+        ("decode_plus_one_w1", 17, 16, 1, 64),
+        ("verify_exact_w4", 64, 16, 4, 128),
+        ("verify_plus_one_w4", 65, 16, 4, 64),
+        ("ragged_b248_n16", 248, 16, 1, 64),
+        ("mixed_b512_n280", 512, 280, 1, 64),
+        ("verify_w4_b384_n64", 384, 64, 4, 64),
+        ("verify_w4_b1024_n64", 1024, 64, 4, 128),
+        ("mixed_b1024_n64", 1024, 64, 1, 128),
+        ("mixed_b1024_n329", 1024, 329, 1, 128),
+        ("mixed_b2048_n32", 2048, 32, 1, 128),
+        ("lone_b256_n8_caps", 256, 8, 1, 64),
+        ("lone_b384_n8_uncapped", 384, 8, 1, 128),
+        ("lone_b768_n8_uncapped", 768, 8, 1, 128),
+        ("single_b128", 128, 1, 1, 128),
+        ("single_b256", 256, 1, 1, 128),
+        ("single_b1024", 1024, 1, 1, 128),
+        ("decode_b64_n64", 64, 64, 1, 128),
+        ("verify_w4_b256_n64", 256, 64, 4, 128),
+    ]
+    for label, b, n, w, expected in target_cases:
+      with self.subTest(label=label):
+        self.assertEqual(tiling.mixed_tile_target(b, n, w), expected, msg=label)
+
+    d_k, d_v, kernel_size = 128, 128, 4
+    bf16 = jnp.dtype(jnp.bfloat16)
+    f32 = jnp.dtype(jnp.float32)
+    vmem_64m = 64 * 1024 * 1024
+    limit_w1 = config.GDNConfig.get_vmem_limit_bytes(
+        1, vmem_capacity_bytes=vmem_64m
+    )
+    limit_w4 = config.GDNConfig.get_vmem_limit_bytes(
+        4, vmem_capacity_bytes=vmem_64m
+    )
+    tpu7_mixed_limit = config.GDNConfig.get_vmem_limit_bytes(
+        vmem_capacity_bytes=vmem_64m
+    )
+
+    # (label, n_kq, n_v, b, n, w, state_dtype, expected_mixed)
+    cases = [
+        ("tpu7_tp8_ragged_b248_n16", 2, 8, 248, 16, 1, bf16, 64),
+        ("tpu7_tp8_mixed_b512_n280", 2, 8, 512, 280, 1, bf16, 64),
+        ("tpu7_tp8_mixed_b1024_n64", 2, 8, 1024, 64, 1, bf16, 128),
+        ("tpu7_tp8_single_b1024_n1", 2, 8, 1024, 1, 1, bf16, 128),
+        ("tpu7_q38_tp4_mixed_b1024_n189", 4, 32, 1024, 189, 1, f32, 128),
+        ("tpu7_q38_tp8_mixed_b1024_n329", 2, 16, 1024, 329, 1, f32, 128),
+        ("tpu7_tp8_verify_w4_b384_n64", 2, 8, 384, 64, 4, bf16, 64),
+        ("tpu7_q38_tp4_verify_w4_b384_n64", 4, 32, 384, 64, 4, f32, 64),
+        ("tpu7_q38_tp4_verify_w4_b1024_n64", 4, 32, 1024, 64, 4, f32, 128),
+        ("tpu7_q38_tp2_vmem_cap_b8192_n1", 8, 64, 8192, 1, 1, f32, 64),
+    ]
+    for label, n_kq, n_v, b, n, w, state_dtype, expected_mixed in cases:
+      with self.subTest(label=label):
+        _, got_mixed = tiling.get_tile_sizes(
+            batch_size=b,
+            num_seqs=n,
+            padded_batch_size=b,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            conv_state_dim_size=2 * n_kq * d_k + n_v * d_v,
+            act_out_dtype=bf16,
+            recurrent_state_dtype=state_dtype,
+            num_lanes=128,
+            decode_vmem_limit_bytes=limit_w4 if w > 1 else limit_w1,
+            mixed_vmem_limit_bytes=tpu7_mixed_limit,
+            window_size=w,
+        )
+        self.assertEqual(got_mixed, expected_mixed, msg=label)
+
+    _, explicit_mixed = tiling.get_tile_sizes(
+        batch_size=248,
+        num_seqs=16,
+        padded_batch_size=248,
+        n_kq=2,
+        n_v=8,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        conv_state_dim_size=2 * 2 * d_k + 8 * d_v,
+        act_out_dtype=bf16,
+        recurrent_state_dtype=f32,
+        num_lanes=128,
+        decode_vmem_limit_bytes=limit_w1,
+        mixed_vmem_limit_bytes=tpu7_mixed_limit,
+        window_size=1,
+        mixed_tile_size=128,
+    )
+    self.assertEqual(explicit_mixed, 128)
+
+    # 384 - 63 * 4 = 132 < 256, so GDN would cap to 64; KDA must stay uncapped.
+    _, kda_mixed = tiling.get_tile_sizes(
+        batch_size=384,
+        num_seqs=64,
+        padded_batch_size=384,
+        n_kq=12,
+        n_v=12,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        conv_state_dim_size=2 * 12 * d_k + 12 * d_v,
+        act_out_dtype=bf16,
+        recurrent_state_dtype=f32,
+        num_lanes=128,
+        decode_vmem_limit_bytes=limit_w4,
+        mixed_vmem_limit_bytes=tpu7_mixed_limit,
+        window_size=4,
+        attention_mode=config.AttentionMode.KDA,
+    )
+    self.assertEqual(kda_mixed, 128)
+
 
 # ----------------------------------------------------------------------------
 # Host-side unified-pool state layout helpers and seam tests (ported from
