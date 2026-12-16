@@ -43,10 +43,6 @@ from tokamax._src.ops.causal_conv1d_gated_delta_rule import tiling
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import vmem_ldst
 
 
-# Value heads per group in tiled 2D GDN prefill to bound VMEM.
-_HEAD_TILE_SIZE = 32
-
-
 def _store_conv_state(
     conv_state: jax.Array,
     conv_state_out_slot_ref,
@@ -289,15 +285,19 @@ def inner_kernel(
   sub_align = num_sublanes * 2
   is_per_seq = cfg.mode == config.GDNMode.PER_SEQ
   is_2d_bf16_ref = qkv_slot_ref.ndim == 3 and qkv_slot_ref.dtype == jnp.bfloat16
-  min_2d_conv_chunk = sub_align if is_2d_bf16_ref else num_sublanes
   use_2d_prefill_conv = (
-      is_per_seq
-      and not cfg.use_recurrent
-      and cfg.chunk_size >= min_2d_conv_chunk
-      and cfg.window_size == 1
-      and cfg.kq_head_dim % num_lanes == 0
-      and cfg.v_head_dim % num_lanes == 0
+      not cfg.use_recurrent
       and (qkv_slot_ref.dtype.itemsize == 4 or is_2d_bf16_ref)
+      and tiling.uses_2d_prefill_conv(
+          is_decode=not is_per_seq,
+          window_size=cfg.window_size,
+          chunk_sz=cfg.chunk_size,
+          d_k=cfg.kq_head_dim,
+          d_v=cfg.v_head_dim,
+          is_2d_bf16=is_2d_bf16_ref,
+          num_sublanes=num_sublanes,
+          num_lanes=num_lanes,
+      )
   )
   use_2d_gdn = use_2d_prefill_conv and not cfg.is_kda
 
@@ -356,15 +356,12 @@ def inner_kernel(
     assert is_first_tile is not None
     assert is_last_tile is not None
     assert has_initial_state is not None
-    out_packing = 4 // jnp.dtype(out_slot_ref.dtype).itemsize
-    out_head_align = num_sublanes * out_packing
-    can_head_tile = (
-        cfg.num_v_heads > _HEAD_TILE_SIZE
-        and cfg.num_v_heads % _HEAD_TILE_SIZE == 0
-        and _HEAD_TILE_SIZE % out_head_align == 0
-        and _HEAD_TILE_SIZE % cfg.v_per_kq_head == 0
+    head_tile = tiling.get_head_tile_size(
+        n_kq=cfg.num_kq_heads,
+        n_v=cfg.num_v_heads,
+        act_out_bytes=jnp.dtype(out_slot_ref.dtype).itemsize,
+        num_sublanes=num_sublanes,
     )
-    head_tile = _HEAD_TILE_SIZE if can_head_tile else cfg.num_v_heads
     num_head_groups = cfg.num_v_heads // head_tile
     is_2d_bf16_out_ref = (
         out_slot_ref.ndim == 3 and out_slot_ref.dtype == jnp.bfloat16
@@ -627,7 +624,7 @@ def inner_kernel(
     #    - Larger 2D bfloat16 shapes (e.g. 64 heads x 128 tokens): branch only
     #      around Q/K/V loads so GDN math compiles once.
     fits_two_copies_in_instruction_mem = (
-        cfg.num_v_heads * cfg.chunk_size <= _HEAD_TILE_SIZE * num_lanes
+        cfg.num_v_heads * cfg.chunk_size <= tiling.HEAD_TILE_SIZE * num_lanes
     )
     if not is_2d_bf16_ref or tile_start_is_aligned:
       _run_head_groups(lambda g: _load_group_qkv(g, aligned=True))

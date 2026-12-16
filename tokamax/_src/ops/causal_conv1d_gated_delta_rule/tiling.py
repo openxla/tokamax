@@ -22,6 +22,58 @@ from tokamax._src.ops.causal_conv1d_gated_delta_rule import config
 GDNConfig = config.GDNConfig
 
 
+# Value heads processed per group in 2D GDN prefill to bound on-chip memory.
+HEAD_TILE_SIZE = 32
+
+
+def uses_2d_prefill_conv(
+    *,
+    is_decode: bool,
+    window_size: int,
+    chunk_sz: int,
+    d_k: int,
+    d_v: int,
+    is_2d_bf16: bool,
+    num_sublanes: int,
+    num_lanes: int,
+) -> bool:
+  """Returns whether prefill uses the 2D conv path (and GDN head tiling)."""
+  # 2D bfloat16 packs two 16-bit rows per 32-bit sublane, so its minimum chunk
+  # is 2 * num_sublanes (16); float32 uses one row per sublane (8).
+  min_chunk = num_sublanes * 2 if is_2d_bf16 else num_sublanes
+  return (
+      not is_decode
+      and window_size == 1
+      and chunk_sz >= min_chunk
+      and d_k % num_lanes == 0
+      and d_v % num_lanes == 0
+  )
+
+
+def get_head_tile_size(
+    *,
+    n_kq: int,
+    n_v: int,
+    act_out_bytes: int,
+    num_sublanes: int,
+) -> int:
+  """Returns how many value heads 2D GDN prefill holds live at once.
+
+  Splits value heads into groups of `HEAD_TILE_SIZE` (32) when the head count,
+  output sublane alignment, and value-per-key/query head ratio all divide
+  cleanly; otherwise keeps all `n_v` heads in one group.
+  """
+  out_head_align = num_sublanes * (4 // act_out_bytes)
+  v_per_kq = n_v // n_kq
+  can_head_tile = (
+      n_v > HEAD_TILE_SIZE
+      and n_v % HEAD_TILE_SIZE == 0
+      and HEAD_TILE_SIZE % out_head_align == 0
+      and HEAD_TILE_SIZE % v_per_kq == 0
+  )
+  return HEAD_TILE_SIZE if can_head_tile else n_v
+
+
 def decode_tile_target(
     num_seqs: int,
     n_v: int,
@@ -192,6 +244,8 @@ def get_vmem_estimate_bytes(
   """Estimates total on-chip VMEM footprint in bytes for a GDN tile."""
   aligned_d_k = align_to(d_k, num_lanes)
   aligned_d_v = align_to(d_v, num_lanes)
+  # [chunk_sz, chunk_sz] intermediates align their trailing axis to num_lanes.
+  aligned_chunk_sz = align_to(chunk_sz, num_lanes)
   declared_bytes = get_vmem_declared_bytes(
       tile_b=tile_b,
       chunk_sz=chunk_sz,
@@ -236,18 +290,43 @@ def get_vmem_estimate_bytes(
 
   # 6. Working memory for intra-chunk recurrence and per-head projections
   # (chunk_sz is the verify window in decode) plus per-slot vector
-  # temporaries.
+  # temporaries. 2D GDN prefill processes value heads in `HEAD_TILE_SIZE` (32)
+  # groups for both 2D bfloat16 and float32 inputs, so only one group's
+  # intermediates stay live in on-chip scratch memory (VMEM) at once.
   kda_decay_elems = (
       3 * chunk_sz * aligned_d_k
       if attention_mode == config.AttentionMode.KDA
       else 0
   )
+  uses_tiled_2d_gdn = (
+      attention_mode == config.AttentionMode.GDN
+      and uses_2d_prefill_conv(
+          is_decode=is_decode,
+          window_size=window_size,
+          chunk_sz=chunk_sz,
+          d_k=d_k,
+          d_v=d_v,
+          is_2d_bf16=is_2d_bf16,
+          num_sublanes=num_sublanes,
+          num_lanes=num_lanes,
+      )
+  )
+  live_v_heads = (
+      get_head_tile_size(
+          n_kq=n_kq,
+          n_v=n_v,
+          act_out_bytes=act_out_bytes,
+          num_sublanes=num_sublanes,
+      )
+      if uses_tiled_2d_gdn
+      else n_v
+  )
   intermediate_bytes = (
       tile_b
       * (
-          n_v
+          live_v_heads
           * (
-              5 * chunk_sz * chunk_sz
+              5 * chunk_sz * aligned_chunk_sz
               + 3 * chunk_sz * (aligned_d_v + aligned_d_k)
               + kda_decay_elems
           )
