@@ -55,6 +55,7 @@ class RingAttentionTest(test_utils.SplashAttentionTestCase):
       is_mqa=[False, True],
       is_segmented=[False, True],
       mask_type=["FULL", "CAUSAL"],
+      use_base2_exp=[False, True],
   )
   def test_ring_attention(
       self,
@@ -65,6 +66,7 @@ class RingAttentionTest(test_utils.SplashAttentionTestCase):
       is_mqa,
       is_segmented,
       mask_type,
+      use_base2_exp,
   ):
     if len(jax.devices()) < ring_size:
       self.skipTest(
@@ -80,7 +82,9 @@ class RingAttentionTest(test_utils.SplashAttentionTestCase):
 
     k1, k2, k3, k4 = random.split(random.key(0), 4)
     scale = head_dim**-0.5
-    q = random.normal(k1, (num_heads, seq_len, head_dim), dtype=dtype) * scale
+    # Scores of about 3 std: each shard's softmax statistics then differ enough
+    # for a wrong merge of the shards to show in the output.
+    q = random.normal(k1, (num_heads, seq_len, head_dim), dtype=dtype) * 3
     if is_mqa:
       k = random.normal(k2, (seq_len, head_dim), dtype=dtype) * scale
       v = random.normal(k3, (seq_len, head_dim), dtype=dtype) * scale
@@ -116,7 +120,8 @@ class RingAttentionTest(test_utils.SplashAttentionTestCase):
     splash_config = splash.SplashConfig.get_default()
     splash_config = dataclasses.replace(
         splash_config,
-        use_base2_exp=False,
+        use_base2_exp=use_base2_exp,
+        interpret=self.INTERPRET,
         fuse_reciprocal=True,
         # TODO: Change fuse_reciprocal behavior for ring attention
         # so we do the reciprocal after ring
@@ -210,5 +215,17 @@ class RingAttentionTest(test_utils.SplashAttentionTestCase):
         self._assert_allclose(dv_1, dv_ref, rtol=1e-2, atol=1e-2)
 
 
+class RingAttentionInterpretTest(RingAttentionTest):
+  """The ring attention tests in interpret mode, on host CPU devices."""
+
+  INTERPRET = True
+
+  def setUp(self):
+    if jax.default_backend() != "cpu" or len(jax.devices()) < 2:
+      self.skipTest("Needs 2 CPU devices (jax_num_cpu_devices=2).")
+    super(RingAttentionTest, self).setUp()
+
+
 if __name__ == "__main__":
+  jax.config.update("jax_num_cpu_devices", 2)
   absltest.main()

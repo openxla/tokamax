@@ -117,6 +117,12 @@ def _ring_attention_forward(
       fwd_mask_sparsity=fwd_mask_sparsity,
       max_logit_value=None,
   )
+  # With `use_base2_exp`, `_splash_attention_forward` returns `logsumexp` and
+  # `max_logits` in base 2. Merge the shards in the same base, so the final
+  # `logsumexp` is in the base `_splash_attention_bwd` reads it in.
+  use_base2_exp = config is not None and config.use_base2_exp
+  exp = jnp.exp2 if use_base2_exp else jnp.exp
+  log = jnp.log2 if use_base2_exp else jnp.log
   # Initial accumulator values
   o_shape = (*q.shape[:-1], v.shape[-1])
   o_init = jnp.zeros(o_shape, dtype=jnp.float32)
@@ -149,11 +155,11 @@ def _ring_attention_forward(
     )
     lse_curr = stats["logsumexp"]
     m_curr = stats["max_logits"]
-    l_curr = jnp.exp(lse_curr - m_curr)
+    l_curr = exp(lse_curr - m_curr)
     o_curr = out_curr.astype(jnp.float32) * l_curr[..., None]
     m_next = jnp.maximum(m_prev, m_curr)
-    alpha = jnp.exp(m_prev - m_next)
-    beta = jnp.exp(m_curr - m_next)
+    alpha = exp(m_prev - m_next)
+    beta = exp(m_curr - m_next)
     l_next = alpha * l_prev + beta * l_curr
     o_next = alpha[..., None] * o_prev + beta[..., None] * o_curr
     return (m_next, l_next, o_next, k_next, v_next, segment_ids_next), None
@@ -173,7 +179,7 @@ def _ring_attention_forward(
   l_inv = jnp.where(l_final == 0.0, 0.0, 1.0 / l_final)
   out = (o_final * l_inv[..., None]).astype(q.dtype)
   # Final logsumexp for residuals
-  lse = jnp.log(l_final) + m_final
+  lse = log(l_final) + m_final
   lse = jnp.where(l_final == 0.0, mask_value, lse)
 
   return out, (lse, m_final)
