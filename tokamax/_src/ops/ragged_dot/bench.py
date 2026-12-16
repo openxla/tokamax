@@ -68,7 +68,7 @@ _BENCHMARK_IMPLS = flags.DEFINE_list(
     'benchmark_impls', ','.join(_IMPLS), 'List of implementations to benchmark.'
 )
 _register_benchmark = functools.partial(
-    benchmarking.get_benchmark_registrar(_IMPLS),
+    benchmarking.register_benchmark,
     iterations=3,
     items_processed_fn=_flops,
     raise_on_error=False,
@@ -84,7 +84,10 @@ def _transpose_rhs(x: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
 
 def _register_benchmarks():
   """Registers benchmarks."""
+  device = jax.devices()[0]
   for arg_spec in ARG_SPECS:
+    if arg_spec.is_excluded_on(device):
+      continue
     name = arg_spec.full_name
     spec = arg_spec.args
     for impl_name in _BENCHMARK_IMPLS.value:
@@ -92,7 +95,8 @@ def _register_benchmarks():
         continue
       if impl_name == 'xla_even_groups' and name != 'memory_bound':
         continue
-      _register_benchmark(name, impl_name, spec)
+      impl = _IMPLS[impl_name]
+      _register_benchmark(name, impl_name, impl, spec)
 
       # The MGPU implementation is optimized for transposed RHS.
       if 'mosaic' in impl_name:
@@ -100,7 +104,7 @@ def _register_benchmarks():
             rhs=jax.tree.map(_transpose_rhs, spec['rhs'])
         )
         _register_benchmark(
-            name + '_transposed_rhs', impl_name, transposed_spec
+            name + '_transposed_rhs', impl_name, impl, transposed_spec
         )
 
 

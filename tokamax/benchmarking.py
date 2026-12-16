@@ -18,7 +18,6 @@
 from tokamax._src.benchmarking import (
     BenchmarkData as BenchmarkData,
     compile_benchmark as compile_benchmark,
-    get_benchmark_registrar as get_benchmark_registrar,
     register_benchmark as register_benchmark,
     standardize_function as standardize_function,
 )

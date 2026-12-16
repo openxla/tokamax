@@ -734,9 +734,13 @@ def register_benchmark(
 ):
   """Creates and registers a Google benchmark."""
 
-  bmark_name = f'{name}_{mode}_{impl_name}'
+  if kwargs is None:
+    kwargs = {}
+
   if metadata is None:
     metadata = {}
+
+  bmark_name = f'{name}_{mode}_{impl_name}'
 
   # Import lazily, allowing this module to be used without `google_benchmark`.
   import google_benchmark  # pylint: disable=g-import-not-at-top
@@ -744,12 +748,28 @@ def register_benchmark(
   @google_benchmark.option.unit(google_benchmark.kMicrosecond)
   @google_benchmark.option.use_manual_time()
   @google_benchmark.option.iterations(1)
-  def bmark(state, metadata=metadata):
+  def bmark(state, impl=impl):
     kwargs_ = kwargs() if callable(kwargs) else kwargs
-    f, x = standardize_function(impl, kwargs=kwargs_, mode=mode)
-    skip_fn = lambda e: state.skip_with_error(str(e).lstrip().splitlines()[0])
+    metadata_ = dict(metadata)
+
+    def skip_fn(e: Exception) -> None:
+      lines = str(e).lstrip().splitlines()
+      state.skip_with_error(lines[0] if lines else type(e).__name__)
 
     try:
+      if hasattr(impl, 'supported_on'):
+        if not getattr(impl, 'bypass_device_check', False):
+          device = jax.devices()[0]
+          if not impl.supported_on(device):
+            raise NotImplementedError(f'Not supported on {device.device_kind}.')
+
+      if hasattr(impl, 'bind') and hasattr(impl, 'replace'):
+        config = impl.bind(**kwargs_).default_config
+        impl = impl.replace(config=config)
+        if type(config).__name__ != 'NullConfig':
+          metadata_['config'] = config
+
+      f, x = standardize_function(impl, kwargs=kwargs_, mode=mode)
       benchmark_data = compile_benchmark(f, x)(x, **bmark_kwargs)
     except NotImplementedError as e:
       skip_fn(e)
@@ -765,9 +785,9 @@ def register_benchmark(
     max_ = max(benchmark_data.evaluation_times_ms)
     stddev = np.std(benchmark_data.evaluation_times_ms)
     label = f'min={min_:.3f}, max={max_:.3f}, σ/median={stddev / median:.3f}'
-    metadata |= benchmark_data.metadata
-    if metadata:
-      label += f', {metadata}'
+    metadata_ |= benchmark_data.metadata
+    if metadata_:
+      label += f', {metadata_}'
 
     while state:
       state.set_iteration_time(median / 1e3)
@@ -777,30 +797,3 @@ def register_benchmark(
       state.items_processed = items_processed_fn(**kwargs_)
 
   google_benchmark.register(bmark, name=bmark_name)
-
-
-def get_benchmark_registrar(
-    impls: dict[str, Callable[..., Any]],
-) -> Callable[..., None]:
-  """Returns a function that registers benchmarks by implementation name."""
-
-  def registrar(name, impl_name, kwargs, **bmark_kwargs):
-    impl = impls[impl_name]
-    if hasattr(impl, 'bind') and hasattr(impl, 'replace'):
-      kwargs_ = kwargs() if callable(kwargs) else kwargs
-      try:
-        config = impl.bind(**kwargs_).default_config
-      except NotImplementedError:
-        metadata = None
-      else:
-        impl = impl.replace(config=config)
-        is_null_config = type(config).__name__ == 'NullConfig'
-        metadata = None if is_null_config else dict(config=config)
-    else:
-      metadata = None
-
-    register_benchmark(
-        name, impl_name, impl, kwargs, metadata=metadata, **bmark_kwargs
-    )
-
-  return registrar

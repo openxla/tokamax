@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+import dataclasses
+import sys
 import time
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -23,6 +26,100 @@ import jax.numpy as jnp
 from tokamax._src import batching
 from tokamax._src import benchmarking
 from tokamax._src import numerics
+
+
+class _FakeBenchmarkState:
+  """Minimal `google_benchmark.State` fake for unit testing."""
+
+  def __init__(self):
+    self._done = False
+    self.iteration_time: float | None = None
+    self.label: str | None = None
+    self.skipped_error: str | None = None
+    self.items_processed: int | None = None
+
+  def __bool__(self) -> bool:
+    if self._done:
+      return False
+    self._done = True
+    return True
+
+  def set_iteration_time(self, t: float) -> None:
+    self.iteration_time = t
+
+  def set_label(self, label: str) -> None:
+    self.label = label
+
+  def skip_with_error(self, message: str) -> None:
+    self.skipped_error = message
+
+
+class NullConfig:
+  pass
+
+
+class _FakeBoundArgs:
+
+  def __init__(self, op):
+    self._op = op
+
+  @property
+  def default_config(self):
+    self._op.config_lookups.append(True)
+    if self._op.config_error is not None:
+      raise self._op.config_error
+    return self._op.resolved_config
+
+
+@dataclasses.dataclass(frozen=True)
+class _FakeOp:
+  config: object | None = None
+  resolved_config: object = 'cfg'
+  supported: bool = True
+  bypass_device_check: bool = False
+  config_error: Exception | None = None
+  config_lookups: list[bool] = dataclasses.field(default_factory=list)
+  seen_configs: list[object] = dataclasses.field(default_factory=list)
+
+  def supported_on(self, device):
+    del device
+    return self.supported
+
+  def bind(self, **kwargs):
+    del kwargs
+    return _FakeBoundArgs(self)
+
+  def replace(self, **kwargs):
+    return dataclasses.replace(self, **kwargs)
+
+  def __call__(self, x):
+    self.seen_configs.append(self.config)
+    return x + 1.0
+
+
+def _fake_google_benchmark():
+  registered = {}
+
+  def passthrough(*unused_args, **unused_kwargs):
+    def decorator(f):
+      return f
+
+    return decorator
+
+  def register(fn, name):
+    registered[name] = fn
+
+  option = types.SimpleNamespace(
+      unit=passthrough,
+      use_manual_time=passthrough,
+      iterations=passthrough,
+  )
+  module = types.SimpleNamespace(
+      kMicrosecond=1,
+      option=option,
+      register=register,
+  )
+  return module, registered
 
 
 @jax.jit
@@ -331,6 +428,210 @@ class BenchmarkingTest(parameterized.TestCase):
               ImportError, 'requires the xprof package'
           ):
             run(x, iterations=2, method=None)
+
+  def test_register_benchmark_defers_config_resolution(self):
+    fake_gb, registered = _fake_google_benchmark()
+    op = _FakeOp(resolved_config='tuned_cfg')
+    kwargs_calls = []
+
+    def make_kwargs():
+      kwargs_calls.append(True)
+      return {'x': jax.ShapeDtypeStruct((4,), jnp.float32)}
+
+    with mock.patch.dict(sys.modules, {'google_benchmark': fake_gb}):
+      benchmarking.register_benchmark(
+          'spec', 'fake', op, make_kwargs, iterations=1, method='wallclock'
+      )
+
+    self.assertEmpty(op.config_lookups)
+    self.assertEmpty(kwargs_calls)
+
+    state = _FakeBenchmarkState()
+    registered['spec_forward_fake'](state)
+
+    self.assertLen(op.config_lookups, 1)
+    self.assertLen(kwargs_calls, 1)
+    self.assertEqual(op.seen_configs, ['tuned_cfg'])
+    self.assertIsNone(state.skipped_error)
+    assert state.label is not None
+    self.assertIn("'config': 'tuned_cfg'", state.label)
+
+  def test_register_benchmark_omits_null_config_from_label(self):
+    fake_gb, registered = _fake_google_benchmark()
+    op = _FakeOp(resolved_config=NullConfig())
+
+    with mock.patch.dict(sys.modules, {'google_benchmark': fake_gb}):
+      benchmarking.register_benchmark(
+          'spec',
+          'fake',
+          op,
+          {'x': jax.ShapeDtypeStruct((4,), jnp.float32)},
+          iterations=1,
+          method='wallclock',
+          metadata={'tag': 'v1'},
+      )
+
+    state = _FakeBenchmarkState()
+    registered['spec_forward_fake'](state)
+
+    self.assertIsNone(state.skipped_error)
+    assert state.label is not None
+    self.assertIn("'tag': 'v1'", state.label)
+    self.assertNotIn('config', state.label)
+
+  def test_register_benchmark_skips_not_implemented_before_init(self):
+    fake_gb, registered = _fake_google_benchmark()
+    op = _FakeOp(config_error=NotImplementedError('unsupported arch\ndetails'))
+
+    with mock.patch.dict(sys.modules, {'google_benchmark': fake_gb}):
+      benchmarking.register_benchmark(
+          'spec',
+          'fake',
+          op,
+          {'x': jax.ShapeDtypeStruct((4,), jnp.float32)},
+          iterations=1,
+          method='wallclock',
+      )
+
+    state = _FakeBenchmarkState()
+    with mock.patch.object(
+        benchmarking, 'standardize_function', autospec=True
+    ) as mock_std:
+      registered['spec_forward_fake'](state)
+
+    mock_std.assert_not_called()
+    self.assertEqual(state.skipped_error, 'unsupported arch')
+
+  def test_register_benchmark_config_error_skips_when_not_raising(self):
+    fake_gb, registered = _fake_google_benchmark()
+    op = _FakeOp(config_error=ValueError('cache miss'))
+
+    with mock.patch.dict(sys.modules, {'google_benchmark': fake_gb}):
+      benchmarking.register_benchmark(
+          'spec',
+          'fake',
+          op,
+          {'x': jax.ShapeDtypeStruct((4,), jnp.float32)},
+          raise_on_error=False,
+          iterations=1,
+          method='wallclock',
+      )
+
+    state = _FakeBenchmarkState()
+    registered['spec_forward_fake'](state)
+    self.assertEqual(state.skipped_error, 'cache miss')
+
+  def test_register_benchmark_config_error_raises_when_enabled(self):
+    fake_gb, registered = _fake_google_benchmark()
+    op = _FakeOp(config_error=ValueError('cache miss'))
+
+    with mock.patch.dict(sys.modules, {'google_benchmark': fake_gb}):
+      benchmarking.register_benchmark(
+          'spec',
+          'fake',
+          op,
+          {'x': jax.ShapeDtypeStruct((4,), jnp.float32)},
+          raise_on_error=True,
+          iterations=1,
+          method='wallclock',
+      )
+
+    state = _FakeBenchmarkState()
+    with self.assertRaisesRegex(
+        RuntimeError, 'Benchmark failed: spec_forward_fake'
+    ):
+      registered['spec_forward_fake'](state)
+
+  def test_register_benchmark_empty_exception_message_uses_type_name(self):
+    fake_gb, registered = _fake_google_benchmark()
+    op = _FakeOp(config_error=NotImplementedError())
+
+    with mock.patch.dict(sys.modules, {'google_benchmark': fake_gb}):
+      benchmarking.register_benchmark(
+          'spec',
+          'fake',
+          op,
+          {'x': jax.ShapeDtypeStruct((4,), jnp.float32)},
+          iterations=1,
+          method='wallclock',
+      )
+
+    state = _FakeBenchmarkState()
+    registered['spec_forward_fake'](state)
+
+    self.assertEqual(state.skipped_error, 'NotImplementedError')
+
+  def test_register_benchmark_plain_callable(self):
+    fake_gb, registered = _fake_google_benchmark()
+
+    def fn(x):
+      return x + 1.0
+
+    with mock.patch.dict(sys.modules, {'google_benchmark': fake_gb}):
+      benchmarking.register_benchmark(
+          'spec',
+          'fn',
+          fn,
+          {'x': jax.ShapeDtypeStruct((4,), jnp.float32)},
+          iterations=1,
+          method='wallclock',
+      )
+
+    state = _FakeBenchmarkState()
+    registered['spec_forward_fn'](state)
+
+    self.assertIsNone(state.skipped_error)
+    self.assertIsNotNone(state.iteration_time)
+    self.assertIsNotNone(state.label)
+
+  def test_register_benchmark_skips_unsupported_device_before_config(self):
+    fake_gb, registered = _fake_google_benchmark()
+    op = _FakeOp(supported=False, config_error=ValueError('cache miss'))
+
+    with mock.patch.dict(sys.modules, {'google_benchmark': fake_gb}):
+      benchmarking.register_benchmark(
+          'spec',
+          'fake',
+          op,
+          {'x': jax.ShapeDtypeStruct((4,), jnp.float32)},
+          raise_on_error=True,
+          iterations=1,
+          method='wallclock',
+      )
+
+    state = _FakeBenchmarkState()
+    with mock.patch.object(
+        benchmarking, 'standardize_function', autospec=True
+    ) as mock_std:
+      registered['spec_forward_fake'](state)
+
+    self.assertEmpty(op.config_lookups)
+    mock_std.assert_not_called()
+    assert state.skipped_error is not None
+    self.assertStartsWith(state.skipped_error, 'Not supported on ')
+
+  def test_register_benchmark_honors_bypass_device_check(self):
+    fake_gb, registered = _fake_google_benchmark()
+    op = _FakeOp(
+        supported=False, bypass_device_check=True, resolved_config='tuned_cfg'
+    )
+
+    with mock.patch.dict(sys.modules, {'google_benchmark': fake_gb}):
+      benchmarking.register_benchmark(
+          'spec',
+          'fake',
+          op,
+          {'x': jax.ShapeDtypeStruct((4,), jnp.float32)},
+          iterations=1,
+          method='wallclock',
+      )
+
+    state = _FakeBenchmarkState()
+    registered['spec_forward_fake'](state)
+
+    self.assertIsNone(state.skipped_error)
+    self.assertLen(op.config_lookups, 1)
+    self.assertEqual(op.seen_configs, ['tuned_cfg'])
 
 
 if __name__ == '__main__':
