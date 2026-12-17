@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Module that encapsulates memory references, BlockSpecs, and DMA logic."""
+"""VMEM/SMEM buffer ownership, BlockSpecs, and operand-to-slot transfers."""
 
 import abc
 from collections.abc import Callable
@@ -31,6 +31,7 @@ from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
 from tokamax._src.ops.experimental.routing_moe.gmm import config
 from tokamax._src.ops.experimental.routing_moe.gmm import metadata
+from tokamax._src.ops.experimental.routing_moe.gmm.memory import data_ref
 
 # Grid coordinates `(n_id, gm_id, k2_id, k1_id)`.
 type GridIndices = tuple[
@@ -39,117 +40,10 @@ type GridIndices = tuple[
 
 
 def map_memory_constraint[T](obj: T, memory_space: pltpu.MemorySpace) -> T:
+  """Applies `pltpu.with_memory_space_constraint` to every leaf of `obj`."""
   return jax.tree.map(
       lambda x: pltpu.with_memory_space_constraint(x, memory_space), obj
   )
-
-
-class AbstractWeightRef(abc.ABC):
-  """Abstract class that defines interfaces for rhs values."""
-
-  @abc.abstractmethod
-  def get_weight(self) -> jax.Array:
-    ...
-
-  @abc.abstractmethod
-  def get_scale(self, replicate_size: int | None = None) -> jax.Array | None:
-    """Returns scale array, optionally replicated across sublanes."""
-    ...
-
-  @abc.abstractmethod
-  def get_bias(self) -> jax.Array:
-    ...
-
-
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
-class SingleWeightRef[T](AbstractWeightRef):
-  """Weight, optional scale, and optional bias references for one projection."""
-
-  weight: T
-  scale: T | None
-  bias: T | None
-
-  def get_weight(self) -> jax.Array:
-    assert isinstance(self.weight, hijax.TransformedRef)
-    return self.weight[...]
-
-  def get_scale(self, replicate_size: int | None = None) -> jax.Array:
-    assert self.scale is not None
-    assert isinstance(self.scale, hijax.TransformedRef)
-    if replicate_size is not None:
-      # Perform zero-stride load for efficient broadcasting across sublanes.
-      return self.scale[:, pl.ds(0, replicate_size, 0), :]
-    return self.scale[...]
-
-  def get_bias(self) -> jax.Array:
-    assert self.bias is not None
-    assert isinstance(self.bias, hijax.TransformedRef)
-    return self.bias[...]
-
-
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
-class FusedWeightsRef[T](AbstractWeightRef):
-  """Gate and up weight references for a fused gated activation."""
-
-  gate: SingleWeightRef[T]
-  up: SingleWeightRef[T]
-
-  def get_weight(self) -> jax.Array:
-    w_gate = self.gate.get_weight()
-    w_up = self.up.get_weight()
-    return layout_util.large_interleave_lane(w_gate, w_up)
-
-  def get_scale(self, replicate_size: int | None = None) -> jax.Array:
-    s_gate = self.gate.get_scale(replicate_size)
-    s_up = self.up.get_scale(replicate_size)
-
-    return layout_util.large_interleave_lane(s_gate, s_up)
-
-  def get_bias(self) -> jax.Array:
-    b_gate = self.gate.get_bias()
-    b_up = self.up.get_bias()
-    return layout_util.large_interleave_lane(b_gate, b_up)
-
-
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
-class ContiguousFusedWeightRef[T](SingleWeightRef[T]):
-  """Fused gate and up weights fetched together in one `[K, 2*N]` buffer."""
-
-  @override
-  def get_weight(self) -> jax.Array:
-    w_gate, w_up = jnp.split(super().get_weight(), 2, axis=1)
-    return layout_util.large_interleave_lane(w_gate, w_up)
-
-  @override
-  def get_scale(self, replicate_size: int | None = None) -> jax.Array:
-    # Split along last axis: subchannel scales are 3D, block scales are 2D.
-    s_gate, s_up = jnp.split(super().get_scale(replicate_size), 2, axis=-1)
-    return layout_util.large_interleave_lane(s_gate, s_up)
-
-  @override
-  def get_bias(self) -> jax.Array:
-    b_gate, b_up = jnp.split(super().get_bias(), 2, axis=1)
-    return layout_util.large_interleave_lane(b_gate, b_up)
-
-
-def _read_compact_scale_chunks(
-    vmem_ref: hijax.TransformedRef,
-    *,
-    num_logical_chunks: int,
-    num_scale_chunks: int,
-    lanes: int,
-) -> jax.Array:
-  """Loads the trailing `[rows, num_scale_chunks * lanes]` f32 scale chunks."""
-  stride = vmem_ref.shape[1]
-  words = vmem_ref.bitcast(jnp.uint32).reshape(-1, lanes)
-  chunks = [
-      pltpu.bitcast(words[num_logical_chunks + i :: stride], jnp.float32)
-      for i in range(num_scale_chunks)
-  ]
-  return jnp.concat(chunks, axis=-1)
 
 
 @jax.tree_util.register_dataclass
@@ -207,66 +101,6 @@ class RoutingBufferedRef(pltpu.BufferedRef):
         },
     )
 
-  def read_vmem(
-      self, vmem_ref: hijax.TransformedRef
-  ) -> tuple[jax.Array, list[jax.Array] | None]:
-    """Loads an input tile from compact VMEM into the large layout.
-
-    Args:
-      vmem_ref: VMEM slot reference for the tile's active rows.
-
-    Returns:
-      A tuple `(act, act_scales)` with `act` in `[rows, tile_k]` large layout
-      and optional split/broadcast static quantization scales `act_scales`.
-    """
-    assert self.is_input
-    vmem_ref = pltpu.annotate(vmem_ref, no_hazard_no_deps=True)
-    act = layout_util.load_compact_to_large(vmem_ref, self.cfg.plan.tile_k)
-    if self.cfg.compute.static_quant is None:
-      return act, None
-    assert self.cfg.num_k == 1
-    quant = self.act_cfg.spec.quant
-    assert isinstance(quant, spec_lib.SubchannelQuantSpec)
-    raw_scale = _read_compact_scale_chunks(
-        vmem_ref,
-        num_logical_chunks=self.act_cfg.spec.num_logical_chunks,
-        num_scale_chunks=self.act_cfg.spec.num_scale_chunks,
-        lanes=self.cfg.tpu_info.num_lanes,
-    )
-    n_tile = self.cfg.plan.w_tile_n * (2 if self.cfg.spec.is_fused_act else 1)
-    num_split = pl.cdiv(self.cfg.plan.tile_k, quant.block_size)
-    act_scales = layout_util.split_along_lane(
-        raw_scale,
-        num_split,
-        is_replicated=quant.is_replicated_scale,
-        broadcast_size=min(n_tile, self.cfg.tpu_info.mxu_column_size),
-        lanesize=self.cfg.tpu_info.num_lanes,
-    )
-    return act, act_scales
-
-  def write_vmem(
-      self, vmem_ref: hijax.TransformedRef, value: jax.Array
-  ) -> None:
-    """Stores `[rows, tile_n]` large-layout output into compact VMEM."""
-    assert self.is_output
-    vmem_ref = pltpu.annotate(vmem_ref, no_hazard_no_deps=True)
-    layout_util.store_large_to_compact(vmem_ref, value)
-
-  def write_quant_vmem(
-      self,
-      vmem_ref: hijax.TransformedRef,
-      value: jax.Array,
-      scale: jax.Array,
-  ) -> None:
-    """Stores quantized compact chunks and trailing f32 scales into VMEM."""
-    assert self.is_output
-    packed = pltpu.bitcast(value, jnp.uint32)
-    layout_util.store_compact_chunk(
-        vmem_ref, 0, packed.shape[0], pltpu.bitcast(scale, jnp.uint32)
-    )
-    for chunk in range(packed.shape[0]):
-      layout_util.store_compact_chunk(vmem_ref, 0, chunk, packed[chunk])
-
   @abc.abstractmethod
   def branchless_copy_in(
       self, src_ref: hijax.TransformedRef, grid_indices: GridIndices
@@ -312,7 +146,7 @@ class RoutingBufferedRef(pltpu.BufferedRef):
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class BranchedBufferedRef(RoutingBufferedRef):
-  """BufferedRef managed by emit_pipeline. Not overlaped with compute."""
+  """BufferedRef managed by emit_pipeline. Not overlapped with compute."""
 
   @classmethod
   @override
@@ -506,8 +340,8 @@ class IndexBufferedRef(pltpu.BufferedRef):
         aligned_start, local_start, aligned_size = self._aligned_range(
             grid_indices
         )
-        # NOTE: Because this copy_in is manually triggered at the last step,
-        # the caller MUST trigger corresponding wait_in at the epilogue.
+        # Because this copy_in is manually triggered at the last step, the
+        # caller must trigger the corresponding wait_in at the epilogue.
         pltpu.make_async_copy(
             src_ref=idx_hbm_ref.at[pl.ds(aligned_start, aligned_size)],
             dst_ref=window_ref.at[pl.ds(local_start, aligned_size)],
@@ -518,7 +352,7 @@ class IndexBufferedRef(pltpu.BufferedRef):
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class QuantStash:
-  """VMEM staging buffers for deferred output quantization.
+  """VMEM ring buffers for deferred output quantization.
 
   Each output chunk is stashed as its own compact `plan.stash_dtype` tile so
   loading `num_sublanes` rows and quantizing them packs directly into
@@ -575,95 +409,39 @@ class QuantStash:
     """Number of VMEM stash ring slots."""
     return int(self.stash.shape[0])
 
-  def slot(self, grid_indices: GridIndices) -> jax.Array:
-    """Returns the stash ring-slot index for `grid_indices`."""
-    return self.metadata_ref.slot(*grid_indices, self.buffer_count)
-
-  def _slot_refs(
-      self, slot: jax.Array | int
-  ) -> tuple[hijax.TransformedRef, hijax.TransformedRef, hijax.TransformedRef]:
-    """Returns `(stash, scale, inv_scale)` refs for `slot`."""
-    return (
-        self.stash.at[slot],
-        self.scale.at[slot],
-        self.inv_scale.at[slot],
-    )
-
-  def store(
-      self,
-      value: jax.Array,
-      scale: jax.Array,
-      inv_scale: jax.Array,
-      grid_indices: GridIndices,
-  ) -> None:
-    """Stashes `value` and its precomputed quantization scales in VMEM."""
-    slot = self.slot(grid_indices)
-    stash_ref, scale_ref, inv_scale_ref = self._slot_refs(slot)
-    rows, cols = value.shape
-    stash_dtype = self.stash.dtype
-    _, num_chunks, *chunk_shape = map(int, self.stash.shape)
-    total = num_chunks * layout_util.to_large_shape(chunk_shape)[1]
-    padded = jnp.pad(value, ((0, 0), (0, total - cols)))
-    chunks = jnp.split(padded, num_chunks, axis=-1)
-    for chunk, chunk_value in enumerate(chunks):
-      layout_util.store_large_to_compact(
-          stash_ref.at[chunk, :rows], chunk_value
-      )
-    scale_ref[:rows] = scale
-    packed_inv = pltpu.pack_elementwise(
-        [inv_scale, inv_scale], packed_dtype=stash_dtype
-    )
-    inv_u32_ref = inv_scale_ref.bitcast(jnp.uint32)
-    for word in range(self.ratio):
-      inv_u32_ref[pl.ds(word, rows, stride=self.ratio)] = packed_inv
-
-  def load_rows(
-      self, slot: jax.Array | int, first_row: int, num_rows: int
-  ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Loads `num_rows` stashed chunks, scales, and reciprocal scales."""
-    stash_ref, scale_ref, inv_scale_ref = self._slot_refs(slot)
-    num_chunks = self.stash.shape[1]
-    lanes = self.scale.shape[-1]
-    stash_dtype = self.stash.dtype
-    stash_rows = pl.ds(self.ratio * first_row, self.ratio * num_rows)
-    out_packing = self.ratio * layout_util.get_packing(stash_dtype)
-    inv_rows = pl.ds(out_packing * first_row, out_packing * num_rows)
-    stash_u32_ref = stash_ref.bitcast(jnp.uint32)
-
-    words = stash_u32_ref.reshape(num_chunks, -1, lanes)
-    stashed = pltpu.bitcast(words[:, stash_rows], stash_dtype)
-    return (
-        stashed,
-        scale_ref[pl.ds(first_row, num_rows)],
-        inv_scale_ref[inv_rows],
+  def slot_ref(self, grid_indices: GridIndices) -> data_ref.QuantStashSlotRef:
+    """Returns VMEM refs for the stash ring slot addressed by `grid_indices`."""
+    slot = self.metadata_ref.slot(*grid_indices, self.buffer_count)
+    return data_ref.QuantStashSlotRef(
+        stash=self.stash.at[slot],
+        scale=self.scale.at[slot],
+        inv_scale=self.inv_scale.at[slot],
+        ratio=self.ratio,
     )
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class BranchlessBufferedRef(RoutingBufferedRef):
-  """BufferedRef that performs branchless DMAs (or VMEM gathers) for overlap."""
+  """BufferedRef that performs branchless local HBM DMAs for overlap."""
 
   @classmethod
   @override
   def input(
       cls, *args: Any, act_cfg: config.ActivationConfig, **kwargs: Any
   ) -> Self:
+    assert act_cfg.memory_space == pltpu.HBM
     assert act_cfg.spec.quant is None or isinstance(
         act_cfg.spec.quant, spec_lib.SubchannelQuantSpec
     )
-    bref = super().input(*args, act_cfg=act_cfg, **kwargs)
-    if act_cfg.memory_space == pltpu.VMEM:
-      return dataclasses.replace(bref, sem_recvs=None)
-    return bref
+    return super().input(*args, act_cfg=act_cfg, **kwargs)
 
   @classmethod
   @override
   def output(
       cls, *args: Any, act_cfg: config.ActivationConfig, **kwargs: Any
   ) -> Self:
-    if act_cfg.memory_space == pltpu.VMEM:
-      raise NotImplementedError("VMEM scatter is not supported yet.")
+    assert act_cfg.memory_space == pltpu.HBM
     return super().output(*args, act_cfg=act_cfg, **kwargs)
 
   def _idx_offset(
@@ -698,20 +476,11 @@ class BranchlessBufferedRef(RoutingBufferedRef):
       cols_ds: pl.Slice,
       slot: jax.Array,
   ) -> None:
-    """Copies one input row `src_row` to VMEM `dst_ref` at `dst_row`."""
-    if self.act_cfg.memory_space == pltpu.VMEM:
-      chunks, stride, lanes = cols_ds.size, dst_ref.shape[1], src_ref.shape[3]
-      src_u32 = src_ref.bitcast(jnp.uint32).reshape(-1, lanes)
-      dst_u32 = dst_ref.bitcast(jnp.uint32).reshape(-1, lanes)
-      src_start = src_row * src_ref.shape[1] + cols_ds.start
-      dst_u32[pl.ds(dst_row * stride, chunks)] = src_u32[
-          pl.ds(src_start, chunks)
-      ]
-      return
+    """Copies one input row `src_row` from HBM `src_ref` to VMEM `dst_ref`."""
     assert self.sem_recvs is not None
     pltpu.make_async_copy(
         src_ref=src_ref.at[pl.ds(src_row, size), cols_ds],
-        dst_ref=dst_ref.at[pl.ds(dst_row, size), pl.ds(0, cols_ds.size)],
+        dst_ref=dst_ref.at[pl.ds(dst_row, size), : cols_ds.size],
         sem=self.sem_recvs.at[slot],
     ).start()
 
@@ -723,16 +492,13 @@ class BranchlessBufferedRef(RoutingBufferedRef):
 
     slot = self.metadata_ref.slot(*grid_indices, self.buffer_count)
     rows_ds, cols_ds, *_ = self.compute_index(*grid_indices)
-    src = src_ref
-    if self.act_cfg.memory_space == pltpu.VMEM:
-      src = pltpu.annotate(src_ref, no_store=True)
     vmem_dst = pltpu.annotate(self._window_ref_at(slot), no_hazard_no_deps=True)
     offset = self._idx_offset(grid_indices, rows_ds)
 
     for r in range(self.cfg.plan.tile_m):
       size = jnp.where(r < rows_ds.size, 1, 0)
       row = self._read_idx(offset, r)
-      self._copy_in_row(src, vmem_dst, row, r, size, cols_ds, slot)
+      self._copy_in_row(src_ref, vmem_dst, row, r, size, cols_ds, slot)
 
   @override
   def branchless_copy_out(
@@ -775,11 +541,9 @@ class BranchlessBufferedRef(RoutingBufferedRef):
   ) -> None:
     """Copies one output row `src_row` from VMEM `src_ref` to `dst_row`."""
     del live
-    if self.act_cfg.memory_space == pltpu.VMEM:
-      raise NotImplementedError("VMEM scatter is not supported yet.")
     assert self.sem_sends is not None
     pltpu.make_async_copy(
-        src_ref=src_ref.at[pl.ds(src_row, size), pl.ds(0, cols_ds.size)],
+        src_ref=src_ref.at[pl.ds(src_row, size), : cols_ds.size],
         dst_ref=dst_ref.at[pl.ds(dst_row, size), cols_ds],
         sem=self.sem_sends.at[slot],
     ).start(priority=1)
@@ -789,15 +553,13 @@ class BranchlessBufferedRef(RoutingBufferedRef):
       self, src_ref: hijax.TransformedRef, grid_indices: GridIndices
   ) -> None:
     del src_ref
-    if self.act_cfg.memory_space == pltpu.VMEM:
-      return
     assert self.sem_recvs is not None
 
     slot = self.metadata_ref.slot(*grid_indices, self.buffer_count)
     rows_ds, cols_ds, *_ = self.compute_index(*grid_indices)
     # Only the byte count matters to the wait.
     copied = self._window_ref_at(slot).at[
-        pl.ds(0, rows_ds.size), pl.ds(0, cols_ds.size)
+        pl.ds(0, rows_ds.size), : cols_ds.size
     ]
     pltpu.make_async_copy(copied, copied, self.sem_recvs.at[slot]).wait()
 
@@ -818,6 +580,57 @@ class BranchlessBufferedRef(RoutingBufferedRef):
     del ref, grid_indices
 
   copy_in = copy_out = wait_in = wait_out = _no_op
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class VmemGatherBufferedRef(BranchlessBufferedRef):
+  """Input ref that gathers rows from a prefetched VMEM buffer into slots."""
+
+  @classmethod
+  @override
+  def input(
+      cls, *args: Any, act_cfg: config.ActivationConfig, **kwargs: Any
+  ) -> Self:
+    assert act_cfg.mode == config.RoutingMode.LOCAL
+    assert act_cfg.memory_space == pltpu.VMEM
+    assert act_cfg.spec.quant is None or isinstance(
+        act_cfg.spec.quant, spec_lib.SubchannelQuantSpec
+    )
+    bref = super(BranchlessBufferedRef, cls).input(
+        *args, act_cfg=act_cfg, **kwargs
+    )
+    return dataclasses.replace(bref, sem_recvs=None)
+
+  @classmethod
+  @override
+  def output(cls, *args: Any, **kwargs: Any) -> Self:
+    raise NotImplementedError("VMEM scatter is not supported yet.")
+
+  @override
+  def _copy_in_row(
+      self,
+      src_ref: hijax.TransformedRef,
+      dst_ref: hijax.TransformedRef,
+      src_row: jax.Array,
+      dst_row: int,
+      size: jax.Array,
+      cols_ds: pl.Slice,
+      slot: jax.Array,
+  ) -> None:
+    del size, slot
+    src = pltpu.annotate(src_ref, no_store=True)
+    chunks, stride, lanes = cols_ds.size, dst_ref.shape[1], src.shape[3]
+    src_u32 = src.bitcast(jnp.uint32).reshape(-1, lanes)
+    dst_u32 = dst_ref.bitcast(jnp.uint32).reshape(-1, lanes)
+    src_start = src_row * src.shape[1] + cols_ds.start
+    dst_u32[pl.ds(dst_row * stride, chunks)] = src_u32[pl.ds(src_start, chunks)]
+
+  @override
+  def branchless_wait_in(
+      self, src_ref: hijax.TransformedRef, grid_indices: GridIndices
+  ) -> None:
+    del src_ref, grid_indices
 
 
 @jax.tree_util.register_dataclass
@@ -884,7 +697,7 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
     # its empty DMA is aimed at a real device.
     safe_dev = jnp.where(live, dev, 0)
     pltpu.make_async_remote_copy(
-        src_ref=src_ref.at[pl.ds(src_row, size), pl.ds(0, cols_ds.size)],
+        src_ref=src_ref.at[pl.ds(src_row, size), : cols_ds.size],
         dst_ref=dst_ref.at[pl.ds(row, size), cols_ds],
         send_sem=self.sem_sends.at[slot],
         recv_sem=self.recv_sem,
@@ -955,14 +768,12 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
     # bits: | 7 | 6 5 4 | 3 2 1 0 |
     # data: | 0 | 0 0 0 | <total> |
 
-    # NOTE: This means number of devices and number of maximum received rows
-    # are coupled. However, 31-bits give us plenty of room to work with. For
-    # instance, 2048 devices translate to 12-bits and thus leave us with
-    # 19-bits for row bits - which translates to 512k rows. And this can be
-    # optimized even further by excluding the signal to itself and only
-    # require 2047 - which translates to having 1024k rows available.
+    # This couples the maximum device count and received row count, but 31 bits
+    # leave ample headroom (e.g. 2048 devices take 12 bits, leaving 19 bits for
+    # up to 512k rows).
 
     remote_shift = self.cfg.remote_sem_shift
+
     @pl.loop(0, ep)
     @jax.named_scope("send_remote_signal")
     def send_remote_signal(i: jax.Array) -> None:
@@ -994,17 +805,23 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
     pltpu.make_async_copy(recv, recv, self.recv_sem).wait()
 
 
-def _get_buffered_ref(mode: config.RoutingMode) -> type[RoutingBufferedRef]:
-  """Returns the RoutingBufferedRef subclass for `mode`."""
-  match mode:
-    case config.RoutingMode.LOCAL:
+def _get_buffered_ref(
+    act_cfg: config.ActivationConfig,
+) -> type[RoutingBufferedRef]:
+  """Returns the RoutingBufferedRef subclass for `act_cfg`."""
+  match (act_cfg.mode, act_cfg.memory_space):
+    case (config.RoutingMode.LOCAL, pltpu.VMEM):
+      return VmemGatherBufferedRef
+    case (config.RoutingMode.LOCAL, pltpu.HBM):
       return BranchlessBufferedRef
-    case config.RoutingMode.REMOTE:
+    case (config.RoutingMode.REMOTE, pltpu.HBM):
       return RemoteBranchlessBufferedRef
-    case config.RoutingMode.DIRECT:
+    case (config.RoutingMode.DIRECT, pltpu.HBM):
       return BranchedBufferedRef
     case _:
-      raise NotImplementedError(f"Unsupported routing mode: {mode}.")
+      raise NotImplementedError(
+          f"Unsupported routing mode {act_cfg.mode} in {act_cfg.memory_space}."
+      )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1291,8 +1108,8 @@ class PipelineInputs[T]:
   """
 
   x: T
-  w: AbstractWeightRef
-  w2: AbstractWeightRef | None = None
+  w: data_ref.WeightRef[T]
+  w2: data_ref.WeightRef[T] | None = None
   gather_idx: T | None = None
   scatter_idx: T | None = None
 
@@ -1316,14 +1133,14 @@ class PipelineInputs[T]:
     """Returns inputs with weights sliced for fused gate/up activation."""
     if not cfg.spec.is_fused_act:
       return self
-    assert isinstance(self.w, SingleWeightRef)
+    assert isinstance(self.w, data_ref.SingleWeightRef)
     if cfg.contiguous_fused_w:
-      w_fused = ContiguousFusedWeightRef(
+      w_fused = data_ref.ContiguousFusedWeightRef(
           weight=self.w.weight, scale=self.w.scale, bias=self.w.bias
       )
       return dataclasses.replace(self, w=w_fused)
     n = cfg.spec.w.out_size // 2
-    w_fused = FusedWeightsRef(
+    w_fused = data_ref.FusedWeightRef(
         gate=self.w,
         up=jax.tree.map(lambda ref: ref.at[..., n:], self.w),
     )
@@ -1331,7 +1148,7 @@ class PipelineInputs[T]:
 
 
 def _make_weight_bref(
-    w_hbm_ref: AbstractWeightRef,
+    w_hbm_ref: data_ref.WeightRef[hijax.TransformedRef],
     w_spec: spec_lib.WeightSpec,
     tile_k: int,
     tile_n: int,
@@ -1341,9 +1158,9 @@ def _make_weight_bref(
     fuse_act: bool = False,
     contiguous_fused: bool = False,
     is_w2: bool = False,
-) -> AbstractWeightRef:
+) -> data_ref.WeightRef[pltpu.BufferedRef]:
   """Allocates `BufferedRef`s for one expert weight projection."""
-  assert isinstance(w_hbm_ref, SingleWeightRef)
+  assert isinstance(w_hbm_ref, data_ref.SingleWeightRef)
   dma_tile_n = tile_n * 2 if contiguous_fused else tile_n
   scale_bref = None
   if w_spec.has_scale:
@@ -1375,12 +1192,14 @@ def _make_weight_bref(
         grid_rank=4,
     )
   if contiguous_fused:
-    return ContiguousFusedWeightRef(
+    return data_ref.ContiguousFusedWeightRef(
         weight=weight_bref, scale=scale_bref, bias=bias_bref
     )
-  w_bref = SingleWeightRef(weight=weight_bref, scale=scale_bref, bias=bias_bref)
+  w_bref = data_ref.SingleWeightRef(
+      weight=weight_bref, scale=scale_bref, bias=bias_bref
+  )
   if fuse_act:
-    return FusedWeightsRef(gate=w_bref, up=w_bref)
+    return data_ref.FusedWeightRef(gate=w_bref, up=w_bref)
   return w_bref
 
 
@@ -1486,7 +1305,7 @@ class PipelineAllocs:
           is_w2=True,
       )
 
-    x_bref = _get_buffered_ref(cfg.x.mode).input(
+    x_bref = _get_buffered_ref(cfg.x).input(
         spec=pipeline_block_specs.get_x_spec(),
         dtype_or_type=cfg.x.spec.dtype,
         buffer_count=cfg.plan.num_xo_buffers,
@@ -1495,7 +1314,7 @@ class PipelineAllocs:
         act_cfg=cfg.x,
         metadata_ref=metadata_ref,
     )
-    out_bref = _get_buffered_ref(cfg.out.mode).output(
+    out_bref = _get_buffered_ref(cfg.out).output(
         spec=pipeline_block_specs.get_out_spec(),
         dtype_or_type=cfg.out.spec.dtype,
         buffer_count=cfg.plan.num_xo_buffers,

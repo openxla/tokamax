@@ -31,11 +31,12 @@ from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config
-from tokamax._src.ops.experimental.routing_moe.gmm import memory_ref
 from tokamax._src.ops.experimental.routing_moe.gmm import metadata
 from tokamax._src.ops.experimental.routing_moe.gmm import pipeline
 from tokamax._src.ops.experimental.routing_moe.gmm import plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
+from tokamax._src.ops.experimental.routing_moe.gmm.memory import data_ref
+from tokamax._src.ops.experimental.routing_moe.gmm.memory import sram_io
 
 
 def _padded_indices(
@@ -49,13 +50,13 @@ def _padded_indices(
 
 def _weight_ref(
     wrapper: arg.SingleWeightWrapper[jax.Array],
-) -> memory_ref.SingleWeightRef[jax.Array]:
+) -> data_ref.SingleWeightRef[jax.Array]:
   """Unwraps a `SingleWeightWrapper` into a `SingleWeightRef`."""
   w_scale = wrapper.scale
   if isinstance(wrapper.spec.quant, tensor_spec.SubchannelQuantSpec):
     assert w_scale is not None
     w_scale = w_scale.astype(jnp.float32)
-  return memory_ref.SingleWeightRef(
+  return data_ref.SingleWeightRef(
       weight=wrapper.weight, scale=w_scale, bias=wrapper.bias
   )
 
@@ -71,7 +72,7 @@ def _prepare_kernel_args(
     cfg: config.RoutingGmmConfig,
 ) -> tuple[
     metadata.MetadataRef[jax.Array],
-    memory_ref.PipelineInputs[jax.Array],
+    sram_io.PipelineInputs[jax.Array],
     pltpu.MemorySpace,
 ]:
   """Preprocesses XLA inputs and binds memory-space constraints."""
@@ -80,7 +81,7 @@ def _prepare_kernel_args(
   # wrappers are reduced to their data here.
   smem_indices = cfg.plan.smem_indices
   pad_size = 0 if smem_indices else cfg.plan.tile_m_idx
-  inputs = memory_ref.PipelineInputs[jax.Array](
+  inputs = sram_io.PipelineInputs[jax.Array](
       x=x.data,
       w=_weight_ref(w),
       w2=None if w2 is None else _weight_ref(w2),
@@ -89,7 +90,7 @@ def _prepare_kernel_args(
   )
 
   # Re-bind SMEM after pl.kernel resets returned avals to Device memory space.
-  metadata_ref = memory_ref.map_memory_constraint(metadata_ref, pltpu.SMEM)
+  metadata_ref = sram_io.map_memory_constraint(metadata_ref, pltpu.SMEM)
   idx_space = pltpu.SMEM if smem_indices else pltpu.HBM
   inputs = inputs.with_memory_constraints(
       x_space=cfg.x.memory_space, idx_space=idx_space

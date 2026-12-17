@@ -29,9 +29,9 @@ from tokamax._src.ops.experimental.routing_moe.common import out_format as out_f
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config as gmm_config
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
-from tokamax._src.ops.experimental.routing_moe.gmm import memory_ref
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
+from tokamax._src.ops.experimental.routing_moe.gmm.memory import sram_io
 
 
 def _tpu_info() -> extended_tpu_info.ExtendedTpuInfo:
@@ -771,8 +771,8 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     cfg = gmm_config.RoutingGmmConfig.create(
         spec=cur_spec, out_format=resolved_fmt, plan=cur_plan, tpu_info=tpu_8t
     )
-    index_maps = memory_ref.PipelineIndexMaps(cast(Any, None), cfg)
-    block_specs = memory_ref.PipelineBlockSpecs(cfg, index_maps)
+    index_maps = sram_io.PipelineIndexMaps(cast(Any, None), cfg)
+    block_specs = sram_io.PipelineBlockSpecs(cfg, index_maps)
     scale_spec = block_specs.get_scale_spec(w_spec, tile_k=in_size, tile_n=256)
     weight_spec = block_specs.get_weight_spec(tile_k=in_size, tile_n=256)
     self.assertEqual(scale_spec.block_shape, (None, scale_rows, 256))
@@ -793,8 +793,8 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     cfg = gmm_config.RoutingGmmConfig.create(
         spec=cur_spec, out_format=resolved_fmt, plan=cur_plan, tpu_info=tpu_8t
     )
-    index_maps = memory_ref.PipelineIndexMaps(cast(Any, None), cfg)
-    block_specs = memory_ref.PipelineBlockSpecs(cfg, index_maps)
+    index_maps = sram_io.PipelineIndexMaps(cast(Any, None), cfg)
+    block_specs = sram_io.PipelineBlockSpecs(cfg, index_maps)
     with self.assertRaises(ValueError):
       block_specs.get_scale_spec(w_spec, tile_k=1, tile_n=256)
     with self.assertRaisesRegex(NotImplementedError, "sub-K tiling"):

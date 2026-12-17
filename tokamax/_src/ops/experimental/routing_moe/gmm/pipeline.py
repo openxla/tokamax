@@ -25,46 +25,40 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import quant_util
+from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import compute
 from tokamax._src.ops.experimental.routing_moe.gmm import config
-from tokamax._src.ops.experimental.routing_moe.gmm import memory_ref
 from tokamax._src.ops.experimental.routing_moe.gmm import metadata
+from tokamax._src.ops.experimental.routing_moe.gmm.memory import data_ref
+from tokamax._src.ops.experimental.routing_moe.gmm.memory import reg_io
+from tokamax._src.ops.experimental.routing_moe.gmm.memory import sram_io
 
 
-def _matmuls(
+def _matmul(
     act: jax.Array,
-    in_ref: memory_ref.PipelineInputs,
+    w_ref: data_ref.WeightRef[hijax.TransformedRef],
     *,
+    w_spec: tensor_spec.WeightSpec,
+    compute_cfg: config.ComputeConfig,
     act_scale: list[jax.Array] | None = None,
-    act_dtype: jnp.dtype,
-    cfg: config.RoutingGmmConfig,
-    is_last_k2_step: bool,
+    apply_bias: bool = True,
 ) -> jax.Array:
-  """Applies w, the activation function and the optional fused w2 to `act`."""
-  weight = in_ref.w.get_weight()
-  weight_scale = in_ref.w.get_scale() if cfg.spec.w.has_scale else None
-  weight_bias = in_ref.w.get_bias() if cfg.spec.w.has_bias else None
-  act = compute.matmul(
-      cfg.compute, act, weight, weight_scale, weight_bias, act_scale
+  """Loads one weight tile and applies `compute.matmul` to `act`."""
+  weight = reg_io.load_weight(w_ref)
+  weight_scale = weight_bias = None
+  if w_spec.has_scale:
+    weight_scale = reg_io.load_weight_scale(w_ref)
+  if apply_bias and w_spec.has_bias:
+    weight_bias = reg_io.load_weight_bias(w_ref)
+  return compute.matmul(
+      compute_cfg, act, weight, weight_scale, weight_bias, act_scale
   )
-  act = compute.apply_act_fn(act, cfg.spec.fuse_act)
-  if cfg.spec.w2 is None:
-    return act
-  assert in_ref.w2 is not None and cfg.compute2 is not None
-  act = act.astype(act_dtype)
-  weight2 = in_ref.w2.get_weight()
-  weight2_scale = in_ref.w2.get_scale() if cfg.spec.w2.has_scale else None
-  # The bias is added once, on the last k2 slice.
-  weight2_bias = None
-  if cfg.spec.w2.has_bias and is_last_k2_step:
-    weight2_bias = in_ref.w2.get_bias()
-  return compute.matmul(cfg.compute2, act, weight2, weight2_scale, weight2_bias)
 
 
 def _deferred_out_to_stash_vmem(
-    out_stash_ref: memory_ref.QuantStash,
+    out_stash_ref: sram_io.QuantStash,
     value: jax.Array,
-    grid_indices: memory_ref.GridIndices,
+    grid_indices: sram_io.GridIndices,
     *,
     cfg: config.RoutingGmmConfig,
 ) -> None:
@@ -73,18 +67,19 @@ def _deferred_out_to_stash_vmem(
   scale, inv_scale = quant_util.compute_scale(
       value.astype(jnp.float32), cfg.out.spec.dtype, cfg.out.spec.quant
   )
-  out_stash_ref.store(value, scale, inv_scale, grid_indices)
+  reg_io.store_quant_stash(
+      out_stash_ref.slot_ref(grid_indices), value, scale, inv_scale
+  )
 
 
 def _deferred_stash_vmem_to_out_vmem(
-    out_stash_ref: memory_ref.QuantStash,
-    out_bref: memory_ref.RoutingBufferedRef,
-    grid_indices: memory_ref.GridIndices,
+    out_stash_ref: sram_io.QuantStash,
+    grid_indices: sram_io.GridIndices,
     *,
     cfg: config.RoutingGmmConfig,
 ) -> Callable[[hijax.TransformedRef, int], None]:
   """Returns a per-row copy-out preprocessor that quantizes stashed strips."""
-  stash_slot = out_stash_ref.slot(grid_indices)
+  slot_ref = out_stash_ref.slot_ref(grid_indices)
   sublanes = cfg.tpu_info.num_sublanes
 
   def _preprocess(vmem_ref: hijax.TransformedRef, r: int) -> None:
@@ -92,28 +87,30 @@ def _deferred_stash_vmem_to_out_vmem(
       return
     # Quantizing sublanes rows at a time bounds the VREG live range and lets
     # row DMAs start before the full tile is quantized.
-    stashed, scale, inv_scale = out_stash_ref.load_rows(stash_slot, r, sublanes)
+    stashed, scale, inv_scale = reg_io.load_quant_stash_rows(
+        slot_ref, first_row=r, num_rows=sublanes
+    )
     q = quant_util.quantize(stashed, inv_scale, cfg.out.spec.dtype)
-    out_bref.write_quant_vmem(vmem_ref.at[pl.ds(r, sublanes)], q, scale)
+    reg_io.store_quant_out(vmem_ref.at[pl.ds(r, sublanes)], q, scale)
 
   return _preprocess
 
 
 def _shift_gm(
-    grid_indices: memory_ref.GridIndices, gm_offset: int
-) -> memory_ref.GridIndices:
+    grid_indices: sram_io.GridIndices, gm_offset: int
+) -> sram_io.GridIndices:
   """Returns `grid_indices` shifted along `gm_id` by `gm_offset`."""
   n_id, gm_id, k2_id, k1_id = grid_indices
   return (n_id, gm_id + gm_offset, k2_id, k1_id)
 
 
 def _core_kernel(
-    in_ref: memory_ref.PipelineInputs,
+    in_ref: sram_io.PipelineInputs[hijax.TransformedRef],
     out_ref: hijax.TransformedRef,
-    final_allocs: memory_ref.PipelineAllocs,
-    in_hbm_ref: memory_ref.PipelineInputs[hijax.TransformedRef],
+    final_allocs: sram_io.PipelineAllocs,
+    in_hbm_ref: sram_io.PipelineInputs[hijax.TransformedRef],
     out_hbm_ref: hijax.TransformedRef,
-    grid_indices: memory_ref.GridIndices,
+    grid_indices: sram_io.GridIndices,
     *,
     bucket_m: int,
     is_first_k2_step: bool,
@@ -164,17 +161,29 @@ def _core_kernel(
     )
 
   # Step 3: Read input from VMEM.
-  act, act_scale = x_bref.read_vmem(in_ref.x.at[:bucket_m])
+  act, act_scale = reg_io.load_x(in_ref.x.at[:bucket_m], cfg=cfg)
 
   # Step 4: Perform computation.
-  act = _matmuls(
+  act = _matmul(
       act,
-      in_ref,
+      in_ref.w,
+      w_spec=cfg.spec.w,
+      compute_cfg=cfg.compute,
       act_scale=act_scale,
-      act_dtype=cfg.inter_dtype,
-      cfg=cfg,
-      is_last_k2_step=is_last_k2_step,
   )
+  act = compute.apply_act_fn(act, cfg.spec.fuse_act)
+
+  if cfg.spec.w2 is not None:
+    assert in_ref.w2 is not None and cfg.compute2 is not None
+    act = act.astype(cfg.inter_dtype)
+    # The bias is added once, on the last k2 slice.
+    act = _matmul(
+        act,
+        in_ref.w2,
+        w_spec=cfg.spec.w2,
+        compute_cfg=cfg.compute2,
+        apply_bias=is_last_k2_step,
+    )
 
   # Start output DMA for previous step slot after the loads because a remote
   # DMA is a global memory barrier, so issuing it earlier would hold every
@@ -185,14 +194,14 @@ def _core_kernel(
     if cfg.defer_out_to_stash:
       assert out_stash_ref is not None
       preprocess = _deferred_stash_vmem_to_out_vmem(
-          out_stash_ref, out_bref, prev_grid, cfg=cfg
+          out_stash_ref, prev_grid, cfg=cfg
       )
     out_bref.branchless_copy_out(out_hbm_ref, prev_grid, preprocess=preprocess)
 
   # Later slices accumulate onto the partial sum of earlier slices.
   if not is_first_k2_step:
     assert out_acc_ref is not None
-    act += out_acc_ref[:bucket_m]
+    act += reg_io.load_out_acc(out_acc_ref, bucket_m)
 
   # Step 5: Write output into VMEM, or save the partial sum across slices.
   if is_last_k2_step:
@@ -200,19 +209,19 @@ def _core_kernel(
       assert out_stash_ref is not None
       _deferred_out_to_stash_vmem(out_stash_ref, act, grid_indices, cfg=cfg)
     else:
-      out_bref.write_vmem(out_ref.at[:bucket_m], act)
+      reg_io.store_out(out_ref.at[:bucket_m], act)
   else:
     assert out_acc_ref is not None
-    out_acc_ref[:bucket_m] = act
+    reg_io.store_out_acc(out_acc_ref, act)
 
 
 def _inner_pipeline(
     step: pltpu.PipelineStep,
-    in_ref: memory_ref.PipelineInputs,
+    in_ref: sram_io.PipelineInputs[hijax.TransformedRef],
     out_ref: hijax.TransformedRef,
     *,
-    final_allocs: memory_ref.PipelineAllocs,
-    in_hbm_ref: memory_ref.PipelineInputs[hijax.TransformedRef],
+    final_allocs: sram_io.PipelineAllocs,
+    in_hbm_ref: sram_io.PipelineInputs[hijax.TransformedRef],
     out_hbm_ref: hijax.TransformedRef,
     metadata_ref: metadata.MetadataRef[hijax.TransformedRef],
     cfg: config.RoutingGmmConfig,
@@ -279,8 +288,8 @@ def _inner_pipeline(
 
 
 def _prologue(
-    final_allocs: memory_ref.PipelineAllocs,
-    in_hbm_ref: memory_ref.PipelineInputs[hijax.TransformedRef],
+    final_allocs: sram_io.PipelineAllocs,
+    in_hbm_ref: sram_io.PipelineInputs[hijax.TransformedRef],
     *,
     cfg: config.RoutingGmmConfig,
 ) -> None:
@@ -308,8 +317,8 @@ def _prologue(
 
 
 def _epilogue(
-    final_allocs: memory_ref.PipelineAllocs,
-    in_hbm_ref: memory_ref.PipelineInputs[hijax.TransformedRef],
+    final_allocs: sram_io.PipelineAllocs,
+    in_hbm_ref: sram_io.PipelineInputs[hijax.TransformedRef],
     out_hbm_ref: hijax.TransformedRef,
     *,
     num_gm: jax.Array,
@@ -323,16 +332,14 @@ def _epilogue(
     scatter_idx.wait_in(in_hbm_ref.scatter_idx, (last_n, num_gm, 0, 0))
 
   # Issue DMA for final compute tile and drain all output buffers.
-  # NOTE: If output is written into VMEM at step i, output DMA is performed
-  # at step i + 1. Therefore, output from last compute step had no
-  # corresponding copy_out dma performed. Below code ensures that the output
-  # from the last step is correctly issued.
+  # Output written into VMEM at step i is copied out at step i + 1, so the
+  # final compute step's output DMA is issued here.
   last_grid = (last_n, num_gm - 1, 0, 0)
   preprocess = None
   if cfg.defer_out_to_stash:
     assert final_allocs.out_stash is not None
     preprocess = _deferred_stash_vmem_to_out_vmem(
-        final_allocs.out_stash, final_allocs.out, last_grid, cfg=cfg
+        final_allocs.out_stash, last_grid, cfg=cfg
     )
   final_allocs.out.branchless_copy_out(
       out_hbm_ref, last_grid, preprocess=preprocess
@@ -348,7 +355,7 @@ def _epilogue(
 
 def outer_pipeline(
     metadata_ref: metadata.MetadataRef[hijax.TransformedRef],
-    in_hbm_ref: memory_ref.PipelineInputs[hijax.TransformedRef],
+    in_hbm_ref: sram_io.PipelineInputs[hijax.TransformedRef],
     out_hbm_ref: hijax.TransformedRef,
     *,
     cfg: config.RoutingGmmConfig,
@@ -364,11 +371,11 @@ def outer_pipeline(
   """
   num_gm = metadata_ref.num_gm[0]
 
-  allocs = memory_ref.PipelineAllocs.create(in_hbm_ref, metadata_ref, cfg)
+  allocs = sram_io.PipelineAllocs.create(in_hbm_ref, metadata_ref, cfg)
   in_hbm_ref = in_hbm_ref.transform_for_pipeline(cfg)
 
   @functools.partial(pl.run_scoped, final_allocs=allocs)
-  def _run(final_allocs: memory_ref.PipelineAllocs) -> None:
+  def _run(final_allocs: sram_io.PipelineAllocs) -> None:
     final_allocs = final_allocs.bind_idx_refs(in_hbm_ref)
 
     _prologue(final_allocs, in_hbm_ref, cfg=cfg)

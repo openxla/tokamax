@@ -56,7 +56,10 @@ routing_moe/
 │   ├── compute.py: Stateless matrix multiplication logic.
 │   ├── config.py: Compile-time static configuration object.
 │   ├── kernel.py: GMM entry point expecting a compact layout for activations.
-│   ├── memory_ref.py: Memory module that handles buffer management and DMA.
+│   ├── memory/
+│   │   ├── data_ref.py: Passive ref PyTree schemas shared between sram_io and reg_io.
+│   │   ├── reg_io.py: On-chip SRAM <-> register loads, stores, and layout transforms.
+│   │   └── sram_io.py: On-chip SRAM buffer ownership, BlockSpecs, and operand transfers.
 │   ├── metadata.py: Per-step metadata for pipeline and memory modules.
 │   ├── pipeline.py: Main orchestrator for stateful DMA and stateless compute.
 │   ├── plan.py: Tunable execution parameters with no impact on outputs.

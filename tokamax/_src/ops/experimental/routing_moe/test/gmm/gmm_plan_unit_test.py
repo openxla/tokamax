@@ -36,10 +36,10 @@ from tokamax._src.ops.experimental.routing_moe.common import out_format as out_f
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config as gmm_config
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
-from tokamax._src.ops.experimental.routing_moe.gmm import memory_ref
 from tokamax._src.ops.experimental.routing_moe.gmm import metadata
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
+from tokamax._src.ops.experimental.routing_moe.gmm.memory import sram_io
 
 
 def _tpu_info() -> extended_tpu_info.ExtendedTpuInfo:
@@ -987,7 +987,7 @@ def _traced_metadata_smem_allocations(
 def _traced_smem_allocations(
     cfg: gmm_config.RoutingGmmConfig,
     metadata_ref: metadata.MetadataRef[jax.Array],
-    inputs: memory_ref.PipelineInputs[jax.Array],
+    inputs: sram_io.PipelineInputs[jax.Array],
 ) -> dict[str, int]:
   """Logical bytes of each SMEM allocation for the main routing GMM kernel."""
   allocs = {}
@@ -1015,8 +1015,8 @@ def _traced_smem_allocations(
           jax.tree_util.GetAttrKey("sent_counts"),
       ): "sent_counts",
   }
-  pipeline_allocs = memory_ref.PipelineAllocs.create(
-      cast(memory_ref.PipelineInputs[hijax.TransformedRef], inputs),
+  pipeline_allocs = sram_io.PipelineAllocs.create(
+      cast(sram_io.PipelineInputs[hijax.TransformedRef], inputs),
       cast(metadata.MetadataRef[hijax.TransformedRef], metadata_ref),
       cfg,
   )
