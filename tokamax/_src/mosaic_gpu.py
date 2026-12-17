@@ -143,6 +143,7 @@ def warp_map_when(
 
 
 warpgroup_barrier = plgpu.inline_mgpu()(lambda _: mgpu.warpgroup_barrier())
+warp_barrier = plgpu.inline_mgpu()(lambda _: mgpu.utils.warp_barrier())
 
 
 @plgpu.inline_mgpu()

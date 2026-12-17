@@ -636,6 +636,10 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
                 plgpu.barrier_wait(x_barrier.at[x_slot])
               with jax.named_scope("wait_w_deq"):
                 plgpu.barrier_wait(w_tmem_ready_barrier.at[w_slot])
+              # All lanes of the warp wait above, but one lane issues the MMA
+              # and the commits. Sync so that every lane has left its waits
+              # before the commits let those barriers move on.
+              mgpu_lib.warp_barrier()
 
               acc_slice = pl.ds(acc_slot * cluster_block_m, cluster_block_m)
 
