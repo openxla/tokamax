@@ -14,6 +14,7 @@
 # ==============================================================================
 """CPU-only AOT compilation tests for routing MoE layer helpers."""
 
+from collections.abc import Set as AbstractSet
 import dataclasses
 import re
 
@@ -65,6 +66,18 @@ def _compile_moe_entry_lines(
   return hlo_text[hlo_text.rfind("ENTRY ") :].splitlines()
 
 
+def _collect_compiled_opcodes(
+    compiled: jax.stages.Compiled, opcodes: AbstractSet[str]
+) -> list[str]:
+  """Returns HLO strings for compiled instructions matching `opcodes`."""
+  modules = helper_hlo.hlo_modules(compiled)
+  return [
+      inst.to_string()
+      for inst, _ in helper_hlo.instructions(modules)
+      if inst.opcode.name in opcodes
+  ]
+
+
 class MoEAotUnitTest(parameterized.TestCase):
 
   def setUp(self):
@@ -82,6 +95,8 @@ class MoEAotUnitTest(parameterized.TestCase):
       topology_name: str,
       local_num_tokens: int,
       hidden: int = 512,
+      topk: int = 2,
+      inter: int = 256,
   ) -> tuple[
       sharding.Mesh,
       sharding.NamedSharding,
@@ -101,7 +116,7 @@ class MoEAotUnitTest(parameterized.TestCase):
         (sharding.AxisType.Auto,),
     )
     global_tokens = local_num_tokens * num_ep
-    num_experts, topk, inter = num_ep * 2, 2, 256
+    num_experts = num_ep * 2
     ep_sharding = sharding.NamedSharding(mesh, sharding.PartitionSpec("ep"))
     w_sharding = sharding.NamedSharding(
         mesh, sharding.PartitionSpec("ep", None, None)
@@ -734,6 +749,144 @@ class MoEAotUnitTest(parameterized.TestCase):
           plan=plan,
       )
     self.assertIn("tpu_custom_call", lowered.as_text("hlo"))
+
+  def _lower_ep_modular(
+      self,
+      *,
+      topology_name: str,
+      local_num_tokens: int,
+      hidden: int = 512,
+      topk: int = 2,
+      inter: int = 256,
+      remote_scatter: bool = False,
+      token_chunk_size: int | None = None,
+  ) -> tuple[int, jax.stages.Lowered]:
+    (
+        mesh,
+        _,
+        hidden_states,
+        topk_weights,
+        topk_indices,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+    ) = self._make_ep_aot_inputs(
+        topology_name=topology_name,
+        local_num_tokens=local_num_tokens,
+        hidden=hidden,
+        topk=topk,
+        inter=inter,
+    )
+    lowered = modular.routing_moe.lower(
+        hidden_states,
+        topk_weights,
+        topk_indices,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        None,
+        None,
+        mesh=mesh,
+        activation="silu",
+        tp_axis=None,
+        ep_axis="ep",
+        use_sp=True,
+        plan=moe_plan_lib.RoutingMoEPlan(
+            remote_scatter=remote_scatter,
+            token_chunk_size=token_chunk_size,
+        ),
+    )
+    return hidden_states.shape[0], lowered
+
+  @parameterized.parameters(False, True)
+  def test_token_chunk_size_compiles_per_chunk_collectives(
+      self, remote_scatter: bool
+  ):
+    """Chunking into 2 halves compiles cleanly with 2x per-chunk collectives."""
+    ag_opcodes = {"kAllGather", "kAllGatherStart"}
+    rs_opcodes = {"kReduceScatter", "kReduceScatterStart"}
+    total_tokens, base_lowered = self._lower_ep_modular(
+        topology_name="tpu7x=2x2x1",
+        local_num_tokens=64,
+        hidden=512,
+        remote_scatter=remote_scatter,
+        token_chunk_size=0,
+    )
+    _, chunked_lowered = self._lower_ep_modular(
+        topology_name="tpu7x=2x2x1",
+        local_num_tokens=64,
+        hidden=512,
+        remote_scatter=remote_scatter,
+        token_chunk_size=total_tokens // 2,
+    )
+    base_compiled = base_lowered.compile()
+    chunked_compiled = chunked_lowered.compile()
+    base_ag = _collect_compiled_opcodes(base_compiled, ag_opcodes)
+    chunked_ag = _collect_compiled_opcodes(chunked_compiled, ag_opcodes)
+    self.assertNotEmpty(base_ag)
+    self.assertLen(chunked_ag, 2 * len(base_ag))
+    if not remote_scatter:
+      base_rs = _collect_compiled_opcodes(base_compiled, rs_opcodes)
+      chunked_rs = _collect_compiled_opcodes(chunked_compiled, rs_opcodes)
+      self.assertNotEmpty(base_rs)
+      self.assertLen(chunked_rs, 2 * len(base_rs))
+
+  def test_auto_token_chunk_size_compiles_chunked_collectives(self):
+    """Default token_chunk_size=None auto-chunks compute-bound prefill."""
+    ag_opcodes = {"kAllGather", "kAllGatherStart"}
+    rs_opcodes = {"kReduceScatter", "kReduceScatterStart"}
+    _, auto_lowered = self._lower_ep_modular(
+        topology_name="tpu7x=2x2x1",
+        local_num_tokens=512,
+        hidden=4096,
+        topk=8,
+        inter=1024,
+        remote_scatter=False,
+        token_chunk_size=None,
+    )
+    auto_compiled = auto_lowered.compile()
+    self.assertGreater(
+        len(_collect_compiled_opcodes(auto_compiled, ag_opcodes)), 1
+    )
+    self.assertGreater(
+        len(_collect_compiled_opcodes(auto_compiled, rs_opcodes)), 1
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="at_256_floor_keeps_fp8_gather",
+          num_chunks=2,
+          expected_hlo_dtype="f8e4m3fn",
+      ),
+      dict(
+          testcase_name="below_256_floor_falls_back_to_bf16_gather",
+          num_chunks=4,
+          expected_hlo_dtype="bf16",
+      ),
+  )
+  def test_token_chunk_size_switches_gather_dtype_across_floor(
+      self,
+      *,
+      num_chunks: int,
+      expected_hlo_dtype: str,
+  ):
+    """Manual chunking across the 256-token floor switches gather dtype."""
+    ag_opcodes = {"kAllGather", "kAllGatherStart"}
+    total_tokens = 512 * 8
+    _, lowered = self._lower_ep_modular(
+        topology_name="tpu7x=2x2x1",
+        local_num_tokens=512,
+        hidden=1024,
+        remote_scatter=False,
+        token_chunk_size=total_tokens // num_chunks,
+    )
+    compiled = lowered.compile()
+    ag_insts = _collect_compiled_opcodes(compiled, ag_opcodes)
+    self.assertLen(ag_insts, num_chunks)
+    for inst in ag_insts:
+      self.assertIn(f"{expected_hlo_dtype}[", inst)
 
 
 if __name__ == "__main__":

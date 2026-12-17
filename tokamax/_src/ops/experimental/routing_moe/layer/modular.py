@@ -31,74 +31,85 @@ from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
 
 
-def _prepare_inputs(
-    topk_indices: jax.Array,
-    topk_weights: jax.Array,
+def _prepare_ep_state(
     ep_shard_idx: jax.Array | None,
     *,
     local_num_experts: int,
     cfg: config.RoutingMoEConfig,
-) -> tuple[int, jax.Array, jax.Array, jax.Array]:
-  """Derives global expert count, shard group offset, and EP-local inputs."""
+) -> tuple[int, jax.Array, int, jax.Array]:
+  """Derives EP shard count, shard index, global expert count, and offset."""
   num_ep_shards = jax.lax.axis_size(cfg.spec.ep_axis)
   if ep_shard_idx is None:
     ep_shard_idx = jax.lax.axis_index(cfg.spec.ep_axis)
   elif not jnp.isscalar(ep_shard_idx):
     ep_shard_idx = ep_shard_idx[0]
   global_num_experts = local_num_experts * num_ep_shards
-
   # Calculate starting expert group offset of the current shard.
   group_offset = jnp.array([ep_shard_idx * local_num_experts], dtype=jnp.int32)
-  # No computation is needed when topk_weights = 0. Setting that value to
-  # global_num_experts cleanly allows GMM to skip the compute.
-  topk_indices = jnp.where(topk_weights == 0, global_num_experts, topk_indices)
-
-  if cfg.plan.remote_scatter and not cfg.spec.use_sp:
-    num_local_tokens = topk_weights.shape[0] // num_ep_shards
-    topk_weights = jax.lax.dynamic_slice_in_dim(
-        topk_weights,
-        ep_shard_idx * num_local_tokens,
-        num_local_tokens,
-        axis=0,
-    )
-  return global_num_experts, group_offset, topk_indices, topk_weights
+  return num_ep_shards, ep_shard_idx, global_num_experts, group_offset
 
 
-def _routing_moe_local(
+def _resolve_local_chunk_size(
+    num_local_tokens: int, cfg: config.RoutingMoEConfig
+) -> int:
+  """Returns the per-shard token chunk size for `_routing_moe_local`."""
+  chunk_size = cfg.plan.token_chunk_size
+  if chunk_size is None:
+    return num_local_tokens
+  if cfg.spec.use_sp:
+    return chunk_size // cfg.spec.num_gather_shards
+  return chunk_size
+
+
+def _apply_output_collective(
+    out: jax.Array, cfg: config.RoutingMoEConfig
+) -> jax.Array:
+  """Applies the configured cross-device collective to unpacked outputs."""
+  match cfg.output_collective:
+    case config.OutputCollective.NONE:
+      return out
+    case config.OutputCollective.ALL_GATHER:
+      return jax.lax.all_gather(
+          out, axis_name=cfg.spec.reduction_axis, axis=0, tiled=True
+      )
+    case config.OutputCollective.REDUCE_SCATTER:
+      return jax.lax.psum_scatter(
+          out,
+          axis_name=cfg.spec.reduction_axis,
+          scatter_dimension=0,
+          tiled=True,
+      )
+    case config.OutputCollective.ALL_REDUCE:
+      return jax.lax.psum(out, axis_name=cfg.spec.reduction_axis)
+
+
+def _run_moe_chunk(
     x: jax.Array,
     topk_weights: jax.Array,
     topk_indices: jax.Array,
-    w1: jax.Array,
-    w2: jax.Array,
-    w1_scale: jax.Array | None,
-    w2_scale: jax.Array | None,
-    w1_bias: jax.Array | None,
-    w2_bias: jax.Array | None,
-    ep_shard_idx: jax.Array | None,
     *,
+    w1_arg: arg.SingleWeightWrapper[jax.Array],
+    w2_arg: arg.SingleWeightWrapper[jax.Array],
+    num_ep_shards: int,
+    ep_shard_idx: jax.Array,
+    global_num_experts: int,
+    local_num_experts: int,
+    group_offset: jax.Array,
+    topk: int,
     cfg: config.RoutingMoEConfig,
 ) -> jax.Array:
-  """MPMD MoE function that invokes io kernels and routing gmm."""
-
-  local_num_experts = w1.shape[0]
-  topk = topk_indices.shape[-1]
-
-  # Step 1: Bookkeep sharding related logistics.
-  global_num_experts, group_offset, topk_indices, topk_weights = (
-      _prepare_inputs(
-          topk_indices,
-          topk_weights,
-          ep_shard_idx,
-          local_num_experts=local_num_experts,
-          cfg=cfg,
-      )
-  )
-
-  # TP shards each produce a partial w2 output that is summed, so each adds an
-  # equal share of w2_bias. This avoids lax.axis_index, which torch_tpu can't
-  # compile outside a Pallas kernel.
-  if w2_bias is not None and cfg.spec.tp_axis:
-    w2_bias = w2_bias / jax.lax.axis_size(cfg.spec.tp_axis)
+  """Runs pack, SP all-gather, sort, GMM, combine, and output collective."""
+  # No computation is needed when topk_weights = 0. Setting that value to
+  # global_num_experts cleanly allows GMM to skip the compute.
+  topk_indices = jnp.where(topk_weights == 0, global_num_experts, topk_indices)
+  if cfg.plan.remote_scatter and not cfg.spec.use_sp:
+    shard_tokens = topk_weights.shape[0] // num_ep_shards
+    topk_weights = jax.lax.dynamic_slice_in_dim(
+        topk_weights,
+        ep_shard_idx * shard_tokens,
+        shard_tokens,
+        axis=0,
+    )
 
   # Step 2: Preprocess inputs for routing gmm.
   # If SP is used, this must be done before all-gather to reduce cost.
@@ -137,10 +148,8 @@ def _routing_moe_local(
   # Step 5: Invoke GMM Gate and Up.
   gmm_res = gmm.routing_gmm(
       x=x_compact,
-      w=arg.SingleWeightWrapper.create(
-          w1, w1_scale, w1_bias, fused_gate_up=True
-      ),
-      w2=arg.SingleWeightWrapper.create(w2, w2_scale, w2_bias),
+      w=w1_arg,
+      w2=w2_arg,
       group_sizes=group_sizes,
       gather=arg.RoutingWrapper.create(topk_argsort_indices // topk),
       scatter=arg.RoutingWrapper.create(
@@ -171,22 +180,76 @@ def _routing_moe_local(
     )
 
   # Step 7: Combine across devices.
-  match cfg.output_collective:
-    case config.OutputCollective.NONE:
-      return out
-    case config.OutputCollective.ALL_GATHER:
-      return jax.lax.all_gather(
-          out, axis_name=cfg.spec.reduction_axis, axis=0, tiled=True
+  return _apply_output_collective(out, cfg)
+
+
+def _routing_moe_local(
+    x: jax.Array,
+    topk_weights: jax.Array,
+    topk_indices: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    ep_shard_idx: jax.Array | None,
+    *,
+    cfg: config.RoutingMoEConfig,
+) -> jax.Array:
+  """MPMD MoE function that invokes io kernels and routing gmm."""
+  local_num_experts = w1.shape[0]
+  topk = topk_indices.shape[-1]
+
+  # Step 1: Bookkeep sharding related logistics.
+  num_ep_shards, ep_shard_idx, global_num_experts, group_offset = (
+      _prepare_ep_state(
+          ep_shard_idx,
+          local_num_experts=local_num_experts,
+          cfg=cfg,
       )
-    case config.OutputCollective.REDUCE_SCATTER:
-      return jax.lax.psum_scatter(
-          out,
-          axis_name=cfg.spec.reduction_axis,
-          scatter_dimension=0,
-          tiled=True,
-      )
-    case config.OutputCollective.ALL_REDUCE:
-      return jax.lax.psum(out, axis_name=cfg.spec.reduction_axis)
+  )
+
+  # TP shards each produce a partial w2 output that is summed, so each adds an
+  # equal share of w2_bias. This avoids lax.axis_index, which torch_tpu can't
+  # compile outside a Pallas kernel.
+  if w2_bias is not None and cfg.spec.tp_axis:
+    w2_bias = w2_bias / jax.lax.axis_size(cfg.spec.tp_axis)
+
+  w1_arg = arg.SingleWeightWrapper.create(
+      w1, w1_scale, w1_bias, fused_gate_up=True
+  )
+  w2_arg = arg.SingleWeightWrapper.create(w2, w2_scale, w2_bias)
+
+  run_chunk = functools.partial(
+      _run_moe_chunk,
+      w1_arg=w1_arg,
+      w2_arg=w2_arg,
+      num_ep_shards=num_ep_shards,
+      ep_shard_idx=ep_shard_idx,
+      global_num_experts=global_num_experts,
+      local_num_experts=local_num_experts,
+      group_offset=group_offset,
+      topk=topk,
+      cfg=cfg,
+  )
+
+  num_local_tokens = x.shape[0]
+  local_chunk_size = _resolve_local_chunk_size(num_local_tokens, cfg)
+  if local_chunk_size >= num_local_tokens:
+    return run_chunk(x, topk_weights, topk_indices)
+
+  # Unroll in Python rather than `lax.scan` so XLA LHS can overlap collectives
+  # across adjacent chunks without loop-carried barriers.
+  outputs = []
+  for start in range(0, num_local_tokens, local_chunk_size):
+    end = min(start + local_chunk_size, num_local_tokens)
+    outputs.append(
+        run_chunk(
+            x[start:end], topk_weights[start:end], topk_indices[start:end]
+        )
+    )
+  return jnp.concatenate(outputs, axis=0)
 
 
 @jax.jit(

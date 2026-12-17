@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests for the Pallas Mosaic TPU implementation of the Routing MoE op."""
 
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -475,6 +477,40 @@ class HostTest(parameterized.TestCase):
     self.assertFalse(
         pallas_mosaic_tpu._is_fp8_weight(jnp.zeros((2,), jnp.bfloat16))
     )
+
+  @parameterized.parameters(None, 0, 64)
+  def test_config_forwards_token_chunk_size(
+      self, token_chunk_size: int | None
+  ):
+    mesh = Mesh(np.asarray(jax.devices()[:1]), axis_names=(_AXIS,))
+    tokens, hidden, inter, experts = 8, 16, 8, 4
+    expected_out = jnp.zeros((tokens, hidden), jnp.bfloat16)
+    moe_op = pallas_mosaic_tpu.PallasMosaicTpuRoutingMoe(
+        config=pallas_mosaic_tpu.Config(token_chunk_size=token_chunk_size),
+        bypass_device_check=True,
+    )
+    with mock.patch.object(
+        pallas_mosaic_tpu.modular,
+        "routing_moe",
+        autospec=True,
+        return_value=expected_out,
+    ) as mock_routing_moe:
+      moe_op(
+          hidden_states=expected_out,
+          topk_weights=jnp.zeros((tokens, 2), jnp.float32),
+          topk_indices=jnp.zeros((tokens, 2), jnp.int32),
+          w1=jnp.zeros((experts, hidden, 2 * inter), jnp.bfloat16),
+          w2=jnp.zeros((experts, inter, hidden), jnp.bfloat16),
+          mesh=mesh,
+      )
+    self.assertEqual(
+        mock_routing_moe.call_args.kwargs["plan"].token_chunk_size,
+        token_chunk_size,
+    )
+
+  def test_config_rejects_negative_token_chunk_size(self):
+    with self.assertRaisesRegex(ValueError, "greater than or equal to 0"):
+      pallas_mosaic_tpu.Config(token_chunk_size=-1)
 
 
 class AutotuningConfigsTest(absltest.TestCase):
