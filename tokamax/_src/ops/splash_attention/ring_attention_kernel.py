@@ -107,12 +107,15 @@ def _ring_attention_forward(
   # Device 0 => permute_idx 0, offset (0-0) % 4 = 0,
   #             permute_idx 1, offset (0-1) % 4 = 3, etc.
 
+  if config is None:
+    config = SplashConfig.get_default()
+
   splash_fwd_partial = partial(
       _splash_attention_forward,
       save_residuals=True,
       mask_value=mask_value,
       is_mqa=is_mqa,
-      config=config,  # pyrefly: ignore[bad-argument-type]
+      config=config,
       mask_function=mask_function,
       fwd_mask_sparsity=fwd_mask_sparsity,
       max_logit_value=None,
@@ -120,9 +123,8 @@ def _ring_attention_forward(
   # With `use_base2_exp`, `_splash_attention_forward` returns `logsumexp` and
   # `max_logits` in base 2. Merge the shards in the same base, so the final
   # `logsumexp` is in the base `_splash_attention_bwd` reads it in.
-  use_base2_exp = config is not None and config.use_base2_exp
-  exp = jnp.exp2 if use_base2_exp else jnp.exp
-  log = jnp.log2 if use_base2_exp else jnp.log
+  exp = jnp.exp2 if config.use_base2_exp else jnp.exp
+  log = jnp.log2 if config.use_base2_exp else jnp.log
   # Initial accumulator values
   o_shape = (*q.shape[:-1], v.shape[-1])
   o_init = jnp.zeros(o_shape, dtype=jnp.float32)

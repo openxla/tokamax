@@ -38,12 +38,13 @@ jax.config.parse_flags_with_absl()
 class RingAttentionTest(test_utils.SplashAttentionTestCase):
 
   def setUp(self):
-    self.skipTest("no sharding on runners")
-    if jax.default_backend() != "tpu":
-      self.skipTest("Only supported on TPUs.")
+    if not self.INTERPRET:
+      self.skipTest("no sharding on runners")
+      if jax.default_backend() != "tpu":
+        self.skipTest("Only supported on TPUs.")
 
-    if len(jax.devices()) < 4:
-      self.skipTest("This test requires at least 4 devices.")
+      if len(jax.devices()) < 4:
+        self.skipTest("This test requires at least 4 devices.")
 
     super().setUp()
 
@@ -83,15 +84,20 @@ class RingAttentionTest(test_utils.SplashAttentionTestCase):
     k1, k2, k3, k4 = random.split(random.key(0), 4)
     scale = head_dim**-0.5
     # Scores of about 3 std: each shard's softmax statistics then differ enough
-    # for a wrong merge of the shards to show in the output.
-    q = random.normal(k1, (num_heads, seq_len, head_dim), dtype=dtype) * 3
+    # for a wrong merge of the shards to show in the output, while symmetric
+    # q/k scaling keeps dq and dk at comparable magnitudes.
+    qk_scale = (3.0 * scale) ** 0.5
+    q = (
+        random.normal(k1, (num_heads, seq_len, head_dim), dtype=dtype)
+        * qk_scale
+    )
     if is_mqa:
-      k = random.normal(k2, (seq_len, head_dim), dtype=dtype) * scale
+      k = random.normal(k2, (seq_len, head_dim), dtype=dtype) * qk_scale
       v = random.normal(k3, (seq_len, head_dim), dtype=dtype) * scale
     else:
       k = (
           random.normal(k2, (num_heads, seq_len, head_dim), dtype=dtype)
-          * scale
+          * qk_scale
       )
       v = (
           random.normal(k3, (num_heads, seq_len, head_dim), dtype=dtype)
@@ -221,11 +227,12 @@ class RingAttentionInterpretTest(RingAttentionTest):
   INTERPRET = True
 
   def setUp(self):
-    if jax.default_backend() != "cpu" or len(jax.devices()) < 2:
+    super().setUp()
+    if len(jax.devices()) < 2:
       self.skipTest("Needs 2 CPU devices (jax_num_cpu_devices=2).")
-    super(RingAttentionTest, self).setUp()
 
 
 if __name__ == "__main__":
-  jax.config.update("jax_num_cpu_devices", 2)
+  if jax.config.jax_num_cpu_devices < 2:
+    jax.config.update("jax_num_cpu_devices", 2)
   absltest.main()
