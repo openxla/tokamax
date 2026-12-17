@@ -46,6 +46,8 @@ def apply_scoring_fn(scoring_fn: str, x: jax.Array) -> jax.Array:
         "use_sp",
         "reduce_output",
         "plan",
+        "w1_rotation",
+        "w2_rotation",
     )
 )
 def gated_routing_moe(
@@ -68,6 +70,8 @@ def gated_routing_moe(
     reduce_output: bool = True,
     plan: moe_plan_lib.RoutingMoEPlan | None = None,
     ep_shard_idx: jax.Array | None = None,
+    w1_rotation: str | None = None,
+    w2_rotation: str | None = None,
 ) -> jax.Array:
   """Route tokens in hidden_state into each experts based on routing.
 
@@ -76,9 +80,8 @@ def gated_routing_moe(
     gating_output: routing information of tokens [num_tokens, num_experts]
     w1: first moe weights [num_experts, hidden_size, intermediate_size * 2]
     w2: second moe weights [num_experts, intermediate_size, hidden_size]
-    w1_scale: optional w1 scale, `[num_experts, num_blocks, 1,
-      intermediate_size * 2]` or block-scaled `[num_experts, scale_rows,
-      intermediate_size * 2]`.
+    w1_scale: optional w1 scale, `[num_experts, num_blocks, 1, intermediate_size
+      * 2]` or block-scaled `[num_experts, scale_rows, intermediate_size * 2]`.
     w2_scale: optional w2 scale, `[num_experts, num_blocks, 1, hidden_size]` or
       block-scaled `[num_experts, scale_rows, hidden_size]`.
     w1_bias: optional bias of w1 [num_experts, 1, intermediate_size * 2]
@@ -94,6 +97,10 @@ def gated_routing_moe(
     reduce_output: reduce output across devices.
     plan: optional MoE layer execution plan.
     ep_shard_idx: optional int32 [num_shards] that holds each ep_shard's index.
+    w1_rotation: optional named 32-way Hadamard rotation for block-scaled w1,
+      hoisted into input_pack so it runs once per token.
+    w2_rotation: optional named 32-way Hadamard rotation for block-scaled w2,
+      applied in-tile after the gated activation.
 
   Returns:
     Output of moe operation. [num_tokens, hidden_size] if reduce_output=True,
@@ -122,4 +129,6 @@ def gated_routing_moe(
       reduce_output=reduce_output,
       plan=plan,
       ep_shard_idx=ep_shard_idx,
+      w1_rotation=w1_rotation,
+      w2_rotation=w2_rotation,
   )

@@ -16,6 +16,7 @@
 
 import dataclasses
 
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 
@@ -94,6 +95,9 @@ class RoutingGmmSpec:
   size_ep: int
   # Length of the `row_group` input, 0 when it is not given.
   size_row_group: int
+  # Optional named 32-way Hadamard rotation applied in-tile to `w` / `w2` LHS.
+  rotation: str | None
+  w2_rotation: str | None
 
   def __post_init__(self) -> None:
     if self.x.col_size != self.w.in_size:
@@ -108,6 +112,19 @@ class RoutingGmmSpec:
       )
     _validate_weights(self.w, self.w2, self.fuse_act)
     _validate_routing(self.x.row_size, self.gather, self.scatter, self.size_ep)
+    if self.w2 is None and self.w2_rotation is not None:
+      raise ValueError("w2_rotation requires w2 to be set.")
+    for name, rot, w in (
+        ("rotation", self.rotation, self.w),
+        ("w2_rotation", self.w2_rotation, self.w2),
+    ):
+      if rot is not None:
+        assert w is not None
+        if not isinstance(w.quant, tensor_spec.BlockScaledQuantSpec):
+          raise ValueError(
+              f"{name} requires BlockScaledQuantSpec weights. Got {w.quant}."
+          )
+        block_scaled.check_rotation(rot, w.in_size)
 
   @property
   def is_fused_act(self) -> bool:

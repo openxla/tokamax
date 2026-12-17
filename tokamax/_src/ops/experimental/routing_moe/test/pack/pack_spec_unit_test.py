@@ -19,6 +19,7 @@ import dataclasses
 from absl.testing import absltest
 import jax
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.pack import spec as pack_spec_lib
@@ -30,6 +31,7 @@ def _make_spec(
     *,
     in_dtype: jax.typing.DTypeLike = jnp.bfloat16,
     out_format: out_format_lib.ActivationFormat | None = None,
+    rotation: str | None = None,
 ) -> pack_spec_lib.InputPackSpec:
   resolved_format = out_format_lib.ResolvedActivationFormat.create(
       out_format,
@@ -43,6 +45,7 @@ def _make_spec(
       dim_size=dim_size,
       in_dtype=in_dtype,
       out_format=resolved_format,
+      rotation=rotation,
   )
 
 
@@ -158,6 +161,25 @@ class InputPackSpecTest(absltest.TestCase):
               quant=out_format_lib.LaneStrided(block_col_size=1024),
           ),
       )
+
+  def test_rotation_validation(self):
+    if not block_scaled.is_available():
+      self.skipTest("Block-scaled matmul is not available in this build.")
+    spec = _make_spec(32, 1024, rotation="had32")
+    self.assertEqual(spec.rotation, "had32")
+    with self.assertRaisesRegex(ValueError, "quantized output"):
+      _make_spec(
+          32,
+          1024,
+          out_format=out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
+          ),
+          rotation="had32",
+      )
+    with self.assertRaisesRegex(NotImplementedError, "requires bfloat16"):
+      _make_spec(32, 1024, in_dtype=jnp.float32, rotation="had32")
+    with self.assertRaisesRegex(ValueError, "positive multiple of 512"):
+      _make_spec(32, 256, rotation="had32")
 
 
 if __name__ == "__main__":

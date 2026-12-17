@@ -102,7 +102,14 @@ def _routing_moe_local(
 
   # Step 2: Preprocess inputs for routing gmm.
   # If SP is used, this must be done before all-gather to reduce cost.
-  x_compact = pack.input_pack(x, cfg.gmm_in_format, plan=cfg.plan.pack_plan)
+  # Hoist w1_rotation here so each token is rotated once instead of topk times
+  # inside routing_gmm.
+  x_compact = pack.input_pack(
+      x,
+      cfg.gmm_in_format,
+      plan=cfg.plan.pack_plan,
+      rotation=cfg.spec.w1_rotation,
+  )
 
   if cfg.spec.use_sp and cfg.spec.reduction_axis:
     # Step 3: If input is not replicated (SP), perform all-gather.
@@ -152,6 +159,8 @@ def _routing_moe_local(
       group_offset=group_offset,
       row_group=row_group,
       custom_plan=cfg.plan.gmm_plan,
+      rotation=None,
+      w2_rotation=cfg.spec.w2_rotation,
   )
 
   # Step 6: Postprocess outputs from routing gmm. With remote_scatter or
@@ -198,6 +207,8 @@ def _routing_moe_local(
         "use_sp",
         "reduce_output",
         "plan",
+        "w1_rotation",
+        "w2_rotation",
     )
 )
 def routing_moe(
@@ -218,6 +229,8 @@ def routing_moe(
     reduce_output: bool = True,
     plan: moe_plan_lib.RoutingMoEPlan | None = None,
     ep_shard_idx: jax.Array | None = None,
+    w1_rotation: str | None = None,
+    w2_rotation: str | None = None,
 ) -> jax.Array:
   """Route tokens in hidden_states into each expert based on routing.
 
@@ -227,9 +240,8 @@ def routing_moe(
     topk_indices: expert indices of selected experts [num_tokens, topk]
     w1: first moe weights [num_experts, hidden_size, intermediate_size * 2]
     w2: second moe weights [num_experts, intermediate_size, hidden_size]
-    w1_scale: optional w1 scale, `[num_experts, num_blocks, 1,
-      intermediate_size * 2]` or block-scaled `[num_experts, scale_rows,
-      intermediate_size * 2]`.
+    w1_scale: optional w1 scale, `[num_experts, num_blocks, 1, intermediate_size
+      * 2]` or block-scaled `[num_experts, scale_rows, intermediate_size * 2]`.
     w2_scale: optional w2 scale, `[num_experts, num_blocks, 1, hidden_size]` or
       block-scaled `[num_experts, scale_rows, hidden_size]`.
     w1_bias: optional bias of w1 [num_experts, 1, intermediate_size * 2]
@@ -242,6 +254,10 @@ def routing_moe(
     reduce_output: reduce output across devices.
     plan: optional MoE layer execution plan.
     ep_shard_idx: optional int32 [num_shards] that holds each ep_shard's index.
+    w1_rotation: optional named 32-way Hadamard rotation for block-scaled w1,
+      hoisted into input_pack so it runs once per token.
+    w2_rotation: optional named 32-way Hadamard rotation for block-scaled w2,
+      applied in-tile after the gated activation.
 
   Returns:
     Output of moe operation. [num_tokens, hidden_size] if reduce_output=True,
@@ -283,6 +299,8 @@ def routing_moe(
       tp_axis=tp_axis,
       use_sp=use_sp,
       reduce_output=reduce_output,
+      w1_rotation=w1_rotation,
+      w2_rotation=w2_rotation,
   )
   resolved_plan = moe_plan_lib.ResolvedMoEPlan.create(
       plan,

@@ -21,6 +21,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from jax import sharding
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec_lib
 
@@ -534,6 +535,37 @@ class RoutingMoESpecTest(parameterized.TestCase):
           spec,
           w2=dataclasses.replace(spec.w2, group_size=spec.w2.group_size + 1),
       )
+
+  def test_rotation_validation(self):
+    if not block_scaled.is_available():
+      self.skipTest("Block-scaled matmul is not available in this build.")
+    unquant = _make_spec(hidden_size=512, intermediate_size=1024)
+    with self.assertRaisesRegex(ValueError, "BlockScaledQuantSpec"):
+      dataclasses.replace(unquant, w1_rotation="had32")
+    bs_q = tensor_spec.BlockScaledQuantSpec(scale_rows=64)
+    # With tp_size=2 and intermediate_size=512, local w2.in_size is 256.
+    bad_tp = _make_spec(
+        hidden_size=512,
+        intermediate_size=512,
+        w1_quant=bs_q,
+        w2_quant=bs_q,
+        w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+    )
+    with self.assertRaisesRegex(ValueError, "positive multiple of 512"):
+      dataclasses.replace(bad_tp, w2_rotation="had32")
+    ok_tp = _make_spec(
+        hidden_size=512,
+        intermediate_size=1024,
+        w1_quant=bs_q,
+        w2_quant=bs_q,
+        w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+    )
+    self.assertEqual(
+        dataclasses.replace(
+            ok_tp, w1_rotation="had32", w2_rotation="octahad32"
+        ).w2_rotation,
+        "octahad32",
+    )
 
 
 if __name__ == "__main__":

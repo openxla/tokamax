@@ -20,6 +20,7 @@ from typing import Self
 
 import jax
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
@@ -34,6 +35,7 @@ class InputPackSpec:
   dim_size: int
   in_dtype: jnp.dtype
   out_spec: tensor_spec.ActivationSpec
+  rotation: str | None
 
   def __post_init__(self) -> None:
     if self.batch_size < 0:
@@ -71,6 +73,14 @@ class InputPackSpec:
             "input_pack only supports no output quantization or"
             f" SubChannelQuantSpec. Got {self.out_spec.quant}."
         )
+    if self.rotation is not None:
+      if self.out_spec.quant is not None:
+        raise ValueError("rotation cannot be combined with quantized output.")
+      if self.in_dtype != jnp.bfloat16:
+        raise NotImplementedError(
+            f"rotation requires bfloat16 input. Got {self.in_dtype}."
+        )
+      block_scaled.check_rotation(self.rotation, self.dim_size)
 
   @classmethod
   def create(
@@ -80,6 +90,7 @@ class InputPackSpec:
       dim_size: int,
       in_dtype: jax.typing.DTypeLike,
       out_format: out_format_lib.ResolvedActivationFormat,
+      rotation: str | None = None,
   ) -> Self:
     """Materializes `out_format` into an `InputPackSpec`."""
     quant_spec = out_format_lib.to_quant_spec(
@@ -96,6 +107,7 @@ class InputPackSpec:
         dim_size=dim_size,
         in_dtype=jnp.dtype(in_dtype),
         out_spec=out_spec,
+        rotation=rotation,
     )
 
   @property

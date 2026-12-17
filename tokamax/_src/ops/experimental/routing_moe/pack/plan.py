@@ -110,23 +110,35 @@ def _select_tile_rows(
   sublane_size = sublane_tiling(spec, tpu_info)
   batch_sublanes = max(1, spec.batch_size // sublane_size)
   if plan.tile_rows is None:
-    # Cap at ceil(total_sublanes / 2) when possible so HBM DMAs overlap with
-    # VPU relayout via double buffering without creating a tiny 3rd tile.
-    total_sublanes = pl.cdiv(spec.batch_size, sublane_size)
-    max_tile_sublanes = max(
-        1,
-        min(max_tile_rows // sublane_size, pl.cdiv(total_sublanes, 2)),
-    )
-    # Prefer an exact divisor of `batch_sublanes` when it is at least half of
-    # `max_tile_sublanes` to avoid a partial last tile; otherwise use
-    # `max_tile_sublanes` instead of degrading to 1-sublane tiles.
-    gcd_sublanes = math.gcd(batch_sublanes, max_tile_sublanes)
-    if spec.batch_size % sublane_size == 0 and gcd_sublanes >= max(
-        1, max_tile_sublanes // 2
-    ):
-      tile_sublanes = gcd_sublanes
+    # `block_scaled.rotate_activations` pads each tile to `rotate_row_align`
+    # rows; avoid splitting a batch into tiles smaller than that when possible.
+    if spec.rotation is not None:
+      rotate_row_align = 128
+      row_step = max(
+          sublane_size,
+          min(rotate_row_align, batch_sublanes * sublane_size),
+      )
     else:
-      tile_sublanes = max_tile_sublanes
+      row_step = sublane_size
+    batch_steps = max(1, spec.batch_size // row_step)
+    # Cap at ceil(total_steps / 2) when possible so HBM DMAs overlap with
+    # VPU relayout via double buffering without creating a tiny 3rd tile.
+    total_steps = pl.cdiv(spec.batch_size, row_step)
+    max_tile_steps = max(
+        1,
+        min(max_tile_rows // row_step, pl.cdiv(total_steps, 2)),
+    )
+    # Prefer an exact divisor of `batch_steps` when it is at least half of
+    # `max_tile_steps` to avoid a partial last tile; otherwise use
+    # `max_tile_steps` instead of degrading to single-step tiles.
+    gcd_steps = math.gcd(batch_steps, max_tile_steps)
+    if spec.batch_size % row_step == 0 and gcd_steps >= max(
+        1, max_tile_steps // 2
+    ):
+      tile_steps = gcd_steps
+    else:
+      tile_steps = max_tile_steps
+    tile_rows = row_step * tile_steps
   else:
     if plan.tile_rows <= 0 or plan.tile_rows % sublane_size != 0:
       raise ValueError(
@@ -134,9 +146,10 @@ def _select_tile_rows(
           f" sublane_size ({sublane_size}) for {spec.in_dtype} input and"
           f" {spec.out_dtype} output."
       )
-    tile_sublanes = min(batch_sublanes, plan.tile_rows // sublane_size)
+    tile_rows = sublane_size * min(
+        batch_sublanes, plan.tile_rows // sublane_size
+    )
 
-  tile_rows = sublane_size * tile_sublanes
   bytes_per_row = vmem_bytes_per_row(spec, tpu_info)
 
   while (

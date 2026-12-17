@@ -24,7 +24,11 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src import config
+from tokamax._src.ops.gmm_v2 import util as gmm_util
+
+is_block_scaled_scale = gmm_util.is_block_scaled_scale
 
 # TODO: Remove once minimum JAX >= 0.12.1.
 HAS_PAD_REF: bool = hasattr(pl, "pad_ref")
@@ -297,6 +301,7 @@ class WeightsRef(RhsRef):
   weight: Any
   scale: Any | None
   bias: Any | None
+  inv_col_scale: Any | None = None
 
   def get_weight(self, transpose_rhs: bool = False) -> jax.Array:
     """See base class."""
@@ -514,6 +519,11 @@ class InputConfigs:
   is_transposed: bool = False
   is_row_scale: bool = False
   dequant_in_vmem: bool = False
+  is_block_scaled: bool = False
+  scale_rows: int | None = None
+  is_octaquant: bool = False
+  octaquant_k_total: int | None = None
+  octaquant_k_fp8: int | None = None
 
   @property
   def should_unpack(self) -> bool:
@@ -539,7 +549,7 @@ class InputConfigs:
   @property
   def should_dequantize_before_matmul(self) -> bool:
     """Dequantize rhs before matmul if block size limits MXU utilization."""
-    if not self.has_scale or self.dequant_in_vmem:
+    if not self.has_scale or self.dequant_in_vmem or self.is_block_scaled:
       return False
     assert self.quant_block_size is not None
     mxu_size = pltpu.get_tpu_info().mxu_column_size
@@ -551,6 +561,7 @@ class InputConfigs:
         self.has_scale
         and not self.should_dequantize_before_matmul
         and not self.dequant_in_vmem
+        and not self.is_block_scaled
     )
 
   @property
@@ -577,11 +588,26 @@ class GmmConfigs:
   dequant_rhs_in_vmem: bool = False
   rhs_contract_dequant: bool = False
   rhs_dequant_dtype: jnp.dtype | None = None
+  rotation: str | None = None
+  octaquant_k_fp8: int | None = None
+  octaquant_hadamard_on_fp8_subchannels: bool = False
+  octaquant_fp8_residual_k: int = 0
 
   @property
   def rhs_dequant_cache(self) -> bool:
     """Whether `rhs_contract_dequant` caches the dequantized weight tile."""
     return self.rhs_contract_dequant and self.tiles.tile_k == self.dims.size_k
+
+  @property
+  def scale_rows_per_tile_k(self) -> int:
+    assert self.rhs_cfgs.is_block_scaled
+    if self.tiles.tile_k == self.dims.size_k:
+      assert self.rhs_cfgs.scale_rows is not None
+      return self.rhs_cfgs.scale_rows
+    assert self.lhs_cfgs.quant_dtype is not None
+    return block_scaled.scale_rows(
+        self.tiles.tile_k, dtype=self.lhs_cfgs.quant_dtype
+    )
 
   @property
   def num_quant_blocks_per_tile_k(self) -> int:
@@ -614,6 +640,7 @@ class TilingRequest:
   is_out_fused: bool = False
   rhs_dequant_dtype: jnp.dtype | None = None
   has_rhs_contract_scale: bool = False
+  rotation: str | None = None
 
 
 TileFn = Callable[[TilingRequest], TileSizes]
@@ -757,6 +784,8 @@ class IndexMaps:
   ):
     """Returns the block index for `rhs_scale`."""
     group_id = self.metadata_ref.gm_id_to_group_id[gm_id]
+    if self.cfgs.rhs_cfgs.is_block_scaled:
+      return (group_id, k_id, n_id)
     # Simply multiplying k_id by num_quant_blocks_per_tile_k will not work
     # since a single quant block could be shared along multiple k tile.
     k_row = k_id * self.cfgs.tiles.tile_k
@@ -838,8 +867,13 @@ def generate_block_specs(
         pipeline_mode=pl.Buffered(buffer_count=cfgs.tiles.rhs_buffer_count),
     )
   else:
+    if cfgs.rhs_cfgs.is_octaquant:
+      assert cfgs.rhs_cfgs.octaquant_k_total is not None
+      rhs_tile_k = cfgs.rhs_cfgs.octaquant_k_total
+    else:
+      rhs_tile_k = cfgs.tiles.tile_k
     rhs_weight_spec = pl.BlockSpec(
-        (None, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
+        (None, rhs_tile_k, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
         pipeline_mode=pl.Buffered(buffer_count=cfgs.tiles.rhs_buffer_count),
     )
@@ -850,10 +884,16 @@ def generate_block_specs(
         index_map.rhs_bias_index_map,
     )
   if cfgs.rhs_cfgs.has_scale:
-    rhs_scale_block_spec = pl.BlockSpec(
-        (None, cfgs.num_quant_blocks_per_tile_k, 1, cfgs.tiles.tile_n),
-        index_map.rhs_scale_index_map,
-    )
+    if cfgs.rhs_cfgs.is_block_scaled:
+      rhs_scale_block_spec = pl.BlockSpec(
+          (None, cfgs.scale_rows_per_tile_k, cfgs.tiles.tile_n),
+          index_map.rhs_scale_index_map,
+      )
+    else:
+      rhs_scale_block_spec = pl.BlockSpec(
+          (None, cfgs.num_quant_blocks_per_tile_k, 1, cfgs.tiles.tile_n),
+          index_map.rhs_scale_index_map,
+      )
   elif cfgs.rhs_contract_dequant:
     rhs_scale_block_spec = pl.BlockSpec(
         (None, 1, cfgs.tiles.tile_k),
@@ -866,10 +906,18 @@ def generate_block_specs(
         index_map.partial_sum_index_map,
     )
 
+  rhs_inv_col_scale_block_spec = None
+  if cfgs.rhs_cfgs.is_octaquant:
+    rhs_inv_col_scale_block_spec = pl.BlockSpec(
+        (None, 1, cfgs.tiles.tile_n),
+        index_map.rhs_bias_index_map,
+    )
+
   rhs_block_spec = WeightsRef(
       weight=rhs_weight_spec,
       scale=rhs_scale_block_spec,
       bias=rhs_bias_block_spec,
+      inv_col_scale=rhs_inv_col_scale_block_spec,
   )
 
   out_block_spec = pl.BlockSpec(
@@ -1167,9 +1215,7 @@ def inner_kernel(
               for b in range(num_blocks)
           ]
           deq = (
-              pieces[0]
-              if num_blocks == 1
-              else jnp.concatenate(pieces, axis=1)
+              pieces[0] if num_blocks == 1 else jnp.concatenate(pieces, axis=1)
           )
         else:
           codes = tiled_rhs[start_n:end_n, :].reshape(col, num_blocks, block_k)
@@ -1187,9 +1233,7 @@ def inner_kernel(
               for b in range(num_blocks)
           ]
           deq = (
-              pieces[0]
-              if num_blocks == 1
-              else jnp.concatenate(pieces, axis=0)
+              pieces[0] if num_blocks == 1 else jnp.concatenate(pieces, axis=0)
           )
         else:
           codes = tiled_rhs[:, start_n:end_n].reshape(num_blocks, block_k, col)
@@ -1247,8 +1291,35 @@ def inner_kernel(
       return jnp.matmul(lhs_b, rhs_b, preferred_element_type=pref_dtype)
 
     # Step 2: Matmul.
-    acc_list = []
-    if not cfgs.lhs_cfgs.should_quantize:
+    if cfgs.rhs_cfgs.is_octaquant:
+      assert tiled_rhs is not None
+      assert isinstance(tiled_rhs_ref, WeightsRef)
+      assert tiled_rhs_ref.inv_col_scale is not None
+      acc = block_scaled.octaquant_matmul(
+          tiled_lhs,
+          tiled_rhs,
+          tiled_rhs_ref.get_scale(),
+          tiled_rhs_ref.inv_col_scale[...],
+          k=cfgs.dims.size_k,
+          k_fp8=cfgs.octaquant_k_fp8,
+          rotation=cfgs.rotation,
+          hadamard_on_fp8_subchannels=cfgs.octaquant_hadamard_on_fp8_subchannels,
+          fp8_residual_k=cfgs.octaquant_fp8_residual_k,
+          acc_dtype=acc_ref.dtype,
+      )
+    elif cfgs.rhs_cfgs.is_block_scaled:
+      assert cfgs.lhs_cfgs.quant_dtype is not None
+      assert tiled_rhs is not None
+      acc = block_scaled.matmul(
+          tiled_lhs,
+          tiled_rhs.T if cfgs.transpose_rhs else tiled_rhs,
+          tiled_rhs_ref.get_scale(),
+          matmul_dtype=cfgs.lhs_cfgs.quant_dtype,
+          acc_dtype=acc_ref.dtype,
+          rotation=cfgs.rotation,
+      )
+    elif not cfgs.lhs_cfgs.should_quantize:
+      acc_list = []
       # Unquantized (or pre-quantized 8-bit lhs) matmul path.
       if (
           cfgs.rhs_contract_dequant or cfgs.dequant_rhs_in_vmem
@@ -1295,7 +1366,9 @@ def inner_kernel(
 
           acc_n += block_acc
         acc_list.append(acc_n)
+      acc = jnp.concatenate(acc_list, axis=1)
     else:
+      acc_list = []
       # Quantized matmul path.
       lhs_q_dtype = cfgs.lhs_cfgs.quant_dtype
       q_block_size = cfgs.lhs_cfgs.quant_block_size
@@ -1431,8 +1504,7 @@ def inner_kernel(
           assert lhs_scale is not None
           acc_n *= lhs_scale
         acc_list.append(acc_n)
-
-    acc = jnp.concatenate(acc_list, axis=1)
+      acc = jnp.concatenate(acc_list, axis=1)
 
     # Step 3: Output post-processing.
     if not is_first_k_step:
@@ -1446,15 +1518,15 @@ def inner_kernel(
         tiled_rhs_bias = tiled_rhs_ref.get_bias()
         acc += tiled_rhs_bias.astype(acc.dtype)
       if cfgs.has_partial_sum:
-        assert tiled_partial_sum_ref is not None, (
-            "cfgs.has_partial_sum is True but no partial-sum ref was passed"
-        )
+        assert (
+            tiled_partial_sum_ref is not None
+        ), "cfgs.has_partial_sum is True but no partial-sum ref was passed"
         # `acc` covers only `acc_m` rows (the current bucket), while the
         # partial sum block spans the full `tile_m`. Slice it the same way the
         # output ref is written below.
-        partial_sum_tile = tiled_partial_sum_ref.reshape(
-            -1, cfgs.tiles.tile_n
-        )[:acc_m]
+        partial_sum_tile = tiled_partial_sum_ref.reshape(-1, cfgs.tiles.tile_n)[
+            :acc_m
+        ]
         acc += partial_sum_tile.astype(acc.dtype)
 
       acc = apply_act_fn(acc, cfgs.fuse_act)
@@ -1630,6 +1702,9 @@ def inner_kernel(
       )
       return
 
+    if cfgs.rhs_cfgs.is_octaquant:
+      matmul_first_last()
+      return
     k_id = step.index[2]
     is_first_k_step = k_id == 0
     is_last_k_step = k_id == (num_k - 1)
@@ -2076,6 +2151,7 @@ def calculate_tiling_from_request(req: TilingRequest) -> TileSizes:
       req.is_out_fused,
       req.rhs_dequant_dtype,
       req.has_rhs_contract_scale,
+      req.rotation,
   )
 
 
@@ -2089,6 +2165,7 @@ def calculate_tiling(
     is_out_fused: bool = False,
     rhs_dequant_dtype: jnp.dtype | None = None,
     has_rhs_contract_scale: bool = False,
+    rotation: str | None = None,
 ) -> TileSizes:
   """Calculate optimal tile sizes for GMM kernel."""
 
@@ -2139,6 +2216,15 @@ def calculate_tiling(
     tile_n_limit //= fuse_act_factor
 
   def _is_tile_k_quant_block_compatible(tk: int) -> bool:
+    if rhs_cfgs.is_octaquant:
+      return tk == dims.size_k
+    if rhs_cfgs.is_block_scaled:
+      assert lhs_cfgs.quant_dtype is not None
+      try:
+        block_scaled.check_tile_k(tk, dims.size_k, lhs_cfgs.quant_dtype)
+      except ValueError:
+        return False
+      return True
     if rhs_cfgs.quant_block_size is None:
       return True
     if (
@@ -2151,7 +2237,11 @@ def calculate_tiling(
   # Initialize tile_k and tile_n to their maximum valid values.
   num_k_tiles = num_n_tiles = 1
   num_lanes = pltpu.get_tpu_info().num_lanes
-  tile_k = align_to(dims.size_k, num_lanes)
+  tile_k = (
+      dims.size_k
+      if rhs_cfgs.is_block_scaled
+      else align_to(dims.size_k, num_lanes)
+  )
   tile_n = align_to(size_n_per_rhs, num_lanes)
 
   def _gmm_vmem_estimate(
@@ -2165,15 +2255,56 @@ def calculate_tiling(
     # If LHS is quantized on-the-fly, we need an extra single-buffered cast
     # buffer in VMEM.
     if lhs_cfgs.should_quantize:
-      lhs_quant_bits = jax.dtypes.itemsize_bits(lhs_cfgs.quant_dtype)  # pyrefly: ignore[bad-argument-type]
-      lhs_vmem += tm * tk * (lhs_quant_bits // 8)
+      if rhs_cfgs.is_octaquant:
+        assert lhs_cfgs.quant_dtype is not None
+        # `octaquant_tile_dot` pads `tm` to 128/256 or a multiple of 512,
+        # holds BF16/FP4/scale buffers across `k_total`, and when `k_fp8 > 0`
+        # holds `x_fp8_chunks` plus one Pass-2 `(1024, tn)` FP8 weight tile.
+        m_pad = align_to(tm, 128)
+        if m_pad > 256:
+          m_pad = align_to(m_pad, 512)
+        k_total = rhs_cfgs.octaquant_k_total or tk
+        lhs_vmem += m_pad * k_total * (2 + 1)
+        lhs_vmem += block_scaled.activation_scale_vmem_bytes(
+            m_pad, k_total, dtype=lhs_cfgs.quant_dtype
+        )
+        if rhs_cfgs.octaquant_k_fp8:
+          lhs_vmem += m_pad * align_to(rhs_cfgs.octaquant_k_fp8, 1024)
+          lhs_vmem += 1024 * tn
+      else:
+        lhs_quant_bits = jax.dtypes.itemsize_bits(lhs_cfgs.quant_dtype)  # pyrefly: ignore[bad-argument-type]
+        lhs_vmem += tm * tk * lhs_quant_bits // 8
+        if rhs_cfgs.is_block_scaled:
+          assert lhs_cfgs.quant_dtype is not None
+          lhs_vmem += block_scaled.activation_scale_vmem_bytes(
+              tm, tk, dtype=lhs_cfgs.quant_dtype
+          )
+          if rotation is not None:
+            lhs_vmem += block_scaled.rotation_vmem_bytes(
+                tm, tk, rotation=rotation
+            )
 
     # 2. RHS tile (triple-buffered, includes scale and bias if present)
     # If fuse_act is enabled, we have both gate and up weights,
     # so RHS memory is doubled.
-    rhs_weight_vmem = tk * tn * rhs_bits // 8
+    rhs_k = (
+        rhs_cfgs.octaquant_k_total
+        if rhs_cfgs.is_octaquant and rhs_cfgs.octaquant_k_total is not None
+        else tk
+    )
+    rhs_weight_vmem = rhs_k * tn * rhs_bits // 8
     rhs_scale_vmem = 0
-    if rhs_cfgs.has_scale and rhs_cfgs.quant_block_size is not None:
+    if rhs_cfgs.is_octaquant:
+      assert rhs_cfgs.scale_rows is not None
+      # Mosaic pads the 1-sublane `(None, 1, tn)` f32 inv_col_scale to
+      # `num_sublanes`.
+      rhs_scale_vmem = rhs_cfgs.scale_rows * tn + tpu_info.num_sublanes * tn * 4
+    elif rhs_cfgs.is_block_scaled:
+      assert lhs_cfgs.quant_dtype is not None
+      rhs_scale_vmem = (
+          block_scaled.kernel_scale_rows(tk, dtype=lhs_cfgs.quant_dtype) * tn
+      )
+    elif rhs_cfgs.has_scale and rhs_cfgs.quant_block_size is not None:
       num_quant_blocks_per_tile_k = (
           1
           if rhs_cfgs.quant_block_size == dims.size_k
@@ -2193,9 +2324,7 @@ def calculate_tiling(
       # One in-flight N-strip: f32 `codes * scale` plus its dequant-dtype cast.
       dequant_dt = rhs_dequant_dtype or lhs_dtype
       strip_n = min(tpu_info.mxu_column_size, fuse_act_factor * tn)
-      rhs_vmem += (
-          tk * strip_n * (4 + jax.dtypes.itemsize_bits(dequant_dt) // 8)
-      )
+      rhs_vmem += tk * strip_n * (4 + jax.dtypes.itemsize_bits(dequant_dt) // 8)
     elif has_rhs_contract_scale and tk == dims.size_k:
       dequant_dt = rhs_dequant_dtype or lhs_dtype
       dequant_bytes = jax.dtypes.itemsize_bits(dequant_dt) // 8
@@ -2203,7 +2332,11 @@ def calculate_tiling(
 
     # 3. Accumulator
     acc_cols = fuse_act_factor * tn
-    acc_dtype_bytes = 2 if lhs_cfgs.quant_dtype is not None else 4
+    acc_dtype_bytes = (
+        2
+        if (lhs_cfgs.quant_dtype is not None and not rhs_cfgs.is_block_scaled)
+        else 4
+    )
     acc_vmem = tm * acc_cols * acc_dtype_bytes
 
     # 4. Output tile (double-buffered) and partial sum tile (double-buffered)
@@ -2257,19 +2390,35 @@ def calculate_tiling(
     if split is not None:
       num_n_tiles, tile_n = split
 
-  # If memory is STILL exceeded after tile_n adjustment, we must decrease
-  # tile_k.
-  if _gmm_vmem_estimate(tile_m, tile_n, tile_k) > vmem_limit_bytes:
+  # If memory is STILL exceeded after tile_n adjustment, shrink tile_m for
+  # OctaQuant (which requires a single K tile) or decrease tile_k otherwise.
+  if rhs_cfgs.is_octaquant:
+    sublane_step = max(dims.size_lhs_sublane, tpu_info.num_sublanes)
+    while (
+        _gmm_vmem_estimate(tile_m, tile_n, tile_k) > vmem_limit_bytes
+        and tile_m > sublane_step
+    ):
+      tile_m = max(
+          sublane_step, ((tile_m // sublane_step) // 2) * sublane_step
+      )
+  elif _gmm_vmem_estimate(tile_m, tile_n, tile_k) > vmem_limit_bytes:
     # Decrease tile_k until total memory fits in vmem limit and tile_k is valid.
+    if rhs_cfgs.is_block_scaled:
+      assert lhs_cfgs.quant_dtype is not None
+      k_step = block_scaled.tile_k_stride(lhs_cfgs.quant_dtype)
+    else:
+      k_step = num_lanes
     while (
         _gmm_vmem_estimate(tile_m, tile_n, tile_k) > vmem_limit_bytes
         or not _is_tile_k_quant_block_compatible(tile_k)
         or (has_rhs_contract_scale and dims.size_k % tile_k != 0)
-    ) and tile_k > num_lanes:
+    ) and tile_k > k_step:
       num_k_tiles += 1
-      tile_k = align_to(dims.size_k, num_k_tiles * num_lanes) // num_k_tiles
+      tile_k = align_to(dims.size_k, num_k_tiles * k_step) // num_k_tiles
 
-  if (
+  if rhs_cfgs.is_block_scaled and not _is_tile_k_quant_block_compatible(tile_k):
+    tile_k = dims.size_k
+  elif (
       rhs_cfgs.has_scale
       and rhs_cfgs.quant_block_size is not None
       and not _is_tile_k_quant_block_compatible(tile_k)
@@ -2382,6 +2531,11 @@ def validate_inputs(
     lhs_quant_dtype: jnp.dtype | None = None,
     packing_factor: int = 1,
     out_dtype: jnp.dtype | None = None,
+    octaquant_inv_col_scale: jax.Array | None = None,
+    octaquant_k_fp8: int | None = None,
+    octaquant_hadamard_on_fp8_subchannels: bool = False,
+    octaquant_fp8_residual_k: int = 0,
+    rotation: str | None = None,
 ) -> Dimensions:
   """Validates the inputs for the GMM kernel."""
 
@@ -2393,7 +2547,13 @@ def validate_inputs(
   size_lhs_group = group_sizes.shape[0]
 
   assert size_group <= size_lhs_group
-  if transpose_rhs:
+  is_octaquant = octaquant_inv_col_scale is not None
+  if is_octaquant:
+    if transpose_rhs:
+      raise ValueError("OctaQuant does not support transpose_rhs.")
+    if packing_factor > 1:
+      raise ValueError("OctaQuant does not support packed rhs dtypes.")
+  elif transpose_rhs:
     if packing_factor > 1 or jax.dtypes.itemsize_bits(rhs.dtype) < 8:
       raise ValueError(
           "transpose_rhs is not supported for sub-byte rhs dtypes."
@@ -2419,17 +2579,50 @@ def validate_inputs(
   if partial_sum is not None:
     if fuse_act is not None:
       raise NotImplementedError("partial_sum does not support fuse_act.")
-    assert partial_sum.shape == (size_m, size_n), (
-        f"partial_sum shape {partial_sum.shape}. Expecting ({size_m},"
-        f" {size_n})"
-    )
+    assert partial_sum.shape == (
+        size_m,
+        size_n,
+    ), f"partial_sum shape {partial_sum.shape}. Expecting ({size_m}, {size_n})"
     expected_dtype = lhs.dtype if out_dtype is None else jnp.dtype(out_dtype)
     if partial_sum.dtype != expected_dtype:
       raise ValueError(
           f"partial_sum dtype ({partial_sum.dtype}) must match output dtype"
           f" ({expected_dtype})."
       )
-  if rhs_scale is not None:
+  if is_octaquant:
+    assert octaquant_inv_col_scale is not None
+    gmm_util.validate_octaquant_inputs(
+        lhs,
+        rhs,
+        rhs_scale,
+        octaquant_inv_col_scale,
+        size_group=size_group,
+        size_k=size_k,
+        size_n=size_n,
+        fuse_act=fuse_act,
+        maybe_quantize_lhs=maybe_quantize_lhs,
+        lhs_scale=lhs_scale,
+        lhs_quant_dtype=lhs_quant_dtype,
+        k_fp8=octaquant_k_fp8,
+        rotation=rotation,
+        hadamard_on_fp8_subchannels=octaquant_hadamard_on_fp8_subchannels,
+        fp8_residual_k=octaquant_fp8_residual_k,
+    )
+  elif is_block_scaled_scale(rhs_scale):
+    assert rhs_scale is not None
+    gmm_util.validate_block_scaled_inputs(
+        lhs,
+        rhs,
+        rhs_scale,
+        size_group=size_group,
+        size_k=size_k,
+        size_n=size_n,
+        fuse_act=fuse_act,
+        maybe_quantize_lhs=maybe_quantize_lhs,
+        lhs_scale=lhs_scale,
+        lhs_quant_dtype=lhs_quant_dtype,
+    )
+  elif rhs_scale is not None:
     if rhs_scale.ndim != 4:
       raise ValueError(f"rhs_scale must be 4D, got shape {rhs_scale.shape}.")
     num_quant_blocks = rhs_scale.shape[1]
@@ -2449,14 +2642,15 @@ def validate_inputs(
       raise ValueError(
           "lhs_quant_dtype cannot be set when maybe_quantize_lhs is False."
       )
-    tpu_info = pltpu.get_tpu_info()
-    if not tpu_info.is_matmul_supported(
-        lhs_quant_dtype, rhs.dtype
-    ) and not is_manually_cast_matmul_dtype_combo(lhs_quant_dtype, rhs.dtype):
-      raise ValueError(
-          f"lhs_quant_dtype ({lhs_quant_dtype}) and rhs dtype ({rhs.dtype}) "
-          "are not a supported combination."
-      )
+    if not is_block_scaled_scale(rhs_scale):
+      tpu_info = pltpu.get_tpu_info()
+      if not tpu_info.is_matmul_supported(
+          lhs_quant_dtype, rhs.dtype
+      ) and not is_manually_cast_matmul_dtype_combo(lhs_quant_dtype, rhs.dtype):
+        raise ValueError(
+            f"lhs_quant_dtype ({lhs_quant_dtype}) and rhs dtype ({rhs.dtype}) "
+            "are not a supported combination."
+        )
 
   size_lhs_sublane = _get_lhs_sublane_size(lhs.dtype, size_m)
   if fuse_act is not None:
@@ -2491,15 +2685,25 @@ def get_cost_estimate(cfgs: GmmConfigs):
   # TODO: Add compute flops for quant, dequant, and bias.
   flops = 2 * dims.size_m * dims.size_k * dims.size_n
 
-  lhs_bytes = dims.size_m * dims.size_k * jnp.dtype(lhs_dtype).itemsize
+  lhs_bits = jax.dtypes.itemsize_bits(lhs_dtype)
+  lhs_bytes = dims.size_m * dims.size_k * lhs_bits // 8
   if cfgs.lhs_cfgs.has_scale and cfgs.lhs_cfgs.is_row_scale:
     lhs_bytes += dims.size_m * fp32_bytes
 
-  rhs_size = dims.size_group * dims.size_k * dims.size_n
+  rhs_k = dims.size_k
+  if cfgs.rhs_cfgs.is_octaquant and cfgs.rhs_cfgs.octaquant_k_total is not None:
+    rhs_k = cfgs.rhs_cfgs.octaquant_k_total
+  rhs_size = dims.size_group * rhs_k * dims.size_n
   rhs_bytes = rhs_size * rhs_bits // 8
+  if cfgs.rhs_cfgs.is_octaquant:
+    rhs_bytes += dims.size_group * dims.size_n * fp32_bytes
   if cfgs.rhs_cfgs.has_scale:
-    num_quant_blocks = pl.cdiv(dims.size_k, cfgs.rhs_cfgs.quant_block_size)  # pyrefly: ignore[no-matching-overload]
-    rhs_bytes += dims.size_group * num_quant_blocks * dims.size_n * fp32_bytes
+    if cfgs.rhs_cfgs.is_block_scaled:
+      assert cfgs.rhs_cfgs.scale_rows is not None
+      rhs_bytes += dims.size_group * cfgs.rhs_cfgs.scale_rows * dims.size_n
+    else:
+      num_quant_blocks = pl.cdiv(dims.size_k, cfgs.rhs_cfgs.quant_block_size)  # pyrefly: ignore[no-matching-overload]
+      rhs_bytes += dims.size_group * num_quant_blocks * dims.size_n * fp32_bytes
   elif cfgs.rhs_contract_dequant:
     rhs_bytes += dims.size_group * dims.size_k * fp32_bytes
   if cfgs.rhs_cfgs.has_bias:
@@ -2541,6 +2745,10 @@ def get_scope_name(cfgs: GmmConfigs) -> str:
     scope_name += "-rhs_vmem_dq"
   if cfgs.rhs_contract_dequant:
     scope_name += "-rhs_cdq"
+  if cfgs.rhs_cfgs.is_octaquant:
+    scope_name += "-octaquant"
+  if cfgs.rotation is not None:
+    scope_name += f"-rot_{cfgs.rotation}"
   return scope_name
 
 
@@ -2571,6 +2779,11 @@ def make_gmm_configs(
     dequant_rhs_in_vmem: bool = False,
     rhs_contract_scale: jax.Array | None = None,
     rhs_dequant_dtype: jax.typing.DTypeLike | None = None,
+    rotation: str | None = None,
+    octaquant_inv_col_scale: jax.Array | None = None,
+    octaquant_k_fp8: int | None = None,
+    octaquant_hadamard_on_fp8_subchannels: bool = False,
+    octaquant_fp8_residual_k: int = 0,
 ):
   """Fills the GMM config for the GMM kernel."""
   _validate_lhs_quant_block_size(
@@ -2582,6 +2795,13 @@ def make_gmm_configs(
     )
   if dequant_rhs_in_vmem and rhs_scale is None:
     raise ValueError("dequant_rhs_in_vmem=True requires rhs_scale.")
+  is_octaquant = octaquant_inv_col_scale is not None
+  if not is_octaquant and (
+      octaquant_k_fp8 is not None
+      or octaquant_hadamard_on_fp8_subchannels
+      or octaquant_fp8_residual_k != 0
+  ):
+    raise ValueError("OctaQuant options require octaquant_inv_col_scale.")
   packing_factor = get_packing_factor(rhs.dtype, rhs_quant_dtype)
 
   dims = validate_inputs(
@@ -2599,17 +2819,56 @@ def make_gmm_configs(
       lhs_quant_dtype=lhs_quant_dtype,
       packing_factor=packing_factor,
       out_dtype=out_dtype,
+      octaquant_inv_col_scale=octaquant_inv_col_scale,
+      octaquant_k_fp8=octaquant_k_fp8,
+      octaquant_hadamard_on_fp8_subchannels=octaquant_hadamard_on_fp8_subchannels,
+      octaquant_fp8_residual_k=octaquant_fp8_residual_k,
+      rotation=rotation,
   )
 
+  rhs_is_block_scaled = is_block_scaled_scale(rhs_scale)
+  if rotation is not None and not is_octaquant:
+    if not rhs_is_block_scaled:
+      raise ValueError(
+          "rotation requires block-scaled (float8_e8m0fnu) rhs_scale."
+      )
+    block_scaled.check_rotation(rotation, dims.size_k)
+  if rhs_is_block_scaled and (
+      dequant_rhs_in_vmem
+      or rhs_contract_scale is not None
+      or lhs_quant_block_size is not None
+      or lhs_f32_scale
+      or lhs_hoist_quant
+  ):
+    raise ValueError(
+        "Block-scaled matmul is not compatible with dequant_rhs_in_vmem,"
+        " rhs_contract_scale, lhs_quant_block_size, lhs_f32_scale, or"
+        " lhs_hoist_quant."
+    )
   if rhs_scale is not None:
     has_scale = True
     rhs_quant_dtype = rhs_quant_dtype or rhs.dtype
-    num_blocks = rhs_scale.shape[1]
-    block_size = dims.size_k // num_blocks
+    if rhs_is_block_scaled:
+      block_size = None
+      scale_rows = rhs_scale.shape[1]
+    else:
+      num_blocks = rhs_scale.shape[1]
+      block_size = dims.size_k // num_blocks
+      scale_rows = None
   else:
     has_scale = False
     block_size = dims.size_k
+    scale_rows = None
 
+  resolved_octaquant_k_fp8 = None
+  if is_octaquant:
+    resolved_octaquant_k_fp8 = block_scaled.octaquant_layout(
+        dims.size_k,
+        k_fp8=octaquant_k_fp8,
+        rotation=rotation,
+        hadamard_on_fp8_subchannels=octaquant_hadamard_on_fp8_subchannels,
+        fp8_residual_k=octaquant_fp8_residual_k,
+    ).k_fp8
   rhs_cfgs = InputConfigs(
       quant_dtype=rhs_quant_dtype,
       quant_block_size=block_size,
@@ -2618,6 +2877,11 @@ def make_gmm_configs(
       has_scale=has_scale,
       is_transposed=transpose_rhs,
       dequant_in_vmem=dequant_rhs_in_vmem,
+      is_block_scaled=rhs_is_block_scaled,
+      scale_rows=scale_rows,
+      is_octaquant=is_octaquant,
+      octaquant_k_total=rhs.shape[1] if is_octaquant else None,
+      octaquant_k_fp8=resolved_octaquant_k_fp8,
   )
 
   if (
@@ -2630,7 +2894,15 @@ def make_gmm_configs(
 
   lhs_is_8bit_or_less = jax.dtypes.itemsize_bits(lhs.dtype) <= 8
   lhs_q_dtype = None
-  if maybe_quantize_lhs and rhs_cfgs.should_dequantize_after_matmul:
+  if rhs_cfgs.is_octaquant:
+    lhs_q_dtype = jnp.dtype(jnp.float4_e2m1fn)
+  elif rhs_cfgs.is_block_scaled:
+    lhs_q_dtype = (
+        jnp.dtype(lhs_quant_dtype)
+        if lhs_quant_dtype is not None
+        else jnp.dtype(rhs.dtype)
+    )
+  elif maybe_quantize_lhs and rhs_cfgs.should_dequantize_after_matmul:
     if lhs_quant_dtype is not None:
       lhs_q_dtype = jnp.dtype(lhs_quant_dtype)
     else:
@@ -2759,7 +3031,7 @@ def make_gmm_configs(
     out_dtype = lhs.dtype
 
   if acc_dtype is None:
-    if lhs_cfgs.quant_dtype is None:
+    if lhs_cfgs.quant_dtype is None or rhs_cfgs.is_block_scaled:
       acc_dtype = jnp.float32.dtype
     else:
       # Input quantization requires elementwise ops which can put pressure on
@@ -2782,12 +3054,14 @@ def make_gmm_configs(
             is_out_fused=is_out_fused,
             rhs_dequant_dtype=resolved_rhs_dequant_dtype,
             has_rhs_contract_scale=rhs_contract_dequant,
+            rotation=rotation,
         )
     )
 
   if (
       (dequant_rhs_in_vmem or rhs_cfgs.should_dequantize_before_matmul)
       and rhs_scale is not None
+      and block_size is not None
       and rhs_scale.shape[1] > 1
       and tiles.tile_k % block_size != 0
       and block_size % tiles.tile_k != 0
@@ -2817,6 +3091,34 @@ def make_gmm_configs(
           f"lhs_quant_block_size={lhs_quant_block_size} exceeds tile_k="
           f"{tiles.tile_k} with size_k={dims.size_k}; got {tiles=}, {dims=}."
       )
+
+  if rhs_cfgs.is_block_scaled:
+    assert lhs_q_dtype is not None
+    if rhs_cfgs.is_octaquant:
+      if tiles.tile_k != dims.size_k:
+        raise ValueError(
+            "OctaQuant requires a single K tile (tile_k == size_k); got"
+            f" tile_k={tiles.tile_k}, size_k={dims.size_k}."
+        )
+      num_lanes = pltpu.get_tpu_info().num_lanes
+      if tiles.tile_n % num_lanes != 0:
+        raise ValueError(
+            f"OctaQuant tile_n ({tiles.tile_n}) must be a multiple of num_lanes"
+            f" ({num_lanes})."
+        )
+    else:
+      block_scaled.check_tile_k(tiles.tile_k, dims.size_k, lhs_q_dtype)
+    tpu_info = pltpu.get_tpu_info()
+    min_bucket = max(
+        tpu_info.get_sublane_tiling(lhs.dtype), tpu_info.num_sublanes
+    )
+    if tiles.bucket_base <= 0 or tiles.bucket_base % min_bucket != 0:
+      raise ValueError(
+          f"Block-scaled bucket_base ({tiles.bucket_base}) must be a positive"
+          f" multiple of {min_bucket}."
+      )
+    if rotation is not None and not rhs_cfgs.is_octaquant:
+      block_scaled.check_rotation(rotation, tiles.tile_k)
 
   if rhs_contract_dequant:
     num_lanes = pltpu.get_tpu_info().num_lanes
@@ -2848,6 +3150,10 @@ def make_gmm_configs(
       dequant_rhs_in_vmem=bool(dequant_rhs_in_vmem),
       rhs_contract_dequant=rhs_contract_dequant,
       rhs_dequant_dtype=resolved_rhs_dequant_dtype,
+      rotation=rotation,
+      octaquant_k_fp8=octaquant_k_fp8,
+      octaquant_hadamard_on_fp8_subchannels=octaquant_hadamard_on_fp8_subchannels,
+      octaquant_fp8_residual_k=octaquant_fp8_residual_k,
   )
 
 
@@ -2867,11 +3173,41 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
       continue
     if key == "rhs_dequant_dtype" and cfgs.rhs_dequant_dtype is None:
       continue
+    if key == "rotation" and cfgs.rotation is None:
+      continue
+    if key == "octaquant_k_fp8" and cfgs.octaquant_k_fp8 is None:
+      continue
+    if (
+        key == "octaquant_hadamard_on_fp8_subchannels"
+        and not cfgs.octaquant_hadamard_on_fp8_subchannels
+    ):
+      continue
+    if key == "octaquant_fp8_residual_k" and cfgs.octaquant_fp8_residual_k == 0:
+      continue
     if key in ("lhs_cfgs.is_row_scale", "rhs_cfgs.is_row_scale") and not val:
       continue
     if (
-        key in ("lhs_cfgs.dequant_in_vmem", "rhs_cfgs.dequant_in_vmem")
+        key in (
+            "lhs_cfgs.dequant_in_vmem",
+            "rhs_cfgs.dequant_in_vmem",
+            "lhs_cfgs.is_block_scaled",
+            "rhs_cfgs.is_block_scaled",
+            "lhs_cfgs.is_octaquant",
+            "rhs_cfgs.is_octaquant",
+        )
         and not val
+    ):
+      continue
+    if (
+        key in (
+            "lhs_cfgs.scale_rows",
+            "rhs_cfgs.scale_rows",
+            "lhs_cfgs.octaquant_k_total",
+            "rhs_cfgs.octaquant_k_total",
+            "lhs_cfgs.octaquant_k_fp8",
+            "rhs_cfgs.octaquant_k_fp8",
+        )
+        and val is None
     ):
       continue
     if not isinstance(val, str | int | float):
@@ -2898,6 +3234,10 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "lhs_hoist_quant",
         "dequant_rhs_in_vmem",
         "rhs_dequant_dtype",
+        "rotation",
+        "octaquant_k_fp8",
+        "octaquant_hadamard_on_fp8_subchannels",
+        "octaquant_fp8_residual_k",
     ]
 )
 def gmm_v2(
@@ -2927,6 +3267,11 @@ def gmm_v2(
     dequant_rhs_in_vmem: bool = False,
     rhs_contract_scale: jax.Array | None = None,  # [size_group, 1, size_k]
     rhs_dequant_dtype: jax.typing.DTypeLike | None = None,
+    rotation: str | None = None,
+    octaquant_inv_col_scale: jax.Array | None = None,
+    octaquant_k_fp8: int | None = None,
+    octaquant_hadamard_on_fp8_subchannels: bool = False,
+    octaquant_fp8_residual_k: int = 0,
     fusion_spec: GmmFusionSpecProtocol | None = None,
 ) -> jax.Array:
   """GMM kernel implemented with emit_pipeline.
@@ -2944,11 +3289,11 @@ def gmm_v2(
     rhs_scale: The rhs scale of shape [size_group, num_blocks, 1, out_size].
     rhs_bias: The rhs bias of shape [size_group, 1, out_size].
     group_offset: Optional. The group offset of shape [1,].
-    lhs_scale: Optional per-tensor `[1, 1]` or per-row (`[size_m]` or
-      `[size_m, 1]`) scale. When `maybe_quantize_lhs` quantizes an unquantized
-      `lhs`, `lhs_scale` calibrates `lhs` and scales the matmul output back.
-      When `lhs` is already 8-bit or `maybe_quantize_lhs=False`, `lhs_scale`
-      scales the matmul output directly before `rhs_bias` / `partial_sum`.
+    lhs_scale: Optional per-tensor `[1, 1]` or per-row (`[size_m]` or `[size_m,
+      1]`) scale. When `maybe_quantize_lhs` quantizes an unquantized `lhs`,
+      `lhs_scale` calibrates `lhs` and scales the matmul output back. When `lhs`
+      is already 8-bit or `maybe_quantize_lhs=False`, `lhs_scale` scales the
+      matmul output directly before `rhs_bias` / `partial_sum`.
     partial_sum: Optional. Partial sums of shape [size_m, size_n], added to the
       matmul result inside the kernel (after rhs_bias). This avoids a separate
       HBM round-trip when a GMM is accumulated in chunks, e.g. along k. Must
@@ -2977,13 +3322,13 @@ def gmm_v2(
     dequant_rhs_in_vmem: If True, stream quantized `rhs` and `rhs_scale` into
       VMEM and dequantize to `rhs_dequant_dtype` (default `lhs.dtype`) before
       performing an unquantized MXU matmul. The MXU sees exactly the weights of
-      dequantizing in HBM,
-      `(rhs.astype(float32) * rhs_scale).astype(rhs_dequant_dtype)` (e.g. for
-      fake-quant training), and the output matches a `gmm_v2` call on those
-      weights bit-for-bit at the same tiling when `tile_k <= size_k`. Slower
-      than post-matmul scaling (`maybe_quantize_lhs=False`), which applies
-      `rhs_scale` in `float32` after the matmul without rounding the
-      dequantized weights; prefer that unless bit-exact parity is needed.
+      dequantizing in HBM, `(rhs.astype(float32) *
+      rhs_scale).astype(rhs_dequant_dtype)` (e.g. for fake-quant training), and
+      the output matches a `gmm_v2` call on those weights bit-for-bit at the
+      same tiling when `tile_k <= size_k`. Slower than post-matmul scaling
+      (`maybe_quantize_lhs=False`), which applies `rhs_scale` in `float32` after
+      the matmul without rounding the dequantized weights; prefer that unless
+      bit-exact parity is needed.
     rhs_contract_scale: Optional `[size_group, 1, size_k]` contraction-axis
       scale for float8 `rhs` codes `[size_group, size_n, size_k]` with
       `transpose_rhs=True`. Dequantizes `[mxu_size, tile_k]` strips in VMEM
@@ -2992,6 +3337,22 @@ def gmm_v2(
     rhs_dequant_dtype: Optional target floating-point dtype for VMEM weight
       dequantization with `rhs_contract_scale` or `dequant_rhs_in_vmem=True`
       (`None` defaults to `lhs.dtype`).
+    rotation: Optional named 32-way Hadamard rotation in
+      `block_scaled.ROTATIONS` applied in-tile to `lhs` before block-scaled
+      quantization (requires `rhs` quantized with the same `rotation` and
+      block-scaled `rhs_scale`). Defaults to `None` (unrotated); note that
+      `block_scaled.quantize_octaquant` and `block_scaled.OctaQuantArray`
+      default to `rotation="octahad32"`, so direct `gmm_v2` callers passing
+      default-quantized OctaQuant weights must pass `rotation="octahad32"`.
+    octaquant_inv_col_scale: Optional `[size_group, 1, size_n]` `float32`
+      inverse column scales enabling OctaQuant 4.25-bit matmul (with `rhs` of
+      shape `[size_group, k_total, size_n]` and `float8_e8m0fnu` `rhs_scale`).
+      Pass `rotation` matching how the weights were prepared (defaults to
+      `None` here, not `"octahad32"`).
+    octaquant_k_fp8: Optional FP8 subchannel count for OctaQuant.
+    octaquant_hadamard_on_fp8_subchannels: Whether OctaQuant rotates FP8
+      subchannels as well.
+    octaquant_fp8_residual_k: Optional FP8 residual width for OctaQuant.
     fusion_spec: Optional `GmmFusionSpec` describing fused prologue/epilogue
       functions when invoked via `@op.fuse`.
 
@@ -3015,6 +3376,10 @@ def gmm_v2(
   )
 
   size_lhs_sublane = _get_lhs_sublane_size(lhs.dtype, size_m)
+  if is_block_scaled_scale(rhs_scale) and size_m > 0:
+    size_lhs_sublane = max(
+        size_lhs_sublane, tpu_info.get_sublane_tiling(lhs.dtype)
+    )
   padded_size_m = align_to(size_m, size_lhs_sublane) if size_m > 0 else size_m
   if padded_size_m != size_m:
     if fusion_spec is not None and (
@@ -3026,9 +3391,7 @@ def gmm_v2(
       )
     lhs = jnp.pad(lhs, ((0, padded_size_m - size_m), (0, 0)))
     if partial_sum is not None:
-      partial_sum = jnp.pad(
-          partial_sum, ((0, padded_size_m - size_m), (0, 0))
-      )
+      partial_sum = jnp.pad(partial_sum, ((0, padded_size_m - size_m), (0, 0)))
     if is_row_lhs_scale:
       assert lhs_scale is not None
       scale_pad = ((0, padded_size_m - size_m),) + ((0, 0),) * (
@@ -3041,6 +3404,8 @@ def gmm_v2(
   if vmem_limit_bytes is None:
     vmem_limit_bytes = int(tpu_info.vmem_capacity_bytes * 0.9)
 
+  if octaquant_inv_col_scale is not None and fusion_spec is not None:
+    raise NotImplementedError("OctaQuant is not supported with fusion_spec.")
   cfgs = make_gmm_configs(
       lhs,
       rhs,
@@ -3067,6 +3432,11 @@ def gmm_v2(
       dequant_rhs_in_vmem=dequant_rhs_in_vmem,
       rhs_contract_scale=rhs_contract_scale,
       rhs_dequant_dtype=rhs_dequant_dtype,
+      rotation=rotation,
+      octaquant_inv_col_scale=octaquant_inv_col_scale,
+      octaquant_k_fp8=octaquant_k_fp8,
+      octaquant_hadamard_on_fp8_subchannels=octaquant_hadamard_on_fp8_subchannels,
+      octaquant_fp8_residual_k=octaquant_fp8_residual_k,
   )
   dims = cfgs.dims
   tiles = cfgs.tiles
@@ -3087,6 +3457,23 @@ def gmm_v2(
     rhs_scale = rhs_contract_scale.reshape(
         dims.size_group, 1, dims.size_k
     ).astype(jnp.float32)
+  elif cfgs.rhs_cfgs.is_block_scaled:
+    assert rhs_scale is not None
+    if rhs_scale.ndim == 4:
+      rhs_scale = rhs_scale[:, :, 0, :]
+    # Pad trailing scale rows with 2^0 (0x7F in float8_e8m0fnu) so partial tail
+    # K tiles cannot read past `rhs_scale` and pick up 0xFF (NaN) with
+    # `disable_bounds_checks=True`.
+    target_scale_rows = (
+        pl.cdiv(dims.size_k, tiles.tile_k) * cfgs.scale_rows_per_tile_k
+    )
+    if rhs_scale.shape[1] < target_scale_rows:
+      pad_rows = target_scale_rows - rhs_scale.shape[1]
+      u8 = jax.lax.bitcast_convert_type(rhs_scale, jnp.uint8)
+      u8 = jnp.pad(
+          u8, ((0, 0), (0, pad_rows), (0, 0)), constant_values=jnp.uint8(127)
+      )
+      rhs_scale = jax.lax.bitcast_convert_type(u8, jnp.float8_e8m0fnu)
   elif rhs_scale is not None:
     rhs_scale = rhs_scale.astype(jnp.float32)
     aligned_b = align_to(rhs_scale.shape[1], cfgs.num_quant_blocks_per_tile_k)
@@ -3120,7 +3507,12 @@ def gmm_v2(
     )
   else:
     lhs_in = LhsRef(value=lhs, scale=lhs_scale)
-    rhs_weights = WeightsRef(weight=rhs, scale=rhs_scale, bias=rhs_bias)
+    rhs_weights = WeightsRef(
+        weight=rhs,
+        scale=rhs_scale,
+        bias=rhs_bias,
+        inv_col_scale=octaquant_inv_col_scale,
+    )
     out_fusion_input_values: OutFusionInputRefs = ()
     out_init = raw_out_type
     partial_out_shape = pltpu.VMEM(

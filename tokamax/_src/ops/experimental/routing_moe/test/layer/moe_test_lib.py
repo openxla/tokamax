@@ -229,6 +229,28 @@ def _shard_abstract_inputs(
   )
 
 
+def _block_scaled_lhs_dtypes(
+    shape: helper_shapes.MoEShape, plan: moe_plan_lib.RoutingMoEPlan | None
+) -> tuple[jnp.dtype | None, jnp.dtype | None]:
+  """Extracts `(w1_lhs_dtype, w2_lhs_dtype)` for block-scaled FP4 weights."""
+  if not shape.w_block_scaled or shape.w_dtype != jnp.dtype(jnp.float4_e2m1fn):
+    return None, None
+  gmm_plan = None if plan is None else plan.gmm_plan
+  if gmm_plan is None:
+    return None, None
+  w1_lhs = (
+      None
+      if gmm_plan.matmul_dtype is None
+      else jnp.dtype(gmm_plan.matmul_dtype)
+  )
+  w2_lhs = (
+      None
+      if gmm_plan.w2_matmul_dtype is None
+      else jnp.dtype(gmm_plan.w2_matmul_dtype)
+  )
+  return w1_lhs, w2_lhs
+
+
 def _make_case_inputs(
     shape: helper_shapes.MoEShape,
     num_tokens: int,
@@ -236,6 +258,8 @@ def _make_case_inputs(
     *,
     seed: int,
     max_to_mean_load: float = 1.0,
+    w1_lhs_dtype: jnp.dtype | None = None,
+    w2_lhs_dtype: jnp.dtype | None = None,
 ) -> tuple[helper_inputs.MoEInputs, helper_inputs.MoEInputs]:
   """Generates `(raw, for_shard)` layer inputs for `shape` and `layout`."""
   if layout.fold_shared_expert and (
@@ -266,7 +290,12 @@ def _make_case_inputs(
     )
     return quantized, quantized
 
-  raw = base.quantize(shape.w_dtype, block_scaled=True)
+  raw = base.quantize(
+      shape.w_dtype,
+      block_scaled=True,
+      w1_lhs_dtype=w1_lhs_dtype,
+      w2_lhs_dtype=w2_lhs_dtype,
+  )
   # Each TP shard of w2 quantizes and pads its K-dimension scale rows locally.
   if w2_shards == 1 and shared_shards == 1:
     return raw, raw
@@ -275,6 +304,8 @@ def _make_case_inputs(
       block_scaled=True,
       w2_k_shards=w2_shards,
       shared_w2_k_shards=shared_shards,
+      w1_lhs_dtype=w1_lhs_dtype,
+      w2_lhs_dtype=w2_lhs_dtype,
   )
   return raw, for_shard
 
@@ -292,12 +323,22 @@ def _shared_expert_local(
     use_sp: bool,
     activation: str,
     reduce_output: bool,
+    w1_lhs_dtype: jnp.dtype | None = None,
+    w2_lhs_dtype: jnp.dtype | None = None,
 ) -> jax.Array:
   """Computes the shared expert on one shard and optionally reduces it."""
   # Under SP, the weights are replicated, so `out` is final for local tokens.
   # Otherwise, they are TP-sharded and `out` is partial over all tokens.
   out = helper_reference.shared_expert(
-      x, w1, w2, w1_scale, w2_scale, w_gate, activation=activation
+      x,
+      w1,
+      w2,
+      w1_scale,
+      w2_scale,
+      w_gate,
+      activation=activation,
+      w1_lhs_dtype=w1_lhs_dtype,
+      w2_lhs_dtype=w2_lhs_dtype,
   )
   if use_sp or not reduce_output:
     return out
@@ -311,6 +352,8 @@ def _shared_expert(
     layout: WeightLayout,
     activation: str,
     reduce_output: bool,
+    w1_lhs_dtype: jnp.dtype | None = None,
+    w2_lhs_dtype: jnp.dtype | None = None,
 ) -> jax.Array:
   """Computes the shared expert output on `mesh`."""
   assert moe.w1_shared is not None
@@ -343,6 +386,8 @@ def _shared_expert(
           use_sp=layout.use_sp,
           activation=activation,
           reduce_output=reduce_output,
+          w1_lhs_dtype=w1_lhs_dtype,
+          w2_lhs_dtype=w2_lhs_dtype,
       ),
       mesh=mesh,
       in_specs=(
@@ -490,12 +535,15 @@ def _run_moe(
 
   shared_out = None
   if moe.w1_shared is not None:
+    w1_lhs_dtype, w2_lhs_dtype = _block_scaled_lhs_dtypes(shape, plan)
     shared_out = _shared_expert(
         moe,
         mesh=mesh,
         layout=layout,
         activation=shape.activation,
         reduce_output=reduce_output,
+        w1_lhs_dtype=w1_lhs_dtype,
+        w2_lhs_dtype=w2_lhs_dtype,
     )
   # Under SP, the shared output is already final, so add it after reducing the
   # routed output. Otherwise, add it before `_reduce` so unreduced outputs
@@ -610,12 +658,15 @@ class MoECase:
           actual.shape[0], padded_ratio, prefix=padded_prefix
       )
       assert bool(jnp.all(actual[~active] == 0))
+    w1_lhs_dtype, w2_lhs_dtype = _block_scaled_lhs_dtypes(self.shape, plan)
     expected = helper_reference.reference_moe(
         self.raw,
         self.shape,
         fold_shared_expert=self.layout.fold_shared_expert,
         padded_ratio=padded_ratio,
         padded_prefix=padded_prefix,
+        w1_lhs_dtype=w1_lhs_dtype,
+        w2_lhs_dtype=w2_lhs_dtype,
     )
     is_scatter_quant = (
         plan is not None
@@ -624,6 +675,11 @@ class MoECase:
     )
     is_quant = self.shape.w_dtype is not None or is_scatter_quant
     if self.shape.w_block_scaled and self.shape.w_dtype == jnp.dtype(
+        jnp.float4_e2m1fn
+    ):
+      fp4 = jnp.dtype(jnp.float4_e2m1fn)
+      rtol = 0.35 if fp4 in (w1_lhs_dtype, w2_lhs_dtype) else 0.15
+    elif self.shape.w_block_scaled and self.shape.w_dtype == jnp.dtype(
         jnp.float8_e5m2
     ):
       rtol = 1.2e-1
@@ -660,12 +716,15 @@ class MoECase:
         intermediate_size=case.local_intermediate_size * layout.sharding.tp,
     )
     mesh = helper_inputs.make_mesh(layout.sharding)
+    w1_lhs_dtype, w2_lhs_dtype = _block_scaled_lhs_dtypes(aligned, plan)
     raw, for_shard = _make_case_inputs(
         aligned,
         case.num_tokens,
         layout,
         seed=seed,
         max_to_mean_load=case.max_to_mean_load,
+        w1_lhs_dtype=w1_lhs_dtype,
+        w2_lhs_dtype=w2_lhs_dtype,
     )
     sharded = jax.block_until_ready(_shard_inputs(for_shard, mesh, layout))
     return cls(

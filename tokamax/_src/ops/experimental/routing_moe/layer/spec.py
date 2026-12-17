@@ -19,6 +19,7 @@ import math
 from typing import Self
 
 from jax import sharding
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 
@@ -191,6 +192,9 @@ class RoutingMoESpec:
   tp_axis: tuple[str, ...]
   use_sp: bool
   reduce_output: bool
+  # Optional named 32-way Hadamard rotations for block-scaled `w1` and `w2`.
+  w1_rotation: str | None
+  w2_rotation: str | None
 
   def __post_init__(self) -> None:
     _validate_axes(self.mesh, self.ep_axis, self.tp_axis)
@@ -203,6 +207,21 @@ class RoutingMoESpec:
         tp_size=self.tp_size,
         num_gather_shards=self.num_gather_shards,
     )
+    for name, rot, w, local_k in (
+        ("w1_rotation", self.w1_rotation, self.w1, self.w1.in_size),
+        (
+            "w2_rotation",
+            self.w2_rotation,
+            self.w2,
+            self.w2.in_size // self.tp_size,
+        ),
+    ):
+      if rot is not None:
+        if not isinstance(w.quant, tensor_spec.BlockScaledQuantSpec):
+          raise ValueError(
+              f"{name} requires BlockScaledQuantSpec weights. Got {w.quant}."
+          )
+        block_scaled.check_rotation(rot, local_k)
 
   @classmethod
   def create(
@@ -218,6 +237,8 @@ class RoutingMoESpec:
       tp_axis: tensor_spec.AxisSpec,
       use_sp: bool,
       reduce_output: bool,
+      w1_rotation: str | None = None,
+      w2_rotation: str | None = None,
   ) -> Self:
     """Normalizes mesh and axis specs into a validated `RoutingMoESpec`."""
     return cls(
@@ -231,6 +252,8 @@ class RoutingMoESpec:
         tp_axis=tensor_spec.normalize_axis(tp_axis),
         use_sp=use_sp,
         reduce_output=reduce_output,
+        w1_rotation=w1_rotation,
+        w2_rotation=w2_rotation,
     )
 
   @property

@@ -19,6 +19,7 @@ import dataclasses
 from absl.testing import absltest
 import jax
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
@@ -70,6 +71,8 @@ def _make_spec(
       fuse_act="silu" if with_down else None,
       size_ep=1,
       size_row_group=routed_rows,
+      rotation=None,
+      w2_rotation=None,
   )
 
 
@@ -185,9 +188,10 @@ def _e8m0(shape: tuple[int, ...]) -> jax.Array:
 class BlockScaledWeightSpecTest(absltest.TestCase):
 
   def test_scale_shape_and_dtype(self):
-    w = _block_scaled_weight_spec(scale_rows=64, dtype=jnp.float8_e5m2)
-    self.assertEqual(w.scale_dtype, jnp.dtype(jnp.float8_e8m0fnu))
-    self.assertEqual(w.scale_shape, (4, 64, 64))
+    for dtype in (jnp.float8_e5m2, jnp.float4_e2m1fn):
+      w = _block_scaled_weight_spec(scale_rows=64, dtype=dtype)
+      self.assertEqual(w.scale_dtype, jnp.dtype(jnp.float8_e8m0fnu))
+      self.assertEqual(w.scale_shape, (4, 64, 64))
 
   def test_rejects_non_positive_scale_rows(self):
     for bad_rows in (0, -4):
@@ -231,6 +235,30 @@ class BlockScaledWeightSpecTest(absltest.TestCase):
     weight = jnp.zeros((4, 512, 64), dtype=jnp.float8_e4m3fn)
     with self.assertRaisesRegex(ValueError, "must be 3D .* or 4D"):
       arg.SingleWeightWrapper.create(weight, _e8m0((4, 64)))
+
+  def test_routing_gmm_spec_rotation_validation(self):
+    if not block_scaled.is_available():
+      self.skipTest("Block-scaled matmul is not available in this build.")
+    base = _make_spec(8, with_down=False)
+    with self.assertRaisesRegex(ValueError, "w2_rotation requires w2"):
+      dataclasses.replace(base, w2_rotation="had32")
+    with self.assertRaisesRegex(ValueError, "BlockScaledQuantSpec"):
+      dataclasses.replace(base, rotation="had32")
+    bs_w = dataclasses.replace(
+        base.w,
+        in_size=256,
+        quant=spec.BlockScaledQuantSpec(scale_rows=64),
+    )
+    bs_x = dataclasses.replace(base.x, col_size=256)
+    with self.assertRaisesRegex(ValueError, "positive multiple of 512"):
+      dataclasses.replace(base, x=bs_x, w=bs_w, rotation="had32")
+    valid_w = dataclasses.replace(
+        base.w, quant=spec.BlockScaledQuantSpec(scale_rows=192)
+    )
+    self.assertEqual(
+        dataclasses.replace(base, w=valid_w, rotation="had32").rotation,
+        "had32",
+    )
 
 
 def _e4m3_quant() -> spec.SubchannelQuantSpec:
@@ -338,7 +366,6 @@ class E4m3SubchannelWeightWrapperTest(absltest.TestCase):
           global_scale=_global_scale(),
           quant=quant,
       )
-
 
 if __name__ == "__main__":
   absltest.main()

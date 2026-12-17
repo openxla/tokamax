@@ -26,6 +26,7 @@ from absl.testing import parameterized
 import jax
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
@@ -320,6 +321,46 @@ class PlanValidationTest(parameterized.TestCase):
     resolved = _resolve(64, 1024)
     with self.assertRaisesRegex(ValueError, regex):
       dataclasses.replace(resolved, **updates)
+
+  def test_rotation_aligns_auto_tile_rows_to_128(self):
+    if not block_scaled.is_available():
+      self.skipTest("Block-scaled matmul is not available in this build.")
+    tpu_8t = _tpu_info(pltpu.ChipVersion.TPU_8T)
+    rot_128 = dataclasses.replace(_make_spec(128, 1024), rotation="had32")
+    self.assertEqual(
+        pack_plan.ResolvedInputPackPlan.create(
+            None, spec=rot_128, tpu_info=tpu_8t
+        ).tile_rows,
+        128,
+    )
+    rot_256 = dataclasses.replace(_make_spec(256, 1024), rotation="had32")
+    self.assertEqual(
+        pack_plan.ResolvedInputPackPlan.create(
+            None, spec=rot_256, tpu_info=tpu_8t
+        ).tile_rows,
+        128,
+    )
+    rot_64 = dataclasses.replace(_make_spec(64, 1024), rotation="had32")
+    self.assertEqual(
+        pack_plan.ResolvedInputPackPlan.create(
+            None, spec=rot_64, tpu_info=tpu_8t
+        ).tile_rows,
+        64,
+    )
+    rot_512 = dataclasses.replace(_make_spec(512, 1024), rotation="had32")
+    self.assertEqual(
+        pack_plan.ResolvedInputPackPlan.create(
+            None, spec=rot_512, tpu_info=tpu_8t
+        ).tile_rows,
+        256,
+    )
+    rot_768 = dataclasses.replace(_make_spec(768, 1024), rotation="had32")
+    self.assertEqual(
+        pack_plan.ResolvedInputPackPlan.create(
+            None, spec=rot_768, tpu_info=tpu_8t
+        ).tile_rows,
+        384,
+    )
 
 
 if __name__ == "__main__":
