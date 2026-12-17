@@ -33,6 +33,9 @@ _Config = TypeVar("_Config")
 
 AbstractArray = jax.ShapeDtypeStruct | jax.core.ShapedArray | np.ndarray
 
+# Canonical sm_scale for the autotuning cache key and arg specs.
+SM_SCALE = 1.0
+
 
 def _validate_head_dims(
     head_dim: int, kv_head_dim: int, keys_dtype: Any
@@ -273,3 +276,9 @@ class BatchedRpa(op.Op[Any, Any, None, _Config, Any]):
     if return_lse:
       return (ref_res[0], ref_res[1], ref_res[2]), None
     return (ref_res[0], ref_res[1]), None
+
+  @override
+  def _get_autotuning_cache_key(self, ba: op.BoundArguments) -> Any:
+    return super()._get_autotuning_cache_key(
+        ba.replace(arguments={**ba.arguments, "sm_scale": SM_SCALE})
+    )
