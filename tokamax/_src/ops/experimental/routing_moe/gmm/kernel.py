@@ -21,6 +21,7 @@ outside of the kernel to be consolidated here without scavenging other modules.
 
 import dataclasses
 import functools
+from typing import Any
 
 import jax
 from jax.experimental import pallas as pl
@@ -108,6 +109,41 @@ def _prepare_kernel_args(
   return metadata_ref, inputs, out
 
 
+def _prefetch_weights(
+    metadata_ref: metadata.MetadataRef[jax.Array],
+    w: data_ref.WeightRef[jax.Array],
+    w2: data_ref.WeightRef[jax.Array] | None,
+    *,
+    cfg: config.RoutingGmmConfig,
+) -> tuple[Any, Any]:
+  """Launches async step-0 weight DMAs and returns mutable VMEM/semaphore refs."""
+  vmem_types, sem_types = sram_io.weight_prefetch_out_types(w, w2, cfg)
+  # Cap scoped VMEM to one VREG tile per SMEM input so live VMEM buffers stay
+  # resident across this helper (matches compute_metadata).
+  vreg_bytes = cfg.tpu_info.num_sublanes * cfg.tpu_info.sublane_bytes
+  vmem_limit_bytes = len(jax.tree.leaves(metadata_ref)) * vreg_bytes
+  w2_arg = w2 if cfg.plan.prefetch_w2 else None
+  w_vmem, w_sem = pl.kernel(
+      functools.partial(pipeline.prefetch_weights_kernel, cfg=cfg),
+      mesh=pltpu.TensorCoreMesh(
+          axis_name="core", num_cores=cfg.tpu_info.num_cores
+      ),
+      out_type=(vmem_types, sem_types),
+      compiler_params=pltpu.CompilerParams(
+          vmem_limit_bytes=vmem_limit_bytes,
+          disable_bounds_checks=True,
+      ),
+      name=cfg.prefetch_w_kernel_name,
+  )(metadata_ref, w, w2_arg)
+  w_vmem_refs = jax.tree.map(
+      lambda a: jax.new_ref(a, memory_space=pltpu.VMEM), w_vmem
+  )
+  w_sem_refs = jax.tree.map(
+      lambda s: jax.new_ref(s, memory_space=pltpu.SEMAPHORE), w_sem
+  )
+  return w_vmem_refs, w_sem_refs
+
+
 def _unfused_plans(
     custom_plan: plan.RoutingGmmPlan | None,
     x_spec: tensor_spec.ActivationSpec,
@@ -115,16 +151,26 @@ def _unfused_plans(
   """Returns per-projection custom plans for unfused gate/up and down."""
   if custom_plan is None:
     return None, None
-  w1_plan = custom_plan
+  w1_plan = dataclasses.replace(custom_plan, prefetch_w2=False)
   if x_spec.quant is not None:
     # Dynamic-quant block size only applies to the down projection here.
-    w1_plan = dataclasses.replace(custom_plan, x_quant_block_size=None)
-  # The w2 call reads the gathered `gmm1_res`, so `prefetched_x` is skipped.
-  w2_plan = dataclasses.replace(custom_plan, prefetched_x=None)
+    w1_plan = dataclasses.replace(w1_plan, x_quant_block_size=None)
+  # The w2 call reads the gathered `gmm1_res`, so `prefetched_x` is skipped and
+  # external weight prefetch is disabled so it does not compete with w1 VMEM.
+  w2_plan = dataclasses.replace(
+      custom_plan, prefetched_x=None, prefetched_w=False, prefetch_w2=False
+  )
   return w1_plan, w2_plan
 
 
-@jax.jit(static_argnames=("fuse_act", "out_format", "custom_plan"))
+@jax.jit(
+    static_argnames=(
+        "fuse_act",
+        "out_format",
+        "custom_plan",
+        "allow_auto_prefetch_w",
+    )
+)
 def routing_gmm(
     x: arg.ActivationWrapper[jax.Array],
     w: arg.SingleWeightWrapper[jax.Array],
@@ -138,6 +184,7 @@ def routing_gmm(
     fuse_act: str | None = None,
     out_format: out_format_lib.ActivationFormatLike | None = None,
     custom_plan: plan.RoutingGmmPlan | None = None,
+    allow_auto_prefetch_w: bool = False,
 ) -> arg.ActivationWrapper[jax.Array]:
   """Computes grouped matrix multiplication with pipelined routing.
 
@@ -154,6 +201,9 @@ def routing_gmm(
     out_format: Optional target output format. Defaults to unquantized
       `bfloat16` when `x` is pre-quantized, or `x.spec.dtype` otherwise.
     custom_plan: Optional execution plan overriding heuristic defaults.
+    allow_auto_prefetch_w: Whether heuristic weight prefetching is permitted
+      when `custom_plan.prefetched_w` is unset (e.g. under SP activation
+      all-gather).
 
   Returns:
     Output activation in compact layout.
@@ -194,6 +244,7 @@ def routing_gmm(
       spec=gmm_spec,
       out_format=resolved_out_format,
       tpu_info=tpu_info,
+      allow_auto_prefetch_w=allow_auto_prefetch_w,
   )
   if w2 is not None and not resolved_plan.fuse_up_and_down:
     # Even though plan has resolved to disable up and down fusion, we do not
@@ -210,6 +261,7 @@ def routing_gmm(
         gather=gather,
         fuse_act=fuse_act,
         custom_plan=w1_plan,
+        allow_auto_prefetch_w=allow_auto_prefetch_w,
     )
     return routing_gmm(
         x=gmm1_res,
@@ -246,6 +298,12 @@ def routing_gmm(
   )
   remote = cfg.out.mode == config.RoutingMode.REMOTE
 
+  prefetched_w = (
+      _prefetch_weights(metadata_ref, inputs.w, inputs.w2, cfg=cfg)
+      if cfg.plan.prefetched_w
+      else None
+  )
+
   # Step 4: Call kernel.
   num_cores = cfg.tpu_info.num_cores
   # NOTE: On megacore hardware, this will incur redundant compute. Frture work
@@ -265,5 +323,5 @@ def routing_gmm(
       ),
       name=cfg.kernel_name,
       metadata=cfg.kernel_metadata,
-  )(metadata_ref, inputs)
+  )(metadata_ref, inputs, prefetched_w)
   return arg.ActivationWrapper(data=out_data, scale=None, spec=cfg.out.spec)

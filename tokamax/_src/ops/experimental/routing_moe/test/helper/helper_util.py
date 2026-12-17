@@ -41,7 +41,12 @@ def _tpu_info_and_device_count(
     return extended_tpu_info.get_extended_tpu_info(), jax.device_count()
   if jax.default_backend() not in ("cpu", "tpu"):
     test_case.skipTest("TPU AOT compilation requires CPU or TPU backend.")
-  devices = topologies.get_topology_desc(topology, platform="tpu").devices
+  try:
+    devices = topologies.get_topology_desc(topology, platform="tpu").devices
+  except jax.errors.JaxRuntimeError as e:
+    if "Invalid TPU external name" not in str(e):
+      raise
+    test_case.skipTest(f"{topology} is not supported by this TPU runtime.")
   with jax.set_mesh(jax.sharding.Mesh(np.asarray(devices), ("x",))):
     return extended_tpu_info.get_extended_tpu_info(), len(devices)
 

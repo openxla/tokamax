@@ -18,6 +18,7 @@ from collections.abc import Iterator
 from collections.abc import Sequence
 import dataclasses
 import itertools
+import math
 import re
 from typing import Any
 
@@ -89,6 +90,36 @@ def _with_sharding(tree, mesh: sharding.Mesh, spec: sharding.PartitionSpec):
   return jax.tree.map(
       lambda s: jax.ShapeDtypeStruct(s.shape, s.dtype, sharding=named), tree
   )
+
+
+_HLO_DTYPE_BITS = {
+    "f32": 32,
+    "s32": 32,
+    "u32": 32,
+    "bf16": 16,
+    "f16": 16,
+    "f8e4m3fn": 8,
+    "f8e5m2": 8,
+    "f8e8m0fnu": 8,
+    "s8": 8,
+    "u8": 8,
+    "f4e2m1fn": 4,
+    "s4": 4,
+    "u4": 4,
+}
+
+
+def _hlo_vmem_output_bytes(inst: Any) -> int:
+  """Sums element byte sizes of all `S(1)` VMEM outputs on an HLO op."""
+  rhs = inst.to_string().split(" = ", maxsplit=1)[1]
+  out_shape = rhs.split(" custom-call(", maxsplit=1)[0]
+  total = 0
+  for dtype_name, dims_str in re.findall(
+      r"([a-z0-9]+)\[([0-9,]+)\]\{[^}]*S\(1\)\}", out_shape
+  ):
+    dims = [int(d) for d in dims_str.split(",")]
+    total += math.prod(dims) * _HLO_DTYPE_BITS[dtype_name] // 8
+  return total
 
 
 def _vmem_estimate_for_config(cfg: gmm_config.RoutingGmmConfig) -> int:
@@ -372,10 +403,10 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         custom_plan=custom_plan,
     )
 
-    vmem_bytes_tuple = helper_hlo.extract_tpu_custom_call_vmem_bytes(
-        helper_hlo.hlo_modules(compiled)
-    )
-    self.assertLen(vmem_bytes_tuple, 2)
+    modules = helper_hlo.hlo_modules(compiled)
+    vmem_bytes_tuple = helper_hlo.extract_tpu_custom_call_vmem_bytes(modules)
+    expected_calls = 3 if cfg.plan.prefetched_w else 2
+    self.assertLen(vmem_bytes_tuple, expected_calls)
     meta_calls = [
         (name, nbytes)
         for name, nbytes in vmem_bytes_tuple
@@ -390,6 +421,23 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
     self.assertLen(gmm_calls, 1, msg=f"Calls: {vmem_bytes_tuple}")
     self.assertEqual(meta_calls[0][1], 0)
     _, measured_bytes = gmm_calls[0]
+    if cfg.plan.prefetched_w:
+      prefetch_calls = [
+          (name, nbytes)
+          for name, nbytes in vmem_bytes_tuple
+          if name.startswith(cfg.prefetch_w_kernel_name)
+      ]
+      self.assertLen(prefetch_calls, 1, msg=f"Calls: {vmem_bytes_tuple}")
+      self.assertEqual(prefetch_calls[0][1], 0)
+      prefetch_insts = [
+          inst
+          for inst in helper_hlo.tpu_custom_calls(modules)
+          if inst.name.startswith(cfg.prefetch_w_kernel_name)
+      ]
+      self.assertLen(prefetch_insts, 1)
+      ext_w_bytes = _hlo_vmem_output_bytes(prefetch_insts[0])
+      self.assertGreater(ext_w_bytes, 0, msg=prefetch_insts[0].to_string())
+      measured_bytes += ext_w_bytes
 
     estimated_bytes = _vmem_estimate_for_config(cfg)
     self.assertBetween(
@@ -1097,6 +1145,89 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
     for gmm_inst in gmm_calls:
       self._assert_tile_operands_in_smem(meta_calls[0], gmm_inst)
     self._assert_metadata_vmem(modules, cfg, meta_calls[0])
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="qwen_35_397b_fused_fp8_tpu7x",
+          case=helper_cases.Case(
+              "qwen_35_397b_8192_ep8",
+              helper_shapes.QWEN_35_397B,
+              8192,
+              helper_cases.MoESharding(ep=8),
+          ),
+          topology="tpu7x=2x2x1",
+          fused=True,
+          prefetch_w2=None,
+      ),
+      dict(
+          testcase_name="qwen_35_397b_fused_w1_only_tpu7x",
+          case=helper_cases.Case(
+              "qwen_35_397b_8192_ep8",
+              helper_shapes.QWEN_35_397B,
+              8192,
+              helper_cases.MoESharding(ep=8),
+          ),
+          topology="tpu7x=2x2x1",
+          fused=True,
+          prefetch_w2=False,
+      ),
+      dict(
+          testcase_name="basic_fused_bf16_v6e",
+          case=helper_cases.BASIC_256,
+          topology="v6e=2x2",
+          fused=True,
+          prefetch_w2=None,
+      ),
+      dict(
+          testcase_name="basic_fused_bf16_tpu8t",
+          case=helper_cases.BASIC_256,
+          topology="tpu8t=2x2x1",
+          fused=True,
+          prefetch_w2=None,
+      ),
+      dict(
+          testcase_name="basic_unfused_bf16_tpu7x",
+          case=helper_cases.BASIC_256,
+          topology="tpu7x=2x2x1",
+          fused=False,
+          prefetch_w2=None,
+      ),
+      dict(
+          testcase_name="basic_block_scaled_fused_tpu8t",
+          case=helper_cases.Case(
+              "basic_block_scaled_256_ep4",
+              dataclasses.replace(
+                  helper_shapes.BASIC,
+                  name="basic_block_scaled",
+                  hidden_size=2048,
+                  w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+                  w_block_scaled=True,
+              ),
+              256,
+              helper_cases.MoESharding(ep=4),
+          ),
+          topology="tpu8t=2x2x1",
+          fused=True,
+          prefetch_w2=None,
+      ),
+  )
+  def test_prefetched_w_aot(
+      self,
+      *,
+      case: helper_cases.Case,
+      topology: str,
+      fused: bool,
+      prefetch_w2: bool | None,
+  ):
+    custom_plan = gmm_plan.RoutingGmmPlan(
+        prefetched_w=True,
+        prefetch_w2=prefetch_w2,
+        fuse_up_and_down=fused,
+    )
+    if fused:
+      self._check_fused(case, topology, custom_plan=custom_plan)
+    else:
+      self._check_unfused(case, topology, custom_plan=custom_plan)
 
 
 class CoreKernelBranchlessTest(parameterized.TestCase):

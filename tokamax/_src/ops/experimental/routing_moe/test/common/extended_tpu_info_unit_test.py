@@ -142,6 +142,21 @@ class ExtendedTpuInfoTest(parameterized.TestCase):
     self.assertEqual(info.smem_budget_bytes, 596_377)
 
   @parameterized.named_parameters(
+      ("v4", pltpu.ChipVersion.TPU_V4, 16 * 1024 * 1024),
+      ("v5e", pltpu.ChipVersion.TPU_V5E, 16 * 1024 * 1024),
+      ("v5p", pltpu.ChipVersion.TPU_V5P, 16 * 1024 * 1024),
+      ("v6e", pltpu.ChipVersion.TPU_V6E, 32 * 1024 * 1024),
+      ("tpu_7x", pltpu.ChipVersion.TPU_7X, 32 * 1024 * 1024),
+      ("tpu_8i", pltpu.ChipVersion.TPU_8I, 96 * 1024 * 1024),
+      ("tpu_8t", pltpu.ChipVersion.TPU_8T, 64 * 1024 * 1024),
+  )
+  def test_default_scoped_vmem_bytes(
+      self, chip: pltpu.ChipVersion, expected_bytes: int
+  ):
+    info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    self.assertEqual(info.default_scoped_vmem_bytes, expected_bytes)
+
+  @parameterized.named_parameters(
       ("v6e", pltpu.ChipVersion.TPU_V6E, False),
       ("tpu_7x", pltpu.ChipVersion.TPU_7X, False),
       ("tpu_8i", pltpu.ChipVersion.TPU_8I, False),

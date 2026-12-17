@@ -17,6 +17,7 @@
 from collections.abc import Callable
 import dataclasses
 import functools
+from typing import Any
 
 import jax
 from jax import lax
@@ -362,9 +363,48 @@ def _epilogue(
   final_allocs.out.epilogue(out_hbm_ref)
 
 
+def prefetch_weights_kernel(
+    metadata_ref: metadata.MetadataRef[hijax.TransformedRef],
+    w_hbm_ref: data_ref.WeightRef[hijax.TransformedRef],
+    w2_hbm_ref: data_ref.WeightRef[hijax.TransformedRef] | None,
+    w_vmem_refs: tuple[Any, Any],
+    w_sem_refs: tuple[Any, Any],
+    *,
+    cfg: config.RoutingGmmConfig,
+) -> None:
+  """Starts async HBM->VMEM DMAs for step 0 expert weights into slot 0."""
+
+  @pl.when(metadata_ref.num_gm[0] > 0)
+  def _prefetch() -> None:
+    w_brefs = sram_io.create_weight_brefs(
+        w_hbm_ref, w2_hbm_ref, metadata_ref, cfg
+    )
+    w_hbm_t = sram_io.transform_w_for_pipeline(w_hbm_ref, cfg)
+
+    def _start_copy(
+        bref: Any, hbm_ref: Any, vmem_ref: Any, sem_ref: Any
+    ) -> None:
+      if bref is None:
+        return
+      bref = dataclasses.replace(
+          bref, window_ref=vmem_ref, sem_recvs=sem_ref
+      ).initialize_slots()
+      bref.copy_in(hbm_ref, (0, 0, 0, 0))
+
+    jax.tree.map(
+        _start_copy,
+        w_brefs,
+        (w_hbm_t, w2_hbm_ref),
+        w_vmem_refs,
+        w_sem_refs,
+        is_leaf=lambda x: x is None or isinstance(x, pltpu.BufferedRef),
+    )
+
+
 def outer_pipeline(
     metadata_ref: metadata.MetadataRef[hijax.TransformedRef],
     in_hbm_ref: sram_io.PipelineInputs[hijax.TransformedRef],
+    prefetched_w: tuple[Any, Any] | None,
     out_hbm_ref: hijax.TransformedRef,
     *,
     cfg: config.RoutingGmmConfig,
@@ -375,17 +415,29 @@ def outer_pipeline(
     metadata_ref: Pre-computed SMEM references for tile scheduling.
     in_hbm_ref: HBM references for kernel inputs (or SMEM for unstreamed
       indices).
+    prefetched_w: Optional `(vmem_refs, sem_refs)` for externally prefetched
+      weight ring buffers.
     out_hbm_ref: HBM reference for the kernel output.
     cfg: Static configuration for the routing GMM kernel.
   """
   num_gm = metadata_ref.num_gm[0]
 
-  allocs = sram_io.PipelineAllocs.create(in_hbm_ref, metadata_ref, cfg)
+  allocs = sram_io.PipelineAllocs.create(
+      in_hbm_ref,
+      metadata_ref,
+      cfg,
+      w1_prefetched_count=1 if prefetched_w is not None else 0,
+      w2_prefetched_count=(
+          1 if (prefetched_w is not None and cfg.plan.prefetch_w2) else 0
+      ),
+  )
   in_hbm_ref = in_hbm_ref.transform_for_pipeline(cfg)
 
   @functools.partial(pl.run_scoped, final_allocs=allocs)
   def _run(final_allocs: sram_io.PipelineAllocs) -> None:
     final_allocs = final_allocs.bind_idx_refs(in_hbm_ref)
+    if prefetched_w is not None:
+      final_allocs = final_allocs.bind_prefetched_weights(prefetched_w)
 
     _prologue(final_allocs, in_hbm_ref, cfg=cfg)
 

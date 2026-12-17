@@ -55,6 +55,7 @@ _HLO_TOPK_SEND = r"%topk_all_gather_\S+_send\b"
 _HLO_TOPK_RECV = r"%topk_all_gather_\S+_recv\b"
 _HLO_SHARED_EXPERT = r"=\s*\S+\s+(fusion|dot|convolution)\(.*shared_expert/"
 _HLO_GMM_METADATA = r"%routing_gmm_metadata-"
+_HLO_PREFETCH_W = r"%routing_gmm_prefetch_w-"
 _HLO_ROUTING_GMM = r"%routing_gmm-"
 
 
@@ -365,24 +366,42 @@ class MoEAotUnitTest(parameterized.TestCase):
           shape=helper_shapes.BASIC,
           num_tokens=8,
           remote_scatter=True,
+          expect_prefetch_w=False,
       ),
       dict(
           testcase_name="bf16_decode_local_scatter",
           shape=helper_shapes.BASIC,
           num_tokens=8,
           remote_scatter=False,
+          expect_prefetch_w=False,
       ),
       dict(
           testcase_name="bf16_prefill_remote_scatter",
           shape=helper_shapes.BASIC,
           num_tokens=8192,
           remote_scatter=True,
+          expect_prefetch_w=True,
       ),
       dict(
           testcase_name="fp8_prefill_remote_scatter",
           shape=_BASIC_FP8,
           num_tokens=2048,
           remote_scatter=True,
+          expect_prefetch_w=True,
+      ),
+      dict(
+          testcase_name="qwen_35_397b_fp8_decode",
+          shape=helper_shapes.QWEN_35_397B,
+          num_tokens=8,
+          remote_scatter=True,
+          expect_prefetch_w=False,
+      ),
+      dict(
+          testcase_name="qwen_35_397b_fp8_prefill",
+          shape=helper_shapes.QWEN_35_397B,
+          num_tokens=8192,
+          remote_scatter=True,
+          expect_prefetch_w=True,
       ),
   )
   def test_routing_moe_overlaps_gmm_metadata_with_activation_all_gather_aot(
@@ -391,21 +410,27 @@ class MoEAotUnitTest(parameterized.TestCase):
       shape: helper_shapes.MoEShape,
       num_tokens: int,
       remote_scatter: bool,
+      expect_prefetch_w: bool,
   ):
-    """Verifies GMM metadata runs before activation all-gather completes."""
+    """Verifies GMM metadata and weight prefetch run before all-gather-done."""
     entry_lines = _compile_ep8_sp_entry_lines(
         shape, num_tokens, remote_scatter=remote_scatter
     )
-    self._assert_hlo_order(
-        entry_lines,
-        (
-            _HLO_AG_START,
-            _HLO_TOPK_RECV,
-            _HLO_GMM_METADATA,
-            _HLO_AG_DONE,
-            _HLO_ROUTING_GMM,
-        ),
-    )
+    patterns = [
+        _HLO_AG_START,
+        _HLO_TOPK_RECV,
+        _HLO_GMM_METADATA,
+        _HLO_AG_DONE,
+        _HLO_ROUTING_GMM,
+    ]
+    if expect_prefetch_w:
+      patterns.insert(3, _HLO_PREFETCH_W)
+    else:
+      self.assertFalse(
+          any(re.search(_HLO_PREFETCH_W, line) for line in entry_lines),
+          msg="Unexpected weight prefetch custom call in ENTRY HLO.",
+      )
+    self._assert_hlo_order(entry_lines, patterns)
 
   @parameterized.named_parameters(
       dict(
