@@ -366,6 +366,12 @@ class RoutingGmmConfig:
     self._validate_out()
     self._validate_tiling()
     self._validate_buffers()
+    # Metadata helper and main kernel have separate SMEM lifetimes and budgets.
+    plan_lib.check_smem(
+        plan_lib.metadata_smem_estimate(self.spec, self.plan),
+        self.tpu_info,
+        kernel_name="Routing gmm metadata",
+    )
     plan_lib.check_smem(
         plan_lib.smem_estimate(self.spec, self.plan), self.tpu_info
     )
@@ -758,6 +764,11 @@ class RoutingGmmConfig:
     return self.spec.size_local_groups + max_num_single_group
 
   @property
+  def sink_gm_id(self) -> int:
+    """Sentinel tile index storing zeroed metadata for out-of-range steps."""
+    return self.max_num_gm - 1
+
+  @property
   def num_n(self) -> int:
     return pl.cdiv(self.spec.size_out_n, self.plan.tile_n)
 
@@ -786,6 +797,16 @@ class RoutingGmmConfig:
   def defer_out_to_stash(self) -> bool:
     """Whether output VMEM writes are deferred to `out_stash` until copy-out."""
     return self.out.spec.quant is not None
+
+  @property
+  def metadata_kernel_name(self) -> str:
+    """Kernel name for the standalone tile-metadata helper kernel."""
+    walk = "live" if self.plan.live_group_walk else "sorted"
+    return (
+        f"routing_gmm_metadata-{walk}"
+        f"-g{self.spec.size_local_groups}-m{self.spec.size_out_m}"
+        f"-tm{self.plan.tile_m}"
+    )
 
   @property
   def kernel_name(self) -> str:

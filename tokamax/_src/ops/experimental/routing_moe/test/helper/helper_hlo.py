@@ -25,6 +25,7 @@ import jax
 _USED_SCOPED_MEMORY_RE = re.compile(
     r'"used_scoped_memory_configs":(\[[^\]]*\])'
 )
+_SCOPED_MEMORY_RE = re.compile(r'"scoped_memory_configs":(\[[^\]]*\])')
 
 
 def skip_unless_supported(test_case: absltest.TestCase) -> None:
@@ -54,20 +55,25 @@ def instructions(modules: Sequence[Any]) -> list[tuple[Any, bool]]:
   return result
 
 
-def extract_tpu_custom_call_vmem_bytes(
-    modules: Sequence[Any],
+def tpu_custom_calls(modules: Sequence[Any]) -> list[Any]:
+  """Returns every `tpu_custom_call` instruction in `modules`."""
+  return [
+      inst
+      for inst, _ in instructions(modules)
+      if inst.opcode.name == "kCustomCall"
+      and 'custom_call_target="tpu_custom_call"' in inst.to_string()
+  ]
+
+
+def _extract_scoped_vmem_bytes(
+    modules: Sequence[Any], pattern: re.Pattern[str], field_name: str
 ) -> list[tuple[str, int]]:
-  """Returns `(hlo_name, vmem_bytes)` for every `tpu_custom_call`."""
+  """Extracts per-call VMEM bytes matching `pattern` from `tpu_custom_call`s."""
   results = []
-  for inst, _ in instructions(modules):
-    if inst.opcode.name != "kCustomCall":
-      continue
-    inst_str = inst.to_string()
-    if 'custom_call_target="tpu_custom_call"' not in inst_str:
-      continue
-    match = _USED_SCOPED_MEMORY_RE.search(inst_str)
+  for inst in tpu_custom_calls(modules):
+    match = pattern.search(inst.to_string())
     if match is None:
-      raise ValueError(f"Missing used_scoped_memory_configs on {inst.name}.")
+      raise ValueError(f"Missing {field_name} on {inst.name}.")
     configs = json.loads(match.group(1))
     vmem_bytes = sum(
         int(entry["size"])
@@ -76,3 +82,21 @@ def extract_tpu_custom_call_vmem_bytes(
     )
     results.append((inst.name, vmem_bytes))
   return results
+
+
+def extract_tpu_custom_call_vmem_bytes(
+    modules: Sequence[Any],
+) -> list[tuple[str, int]]:
+  """Returns `(hlo_name, vmem_bytes)` for every `tpu_custom_call`."""
+  return _extract_scoped_vmem_bytes(
+      modules, _USED_SCOPED_MEMORY_RE, "used_scoped_memory_configs"
+  )
+
+
+def extract_tpu_custom_call_scoped_vmem_bytes(
+    modules: Sequence[Any],
+) -> list[tuple[str, int]]:
+  """Returns `(hlo_name, reserved_vmem_bytes)` for every `tpu_custom_call`."""
+  return _extract_scoped_vmem_bytes(
+      modules, _SCOPED_MEMORY_RE, "scoped_memory_configs"
+  )

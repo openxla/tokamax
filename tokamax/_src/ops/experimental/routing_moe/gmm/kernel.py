@@ -21,7 +21,6 @@ outside of the kernel to be consolidated here without scavenging other modules.
 
 import dataclasses
 import functools
-from typing import Any
 
 import jax
 from jax.experimental import pallas as pl
@@ -65,25 +64,17 @@ def _prepare_kernel_args(
     x: arg.ActivationWrapper[jax.Array],
     w: arg.SingleWeightWrapper[jax.Array],
     w2: arg.SingleWeightWrapper[jax.Array] | None,
-    group_sizes: jax.Array,
     *,
-    row_group: jax.Array | None,
-    group_offset: jax.Array | None,
+    metadata_ref: metadata.MetadataRef[jax.Array],
     gather: arg.RoutingWrapper[jax.Array] | None,
     scatter: arg.RoutingWrapper[jax.Array] | None,
     cfg: config.RoutingGmmConfig,
 ) -> tuple[
-    metadata.MetadataInputs[jax.Array],
-    Any,
+    metadata.MetadataRef[jax.Array],
     memory_ref.PipelineInputs[jax.Array],
     pltpu.MemorySpace,
 ]:
   """Preprocesses XLA inputs and binds memory-space constraints."""
-  if group_offset is None:
-    group_offset = jnp.array([0], dtype=jnp.int32)
-  else:
-    group_offset = jnp.atleast_1d(group_offset).astype(jnp.int32)
-
   # Wrap inputs in the pipeline's parameter object. emit_pipeline needs HBM
   # refs and VMEM allocations to share one pytree structure, so the API
   # wrappers are reduced to their data here.
@@ -97,18 +88,14 @@ def _prepare_kernel_args(
       scatter_idx=_padded_indices(scatter, pad_size),
   )
 
-  row_group_i32 = None if row_group is None else row_group.astype(jnp.int32)
-  metadata_in, metadata_scratch = metadata.create_metadata(
-      group_sizes.astype(jnp.int32), group_offset, cfg, row_group=row_group_i32
-  )
-
+  # Re-bind SMEM after pl.kernel resets returned avals to Device memory space.
+  metadata_ref = memory_ref.map_memory_constraint(metadata_ref, pltpu.SMEM)
   idx_space = pltpu.SMEM if smem_indices else pltpu.HBM
   inputs = inputs.with_memory_constraints(
       x_space=cfg.x.memory_space, idx_space=idx_space
   )
-  metadata_in = memory_ref.map_memory_constraint(metadata_in, pltpu.SMEM)
   out = pltpu.HBM(cfg.out.spec.physical_compact_shape, cfg.out.spec.dtype)
-  return metadata_in, metadata_scratch, inputs, out
+  return metadata_ref, inputs, out
 
 
 def _unfused_plans(
@@ -232,21 +219,24 @@ def routing_gmm(
       tpu_info=tpu_info,
   )
 
-  # Step 2: Prepare kernel inputs and memory space constraints.
-  metadata_in, metadata_scratch, inputs, out = _prepare_kernel_args(
+  # Step 2: Compute per-tile SMEM metadata in a standalone helper kernel.
+  metadata_ref = metadata.compute_metadata(
+      group_sizes, group_offset, cfg, row_group=row_group
+  )
+
+  # Step 3: Prepare kernel inputs and memory space constraints.
+  metadata_ref, inputs, out = _prepare_kernel_args(
       x,
       w,
       w2,
-      group_sizes,
-      row_group=row_group,
-      group_offset=group_offset,
+      metadata_ref=metadata_ref,
       gather=gather,
       scatter=scatter,
       cfg=cfg,
   )
   remote = cfg.out.mode == config.RoutingMode.REMOTE
 
-  # Step 3: Call kernel.
+  # Step 4: Call kernel.
   num_cores = cfg.tpu_info.num_cores
   # NOTE: On megacore hardware, this will incur redundant compute. Frture work
   # is needed to enable parallelism in such hardware.
@@ -254,7 +244,6 @@ def routing_gmm(
       functools.partial(pipeline.outer_pipeline, cfg=cfg),
       mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=num_cores),
       out_type=out,
-      scratch_types=(metadata_scratch,),
       compiler_params=pltpu.CompilerParams(
           vmem_limit_bytes=cfg.plan.vmem_limit_bytes,
           disable_bounds_checks=True,
@@ -266,5 +255,5 @@ def routing_gmm(
       ),
       name=cfg.kernel_name,
       metadata=cfg.kernel_metadata,
-  )(metadata_in, inputs)
+  )(metadata_ref, inputs)
   return arg.ActivationWrapper(data=out_data, scale=None, spec=cfg.out.spec)

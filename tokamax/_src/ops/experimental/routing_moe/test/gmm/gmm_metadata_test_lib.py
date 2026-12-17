@@ -15,17 +15,14 @@
 """TPU harness and NumPy reference for metadata walk tests."""
 
 import dataclasses
+import enum
 import jax
-from jax.experimental import hijax
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config
-from tokamax._src.ops.experimental.routing_moe.gmm import memory_ref
 from tokamax._src.ops.experimental.routing_moe.gmm import metadata
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
@@ -121,65 +118,49 @@ def make_gmm_config(
   )
 
 
-def _fill_kernel(
-    metadata_in_ref: metadata.MetadataInputs[hijax.TransformedRef],
-    tiles_out: hijax.TransformedRef,
-    num_gm_out: hijax.TransformedRef,
-    metadata_ref: metadata.SortedMetadataRef,
-) -> None:
-  """Fills the metadata scratch and copies its tables to the SMEM outputs."""
-  num_gm_out[0] = metadata_ref.fill_metadata_and_return_num_gm(metadata_in_ref)
-  num_columns = len(_TILE_COLUMNS)
-
-  # SMEM outputs must be 1-D, so tiles are flattened row-major.
-  def copy(gm_id: jax.Array, carry: None) -> None:
-    base = gm_id * num_columns
-    tiles_out[base] = metadata_ref.gm_id_to_group_id[gm_id]
-    tiles_out[base + 1] = metadata_ref.gm_id_to_m_offset[gm_id]
-    tiles_out[base + 2] = metadata_ref.gm_id_to_num_rows[gm_id]
-    return carry
-
-  jax.lax.fori_loop(0, metadata_ref.cfg.max_num_gm, copy, None)
-
-
-def smem_bytes(
-    routing: helper_inputs.Routing, cfg: config.RoutingGmmConfig
-) -> int:
-  """Computes total SMEM bytes allocated by the metadata walk of `cfg`."""
-  del routing
-  return sum(gmm_plan.smem_estimate(cfg.spec, cfg.plan).values())
+class _OffsetDefault(enum.Enum):
+  FROM_ROUTING = 0
 
 
 def fill_metadata(
-    routing: helper_inputs.Routing, cfg: config.RoutingGmmConfig
+    routing: helper_inputs.Routing,
+    cfg: config.RoutingGmmConfig,
+    *,
+    group_offset: jax.Array | None | _OffsetDefault = (
+        _OffsetDefault.FROM_ROUTING
+    ),
 ) -> np.ndarray:
-  """Runs the metadata walk of `cfg` on TPU and returns `[num_gm, 3]` tiles."""
-  metadata_in, metadata_scratch = metadata.create_metadata(
-      routing.group_sizes.astype(jnp.int32),
-      routing.group_offset.reshape((1,)),
-      cfg,
-      row_group=routing.row_group if cfg.plan.live_group_walk else None,
+  """Runs the metadata helper kernel of `cfg` and returns `[num_gm, 3]`."""
+  row_group = routing.row_group if cfg.plan.live_group_walk else None
+  offset_arg = (
+      routing.group_offset.reshape((1,))
+      if group_offset is _OffsetDefault.FROM_ROUTING
+      else group_offset
   )
 
   # Memory space constraints are only honored under jit, as in `routing_gmm`.
   @jax.jit
   def run(
-      metadata_in: metadata.MetadataInputs[jax.Array],
-  ) -> tuple[jax.Array, jax.Array]:
-    metadata_in = memory_ref.map_memory_constraint(metadata_in, pltpu.SMEM)
-    return pl.kernel(
-        _fill_kernel,
-        mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=1),
-        out_type=(
-            pltpu.SMEM((cfg.max_num_gm * len(_TILE_COLUMNS),), jnp.int32),
-            pltpu.SMEM((1,), jnp.int32),
-        ),
-        scratch_types=(metadata_scratch,),
-    )(metadata_in)
+      group_sizes: jax.Array,
+      offset: jax.Array | None,
+      row_group_arg: jax.Array | None,
+  ) -> metadata.MetadataRef[jax.Array]:
+    return metadata.compute_metadata(
+        group_sizes, offset, cfg, row_group=row_group_arg
+    )
 
-  tiles, num_gm = run(metadata_in)
-  tiles = np.asarray(tiles).reshape(cfg.max_num_gm, len(_TILE_COLUMNS))
-  return tiles[: int(num_gm[0])]
+  metadata_ref = run(routing.group_sizes, offset_arg, row_group)
+  num_gm = int(np.asarray(metadata_ref.num_gm)[0])
+  tiles = np.stack(
+      [
+          np.asarray(metadata_ref.gm_id_to_group_id),
+          np.asarray(metadata_ref.gm_id_to_m_offset),
+          np.asarray(metadata_ref.gm_id_to_num_rows),
+      ],
+      axis=-1,
+  )
+  np.testing.assert_array_equal(tiles[cfg.sink_gm_id], np.zeros(3, np.int32))
+  return tiles[:num_gm]
 
 
 def expected_metadata(

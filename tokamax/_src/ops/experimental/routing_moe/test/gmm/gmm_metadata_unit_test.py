@@ -176,6 +176,36 @@ class MetadataUnitTest(parameterized.TestCase):
     actual = gmm_metadata_test_lib.fill_metadata(routing, cfg)
     self.assertEqual(actual.shape, (0, 3))
 
+  @parameterized.named_parameters(
+      dict(testcase_name="none_offset", offset=None),
+      dict(testcase_name="scalar_uint32_offset", offset=4),
+  )
+  def test_group_offset_normalization(self, offset: int | None):
+    group_offset = 0 if offset is None else offset
+    topk_indices = jnp.asarray([0, 1, 4, 4, 7, 12], dtype=jnp.int32).reshape(
+        -1, 1
+    )
+    routing = helper_inputs.Routing.make_routing(
+        topk_indices,
+        16,
+        group_offset=group_offset,
+        num_local_experts=4,
+    )
+    cfg = gmm_metadata_test_lib.make_gmm_config(
+        num_rows=topk_indices.size,
+        num_global_groups=16,
+        num_local_groups=4,
+        size_k=512,
+        size_n=512,
+        custom_plan=gmm_plan.RoutingGmmPlan(live_group_walk=True),
+    )
+    offset_arg = None if offset is None else jnp.uint32(offset)
+    actual = gmm_metadata_test_lib.fill_metadata(
+        routing, cfg, group_offset=offset_arg
+    )
+    expected = gmm_metadata_test_lib.expected_metadata(routing, cfg.plan.tile_m)
+    helper_assert.assert_bit_exact(actual, expected)
+
 
 if __name__ == "__main__":
   absltest.main()

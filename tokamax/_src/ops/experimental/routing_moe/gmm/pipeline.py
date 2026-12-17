@@ -214,7 +214,7 @@ def _inner_pipeline(
     final_allocs: memory_ref.PipelineAllocs,
     in_hbm_ref: memory_ref.PipelineInputs[hijax.TransformedRef],
     out_hbm_ref: hijax.TransformedRef,
-    metadata_ref: metadata.AbstractMetadataRef,
+    metadata_ref: metadata.MetadataRef[hijax.TransformedRef],
     cfg: config.RoutingGmmConfig,
 ) -> None:
   """Dispatches one pipeline step into `_core_kernel`."""
@@ -347,25 +347,22 @@ def _epilogue(
 
 
 def outer_pipeline(
-    metadata_in_ref: metadata.MetadataInputs[hijax.TransformedRef],
+    metadata_ref: metadata.MetadataRef[hijax.TransformedRef],
     in_hbm_ref: memory_ref.PipelineInputs[hijax.TransformedRef],
     out_hbm_ref: hijax.TransformedRef,
-    metadata_ref: metadata.SortedMetadataRef,
     *,
     cfg: config.RoutingGmmConfig,
 ) -> None:
   """Allocates scoped buffers and schedules the routing GMM pipeline.
 
   Args:
-    metadata_in_ref: SMEM references for inputs required for metadata compute.
+    metadata_ref: Pre-computed SMEM references for tile scheduling.
     in_hbm_ref: HBM references for kernel inputs (or SMEM for unstreamed
       indices).
     out_hbm_ref: HBM reference for the kernel output.
-    metadata_ref: SMEM scratch reference for routing and tile scheduling.
     cfg: Static configuration for the routing GMM kernel.
   """
-
-  num_gm = metadata_ref.fill_metadata_and_return_num_gm(metadata_in_ref)
+  num_gm = metadata_ref.num_gm[0]
 
   allocs = memory_ref.PipelineAllocs.create(in_hbm_ref, metadata_ref, cfg)
   in_hbm_ref = in_hbm_ref.transform_for_pipeline(cfg)

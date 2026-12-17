@@ -164,7 +164,7 @@ class RoutingBufferedRef(pltpu.BufferedRef):
     act_cfg: Resolved spec and routing mode for this activation.
   """
 
-  metadata_ref: metadata.AbstractMetadataRef = dataclasses.field(
+  metadata_ref: metadata.MetadataRef[hijax.TransformedRef] = dataclasses.field(
       metadata=dict(static=True)
   )
   idx_ref: jax.Ref | hijax.TransformedRef | None = dataclasses.field(
@@ -188,7 +188,7 @@ class RoutingBufferedRef(pltpu.BufferedRef):
       buffer_count: int,
       grid_rank: int | None = None,
       *args: Any,
-      metadata_ref: metadata.AbstractMetadataRef,
+      metadata_ref: metadata.MetadataRef[hijax.TransformedRef],
       cfg: config.RoutingGmmConfig,
       act_cfg: config.ActivationConfig,
       **kwargs: Any,
@@ -389,7 +389,7 @@ class IndexBufferedRef(pltpu.BufferedRef):
     code can cleanly perform idx[offset + i] without worrying about OOB access.
   """
 
-  metadata_ref: metadata.AbstractMetadataRef = dataclasses.field(
+  metadata_ref: metadata.MetadataRef[hijax.TransformedRef] = dataclasses.field(
       metadata=dict(static=True)
   )
   cfg: config.RoutingGmmConfig = dataclasses.field(metadata=dict(static=True))
@@ -400,7 +400,7 @@ class IndexBufferedRef(pltpu.BufferedRef):
       cls,
       *args: Any,
       cfg: config.RoutingGmmConfig,
-      metadata_ref: metadata.AbstractMetadataRef,
+      metadata_ref: metadata.MetadataRef[hijax.TransformedRef],
       fetch_offset: int,
       **kwargs: Any,
   ) -> Self:
@@ -538,7 +538,7 @@ class QuantStash:
   stash: hijax.TransformedRef
   scale: hijax.TransformedRef
   inv_scale: hijax.TransformedRef
-  metadata_ref: metadata.AbstractMetadataRef = dataclasses.field(
+  metadata_ref: metadata.MetadataRef[hijax.TransformedRef] = dataclasses.field(
       metadata=dict(static=True)
   )
   ratio: int = dataclasses.field(metadata=dict(static=True))
@@ -547,7 +547,7 @@ class QuantStash:
   def create(
       cls,
       cfg: config.RoutingGmmConfig,
-      metadata_ref: metadata.AbstractMetadataRef,
+      metadata_ref: metadata.MetadataRef[hijax.TransformedRef],
   ) -> Self:
     """Allocates VMEM staging buffers for quantized output tiles."""
     out_spec = cfg.out.spec
@@ -1017,7 +1017,7 @@ class PipelineIndexMaps:
     cfg: Static configuration for the routing GMM kernel.
   """
 
-  metadata_ref: metadata.AbstractMetadataRef
+  metadata_ref: metadata.MetadataRef[hijax.TransformedRef]
   cfg: config.RoutingGmmConfig
 
   def _rows(self, gm_id: jax.Array) -> pl.Slice:
@@ -1388,7 +1388,7 @@ def _make_index_bref(
     idx_ref: hijax.TransformedRef | None,
     *,
     block_specs: PipelineBlockSpecs,
-    metadata_ref: metadata.AbstractMetadataRef,
+    metadata_ref: metadata.MetadataRef[hijax.TransformedRef],
     cfg: config.RoutingGmmConfig,
     fetch_offset: int,
 ) -> IndexBufferedRef | None:
@@ -1456,7 +1456,7 @@ class PipelineAllocs:
   def create(
       cls,
       in_hbm_ref: PipelineInputs[hijax.TransformedRef],
-      metadata_ref: metadata.AbstractMetadataRef,
+      metadata_ref: metadata.MetadataRef[hijax.TransformedRef],
       cfg: config.RoutingGmmConfig,
   ) -> Self:
     """Creates BufferedRef allocations for all pipeline inputs and outputs."""
