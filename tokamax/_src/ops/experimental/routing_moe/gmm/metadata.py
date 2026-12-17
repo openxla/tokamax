@@ -149,6 +149,20 @@ class MetadataRef[T]:
     )
 
 
+def _write_single_tile(
+    gm_id: jax.Array,
+    local_group_id: jax.Array,
+    offset: jax.Array,
+    num_rows: jax.Array,
+    *,
+    metadata_ref: MetadataRef[hijax.TransformedRef],
+) -> None:
+  """Writes one tile entry into the SMEM metadata tables."""
+  metadata_ref.gm_id_to_group_id[gm_id] = local_group_id
+  metadata_ref.gm_id_to_m_offset[gm_id] = offset
+  metadata_ref.gm_id_to_num_rows[gm_id] = num_rows
+
+
 @jax.named_scope("write_tile")
 def _write_tile(
     gm_id: jax.Array,
@@ -160,9 +174,9 @@ def _write_tile(
 ) -> jax.Array:
   """Writes metadata for one tile and returns the next row offset."""
   num_rows = jnp.minimum(end - offset, metadata_ref.cfg.plan.tile_m)
-  metadata_ref.gm_id_to_group_id[gm_id] = local_group_id
-  metadata_ref.gm_id_to_m_offset[gm_id] = offset
-  metadata_ref.gm_id_to_num_rows[gm_id] = num_rows
+  _write_single_tile(
+      gm_id, local_group_id, offset, num_rows, metadata_ref=metadata_ref
+  )
   return offset + num_rows
 
 
@@ -177,11 +191,22 @@ def _write_group(
     group_start: jax.Array,
 ) -> jax.Array:
   """Writes all tiles of one group and returns the next tile index."""
+  tile_m = metadata_ref.cfg.plan.tile_m
   end = start + count
-  next_num_gm = num_gm + pl.cdiv(count, metadata_ref.cfg.plan.tile_m)
+  next_num_gm = num_gm + pl.cdiv(count, tile_m)
   local_group_id = group_id - group_start
-  lax.fori_loop(
+  # Write the first tile unconditionally so single-tile groups skip the loop.
+  # When count == 0, next_num_gm == num_gm so a later group overwrites the slot
+  # (and sink_gm_id is zeroed after the walk).
+  _write_single_tile(
       num_gm,
+      local_group_id,
+      start,
+      jnp.minimum(count, tile_m),
+      metadata_ref=metadata_ref,
+  )
+  lax.fori_loop(
+      num_gm + 1,
       next_num_gm,
       functools.partial(
           _write_tile,
@@ -189,9 +214,85 @@ def _write_group(
           local_group_id=local_group_id,
           end=end,
       ),
-      start,
+      start + tile_m,
   )
   return next_num_gm
+
+
+def _sum_prefix(
+    group_sizes: hijax.TransformedRef, count: jax.Array
+) -> jax.Array:
+  """Sums `group_sizes[:count]` with unrolled scalar loads."""
+  prefix_unroll = 8
+  num_chunks = lax.div(
+      count.astype(jnp.uint32), jnp.uint32(prefix_unroll)
+  ).astype(jnp.int32)
+  main_end = num_chunks * prefix_unroll
+
+  def body_fn(chunk_idx: jax.Array, acc: jax.Array) -> jax.Array:
+    base = chunk_idx * prefix_unroll
+    vals = [group_sizes[base + i] for i in range(prefix_unroll)]
+    while len(vals) > 1:
+      vals = [
+          vals[j] + vals[j + 1] if j + 1 < len(vals) else vals[j]
+          for j in range(0, len(vals), 2)
+      ]
+    return acc + vals[0]
+
+  acc = lax.fori_loop(0, num_chunks, body_fn, jnp.int32(0))
+  return lax.fori_loop(
+      main_end, count, lambda idx, total: total + group_sizes[idx], acc
+  )
+
+
+def _write_group_chunk(
+    chunk_idx: jax.Array,
+    state: tuple[jax.Array, jax.Array],
+    *,
+    group_sizes: hijax.TransformedRef,
+    metadata_ref: MetadataRef[hijax.TransformedRef],
+    group_start: jax.Array,
+    unroll: int,
+) -> tuple[jax.Array, jax.Array]:
+  """Walks `unroll` consecutive local groups with overlapped loads."""
+  row, num_gm = state
+  local_base = chunk_idx * unroll
+  base = group_start + local_base
+  counts = tuple(group_sizes[base + i] for i in range(unroll))
+  max_count = functools.reduce(jnp.maximum, counts)
+  tile_m = metadata_ref.cfg.plan.tile_m
+
+  def _single_tile_chunk() -> tuple[jax.Array, jax.Array]:
+    cur_row, cur_num_gm = row, num_gm
+    for i, count in enumerate(counts):
+      _write_single_tile(
+          cur_num_gm, local_base + i, cur_row, count, metadata_ref=metadata_ref
+      )
+      cur_num_gm = cur_num_gm + (count > 0).astype(jnp.int32)
+      cur_row = cur_row + count
+    return cur_row, cur_num_gm
+
+  def _multi_tile_chunk() -> tuple[jax.Array, jax.Array]:
+    # Keep the fallback as a loop to avoid scalar spills on the hot path.
+    def step(
+        i: jax.Array, chunk_state: tuple[jax.Array, jax.Array]
+    ) -> tuple[jax.Array, jax.Array]:
+      cur_row, cur_num_gm = chunk_state
+      group_id = base + i
+      count = group_sizes[group_id]
+      cur_num_gm = _write_group(
+          group_id,
+          cur_row,
+          count,
+          cur_num_gm,
+          metadata_ref=metadata_ref,
+          group_start=group_start,
+      )
+      return cur_row + count, cur_num_gm
+
+    return lax.fori_loop(0, unroll, step, (row, num_gm))
+
+  return lax.cond(max_count <= tile_m, _single_tile_chunk, _multi_tile_chunk)
 
 
 def _walk_all_groups(
@@ -201,22 +302,35 @@ def _walk_all_groups(
     group_end: jax.Array,
 ) -> jax.Array:
   """Walks every local group in order; empty groups write no tiles."""
+  del group_end
   cfg = metadata_ref.cfg
-  init_row = jnp.int32(0)
+  row = jnp.int32(0)
   if cfg.spec.size_local_groups < cfg.spec.num_global_groups:
-    init_row = lax.fori_loop(
+    row = _sum_prefix(metadata_in.group_sizes, group_start)
+
+  walk_unroll = 4
+  num_gm = jnp.int32(0)
+  num_chunks = cfg.spec.size_local_groups // walk_unroll
+  if num_chunks > 0:
+    row, num_gm = lax.fori_loop(
         0,
-        group_start,
-        lambda g, acc: acc + metadata_in.group_sizes[g],
-        init_row,
+        num_chunks,
+        functools.partial(
+            _write_group_chunk,
+            group_sizes=metadata_in.group_sizes,
+            metadata_ref=metadata_ref,
+            group_start=group_start,
+            unroll=walk_unroll,
+        ),
+        (row, num_gm),
     )
 
-  def step_fn(
-      group_id: jax.Array, state: tuple[jax.Array, jax.Array]
-  ) -> tuple[jax.Array, jax.Array]:
-    row, num_gm = state
+  for local_group in range(
+      num_chunks * walk_unroll, cfg.spec.size_local_groups
+  ):
+    group_id = group_start + local_group
     count = metadata_in.group_sizes[group_id]
-    next_num_gm = _write_group(
+    num_gm = _write_group(
         group_id,
         row,
         count,
@@ -224,11 +338,7 @@ def _walk_all_groups(
         metadata_ref=metadata_ref,
         group_start=group_start,
     )
-    return row + count, next_num_gm
-
-  _, num_gm = lax.fori_loop(
-      group_start, group_end, step_fn, (init_row, jnp.int32(0))
-  )
+    row = row + count
   return num_gm
 
 
@@ -287,10 +397,6 @@ def _fill_metadata_kernel(
   group_start = metadata_in_ref.group_offset[0]
   group_end = group_start + metadata_ref.cfg.spec.size_local_groups
   sink_gm_id = metadata_ref.sink_gm_id
-  metadata_ref.gm_id_to_group_id[sink_gm_id] = 0
-  metadata_ref.gm_id_to_m_offset[sink_gm_id] = 0
-  metadata_ref.gm_id_to_num_rows[sink_gm_id] = 0
-
   walk_fn = (
       _walk_live_groups
       if metadata_ref.cfg.plan.live_group_walk
@@ -299,6 +405,11 @@ def _fill_metadata_kernel(
   metadata_ref.num_gm[0] = walk_fn(
       metadata_in_ref, metadata_ref, group_start, group_end
   )
+  # Zero the sentinel after the walk since speculative writes for empty groups
+  # may land on sink_gm_id when num_gm reaches sink_gm_id.
+  metadata_ref.gm_id_to_group_id[sink_gm_id] = 0
+  metadata_ref.gm_id_to_m_offset[sink_gm_id] = 0
+  metadata_ref.gm_id_to_num_rows[sink_gm_id] = 0
 
 
 def _prepare_metadata_inputs(
