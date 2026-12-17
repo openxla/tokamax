@@ -43,15 +43,15 @@ def supports_hbm4b_sc() -> bool:
   return tpu_info.generation >= 7
 
 
-def _align_up(n: int, a: int) -> int:
+def align_up(n: int, a: int) -> int:
   return ((n + a - 1) // a) * a
 
 
 def _sc_chunk_and_steps(total: int, total_subcores: int, num_lanes: int):
   """Picks a lane-aligned VMEM chunk size and even split across subcores."""
   per_subcore = max(1, (total + total_subcores - 1) // total_subcores)
-  chunk = min(_SC_MAX_CHUNK, _align_up(per_subcore, num_lanes))
-  padded = _align_up(total, total_subcores * chunk)
+  chunk = min(_SC_MAX_CHUNK, align_up(per_subcore, num_lanes))
+  padded = align_up(total, total_subcores * chunk)
   steps = padded // (total_subcores * chunk)
   return chunk, padded, steps
 
@@ -63,13 +63,13 @@ def _sc_tok_chunk_and_steps(
   max_groups = max(1, min(2, _SC_MAX_CHUNK // (num_lanes * max(1, topk))))
   max_tok_chunk = max_groups * num_lanes
   per_subcore = max(1, (n_tok + total_subcores - 1) // total_subcores)
-  tok_chunk = min(max_tok_chunk, _align_up(per_subcore, num_lanes))
-  n_tok_pad = _align_up(n_tok, total_subcores * tok_chunk)
+  tok_chunk = min(max_tok_chunk, align_up(per_subcore, num_lanes))
+  n_tok_pad = align_up(n_tok, total_subcores * tok_chunk)
   steps = n_tok_pad // (total_subcores * tok_chunk)
   return tok_chunk, n_tok_pad, steps
 
 
-def _subcore_id(sc_info):
+def subcore_id(sc_info):
   """This vector subcore's linear index across all SparseCores."""
   return (
       lax.axis_index("core") * sc_info.num_subcores
@@ -77,7 +77,7 @@ def _subcore_id(sc_info):
   )
 
 
-def _vector_subcore_mesh():
+def vector_subcore_mesh():
   sc_info = pltpu.get_tpu_info().sparse_core
   assert sc_info is not None
   return plsc.VectorSubcoreMesh(
@@ -90,7 +90,7 @@ def _vector_subcore_mesh():
 
 def sc_gather_scales(arrival_scales: jax.Array, scl: jax.Array) -> jax.Array:
   """Gathers per-row scales on SparseCore using 1D HBM4B indirect DMAs."""
-  mesh, sc_info = _vector_subcore_mesh()
+  mesh, sc_info = vector_subcore_mesh()
   total_subcores = sc_info.num_cores * sc_info.num_subcores
   out_shape = scl.shape
   flat_scales = arrival_scales.reshape(-1).astype(jnp.float32)
@@ -128,7 +128,7 @@ def sc_gather_scales(arrival_scales: jax.Array, scl: jax.Array) -> jax.Array:
   )
   def gather_kernel(out_ref, idx_vmem, val_vmem, sems):
     sem = sems.at[0]
-    sc_id = _subcore_id(sc_info)
+    sc_id = subcore_id(sc_info)
 
     @pl.loop(0, steps)
     def _(step):
@@ -176,7 +176,7 @@ def sc_build_slab_tables(
     (token_table [token_len + tok_pad_tail] i32, scale_table [scale_len] i32
     or None). Rows no on-shard pair maps to are 0.
   """
-  mesh, sc_info = _vector_subcore_mesh()
+  mesh, sc_info = vector_subcore_mesh()
   total_subcores = sc_info.num_cores * sc_info.num_subcores
   num_lanes = sc_info.num_lanes
   p = slab_row.shape[0]
@@ -244,7 +244,7 @@ def sc_build_slab_tables(
     idx_vmem, tv_vmem, rel_vmem, *mid, sems = refs
     sb_vmem, sb_tok_vmem = mid if sb_ref is not None else (None, None)
     sem0, sem1, sem2 = sems.at[0], sems.at[1], sems.at[2]
-    sc_id = _subcore_id(sc_info)
+    sc_id = subcore_id(sc_info)
     pltpu.async_copy(rel_tok_ref, rel_vmem, sem0).wait()
 
     @pl.loop(0, steps)
@@ -330,7 +330,7 @@ def sc_lookup_pair_tables(
   block_shift = jnp.int32(block.bit_length() - 1)
   b_count = blocks.shape[0]
   n_pairs = blocks.size
-  mesh, sc_info = _vector_subcore_mesh()
+  mesh, sc_info = vector_subcore_mesh()
   num_lanes = sc_info.num_lanes
   total_subcores = sc_info.num_cores * sc_info.num_subcores
   chunk, n_pad, steps = _sc_chunk_and_steps(n_pairs, total_subcores, num_lanes)
@@ -380,7 +380,7 @@ def sc_lookup_pair_tables(
       sems,
   ):
     sem0, sem1, sem2 = sems.at[0], sems.at[1], sems.at[2]
-    sc_id = _subcore_id(sc_info)
+    sc_id = subcore_id(sc_info)
     lane_off = jnp.arange(num_lanes, dtype=jnp.int32)
 
     @pl.loop(0, steps)
@@ -433,7 +433,7 @@ def sc_local_block_hist(
 ) -> jax.Array:
   """Counts pairs per (block, local_expert) in [first, first + g_local)."""
   n_blocks, block = expert_blocks.shape
-  mesh, sc_info = _vector_subcore_mesh()
+  mesh, sc_info = vector_subcore_mesh()
   num_lanes = sc_info.num_lanes
   if block < num_lanes or block % num_lanes != 0:
     raise ValueError(
@@ -441,9 +441,9 @@ def sc_local_block_hist(
     )
   total_subcores = sc_info.num_cores * sc_info.num_subcores
   b_tile = _pick_block_tile(n_blocks, total_subcores)
-  n_blocks_pad = _align_up(n_blocks, total_subcores * b_tile)
+  n_blocks_pad = align_up(n_blocks, total_subcores * b_tile)
   steps = n_blocks_pad // (total_subcores * b_tile)
-  g_pad = _align_up(g_local, num_lanes)
+  g_pad = align_up(g_local, num_lanes)
 
   eb_in = expert_blocks.astype(jnp.int32)
   if n_blocks_pad != n_blocks:
@@ -473,7 +473,7 @@ def sc_local_block_hist(
   )
   def hist_kernel(hist_out_ref, eb_vmem, hist_vmem, first_vmem, sems):
     sem = sems.at[0]
-    sc_id = _subcore_id(sc_info)
+    sc_id = subcore_id(sc_info)
     pltpu.async_copy(first_ref, first_vmem, sem).wait()
     first_vec = first_vmem[...]
 
@@ -524,7 +524,7 @@ def sc_slab_rows_from_block_base(
 ) -> jax.Array:
   """Resolves per-pair shard slab rows from per-block bases on SparseCore."""
   n_blocks, block = expert_blocks.shape
-  mesh, sc_info = _vector_subcore_mesh()
+  mesh, sc_info = vector_subcore_mesh()
   num_lanes = sc_info.num_lanes
   if block < num_lanes or block % num_lanes != 0:
     raise ValueError(
@@ -532,9 +532,9 @@ def sc_slab_rows_from_block_base(
     )
   total_subcores = sc_info.num_cores * sc_info.num_subcores
   b_tile = _pick_block_tile(n_blocks, total_subcores)
-  n_blocks_pad = _align_up(n_blocks, total_subcores * b_tile)
+  n_blocks_pad = align_up(n_blocks, total_subcores * b_tile)
   steps = n_blocks_pad // (total_subcores * b_tile)
-  g_pad = _align_up(g_local, num_lanes)
+  g_pad = align_up(g_local, num_lanes)
 
   eb_in = expert_blocks.astype(jnp.int32)
   bb_in = block_base.astype(jnp.int32)
@@ -580,7 +580,7 @@ def sc_slab_rows_from_block_base(
       row_out_ref, eb_vmem, bb_vmem, out_vmem, first_vmem, sent_vmem, sems
   ):
     sem0, sem1 = sems.at[0], sems.at[1]
-    sc_id = _subcore_id(sc_info)
+    sc_id = subcore_id(sc_info)
     c0 = pltpu.make_async_copy(first_ref, first_vmem, sem0)
     c1 = pltpu.make_async_copy(sent_ref, sent_vmem, sem1)
     c0.start()
