@@ -332,7 +332,7 @@ def backward(
       q, k, v, raw_gate, beta, dy = (
           _take_tokens(x, r.permutation) for x in (q, k, v, raw_gate, beta, dy)
       )
-    values = chunk_kda_bwd_fusion(
+    dq, dk, dv, db, dg, dA, dbias = chunk_kda_bwd_fusion(
         q=q,
         k=k,
         v=v,
@@ -342,32 +342,16 @@ def backward(
         g=r.g_cumsum,
         h=r.h,
         do=dy,
-        dht=None,
-        initial_state=None,
         scale=scale,
-        segment_ids=None,
-        cu_seqlens=r.cu_seqlens,
-        chunk_indices=None,
         chunk_size=64,
-        use_exp2=True,
-        safe_gate=True,
         lower_bound=lower_bound,
-        return_dh0=False,
-        disable_recompute=True,
-        cp_active=False,
-        has_initial_state=False,
-        N_MAX=r.cu_seqlens.shape[-1] - 1,
-        batch_first_inputs=True,
         cast_dg_to_q_dtype=gate.dtype == query.dtype,
         original_token_segment_ids=r.segment_ids,
-        original_token_segments=True,
         raw_gate=raw_gate if fused_gate else None,
         gate_A_log=r.a_log if fused_gate else None,
         gate_dt_bias=r.bias if fused_gate else None,
         fuse_gate_bwd=fused_gate,
     )
-    dq, dk, dv, db, dg, _ = values[:6]
-    dA, dbias = values[6:] if fused_gate else (None, None)
     if use_gate_in_kernel and not fused_gate:
       valid = r.segment_ids[:, :, None, None] > 0
       dg, dA, dbias = kda_gate_bwd(

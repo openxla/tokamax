@@ -16,38 +16,6 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
 
-def _chunk_segment_metadata(chunk_seg_ids, batch_idx, chunk_id, NT):
-  """Return segment metadata for one chunk from compressed per-chunk IDs.
-
-  chunk_seg_ids: [B, NT] int32 — ``segment_ids.reshape(B, NT, BT)[:, :, 0]``.
-  batch_idx: which batch element (0..B-1).
-  chunk_id: chunk index within that batch (0..NT-1).
-  NT: per-batch chunk count (T // BT).
-  Returns: (seg_cur, seq_idx, is_valid, is_first_chunk, is_last_chunk).
-  """
-  chunk_id = jnp.asarray(chunk_id, dtype=jnp.int32)
-  batch_idx = jnp.asarray(batch_idx, dtype=jnp.int32)
-
-  seg_cur = chunk_seg_ids[batch_idx, chunk_id]
-  is_valid = seg_cur != 0
-
-  prev_seg = jnp.where(
-      chunk_id == 0,
-      jnp.int32(0),
-      chunk_seg_ids[batch_idx, jnp.maximum(chunk_id - 1, 0)],
-  )
-  next_seg = jnp.where(
-      chunk_id + 1 >= NT,
-      jnp.int32(0),
-      chunk_seg_ids[batch_idx, jnp.minimum(chunk_id + 1, NT - 1)],
-  )
-
-  is_first_chunk = is_valid & (prev_seg != seg_cur)
-  is_last_chunk = is_valid & (next_seg != seg_cur)
-  seq_idx = jnp.maximum(seg_cur - 1, 0).astype(jnp.int32)
-  return seg_cur, seq_idx, is_valid, is_first_chunk, is_last_chunk
-
-
 def _matmul_in_dtype(lhs, rhs, compute_dtype, precision=None):
   # TPU MXU requires an FP32 accumulator even for BF16 operands. Narrow pure
   # low-precision results immediately; state-dependent contractions stay FP32.
