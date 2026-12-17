@@ -14,6 +14,7 @@
 # ==============================================================================
 """Tests for the Pallas Mosaic TPU implementation of the Routing MoE op."""
 
+import dataclasses
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -24,12 +25,16 @@ from jax.sharding import Mesh
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 import numpy as np
+import pydantic
 from tokamax._src import numerics
 from tokamax._src.ops.experimental.routing_moe.adaptor import api
 from tokamax._src.ops.experimental.routing_moe.adaptor import arg_specs
 from tokamax._src.ops.experimental.routing_moe.adaptor import pallas_mosaic_tpu
 from tokamax._src.ops.experimental.routing_moe.adaptor import reference
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
+from tokamax._src.ops.experimental.routing_moe.common import out_format
+from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
+from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 
 _EP = 8
 _AXIS = "d"
@@ -65,15 +70,17 @@ def _skip_unless_supported(
     test_case: absltest.TestCase,
     *,
     min_devices: int = 1,
-    require_fp8: bool = False,
+    w_dtypes: tuple[jnp.dtype, ...] = (),
 ) -> None:
   """Skips `test_case` unless TPU backend, arch, and device count match."""
   if jax.default_backend() != "tpu":
     test_case.skipTest("Routing MoE requires TPU.")
-  if require_fp8 and extended_tpu_info.get_extended_tpu_info().generation < 7:
-    test_case.skipTest(
-        "FP8 weights require TPU generation >= 7 (kernel limitation)."
-    )
+  tpu_info = extended_tpu_info.get_extended_tpu_info()
+  for dt in w_dtypes:
+    if not tpu_info.is_dtype_supported(dt):
+      test_case.skipTest(
+          f"{dt} weights are not supported on {tpu_info.chip_version}."
+      )
   if jax.device_count() < min_devices:
     test_case.skipTest(
         f"Requires at least {min_devices} devices for the expert-parallel"
@@ -183,7 +190,8 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
   def test_matches_reference(self, ep, quantized, remote_scatter, use_sp):
     if ep == 1 and remote_scatter:
       self.skipTest("remote_scatter requires ep > 1.")
-    _skip_unless_supported(self, min_devices=ep, require_fp8=quantized)
+    w_dtypes = (jnp.dtype(_FP8),) if quantized else ()
+    _skip_unless_supported(self, min_devices=ep, w_dtypes=w_dtypes)
     mesh = Mesh(np.asarray(jax.devices()[:ep]), axis_names=(_AXIS,))
     args = self._inputs(
         mesh=mesh,
@@ -243,7 +251,7 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
     )
     self._assert_rel_l2_close(out, ref, 0.02)
 
-  def test_fp8_dispatch_by_tpu_generation(self):
+  def test_fp8_dispatch(self):
     mesh = self._make_mesh(1)
     args = self._inputs(
         mesh=mesh,
@@ -254,49 +262,97 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
         quantized=True,
     )
     ref = reference.routing_moe_reference(**args, activation="silu")
+    out_mosaic = api.routing_moe(
+        **args,
+        mesh=mesh,
+        ep_axis=_AXIS,
+        use_sp=True,
+        implementation="mosaic_tpu",
+    )
+    out_default = api.routing_moe(
+        **args,
+        mesh=mesh,
+        ep_axis=_AXIS,
+        use_sp=True,
+        implementation=None,
+    )
+    np_mosaic = _to_numpy(out_mosaic, dtype=np.float32)
+    np_default = _to_numpy(out_default, dtype=np.float32)
+    if np_mosaic is not None and np_default is not None:
+      np.testing.assert_allclose(
+          np_mosaic,
+          np_default,
+          rtol=1e-4,
+          atol=1e-4,
+      )
+    self._assert_rel_l2_close(out_default, ref, 0.06)
 
-    if extended_tpu_info.get_extended_tpu_info(mesh=mesh).generation < 7:
-      with self.assertRaises(NotImplementedError):
-        api.routing_moe(
-            **args,
-            mesh=mesh,
-            ep_axis=_AXIS,
-            use_sp=True,
-            implementation="mosaic_tpu",
-        )
-      out = api.routing_moe(
-          **args,
-          mesh=mesh,
-          ep_axis=_AXIS,
-          use_sp=True,
-          implementation=None,
-      )
-      self._assert_rel_l2_close(out, ref, 0.02)
-    else:
-      out_mosaic = api.routing_moe(
-          **args,
-          mesh=mesh,
-          ep_axis=_AXIS,
-          use_sp=True,
-          implementation="mosaic_tpu",
-      )
-      out_default = api.routing_moe(
-          **args,
-          mesh=mesh,
-          ep_axis=_AXIS,
-          use_sp=True,
-          implementation=None,
-      )
-      np_mosaic = _to_numpy(out_mosaic, dtype=np.float32)
-      np_default = _to_numpy(out_default, dtype=np.float32)
-      if np_mosaic is not None and np_default is not None:
-        np.testing.assert_allclose(
-            np_mosaic,
-            np_default,
-            rtol=1e-4,
-            atol=1e-4,
-        )
-      self._assert_rel_l2_close(out_default, ref, 0.06)
+  @parameterized.parameters(False, True)
+  def test_ep_shard_idx_matches_reference(self, remote_scatter: bool):
+    ep = 4
+    mesh = self._make_mesh(ep)
+    args = self._inputs(
+        mesh=mesh,
+        tokens=128,
+        hidden=512,
+        inter=256,
+        experts=32,
+        quantized=False,
+    )
+    shard_w = NamedSharding(mesh, P(_AXIS, None, None))
+    moe_args = dict(args)
+    # Reversing shard indices alongside weight blocks proves ep_shard_idx
+    # drives group_offset instead of falling back to lax.axis_index.
+    shard_order = jnp.arange(ep - 1, -1, -1, dtype=jnp.int32)
+    for key in ("w1", "w2"):
+      w = args[key]
+      reordered = w.reshape(ep, -1, *w.shape[1:])[shard_order].reshape(w.shape)
+      moe_args[key] = jax.device_put(reordered, shard_w)
+    ep_shard_idx = jax.device_put(shard_order, NamedSharding(mesh, P(_AXIS)))
+    moe_op = pallas_mosaic_tpu.PallasMosaicTpuRoutingMoe(
+        config=pallas_mosaic_tpu.Config(remote_scatter=remote_scatter)
+    )
+    out = moe_op(
+        **moe_args,
+        activation="silu",
+        mesh=mesh,
+        ep_axis=_AXIS,
+        use_sp=True,
+        ep_shard_idx=ep_shard_idx,
+    )
+    ref = reference.routing_moe_reference(
+        **args,
+        activation="silu",
+    )
+    self.assertEqual(out.shape, ref.shape)
+    self._assert_rel_l2_close(out, ref, 0.02)
+
+  def test_config_plan_overrides_match_reference(self):
+    mesh = self._make_mesh(1)
+    args = self._inputs(
+        mesh=mesh,
+        tokens=128,
+        hidden=512,
+        inter=256,
+        experts=16,
+        quantized=False,
+    )
+    config = pallas_mosaic_tpu.Config(
+        gather_dtype=jnp.bfloat16,
+        scatter_dtype=jnp.bfloat16,
+        fuse_up_and_down=False,
+        live_group_walk=True,
+    )
+    moe_op = pallas_mosaic_tpu.PallasMosaicTpuRoutingMoe(config=config)
+    out = moe_op(
+        **args,
+        activation="silu",
+        mesh=mesh,
+        ep_axis=_AXIS,
+        use_sp=True,
+    )
+    ref = reference.routing_moe_reference(**args, activation="silu")
+    self._assert_rel_l2_close(out, ref, 0.02)
 
   @parameterized.parameters((2, 2), (4, 2))
   def test_2d_mesh_ep_tp(self, ep_size, tp_size):
@@ -409,7 +465,7 @@ class PallasMosaicTpuRoutingMoeTest(parameterized.TestCase):
     w_dtypes = tuple(jnp.dtype(spec_args[key].dtype) for key in ("w1", "w2"))
     has_sub_bf16 = any(dt.itemsize == 1 for dt in w_dtypes)
     has_fp4 = any(dt == jnp.dtype(jnp.float4_e2m1fn) for dt in w_dtypes)
-    _skip_unless_supported(self, min_devices=ep, require_fp8=has_sub_bf16)
+    _skip_unless_supported(self, min_devices=ep, w_dtypes=w_dtypes)
 
     concrete_mesh = Mesh(
         np.asarray(jax.devices()[:ep]),
@@ -454,6 +510,23 @@ class HostTest(parameterized.TestCase):
           w2=jnp.zeros((experts, inter, hidden), jnp.bfloat16),
       )
 
+  def test_rejects_ep_shard_idx_without_ep_axis(self):
+    tokens, hidden, inter, experts = 8, 16, 8, 4
+    moe_op = pallas_mosaic_tpu.PallasMosaicTpuRoutingMoe(
+        bypass_device_check=True
+    )
+    mesh = Mesh(np.asarray(jax.devices()[:1]), axis_names=(_AXIS,))
+    with self.assertRaisesRegex(ValueError, "ep_shard_idx requires ep_axis"):
+      moe_op(
+          hidden_states=jnp.zeros((tokens, hidden), jnp.bfloat16),
+          topk_weights=jnp.zeros((tokens, 2), jnp.float32),
+          topk_indices=jnp.zeros((tokens, 2), jnp.int32),
+          w1=jnp.zeros((experts, hidden, 2 * inter), jnp.bfloat16),
+          w2=jnp.zeros((experts, inter, hidden), jnp.bfloat16),
+          mesh=mesh,
+          ep_shard_idx=jnp.zeros((1,), jnp.int32),
+      )
+
   def test_not_supported_off_tpu(self):
     device = jax.devices()[0]
     if device.platform == "tpu":
@@ -462,19 +535,238 @@ class HostTest(parameterized.TestCase):
         pallas_mosaic_tpu.PallasMosaicTpuRoutingMoe().supported_on(device)
     )
 
-  def test_is_fp8_weight(self):
-    self.assertTrue(
-        pallas_mosaic_tpu._is_fp8_weight(jnp.zeros((2,), jnp.float8_e4m3fn))
+  def test_config_json_roundtrip_and_plan_mapping(self):
+    cfg = pallas_mosaic_tpu.Config(
+        remote_scatter=True,
+        gather_dtype=jnp.float8_e4m3fn,
+        scatter_dtype="bfloat16",
+        quant_gather_min_local_tokens=0,
+        tile_m=64,
+        tile_k=256,
+        tile_k2=128,
+        tile_n=256,
+        bucket_base=32,
+        num_xo_buffers=3,
+        num_w_buffers=2,
+        num_stash_buffers=2,
+        acc_dtype=jnp.float32,
+        matmul_dtype="float8_e4m3fn",
+        w2_matmul_dtype=jnp.bfloat16,
+        x_quant_block_size=256,
+        stash_dtype="bfloat16",
+        fuse_up_and_down=False,
+        vmem_limit_bytes=16 * 1024 * 1024,
+        live_group_walk=True,
+        smem_indices=False,
+        weight_lookahead=True,
+        prefetched_x=False,
     )
-    self.assertTrue(
-        pallas_mosaic_tpu._is_fp8_weight(jnp.zeros((2,), jnp.float8_e5m2))
+    adapter = pydantic.TypeAdapter(pallas_mosaic_tpu.Config)
+    roundtripped = adapter.validate_json(adapter.dump_json(cfg))
+    self.assertEqual(roundtripped, cfg)
+    self.assertEqual(hash(roundtripped), hash(cfg))
+    self.assertEqual(
+        pallas_mosaic_tpu.Config(matmul_dtype=jnp.float8_e4m3fn),
+        pallas_mosaic_tpu.Config(matmul_dtype="float8_e4m3fn"),
     )
-    self.assertFalse(
-        pallas_mosaic_tpu._is_fp8_weight(jnp.zeros((2,), jnp.int8))
+
+    plan = pallas_mosaic_tpu._build_moe_plan(cfg)
+    self.assertEqual(
+        plan,
+        moe_plan_lib.RoutingMoEPlan(
+            remote_scatter=True,
+            gather_format=out_format.ActivationFormat(
+                dtype=jnp.dtype(jnp.float8_e4m3fn),
+                quant=out_format.auto_quant,
+            ),
+            scatter_format=out_format.ActivationFormat(
+                dtype=jnp.dtype(jnp.bfloat16),
+                quant=None,
+            ),
+            quant_gather_min_local_tokens=0,
+            gmm_plan=gmm_plan_lib.RoutingGmmPlan(
+                tile_m=64,
+                tile_k=256,
+                tile_k2=128,
+                tile_n=256,
+                bucket_base=32,
+                num_xo_buffers=3,
+                num_w_buffers=2,
+                num_stash_buffers=2,
+                acc_dtype="float32",
+                matmul_dtype="float8_e4m3fn",
+                w2_matmul_dtype="bfloat16",
+                x_quant_block_size=256,
+                stash_dtype="bfloat16",
+                fuse_up_and_down=False,
+                vmem_limit_bytes=16 * 1024 * 1024,
+                live_group_walk=True,
+                smem_indices=False,
+                weight_lookahead=True,
+                prefetched_x=False,
+            ),
+        ),
     )
-    self.assertFalse(
-        pallas_mosaic_tpu._is_fp8_weight(jnp.zeros((2,), jnp.bfloat16))
+
+    config_fields = {
+        f.name for f in dataclasses.fields(pallas_mosaic_tpu.Config)
+    }
+    gmm_fields = {
+        f.name for f in dataclasses.fields(gmm_plan_lib.ResolvedGmmPlan)
+    }
+    self.assertContainsSubset(gmm_fields, config_fields)
+
+    default_plan = pallas_mosaic_tpu._build_moe_plan(pallas_mosaic_tpu.Config())
+    self.assertIsNone(default_plan.gather_format)
+    self.assertIsNone(default_plan.scatter_format)
+
+    with self.assertRaises(pydantic.ValidationError):
+      pallas_mosaic_tpu.Config(matmul_dtype="not_a_dtype")
+    with self.assertRaises(pydantic.ValidationError):
+      pallas_mosaic_tpu.Config(quant_gather_min_local_tokens=-1)
+    with self.assertRaises(pydantic.ValidationError):
+      pallas_mosaic_tpu.Config(tile_k2=0)
+
+  def test_get_partition_specs(self):
+    mesh_1d = jax.sharding.AbstractMesh((4,), ("ep",))
+    specs_ep = pallas_mosaic_tpu.get_partition_specs(
+        mesh=mesh_1d,
+        ep_axis="ep",
+        use_sp=True,
+        reduce_output=True,
+        scale_ndim=4,
     )
+    self.assertEqual(specs_ep.hidden_states, P(("ep",)))
+    self.assertEqual(specs_ep.topk_weights, P(("ep",)))
+    self.assertEqual(specs_ep.topk_indices, P(("ep",)))
+    self.assertEqual(specs_ep.w1, P("ep", None, None))
+    self.assertEqual(specs_ep.w2, P("ep", None, None))
+    self.assertEqual(specs_ep.w1_scale, P("ep", None, None, None))
+    self.assertEqual(specs_ep.w2_scale, P("ep", None, None, None))
+    self.assertEqual(specs_ep.w1_bias, P("ep", None, None))
+    self.assertEqual(specs_ep.w2_bias, P("ep", None, None))
+    self.assertEqual(specs_ep.ep_shard_idx, P("ep"))
+    self.assertEqual(specs_ep.output, P(("ep",)))
+    self.assertEqual(
+        specs_ep.input_specs,
+        (
+            P(("ep",)),
+            P(("ep",)),
+            P(("ep",)),
+            P("ep", None, None),
+            P("ep", None, None),
+            P("ep", None, None, None),
+            P("ep", None, None, None),
+            P("ep", None, None),
+            P("ep", None, None),
+            P("ep"),
+        ),
+    )
+    self.assertEqual(specs_ep.output_specs, (P(("ep",)),))
+
+    mesh_2d = jax.sharding.AbstractMesh((2, 2), ("ep", "tp"))
+    specs_4d_tp = pallas_mosaic_tpu.get_partition_specs(
+        mesh=mesh_2d,
+        ep_axis="ep",
+        tp_axis="tp",
+        use_sp=False,
+        reduce_output=False,
+        scale_ndim=4,
+    )
+    self.assertEqual(specs_4d_tp.hidden_states, P(None))
+    self.assertEqual(specs_4d_tp.w1, P("ep", None, "tp"))
+    self.assertEqual(specs_4d_tp.w2, P("ep", "tp", None))
+    self.assertEqual(specs_4d_tp.w1_scale, P("ep", None, None, "tp"))
+    self.assertEqual(specs_4d_tp.w2_scale, P("ep", "tp", None, None))
+    self.assertEqual(specs_4d_tp.w1_bias, P("ep", None, "tp"))
+    self.assertEqual(specs_4d_tp.w2_bias, P("ep", None, None))
+    self.assertEqual(specs_4d_tp.output, P(("ep", "tp")))
+
+    specs_unquant = pallas_mosaic_tpu.get_partition_specs(
+        mesh=mesh_2d, ep_axis="ep", tp_axis="tp", scale_ndim=None
+    )
+    self.assertEqual(specs_unquant.w1_scale, P("ep", None, None, "tp"))
+    self.assertEqual(specs_unquant.w2_scale, P("ep", None, None, None))
+
+    specs_4d_per_channel = pallas_mosaic_tpu.get_partition_specs(
+        mesh=mesh_2d,
+        ep_axis="ep",
+        tp_axis="tp",
+        scale_ndim=4,
+        w2_scale_per_channel=True,
+    )
+    self.assertEqual(specs_4d_per_channel.w2_scale, P("ep", None, None, None))
+
+    specs_3d = pallas_mosaic_tpu.get_partition_specs(
+        mesh=mesh_2d,
+        ep_axis="ep",
+        tp_axis="tp",
+        scale_ndim=3,
+    )
+    self.assertEqual(specs_3d.w1_scale, P("ep", None, "tp"))
+    self.assertEqual(specs_3d.w2_scale, P("ep", "tp", None))
+
+    with self.assertRaisesRegex(ValueError, "scale_ndim"):
+      pallas_mosaic_tpu.get_partition_specs(mesh=mesh_1d, scale_ndim=2)
+    with self.assertRaisesRegex(ValueError, "w2_scale_per_channel"):
+      pallas_mosaic_tpu.get_partition_specs(
+          mesh=mesh_1d, scale_ndim=3, w2_scale_per_channel=True
+      )
+    with self.assertRaisesRegex(ValueError, "w2_scale_per_channel"):
+      pallas_mosaic_tpu.get_partition_specs(
+          mesh=mesh_1d, scale_ndim=None, w2_scale_per_channel=True
+      )
+
+  def test_eval_shape_accepts_abstract_mesh(self):
+    tpu7x = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=1, platform="tpu"
+    )
+    mesh = jax.sharding.AbstractMesh((4,), ("ep",), abstract_device=tpu7x)
+    specs = pallas_mosaic_tpu.get_partition_specs(
+        mesh=mesh, ep_axis="ep", use_sp=True
+    )
+    moe_op = pallas_mosaic_tpu.PallasMosaicTpuRoutingMoe(
+        bypass_device_check=True
+    )
+    out = jax.eval_shape(
+        lambda x, tw, ti, w1, w2: moe_op(
+            hidden_states=x,
+            topk_weights=tw,
+            topk_indices=ti,
+            w1=w1,
+            w2=w2,
+            mesh=mesh,
+            ep_axis="ep",
+            use_sp=True,
+        ),
+        jax.ShapeDtypeStruct(
+            (256, 512),
+            jnp.bfloat16,
+            sharding=NamedSharding(mesh, specs.hidden_states),
+        ),
+        jax.ShapeDtypeStruct(
+            (256, 4),
+            jnp.float32,
+            sharding=NamedSharding(mesh, specs.topk_weights),
+        ),
+        jax.ShapeDtypeStruct(
+            (256, 4),
+            jnp.int32,
+            sharding=NamedSharding(mesh, specs.topk_indices),
+        ),
+        jax.ShapeDtypeStruct(
+            (64, 512, 512),
+            jnp.bfloat16,
+            sharding=NamedSharding(mesh, specs.w1),
+        ),
+        jax.ShapeDtypeStruct(
+            (64, 256, 512),
+            jnp.bfloat16,
+            sharding=NamedSharding(mesh, specs.w2),
+        ),
+    )
+    self.assertEqual(out.shape, (256, 512))
+    self.assertEqual(out.dtype, jnp.bfloat16)
 
 
 class AutotuningConfigsTest(absltest.TestCase):

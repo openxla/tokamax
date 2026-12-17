@@ -69,12 +69,13 @@ def routing_moe(
     w2_scale: Array | None = None,
     w1_bias: Array | None = None,
     w2_bias: Array | None = None,
-    mesh: jax.sharding.Mesh | None = None,
+    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None,
     activation: str = "silu",
     tp_axis: tensor_spec.AxisSpec = None,
     ep_axis: tensor_spec.AxisSpec = None,
     use_sp: bool = False,
     reduce_output: bool = True,
+    ep_shard_idx: Int[Array, "S"] | None = None,
     *,
     implementation: (
         Implementation
@@ -97,12 +98,15 @@ def routing_moe(
     w2_scale: Optional weight scale for w2.
     w1_bias: Optional bias for w1.
     w2_bias: Optional bias for w2.
-    mesh: Device mesh for expert-parallel execution.
+    mesh: Device mesh for expert-parallel execution, or `None` for unsharded
+      XLA execution.
     activation: Activation function between projections (e.g. "silu").
     tp_axis: Tensor parallelism mesh axis name(s), or `None` if unsharded.
     ep_axis: Expert parallelism mesh axis name(s), or `None` if unsharded.
     use_sp: Whether tokens are sharded over the reduction axis.
     reduce_output: Whether to reduce output across devices.
+    ep_shard_idx: Optional 1D int array `[ep_shards]` holding each EP shard's
+      index; `None` defaults to `jax.lax.axis_index(ep_axis)`.
     implementation: Backend implementation name or sequence of fallbacks.
 
   Returns:
@@ -136,6 +140,7 @@ def routing_moe(
       ep_axis=ep_axis,
       use_sp=use_sp,
       reduce_output=reduce_output,
+      ep_shard_idx=ep_shard_idx,
   )
 
   errors = []
