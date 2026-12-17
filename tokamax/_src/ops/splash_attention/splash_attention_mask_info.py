@@ -71,6 +71,43 @@ def dkv_q_blocks_are_contiguous(
   return True
 
 
+def dkv_has_unvisited_kv_rows(
+    mask_info: 'MaskInfo', kv_blocks_per_shard: int
+) -> bool:
+  """Returns whether any shard's dKV grid omits at least one KV block row."""
+  if mask_info.active_rows is None:
+    return False
+  num_active = np.asarray(mask_info.num_active_blocks).reshape(-1)
+  shard_rows = np.asarray(mask_info.active_rows).reshape(num_active.size, -1)
+  for rows, n in zip(shard_rows, num_active):
+    if np.unique(rows[:n].astype(np.int32)).size < kv_blocks_per_shard:
+      return True
+  return False
+
+
+def zero_unvisited_dkv_rows(
+    mask_info: 'MaskInfo', kv_steps: int, bkv: int, *grads: jax.Array
+) -> list[jax.Array]:
+  """Zeroes the `[..., kv, d]` rows of KV blocks not in the dKV schedule."""
+  assert mask_info.active_rows is not None
+  assert mask_info.num_active_blocks is not None
+  is_active_slot = (
+      jnp.arange(mask_info.active_rows.size, dtype=jnp.int32)
+      < mask_info.num_active_blocks[0]
+  )
+  # `active_rows` may be downcast to a dtype that cannot hold `kv_steps`.
+  rows = jnp.asarray(mask_info.active_rows, dtype=jnp.int32)
+  row_visited = jnp.any(
+      is_active_slot[:, None]
+      & (rows[:, None] == jnp.arange(kv_steps, dtype=jnp.int32)[None, :]),
+      axis=0,
+  )
+  token_visited = jnp.repeat(
+      row_visited, bkv, total_repeat_length=kv_steps * bkv
+  )
+  return [jnp.where(token_visited[:, None], g, 0) for g in grads]
+
+
 # Logic for processing NumPy masks for kernels
 class MaskInfo(NamedTuple):
   """Contains runtime masking information for the Splash attention kernel.
@@ -366,6 +403,7 @@ def _generate_shard_metadata(
     is_dkv: bool,
     return_dynamic_grid: bool,
     compute_mask_next: bool = True,
+    omit_empty_dkv_rows: bool = False,
 ):
   if is_dkv:
     block_mask = block_mask.mT
@@ -376,9 +414,17 @@ def _generate_shard_metadata(
   if return_dynamic_grid:
     active_mask = block_mask > 0
     if is_dkv:
-      # If an entire row is masked then that kv output tile won't be visited.
-      # We extend the grid to visit these tiles to initialize them.
-      active_mask[:, 0] |= ~active_mask.any(axis=1)
+      if not omit_empty_dkv_rows:
+        # Visit empty KV rows so callers without zero-init overwrite dk/dv.
+        active_mask[:, 0] |= ~active_mask.any(axis=1)
+      elif block_mask.shape[0] >= 3:
+        # Pad non-empty schedules to >= 3 distinct KV rows when `kv_steps >= 3`
+        # so `alias_dkv` avoids cross-head RAW hazards in the 2-deep DMA pipe.
+        row_has_active = active_mask.any(axis=1)
+        num_active_rows = int(row_has_active.sum())
+        if 0 < num_active_rows < 3:
+          pad_rows = np.flatnonzero(~row_has_active)[: 3 - num_active_rows]
+          active_mask[pad_rows, 0] = True
     active_indices = np.argwhere(active_mask)
     active_rows = active_indices[:, 0].astype(np.int32)
     active_cols = active_indices[:, 1].astype(np.int32)
@@ -427,6 +473,7 @@ def _process_dynamic_mask(
     *,
     downcast_smem_data: bool = True,
     partial_mask_blocks_dtype: jax.typing.DTypeLike = np.int8,
+    omit_empty_dkv_rows: bool = False,
 ) -> MaskInfo:
   """Process a dynamic mask to compute it's local sparsity data.
 
@@ -440,6 +487,8 @@ def _process_dynamic_mask(
     is_dkv: True if we are processing the dKV mask
     downcast_smem_data: If True, downcast the scalar-memory data of MaskInfo to
       a data type smaller than np.int32 (if possible).
+    omit_empty_dkv_rows: If True, omit completely masked-out KV rows in the dKV
+      grid instead of scheduling dummy visits to initialize dk/dv.
 
   Returns:
     `MaskInfo`, a sparse representation of the dense mask.
@@ -487,11 +536,22 @@ def _process_dynamic_mask(
 
   active_mask = block_mask > 0
   if is_dkv:
-    # If an entire row is masked then that kv output tile won't be visited.
-    # We extend the grid to visit these tiles to initialize them.
-    empty_rows = jnp.all(block_mask == 0, axis=-1)
     first_col = jnp.arange(block_mask.shape[1]) == 0
-    active_mask |= (empty_rows[:, None] & first_col)
+    if not omit_empty_dkv_rows:
+      # Visit empty KV rows so callers without zero-init overwrite dk/dv.
+      empty_rows = jnp.all(block_mask == 0, axis=-1)
+      active_mask |= empty_rows[:, None] & first_col
+    elif block_mask.shape[0] >= 3:
+      # Pad non-empty schedules to >= 3 distinct KV rows when `kv_steps >= 3`
+      # so `alias_dkv` avoids cross-head RAW hazards in the 2-deep DMA pipe.
+      row_has_active = jnp.any(active_mask, axis=-1)
+      num_active_rows = jnp.sum(row_has_active)
+      need_pad = jnp.maximum(0, 3 - num_active_rows)
+      empty_rank = jnp.cumsum(~row_has_active) - 1
+      pad_row = (
+          (~row_has_active) & (num_active_rows > 0) & (empty_rank < need_pad)
+      )
+      active_mask |= pad_row[:, None] & first_col
 
   num_active_blocks = active_mask.flatten().sum(keepdims=True)
   active_indices = jnp.argwhere(
@@ -557,6 +617,7 @@ def _process_mask(
     q_seq_shards: int = 1,
     kv_seq_shards: int = 1,
     return_dynamic_grid: bool = True,
+    omit_empty_dkv_rows: bool = False,
 ) -> tuple[MaskInfo, MaskCallable | None]:
   """Transform a dense mask into a sparse representation.
 
@@ -570,6 +631,8 @@ def _process_mask(
       type smaller if possible.
     q_seq_shards: Number of Q sequence shards of the mesh in which the kernel is
       launched.
+    omit_empty_dkv_rows: If True, omit completely masked-out KV rows in the dKV
+      dynamic grid instead of scheduling dummy visits to initialize dk/dv.
 
   Returns:
     `MaskInfo`, a sparse representation of the dense mask.
@@ -719,6 +782,7 @@ def _process_mask(
           is_dkv,
           return_dynamic_grid,
           compute_mask_next=need_mask_next,
+          omit_empty_dkv_rows=omit_empty_dkv_rows,
       )
       all_shards_metadata.append(metadata)
 
