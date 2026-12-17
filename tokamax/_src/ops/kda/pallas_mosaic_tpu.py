@@ -91,6 +91,13 @@ class Config:
   instead of preparing both layouts. It requires fused forward.
   `packed_output=True` uses Pallas output compaction when its full head-group
   buffers fit VMEM; other shapes retain gather. It is independently opt-in.
+  `packed_backward=True` reads original packed V and unnormalized Q/K.
+  Normalized Q/K and scalar beta reuse aligned residuals.
+  `packed_gradients=True` compacts feature gradients after gate and
+  normalization backward; beta retains its existing gather.
+  `fuse_backward=True` also fuses the non-CP saved-state backward. Manual
+  state rematerialization is fused separately with `fuse_rematerialization=True`;
+  CP retains its existing backward path.
   `compact_forward=True` selects the original-token grid for supported non-CP
   BF16 saved-state profiles. The paired compact backward consumes its tape.
   `compact_sorted_segments=True` declares grouped labels and trailing padding,
@@ -118,6 +125,10 @@ class Config:
   # Static packed-input contract avoids allocating an interleaved-label fallback.
   compact_sorted_segments: bool = False
   single_kernel_fwd: bool | None = None
+  packed_backward: bool = False
+  packed_gradients: bool = False
+  fuse_backward: bool = False
+  fuse_rematerialization: bool = False
 
 
 def _resolve_safe_gate(
@@ -1122,7 +1133,13 @@ class PallasMosaicTpuKimiDeltaAttention(base.KimiDeltaAttention[Config, Any]):
         require_alignment=(
             _packing_order is not None
             or (
-                config.fuse_forward
+                (
+                    config.fuse_forward
+                    or config.fuse_backward
+                    or config.fuse_rematerialization
+                    or config.packed_gradients
+                    or config.packed_backward
+                )
                 and not config.two_pass_bf16
                 and not (
                     context_parallel_metadata is not None
@@ -1328,8 +1345,10 @@ class PallasMosaicTpuKimiDeltaAttentionVjp(
       if segment_ids is not None:
         gradients["segment_ids"] = jnp.zeros_like(segment_ids)
       return gradients, None
-    del out, query, key, value, gate, beta
-    del output_final_state, return_residuals, use_conv1d_in_kernel
+    # Normalized Q/K reuse the aligned residuals; other feature inputs may
+    # still use original packed windows.
+    del out, gate, output_final_state, return_residuals
+    del use_conv1d_in_kernel
     del residual_checkpoint_name, chunk_size
     effective_chunk_size = residuals.chunk_size
     effective_two_pass = (
@@ -1352,6 +1371,24 @@ class PallasMosaicTpuKimiDeltaAttentionVjp(
     # state means backward can use the saved-state path; otherwise it must
     # rematerialize the forward state recurrence.
     use_saved_state = residuals.h is not None
+
+    packed_inputs = None
+    if (
+        config.packed_backward
+        and config.fuse_backward
+        and (use_saved_state or config.fuse_rematerialization)
+        and residuals.cu_seqlens is not None
+        and not (
+            context_parallel_metadata is not None
+            and context_parallel_metadata.is_cp_enabled
+        )
+        and query.shape[-1] % 128 == 0
+        and value.shape[-1] % 128 == 0
+    ):
+      # Unit Q/K already exist in aligned residuals; avoid normalization replay.
+      packed_q = None if use_qk_l2norm else query
+      packed_k = None if use_qk_l2norm else key
+      packed_inputs = (packed_q, packed_k, value, beta)
 
     (
         dq,
@@ -1381,6 +1418,10 @@ class PallasMosaicTpuKimiDeltaAttentionVjp(
         initial_state is not None,
         residuals,
         dout,
+        fuse_backward=config.fuse_backward,
+        fuse_rematerialization=config.fuse_rematerialization,
+        packed_inputs=packed_inputs,
+        packed_gradients=config.packed_gradients,
         per_channel_gate=per_channel_gate,
         mini_batch=config.mini_batch,
         two_pass_bf16=effective_two_pass,

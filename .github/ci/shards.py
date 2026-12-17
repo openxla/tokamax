@@ -391,6 +391,19 @@ SHARDS: ShardMap = {
         ),
         minutes=10,
     ),
+    'experimental-kda-megakernel-backward': Spec(
+        paths=(
+            'tokamax/_src/ops/kda/compact_gate_parameter_test.py',
+            'tokamax/_src/ops/kda/inactive_chunk_carry_test.py',
+            'tokamax/_src/ops/kda/pallas_mosaic_tpu_bf16_policy_test.py',
+            'tokamax/_src/ops/kda/pallas_mosaic_tpu_compact_backward_test.py',
+            'tokamax/_src/ops/kda/pallas_mosaic_tpu_bwd_fused_test.py',
+            'tokamax/_src/ops/kda/pallas_mosaic_tpu_remat_test.py',
+            'tokamax/_src/ops/kda/pallas_mosaic_tpu_packed_bwd_test.py',
+            'tokamax/_src/ops/kda/pallas_mosaic_tpu_packed_gradients_test.py',
+        ),
+        minutes=15,
+    ),
     'experimental-routing-moe': Spec(
         paths=(
             'tokamax/_src/ops/experimental/routing_moe/test/adaptor/api_test.py',
