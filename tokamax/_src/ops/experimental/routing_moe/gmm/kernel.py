@@ -36,6 +36,7 @@ from tokamax._src.ops.experimental.routing_moe.gmm import pipeline
 from tokamax._src.ops.experimental.routing_moe.gmm import plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
 from tokamax._src.ops.experimental.routing_moe.gmm.memory import data_ref
+from tokamax._src.ops.experimental.routing_moe.gmm.memory import prefetch
 from tokamax._src.ops.experimental.routing_moe.gmm.memory import sram_io
 
 
@@ -105,16 +106,26 @@ def _unfused_plans(
   """Returns per-projection custom plans for unfused gate/up and down."""
   if custom_plan is None:
     return None, None
-  w1_plan = custom_plan
+  w1_plan = dataclasses.replace(custom_plan, prefetch_w2=False)
   if x_spec.quant is not None:
     # Dynamic-quant block size only applies to the down projection here.
-    w1_plan = dataclasses.replace(custom_plan, x_quant_block_size=None)
-  # The w2 call reads the gathered `gmm1_res`, so `prefetched_x` is skipped.
-  w2_plan = dataclasses.replace(custom_plan, prefetched_x=None)
+    w1_plan = dataclasses.replace(w1_plan, x_quant_block_size=None)
+  # The w2 call reads the gathered `gmm1_res`, so `prefetched_x` is skipped and
+  # external weight prefetch is disabled so it does not compete with w1 VMEM.
+  w2_plan = dataclasses.replace(
+      custom_plan, prefetched_x=None, prefetched_w=False, prefetch_w2=False
+  )
   return w1_plan, w2_plan
 
 
-@jax.jit(static_argnames=("fuse_act", "out_format", "custom_plan"))
+@jax.jit(
+    static_argnames=(
+        "fuse_act",
+        "out_format",
+        "custom_plan",
+        "allow_auto_prefetch_w",
+    )
+)
 def routing_gmm(
     x: arg.ActivationWrapper[jax.Array],
     w: arg.SingleWeightWrapper[jax.Array],
@@ -128,6 +139,7 @@ def routing_gmm(
     fuse_act: str | None = None,
     out_format: out_format_lib.ActivationFormatLike | None = None,
     custom_plan: plan.RoutingGmmPlan | None = None,
+    allow_auto_prefetch_w: bool = False,
 ) -> arg.ActivationWrapper[jax.Array]:
   """Computes grouped matrix multiplication with pipelined routing.
 
@@ -144,6 +156,9 @@ def routing_gmm(
     out_format: Optional target output format. Defaults to unquantized
       `bfloat16` when `x` is pre-quantized, or `x.spec.dtype` otherwise.
     custom_plan: Optional execution plan overriding heuristic defaults.
+    allow_auto_prefetch_w: Whether heuristic weight prefetching is permitted
+      when `custom_plan.prefetched_w` is unset (e.g. under SP activation
+      all-gather).
 
   Returns:
     Output activation in compact layout.
@@ -184,6 +199,7 @@ def routing_gmm(
       spec=gmm_spec,
       out_format=resolved_out_format,
       tpu_info=tpu_info,
+      allow_auto_prefetch_w=allow_auto_prefetch_w,
   )
   if w2 is not None and not resolved_plan.fuse_up_and_down:
     # Even though plan has resolved to disable up and down fusion, we do not
@@ -200,6 +216,7 @@ def routing_gmm(
         gather=gather,
         fuse_act=fuse_act,
         custom_plan=w1_plan,
+        allow_auto_prefetch_w=allow_auto_prefetch_w,
     )
     return routing_gmm(
         x=gmm1_res,
@@ -236,6 +253,12 @@ def routing_gmm(
   )
   remote = cfg.out.mode == config.RoutingMode.REMOTE
 
+  prefetched_w = (
+      prefetch.prefetch_weights(metadata_ref, inputs.w, inputs.w2, cfg=cfg)
+      if cfg.plan.prefetched_w
+      else None
+  )
+
   # Step 4: Call kernel.
   num_cores = cfg.tpu_info.num_cores
   # NOTE: On megacore hardware, this will incur redundant compute. Frture work
@@ -255,5 +278,5 @@ def routing_gmm(
       ),
       name=cfg.kernel_name,
       metadata=cfg.kernel_metadata,
-  )(metadata_ref, inputs)
+  )(metadata_ref, inputs, prefetched_w)
   return arg.ActivationWrapper(data=out_data, scale=None, spec=cfg.out.spec)

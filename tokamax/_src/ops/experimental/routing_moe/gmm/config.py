@@ -727,6 +727,34 @@ class RoutingGmmConfig:
           f" ({self.plan.bucket_base}) must be multiples of {sublanes}."
       )
 
+  def _validate_prefetch(self) -> None:
+    """Validates activation and weight prefetching preconditions."""
+    if self.plan.prefetched_x and (
+        self.x.mode != RoutingMode.LOCAL
+        or self.x.memory_space != pltpu.VMEM
+        or not self.plan.smem_indices
+        or self.spec.x.row_size <= 0
+    ):
+      raise ValueError(
+          "prefetched_x=True requires LOCAL input routing in VMEM,"
+          " smem_indices=True, and size_m > 0."
+      )
+    if self.plan.prefetched_w and (
+        self.tpu_info.num_cores != 1 or self.spec.size_out_m <= 0
+    ):
+      raise ValueError(
+          "prefetched_w=True requires single-core TC execution and"
+          " size_out_m > 0."
+      )
+    if self.plan.prefetch_w2 and (
+        not self.plan.prefetched_w
+        or self.spec.w2 is None
+        or not self.plan.fuse_up_and_down
+    ):
+      raise ValueError(
+          "prefetch_w2=True requires prefetched_w=True and fused w2."
+      )
+
   def _validate_buffers(self) -> None:
     """Validates pipeline buffer counts and routing index placement."""
     if self.plan.num_xo_buffers < 3:
@@ -744,16 +772,7 @@ class RoutingGmmConfig:
       raise ValueError(
           "smem_indices=True requires gather or scatter and size_out_m > 0."
       )
-    if self.plan.prefetched_x and (
-        self.x.mode != RoutingMode.LOCAL
-        or self.x.memory_space != pltpu.VMEM
-        or not self.plan.smem_indices
-        or self.spec.x.row_size <= 0
-    ):
-      raise ValueError(
-          "prefetched_x=True requires LOCAL input routing in VMEM,"
-          " smem_indices=True, and size_m > 0."
-      )
+    self._validate_prefetch()
     if self.defer_out_to_stash:
       if self.plan.num_stash_buffers is None or self.plan.num_stash_buffers < 2:
         raise ValueError(
@@ -825,6 +844,19 @@ class RoutingGmmConfig:
         f"-g{self.spec.size_local_groups}-m{self.spec.size_out_m}"
         f"-tm{self.plan.tile_m}"
     )
+
+  @property
+  def prefetch_w_kernel_name(self) -> str:
+    """Kernel name for the async initial-weight prefetch helper kernel."""
+    name = f"routing_gmm_prefetch_w-g{self.spec.size_local_groups}"
+    name += f"-k{self.spec.size_k}"
+    if self.spec.size_k2 is not None:
+      name += f"-k2{self.spec.size_k2}"
+    name += f"-n{self.spec.size_out_n}"
+    if self.plan.tile_k2 is not None:
+      name += f"-tk2{self.plan.tile_k2}"
+    name += f"-tn{self.plan.tile_n}"
+    return name
 
   @property
   def kernel_name(self) -> str:

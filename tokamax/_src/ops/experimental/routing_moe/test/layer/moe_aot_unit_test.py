@@ -17,7 +17,10 @@
 from collections.abc import Sequence
 import dataclasses
 import itertools
+import os
 import re
+import sys
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -25,15 +28,19 @@ import jax
 from jax import sharding
 from jax.experimental import mesh_utils
 from jax.experimental import topologies
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src import config as config_lib
 from tokamax._src.ops.experimental.routing_moe.adaptor import pallas_mosaic_tpu
 from tokamax._src.ops.experimental.routing_moe.combine import plan as combine_plan_lib
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
+from tokamax._src.ops.experimental.routing_moe.layer import config as moe_config_lib
 from tokamax._src.ops.experimental.routing_moe.layer import modular
 from tokamax._src.ops.experimental.routing_moe.layer import monolithic
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
+from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_hlo
@@ -55,6 +62,7 @@ _HLO_TOPK_SEND = r"%topk_all_gather_\S+_send\b"
 _HLO_TOPK_RECV = r"%topk_all_gather_\S+_recv\b"
 _HLO_SHARED_EXPERT = r"=\s*\S+\s+(fusion|dot|convolution)\(.*shared_expert/"
 _HLO_GMM_METADATA = r"%routing_gmm_metadata-"
+_HLO_PREFETCH_W = r"%routing_gmm_prefetch_w-"
 _HLO_ROUTING_GMM = r"%routing_gmm-"
 
 
@@ -365,24 +373,42 @@ class MoEAotUnitTest(parameterized.TestCase):
           shape=helper_shapes.BASIC,
           num_tokens=8,
           remote_scatter=True,
+          expect_prefetch_w=False,
       ),
       dict(
           testcase_name="bf16_decode_local_scatter",
           shape=helper_shapes.BASIC,
           num_tokens=8,
           remote_scatter=False,
+          expect_prefetch_w=False,
       ),
       dict(
           testcase_name="bf16_prefill_remote_scatter",
           shape=helper_shapes.BASIC,
           num_tokens=8192,
           remote_scatter=True,
+          expect_prefetch_w=True,
       ),
       dict(
           testcase_name="fp8_prefill_remote_scatter",
           shape=_BASIC_FP8,
           num_tokens=2048,
           remote_scatter=True,
+          expect_prefetch_w=True,
+      ),
+      dict(
+          testcase_name="qwen_35_397b_fp8_decode",
+          shape=helper_shapes.QWEN_35_397B,
+          num_tokens=8,
+          remote_scatter=True,
+          expect_prefetch_w=False,
+      ),
+      dict(
+          testcase_name="qwen_35_397b_fp8_prefill",
+          shape=helper_shapes.QWEN_35_397B,
+          num_tokens=8192,
+          remote_scatter=True,
+          expect_prefetch_w=True,
       ),
   )
   def test_routing_moe_overlaps_gmm_metadata_with_activation_all_gather_aot(
@@ -391,21 +417,27 @@ class MoEAotUnitTest(parameterized.TestCase):
       shape: helper_shapes.MoEShape,
       num_tokens: int,
       remote_scatter: bool,
+      expect_prefetch_w: bool,
   ):
-    """Verifies GMM metadata runs before activation all-gather completes."""
+    """Verifies GMM metadata and weight prefetch run before all-gather-done."""
     entry_lines = _compile_ep8_sp_entry_lines(
         shape, num_tokens, remote_scatter=remote_scatter
     )
-    self._assert_hlo_order(
-        entry_lines,
-        (
-            _HLO_AG_START,
-            _HLO_TOPK_RECV,
-            _HLO_GMM_METADATA,
-            _HLO_AG_DONE,
-            _HLO_ROUTING_GMM,
-        ),
-    )
+    patterns = [
+        _HLO_AG_START,
+        _HLO_TOPK_RECV,
+        _HLO_GMM_METADATA,
+        _HLO_AG_DONE,
+        _HLO_ROUTING_GMM,
+    ]
+    if expect_prefetch_w:
+      patterns.insert(3, _HLO_PREFETCH_W)
+    else:
+      self.assertFalse(
+          any(re.search(_HLO_PREFETCH_W, line) for line in entry_lines),
+          msg="Unexpected weight prefetch custom call in ENTRY HLO.",
+      )
+    self._assert_hlo_order(entry_lines, patterns)
 
   @parameterized.named_parameters(
       dict(
@@ -946,6 +978,155 @@ class MoEAotUnitTest(parameterized.TestCase):
 
     with self.assertRaisesRegex(ValueError, "not validated"):
       _lower(w1_fp4, w2_fp4, jnp.int8)
+
+
+class PackPlanForLayerTest(parameterized.TestCase):
+  """Unit tests for `modular._pack_plan_for_layer`."""
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="preserves_explicit_pack_vmem_limit",
+          num_tokens=2048,
+          use_sp=True,
+          pack_plan=pack_plan_lib.InputPackPlan(
+              tile_rows=128, vmem_limit_bytes=16 * 1024 * 1024
+          ),
+          gmm_plan=None,
+          chip=pltpu.ChipVersion.TPU_7X,
+          argv=["prog"],
+          expected=pack_plan_lib.InputPackPlan(
+              tile_rows=128, vmem_limit_bytes=16 * 1024 * 1024
+          ),
+      ),
+      dict(
+          testcase_name="skips_cap_when_prefetch_inactive",
+          num_tokens=64,
+          use_sp=True,
+          pack_plan=pack_plan_lib.InputPackPlan(tile_rows=128),
+          gmm_plan=None,
+          chip=pltpu.ChipVersion.TPU_7X,
+          argv=["prog"],
+          expected=pack_plan_lib.InputPackPlan(tile_rows=128),
+      ),
+      dict(
+          testcase_name="skips_cap_when_gmm_prefetched_w_false",
+          num_tokens=2048,
+          use_sp=True,
+          pack_plan=None,
+          gmm_plan=gmm_plan_lib.RoutingGmmPlan(prefetched_w=False),
+          chip=pltpu.ChipVersion.TPU_7X,
+          argv=["prog"],
+          expected=None,
+      ),
+      dict(
+          testcase_name="caps_when_gmm_prefetched_w_true_overrides_decode",
+          num_tokens=64,
+          use_sp=False,
+          pack_plan=pack_plan_lib.InputPackPlan(tile_rows=128),
+          gmm_plan=gmm_plan_lib.RoutingGmmPlan(prefetched_w=True),
+          chip=pltpu.ChipVersion.TPU_7X,
+          argv=["prog"],
+          expected=pack_plan_lib.InputPackPlan(
+              tile_rows=128, vmem_limit_bytes=32 * 1024 * 1024
+          ),
+      ),
+      dict(
+          testcase_name="caps_auto_prefetch_to_default_scoped_vmem_v6e",
+          num_tokens=2048,
+          use_sp=True,
+          pack_plan=None,
+          gmm_plan=None,
+          chip=pltpu.ChipVersion.TPU_V6E,
+          argv=["prog"],
+          expected=pack_plan_lib.InputPackPlan(
+              vmem_limit_bytes=32 * 1024 * 1024
+          ),
+      ),
+      dict(
+          testcase_name="applies_4mib_floor_when_scoped_vmem_flag_is_zero",
+          num_tokens=2048,
+          use_sp=True,
+          pack_plan=None,
+          gmm_plan=None,
+          chip=pltpu.ChipVersion.TPU_7X,
+          argv=["prog", "--xla_tpu_scoped_vmem_limit_kib=0"],
+          expected=pack_plan_lib.InputPackPlan(
+              vmem_limit_bytes=4 * 1024 * 1024
+          ),
+      ),
+      dict(
+          testcase_name="clamps_to_vmem_budget_when_scoped_vmem_flag_is_large",
+          num_tokens=2048,
+          use_sp=True,
+          pack_plan=None,
+          gmm_plan=None,
+          chip=pltpu.ChipVersion.TPU_7X,
+          argv=["prog", "--xla_tpu_scoped_vmem_limit_kib=196608"],
+          expected=pack_plan_lib.InputPackPlan(
+              vmem_limit_bytes=64 * 1024 * 1024 - 64 * 1024
+          ),
+      ),
+  )
+  def test_pack_plan_for_layer(
+      self,
+      *,
+      num_tokens: int,
+      use_sp: bool,
+      pack_plan: pack_plan_lib.InputPackPlan | None,
+      gmm_plan: gmm_plan_lib.RoutingGmmPlan | None,
+      chip: pltpu.ChipVersion,
+      argv: list[str],
+      expected: pack_plan_lib.InputPackPlan | None,
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    moe_spec = moe_spec_lib.RoutingMoESpec.create(
+        x=spec.ActivationSpec(
+            row_size=num_tokens,
+            col_size=512,
+            dtype=jnp.dtype(jnp.bfloat16),
+            quant=None,
+        ),
+        topk=2,
+        w1=spec.WeightSpec(
+            group_size=4,
+            in_size=512,
+            out_size=256,
+            dtype=jnp.dtype(jnp.bfloat16),
+            quant=None,
+            has_bias=False,
+            has_global_scale=False,
+            fused_gate_up=True,
+        ),
+        w2=spec.WeightSpec(
+            group_size=4,
+            in_size=128,
+            out_size=512,
+            dtype=jnp.dtype(jnp.bfloat16),
+            quant=None,
+            has_bias=False,
+            has_global_scale=False,
+            fused_gate_up=False,
+        ),
+        activation="silu",
+        mesh=sharding.AbstractMesh((4,), ("ep",)),
+        ep_axis="ep",
+        tp_axis=None,
+        use_sp=use_sp,
+        reduce_output=True,
+    )
+    resolved = moe_plan_lib.ResolvedMoEPlan.create(
+        moe_plan_lib.RoutingMoEPlan(pack_plan=pack_plan, gmm_plan=gmm_plan),
+        spec=moe_spec,
+        tpu_info=tpu_info,
+    )
+    cfg = moe_config_lib.RoutingMoEConfig(spec=moe_spec, plan=resolved)
+    with (
+        mock.patch.dict(os.environ, {}, clear=False),
+        mock.patch.object(sys, "argv", argv),
+    ):
+      os.environ.pop("LIBTPU_INIT_ARGS", None)
+      got = modular._pack_plan_for_layer(cfg, tpu_info=tpu_info)
+    self.assertEqual(got, expected)
 
 
 if __name__ == "__main__":

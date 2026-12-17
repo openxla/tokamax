@@ -58,6 +58,7 @@ routing_moe/
 │   ├── kernel.py: GMM entry point expecting a compact layout for activations.
 │   ├── memory/
 │   │   ├── data_ref.py: Passive ref PyTree schemas shared between sram_io and reg_io.
+│   │   ├── prefetch.py: Async initial expert-weight prefetch helper kernel.
 │   │   ├── reg_io.py: On-chip SRAM <-> register loads, stores, and layout transforms.
 │   │   └── sram_io.py: On-chip SRAM buffer ownership, BlockSpecs, and operand transfers.
 │   ├── metadata.py: Per-step metadata for pipeline and memory modules.

@@ -658,9 +658,10 @@ def reference_routing_gmm(
     fuse_act: str | None = None,
     out_format: out_format_lib.ActivationFormatLike | None = None,
     custom_plan: gmm_plan.RoutingGmmPlan | None = None,
+    allow_auto_prefetch_w: bool = False,
 ) -> arg.ActivationWrapper[jax.Array]:
   """Computes routed grouped matmul in pure XLA across routing modes."""
-  del custom_plan
+  del custom_plan, allow_auto_prefetch_w
   gather_spec = None if gather is None else gather.spec
   scatter_spec = None if scatter is None else scatter.spec
   w2_spec = None if w2 is None else w2.spec
