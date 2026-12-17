@@ -16,6 +16,7 @@
 
 import dataclasses
 import functools
+import os
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -38,13 +39,12 @@ jax.config.parse_flags_with_absl()
 class RingAttentionTest(test_utils.SplashAttentionTestCase):
 
   def setUp(self):
-    if not self.INTERPRET:
-      self.skipTest("no sharding on runners")
-      if jax.default_backend() != "tpu":
-        self.skipTest("Only supported on TPUs.")
+    self.skipTest("no sharding on runners")
+    if jax.default_backend() != "tpu":
+      self.skipTest("Only supported on TPUs.")
 
-      if len(jax.devices()) < 4:
-        self.skipTest("This test requires at least 4 devices.")
+    if len(jax.devices()) < 4:
+      self.skipTest("This test requires at least 4 devices.")
 
     super().setUp()
 
@@ -227,12 +227,19 @@ class RingAttentionInterpretTest(RingAttentionTest):
   INTERPRET = True
 
   def setUp(self):
-    super().setUp()
+    # Skips RingAttentionTest.setUp; SplashAttentionTestCase.setUp checks that
+    # interpret mode runs on CPU.
+    super(RingAttentionTest, self).setUp()
     if len(jax.devices()) < 2:
       self.skipTest("Needs 2 CPU devices (jax_num_cpu_devices=2).")
 
 
 if __name__ == "__main__":
-  if jax.config.jax_num_cpu_devices < 2:
+  # Two host CPU devices for RingAttentionInterpretTest, unless the count is
+  # already set through JAX_NUM_CPU_DEVICES or XLA_FLAGS.
+  if jax.config.jax_num_cpu_devices < 0 and (
+      "xla_force_host_platform_device_count"
+      not in os.environ.get("XLA_FLAGS", "")
+  ):
     jax.config.update("jax_num_cpu_devices", 2)
   absltest.main()

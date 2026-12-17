@@ -73,7 +73,7 @@ def _ring_attention_forward(
     segment_ids: SegmentIds | None,
     mask_value: float,
     is_mqa: bool,
-    config: SplashConfig | None,
+    config: SplashConfig,
     mask_function: MaskFunctionType | None,
     fwd_mask_sparsity: float,
     *,
@@ -106,9 +106,6 @@ def _ring_attention_forward(
   #             permute_idx 1, offset (1-1) % 4 = 0, etc.
   # Device 0 => permute_idx 0, offset (0-0) % 4 = 0,
   #             permute_idx 1, offset (0-1) % 4 = 3, etc.
-
-  if config is None:
-    config = SplashConfig.get_default()
 
   splash_fwd_partial = partial(
       _splash_attention_forward,
@@ -190,7 +187,7 @@ def _ring_attention_forward(
 def _ring_attention_bwd(
     mask_value: float,
     is_mqa: bool,
-    config: SplashConfig | None,
+    config: SplashConfig,
     mask_function: MaskFunctionType | None,
     fwd_mask_sparsity: float,
     dkv_mask_sparsity: float,
@@ -257,7 +254,7 @@ def _ring_attention_bwd(
         save_residuals=False,
         mask_value=mask_value,
         is_mqa=is_mqa,
-        config=config,  # pyrefly: ignore[bad-argument-type]
+        config=config,
         mask_function=mask_function,
         fwd_mask_sparsity=fwd_mask_sparsity,
         dkv_mask_sparsity=dkv_mask_sparsity,
@@ -313,7 +310,7 @@ def _ring_attention_fwd(
     # nondiff_args
     mask_value: float,  # 1
     is_mqa: bool,  # 2
-    config: SplashConfig | None,  # 3
+    config: SplashConfig,  # 3
     mask_function: MaskFunctionType | None,  # 4
     fwd_mask_sparsity: float,  # 5
     dkv_mask_sparsity: float,  # 6
@@ -392,7 +389,7 @@ def _ring_attention_custom(
     sinks: jax.Array | None,
     mask_value: float,
     is_mqa: bool,
-    config: SplashConfig | None,
+    config: SplashConfig,
     mask_function: MaskFunctionType | None,
     fwd_mask_sparsity: float,
     dkv_mask_sparsity: float,
@@ -516,6 +513,9 @@ def _ring_attention(
   """
   if not _has_axis(ring_axis):
     raise ValueError(f"Ring axis {ring_axis} does not exist")
+
+  if config is None:
+    config = SplashConfig.get_default()
 
   return _ring_attention_custom(
       fwd_mask_info,
