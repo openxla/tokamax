@@ -66,9 +66,10 @@ initialized randomly. You may wish to adapt this for your needs.
 
 #### Benchmarking Mode
 
-`standardize_function` lets you select `mode=forward` to choose forward only,
+`standardize_function` lets you select `mode='forward'` to choose forward only,
 `forward_res` to choose forward and compute residuals, `vjp` to choose the
-VJP-function only, and `forward_and_vjp` to compute a full forward and VJP pass
-for benchmarking. Note that benchmarking VJP-only could result in OOMs, because
-the forward pass is computed outside the returned standardized function, with
-all intermediates baked into the HLO which remains resident in HBM memory.
+VJP-function only, `forward_and_vjp` to compute a full forward and VJP pass,
+and `jvp` to compute a full forward and JVP pass via `jax.jvp`. Benchmarking
+`vjp` alone can result in OOMs, because the forward pass is computed outside
+the returned standardized function, with all intermediates baked into the HLO
+which remains resident in HBM memory.
