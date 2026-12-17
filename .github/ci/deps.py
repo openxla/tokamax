@@ -65,12 +65,6 @@ AUTOTUNING_CACHE_TEST: Final[str] = (
 )
 OPS_ROOT: Final[str] = f'{PACKAGE_ROOT}/_src/ops/'
 OPS_LIST_FILE: Final[str] = f'{OPS_ROOT}ops_list.py'
-# Checks `ops_list.OPS` against the op directories and the `tokamax.ops`
-# exports by reading source files, so no import reaches it from an op change.
-# Selected for any change under these prefixes other than an inert one, e.g. a
-# README.
-OPS_LIST_TEST: Final[str] = f'{OPS_ROOT}ops_list_test.py'
-OPS_LIST_PREFIXES: Final[tuple[str, ...]] = (OPS_ROOT, f'{PACKAGE_ROOT}/ops/')
 _CAMEL_TO_SNAKE: Final[re.Pattern[str]] = re.compile(r'(?!^)([A-Z])')
 
 
@@ -450,23 +444,6 @@ def full_run_reason(
   return None
 
 
-def _ops_list_tests(
-    changed: Collection[str],
-    index: Mapping[str, set[str]],
-    known: Collection[str],
-    allowed: Collection[str] | None = None,
-) -> set[str]:
-  """Returns OPS_LIST_TEST if a non-inert path in `changed` is under the ops."""
-  if any(
-      path.startswith(OPS_LIST_PREFIXES)
-      and not _is_inert(path)
-      and (allowed is None or path in allowed or path not in known)
-      for path in changed
-  ):
-    return index.get(OPS_LIST_TEST, set())
-  return set()
-
-
 def _autotuning_table_tests(
     tables: Mapping[str, str],
     ops: Mapping[str, set[str]],
@@ -548,7 +525,6 @@ def affected_tests(
   if table_tests is None:
     return None, reason
   tests |= table_tests
-  tests |= _ops_list_tests(changed, index, known, allowed)
 
   if deleted:
     # Surviving files that still import a deleted module, and their dependents.

@@ -98,7 +98,8 @@ THEMES = (
     'catch-all',
 )
 
-# Test files intentionally run by no shard.
+# Test files intentionally run by no shard (`ops_list_test.py` runs on CPU in
+# the `collect-tests` job of `ci-build.yml`).
 EXCLUDED_TESTS = (
     # TODO: Re-enable experimental op in CI after full review.
     'tokamax/_src/ops/experimental/indexer_kd/base_test.py',
@@ -109,6 +110,7 @@ EXCLUDED_TESTS = (
     'tokamax/_src/ops/experimental/lightning_indexer_training/training_benchmark_test.py',
     'tokamax/_src/ops/experimental/lightning_indexer_training/training_test.py',
     'tokamax/_src/ops/experimental/sorting/hbm_sample_sort_large_test.py',
+    'tokamax/_src/ops/ops_list_test.py',
 )
 
 # JAX versions tested in CI: `latest_jax()` for the shard jobs, `older_jaxs()`
@@ -850,7 +852,6 @@ SHARDS: ShardMap = {
             'tokamax/_src/mosaic_gpu_test.py',
             'tokamax/_src/numerics_test.py',
             'tokamax/_src/ops/op_test.py',
-            'tokamax/_src/ops/ops_list_test.py',
             'tokamax/_src/precision_test.py',
             'tokamax/_src/pydantic_test.py',
             'tokamax/_src/shape_test.py',
