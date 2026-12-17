@@ -16,7 +16,7 @@
 
 import abc
 import collections
-from collections.abc import Callable, Hashable, Iterator, Mapping
+from collections.abc import Callable, Collection, Hashable, Iterator, Mapping
 import contextlib
 import contextvars
 import dataclasses
@@ -37,6 +37,7 @@ from pydantic_core import core_schema as cs
 from tokamax._src import batching
 from tokamax._src import benchmarking
 from tokamax._src import config as config_lib
+from tokamax._src import device_context
 from tokamax._src import pydantic as pydantic_lib
 from tokamax._src import shape
 from tokamax._src import utils
@@ -256,12 +257,16 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
     bind = cast(Callable[P, Any], self.bind)  # Work around pytype bug.
     ba = bind(*args, **kwargs)
 
+    target_devices = _resolve_target_devices(ba)
     propagate_bypass = self.bypass_device_check or _BYPASS_DEVICE_CHECK.get()
     bypass = propagate_bypass or config_lib.cross_compile.value
     if not bypass:
-      for device in infer_devices(ba) or {backend.get_default_device()}:
-        if not self.supported_on(device):
-          raise NotImplementedError(f"Not supported on {device.device_kind}.")
+      with device_context.abstract_device_context(
+          target_devices, allow_explicit_mesh_override=True
+      ):
+        for device in target_devices:
+          if not self.supported_on(cast(jax.Device, device)):
+            raise NotImplementedError(f"Not supported on {device.device_kind}.")
 
     if fuser_adapter.in_op_fusion_context():
       if self.residual_checkpoint_name is not None:
@@ -281,6 +286,9 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
           extra_context=(
               bypass_device_check_context if propagate_bypass else None
           ),
+          device_ctx=lambda: device_context.abstract_device_context(
+              target_devices
+          ),
       )
 
     args_flat, args_tree = jax.tree.flatten((ba.args, ba.kwargs))
@@ -289,50 +297,51 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
 
     @self._capture_batched_args
     def fwd(*arrays, batched_args, fwd_res=True):
-      args, kwargs = args_tree.unflatten(merge(arrays, other))
-      kwargs["return_residuals"] = fwd_res or return_residuals
-      ba = self.bind(*args, **kwargs)
-      if batched_args is not None:
-        bargs, bkwargs = args_tree.unflatten(merge(batched_args.args, other))
-        bkwargs["return_residuals"] = fwd_res or return_residuals
-        arguments = self._fwd_signature.bind(*bargs, **bkwargs).arguments
-        ba = BoundArguments(self, arguments)
+      with device_context.abstract_device_context(target_devices):
+        args, kwargs = args_tree.unflatten(merge(arrays, other))
+        kwargs["return_residuals"] = fwd_res or return_residuals
+        ba = self.bind(*args, **kwargs)
+        if batched_args is not None:
+          bargs, bkwargs = args_tree.unflatten(merge(batched_args.args, other))
+          bkwargs["return_residuals"] = fwd_res or return_residuals
+          arguments = self._fwd_signature.bind(*bargs, **bkwargs).arguments
+          ba = BoundArguments(self, arguments)
 
-      config = ba.default_config
+        config = ba.default_config
 
-      # Serialize args into the HLO to allow for, e.g., offline autotuning.
-      # pylint: disable-next=protected-access
-      with ba._tokamax_metadata(config), _maybe_bypass_context(
-          propagate_bypass
-      ):
-        if fwd_res and self.vjp is None and batched_args is not None:
+        # Serialize args into the HLO to allow for, e.g., offline autotuning.
+        with (
+            ba._tokamax_metadata(config),  # pylint: disable=protected-access
+            _maybe_bypass_context(propagate_bypass),
+        ):
+          if fwd_res and self.vjp is None and batched_args is not None:
 
-          def fwd_flat(*arrays):
-            args, kwargs = args_tree.unflatten(merge(arrays, other))
-            kwargs["return_residuals"] = return_residuals
-            return self._fwd(*args, config=config, **kwargs)
+            def fwd_flat(*arrays):
+              args, kwargs = args_tree.unflatten(merge(arrays, other))
+              kwargs["return_residuals"] = return_residuals
+              return self._fwd(*args, config=config, **kwargs)
 
-          try:
-            out, f_vjp, residuals = jax.vjp(fwd_flat, *arrays, has_aux=True)
-            f_vjp.fun = _AlwaysEqual(f_vjp.fun)  # type: ignore
-          except Exception as e:  # pylint: disable=broad-except
-            out, residuals = fwd_flat(*arrays)
+            try:
+              out, f_vjp, residuals = jax.vjp(fwd_flat, *arrays, has_aux=True)
+              f_vjp.fun = _AlwaysEqual(f_vjp.fun)  # type: ignore
+            except Exception as e:  # pylint: disable=broad-except
+              out, residuals = fwd_flat(*arrays)
 
-            def f_vjp(_, e=e):
-              raise NotImplementedError("vjp not implemented") from e
+              def f_vjp(_, e=e):
+                raise NotImplementedError("vjp not implemented") from e
 
-            f_vjp = jax.tree_util.Partial(_AlwaysEqual(f_vjp))
+              f_vjp = jax.tree_util.Partial(_AlwaysEqual(f_vjp))
 
-          ret = (out, residuals) if return_residuals else out
-          return ret, f_vjp
+            ret = (out, residuals) if return_residuals else out
+            return ret, f_vjp
 
-        out, residuals = self._fwd(*args, config=config, **kwargs)
+          out, residuals = self._fwd(*args, config=config, **kwargs)
 
-      ret = (out, residuals) if return_residuals else out
-      if self.vjp is None:
-        full_residuals = Residuals(args, kwargs, out, residuals)
-        return ret, _FlatTree(*jax.tree.flatten(full_residuals))
-      return ret, (out, residuals)
+        ret = (out, residuals) if return_residuals else out
+        if self.vjp is None:
+          full_residuals = Residuals(args, kwargs, out, residuals)
+          return ret, _FlatTree(*jax.tree.flatten(full_residuals))
+        return ret, (out, residuals)
 
     def f(*arrays):
       return fwd(*arrays, fwd_res=False)[0]
@@ -354,7 +363,10 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
       @self._capture_batched_args
       def bwd(f_vjp, dout, batched_args):
         del batched_args  # Unused.
-        with _maybe_bypass_context(propagate_bypass):
+        with (
+            device_context.abstract_device_context(target_devices),
+            _maybe_bypass_context(propagate_bypass),
+        ):
           return f_vjp(dout[0] if return_residuals else dout)
     else:
 
@@ -376,43 +388,46 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
         return ret, _FlatTree(*jax.tree.flatten(full_residuals))
 
       def bwd(residuals, dout):  # pylint: disable=function-redefined
-        residuals = residuals.tree.unflatten(residuals.values)
-        args = residuals.args
-        kwargs = residuals.kwargs
-        kwargs.pop("return_residuals")
-        out = residuals.out
-        residuals = residuals.residuals
-        dout = dout[0] if return_residuals else dout
-        assert self.vjp is not None
-        if self.autotuning_cache_miss_fallback is not None:
-          fallback_ctx = config_lib.autotuning_cache_miss_fallback(
-              self.autotuning_cache_miss_fallback
-          )
-        else:
-          fallback_ctx = contextlib.nullcontext()
-        with fallback_ctx, _maybe_bypass_context(propagate_bypass):
-          grads = self.vjp(residuals, out, dout, *args, **kwargs)
-
-        if isinstance(grads, dict):
-          grads_ba = ba.signature.bind_partial(**grads)
-          in_args = ba.signature.bind_partial(*args, **kwargs).arguments
-        else:
-          grads_ba = ba.signature.bind_partial(*grads)
-          in_args = kwargs
-
-        for k, v in in_args.items():
-          if (dv := grads_ba.arguments.get(k)) is None:
-            # Set any missing grads to zeros.
-            zeros_like = lambda x: jnp.zeros_like(x) if is_array(x) else x
-            grads_ba.arguments[k] = jax.tree.map(zeros_like, v)
+        with device_context.abstract_device_context(target_devices):
+          residuals = residuals.tree.unflatten(residuals.values)
+          args = residuals.args
+          kwargs = residuals.kwargs
+          kwargs.pop("return_residuals")
+          out = residuals.out
+          residuals = residuals.residuals
+          dout = dout[0] if return_residuals else dout
+          assert self.vjp is not None
+          if self.autotuning_cache_miss_fallback is not None:
+            fallback_ctx = config_lib.autotuning_cache_miss_fallback(
+                self.autotuning_cache_miss_fallback
+            )
           else:
-            # Check that grads is tree with same structure as arg/kwarg value.
-            grads_ba.arguments[k] = jax.tree.map(lambda _, g: g, v, dv)
+            fallback_ctx = contextlib.nullcontext()
+          with fallback_ctx, _maybe_bypass_context(propagate_bypass):
+            grads = self.vjp(residuals, out, dout, *args, **kwargs)
 
-        # Check that grads is tree with same structure as args.
-        dargs = jax.tree.map(lambda _, g: g, args, grads_ba.args)
+          if isinstance(grads, dict):
+            grads_ba = ba.signature.bind_partial(**grads)
+            in_args = ba.signature.bind_partial(*args, **kwargs).arguments
+          else:
+            grads_ba = ba.signature.bind_partial(*grads)
+            in_args = kwargs
 
-        return list(filter(is_array, jax.tree.leaves((dargs, grads_ba.kwargs))))
+          for k, v in in_args.items():
+            if (dv := grads_ba.arguments.get(k)) is None:
+              # Set any missing grads to zeros.
+              zeros_like = lambda x: jnp.zeros_like(x) if is_array(x) else x
+              grads_ba.arguments[k] = jax.tree.map(zeros_like, v)
+            else:
+              # Check that grads is tree with same structure as arg/kwarg value.
+              grads_ba.arguments[k] = jax.tree.map(lambda _, g: g, v, dv)
+
+          # Check that grads is tree with same structure as args.
+          dargs = jax.tree.map(lambda _, g: g, args, grads_ba.args)
+
+          return list(
+              filter(is_array, jax.tree.leaves((dargs, grads_ba.kwargs)))
+          )
 
     f = jax.custom_vjp(f)
     f.defvjp(fwd_vjp, bwd, optimize_remat=checkpoint_name is None)
@@ -541,7 +556,13 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
   )
 
   def supported_on(self, device: jax.Device) -> bool:
-    """Returns whether this op runs on the given device."""
+    """Returns whether this op runs on the given device.
+
+    Args:
+      device: Target concrete `jax.Device` or (during AOT lowering)
+        `jax.sharding.AbstractDevice`. Subclasses must guard concrete-only
+        attributes such as `.compute_capability` or `.id`.
+    """
     del device  # Unused.
     return True
 
@@ -901,38 +922,211 @@ def _get_arg_spec_adapter(op: Op) -> pydantic_lib.TypeAdapter[dict[str, Any]]:
 BOUND_ARGS_ADAPTER = pydantic.TypeAdapter(BoundArguments)
 
 
-def infer_devices(ba: BoundArguments) -> set[jax.Device]:
-  """Infers the devices from bound arguments."""
-  devices = set()
-  for x in jax.tree.leaves(dict(ba.arguments)):
-    if isinstance(x, jax.Array):
+@dataclasses.dataclass(frozen=True, slots=True)
+class _PytreeDeviceSignals:
+  """Device and sharding signals collected from a pytree's leaves."""
+
+  concrete_devices: set[jax.Device]
+  has_abstract_or_sharding: bool
+  explicit_mesh_devices: set[jax.Device]
+  explicit_abstract_devices: set[jax.sharding.AbstractDevice]
+
+
+def _add_sharding_devices(
+    sharding: jax.sharding.Sharding,
+    explicit_mesh_devices: set[jax.Device],
+    explicit_abstract_devices: set[jax.sharding.AbstractDevice],
+) -> None:
+  """Records concrete or abstract devices attached to `sharding`."""
+  if isinstance(sharding, jax.sharding.NamedSharding):
+    mesh = sharding.mesh
+    if isinstance(mesh, jax.sharding.AbstractMesh):
+      if isinstance(mesh.abstract_device, jax.sharding.AbstractDevice):
+        explicit_abstract_devices.add(mesh.abstract_device)
+      return
+    if isinstance(mesh, jax.sharding.Mesh) and not mesh.empty:
+      explicit_mesh_devices.update(mesh.devices.flat)
+    return
+  mesh = getattr(sharding, "mesh", None)
+  abstract_device = getattr(mesh, "abstract_device", None)
+  if isinstance(abstract_device, jax.sharding.AbstractDevice):
+    explicit_abstract_devices.add(abstract_device)
+  try:
+    explicit_mesh_devices.update(sharding.device_set)
+  except (AttributeError, TypeError, ValueError):
+    pass
+
+
+def _infer_active_mesh_targets() -> (
+    set[jax.Device | jax.sharding.AbstractDevice]
+):
+  """Returns devices from active `set_mesh` or `use_abstract_mesh`."""
+  abstract_device = jax.sharding.get_abstract_mesh().abstract_device
+  try:
+    mesh = jax.sharding.get_mesh()
+  except ValueError:
+    mesh = None
+  if isinstance(mesh, jax.sharding.Mesh) and not mesh.empty:
+    if (
+        abstract_device is None
+        or abstract_device == mesh.abstract_mesh.abstract_device
+    ):
+      return set(mesh.devices.flat)
+
+  if isinstance(abstract_device, jax.sharding.AbstractDevice):
+    return {abstract_device}
+
+  return set()
+
+
+def _infer_pytree_device_signals(
+    pytree: Any, *, concrete_only: bool = False
+) -> _PytreeDeviceSignals:
+  """Collects concrete devices, abstract flags, and explicit leaf shardings."""
+  concrete_devices: set[jax.Device] = set()
+  has_abstract_or_sharding = False
+  explicit_mesh_devices: set[jax.Device] = set()
+  explicit_abstract_devices: set[jax.sharding.AbstractDevice] = set()
+
+  for x in jax.tree.leaves(pytree):
+    if isinstance(x, jax.core.Tracer):
+      if concrete_only:
+        continue
+      has_abstract_or_sharding = True
+      sharding = getattr(jax.typeof(x), "sharding", None)
+    elif isinstance(x, jax.Array):
       try:
-        devices |= x.devices()
+        concrete_devices.update(x.devices())
+        continue
       except jax.errors.ConcretizationTypeError:
-        pass
+        if concrete_only:
+          continue
+        has_abstract_or_sharding = True
+        sharding = getattr(jax.typeof(x), "sharding", None)
     elif isinstance(x, jax.sharding.Mesh):
-      devices.update(x.devices.flat)
+      if not x.empty:
+        if concrete_only:
+          concrete_devices.update(x.devices.flat)
+        else:
+          explicit_mesh_devices.update(x.devices.flat)
+      continue
+    elif concrete_only:
+      continue
+    elif isinstance(x, jax.sharding.AbstractMesh):
+      has_abstract_or_sharding = True
+      if isinstance(x.abstract_device, jax.sharding.AbstractDevice):
+        explicit_abstract_devices.add(x.abstract_device)
+      continue
+    elif isinstance(x, jax.sharding.Sharding):
+      has_abstract_or_sharding = True
+      sharding = x
+    elif isinstance(x, jax.ShapeDtypeStruct):
+      has_abstract_or_sharding = True
+      sharding = x.sharding
+    else:
+      sharding = getattr(x, "sharding", None)
+
+    if isinstance(sharding, jax.sharding.Sharding):
+      _add_sharding_devices(
+          sharding, explicit_mesh_devices, explicit_abstract_devices
+      )
+
+  return _PytreeDeviceSignals(
+      concrete_devices=concrete_devices,
+      has_abstract_or_sharding=has_abstract_or_sharding,
+      explicit_mesh_devices=explicit_mesh_devices,
+      explicit_abstract_devices=explicit_abstract_devices,
+  )
+
+
+def _resolve_devices_from_pytree(
+    pytree: Any,
+) -> set[jax.Device | jax.sharding.AbstractDevice]:
+  """Resolves target concrete, virtual, or abstract devices from args/meshes."""
+  signals = _infer_pytree_device_signals(pytree)
+
+  # Explicit leaf shardings take precedence over ambient mesh context managers.
+  if signals.explicit_mesh_devices or signals.explicit_abstract_devices:
+    concrete_chips = {
+        (d.platform, d.device_kind) for d in signals.explicit_mesh_devices
+    }
+    mesh_or_abstract_targets: set[
+        jax.Device | jax.sharding.AbstractDevice
+    ] = set(signals.explicit_mesh_devices) | {
+        d
+        for d in signals.explicit_abstract_devices
+        if (d.platform, d.device_kind) not in concrete_chips
+    }
+  else:
+    mesh_or_abstract_targets = _infer_active_mesh_targets()
+
+  if signals.concrete_devices:
+    # Closed-over host-CPU constants must not shadow non-CPU mesh/abstract
+    # targets when tracing or sharding onto a virtual TPU/GPU mesh.
+    if (
+        (
+            signals.has_abstract_or_sharding
+            or signals.explicit_mesh_devices
+            or signals.explicit_abstract_devices
+        )
+        and all(d.platform == "cpu" for d in signals.concrete_devices)
+        and any(d.platform != "cpu" for d in mesh_or_abstract_targets)
+    ):
+      return mesh_or_abstract_targets
+    return set(signals.concrete_devices)
+
+  return mesh_or_abstract_targets
+
+
+def _resolve_target_devices(
+    ba: BoundArguments[Any, Any],
+) -> Collection[jax.Device | jax.sharding.AbstractDevice]:
+  """Resolves target concrete, virtual, or abstract devices for an op call."""
+  devices = _resolve_devices_from_pytree(dict(ba.arguments))
+  if not devices:
+    return {backend.get_default_device()}
+
+  if all(isinstance(d, jax.sharding.AbstractDevice) for d in devices):
+    chips = {(d.platform, d.device_kind) for d in devices}
+    core_counts = {d.num_cores for d in devices if isinstance(d.num_cores, int)}
+    if len(chips) == 1 and len(core_counts) <= 1:
+      platform, device_kind = next(iter(chips))
+      default_device = backend.get_default_device()
+      default_cores = getattr(
+          default_device,
+          "core_count" if default_device.platform == "gpu" else "num_cores",
+          None,
+      )
+      if (
+          default_device.platform == platform
+          and default_device.device_kind == device_kind
+          and (not core_counts or next(iter(core_counts)) == default_cores)
+      ):
+        return {default_device}
   return devices
 
 
-def infer_device_kind(ba: BoundArguments) -> DeviceKind | None:
-  """Infers the device kind from bound arguments."""
-  device_kinds = {d.device_kind for d in infer_devices(ba)}
+def infer_devices(ba: BoundArguments[Any, Any]) -> set[jax.Device]:
+  """Infers the devices from bound arguments."""
+  return _infer_pytree_device_signals(
+      dict(ba.arguments), concrete_only=True
+  ).concrete_devices
+
+
+def infer_device_kind_from_args(pytree: Any) -> DeviceKind | None:
+  """Infers the target device kind from arguments or active mesh context."""
+  devices = _resolve_devices_from_pytree(pytree)
+  device_kinds = {d.device_kind for d in devices}
   if not device_kinds:
-    device_kinds = {
-        x.abstract_device.device_kind
-        for x in jax.tree.leaves(dict(ba.arguments))
-        if isinstance(x, jax.sharding.AbstractMesh)
-        and x.abstract_device is not None
-    }
-  if not device_kinds:
-    abstract_mesh = jax.sharding.get_abstract_mesh()
-    if abstract_mesh.abstract_device is not None:
-      return abstract_mesh.abstract_device.device_kind
     return None
   if len(device_kinds) == 1:
     return device_kinds.pop()
   raise ValueError(f"Multiple device kinds found: {device_kinds}")
+
+
+def infer_device_kind(ba: BoundArguments) -> DeviceKind | None:
+  """Infers the device kind from bound arguments."""
+  return infer_device_kind_from_args(dict(ba.arguments))
 
 
 def _abstractify_leaf(x):

@@ -14,7 +14,7 @@
 # ==============================================================================
 """Splash Attention Op API."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Final, Literal
 import immutabledict
 import jax
@@ -66,7 +66,12 @@ def splash_attention(
     sm_scale: float = 1.0,
     dropout_rate: float = 0.0,
     prng_key: jax.Array | None = None,
-    implementation: Implementation | Sequence[Implementation] | None = None,
+    implementation: (
+        Implementation
+        | Callable[..., Any]
+        | Sequence[Implementation | Callable[..., Any]]
+        | None
+    ) = None,
     q_sharding: jax.sharding.NamedSharding | None = None,
     k_sharding: jax.sharding.NamedSharding | None = None,
 ) -> Float[Array, "*B H T d"]:
@@ -86,7 +91,8 @@ def splash_attention(
     sm_scale: Optional logits scaling factor.
     dropout_rate: Dropout probability in [0, 1).
     prng_key: PRNG key for generating dropout masks when dropout_rate > 0.
-    implementation: The implementation to use ('mosaic_tpu', 'base', or None for
+    implementation: The implementation to use (`'mosaic_tpu'`, `'base'`, a
+      callable such as a `base.SplashAttention` instance, or `None` for
       automatic selection). If a sequence is passed, the first implementation
       that doesn't raise a NotImplementedError is used.
     q_sharding: NamedSharding for q. Sharding information for the other tensors
