@@ -64,6 +64,9 @@ def splash_attention(
     is_causal: bool = False,
     attn_logits_soft_cap: float | None = None,
     sm_scale: float = 1.0,
+    max_logit_value: (
+        float | Float[Array, ""] | Float[Array, "*#B #H"] | None
+    ) = None,
     dropout_rate: float = 0.0,
     prng_key: jax.Array | None = None,
     implementation: (
@@ -89,6 +92,10 @@ def splash_attention(
     is_causal: Boolean indicating whether the mask is a causal mask
     attn_logits_soft_cap: Optional logits soft cap.
     sm_scale: Optional logits scaling factor.
+    max_logit_value: Optional scalar or per-head fixed softmax shift
+      (upper-bound estimate of unmasked logits) replacing the dynamic row-max
+      reduction (`exp(logits - max_logit_value)`). Values far below the actual
+      maximum logit can overflow `float32` `exp`.
     dropout_rate: Dropout probability in [0, 1).
     prng_key: PRNG key for generating dropout masks when dropout_rate > 0.
     implementation: The implementation to use (`'mosaic_tpu'`, `'base'`, a
@@ -97,7 +104,8 @@ def splash_attention(
       that doesn't raise a NotImplementedError is used.
     q_sharding: NamedSharding for q. Sharding information for the other tensors
       is inferred from this if k_sharding is not provided.
-    k_sharding: NamedSharding for k and v.
+    k_sharding: NamedSharding for k and v. Requires q_sharding to also be
+      specified.
 
   Returns:
     Attention output array.
@@ -122,6 +130,9 @@ def splash_attention(
         raise ValueError(f"Unsupported implementation: {impl}")
       impl = IMPLEMENTATIONS[impl]
 
+    extra_kwargs = {}
+    if max_logit_value is not None or isinstance(impl, base.SplashAttention):
+      extra_kwargs["max_logit_value"] = max_logit_value
     try:
       return impl(
           q,
@@ -139,6 +150,7 @@ def splash_attention(
           prng_key=prng_key,
           q_sharding=q_sharding,
           k_sharding=k_sharding,
+          **extra_kwargs,
       )
     except NotImplementedError as e:
       if len(implementations) == 1:

@@ -14,9 +14,12 @@
 # ==============================================================================
 """Comprehensive tests for Splash Attention API and argument specifications."""
 
+import contextlib
+import dataclasses
 import functools
 import typing
 from unittest import mock
+import warnings
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
@@ -34,6 +37,11 @@ try:
   from tokamax._src.ops.splash_attention import pallas_mosaic_tpu  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-module-attribute]
 except ImportError:
   pallas_mosaic_tpu = None
+
+try:
+  from tokamax.ops import tpu as tpu_ops  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import,missing-module-attribute]
+except ImportError:
+  tpu_ops = None
 
 
 class SplashAttentionApiTest(parameterized.TestCase):
@@ -499,6 +507,168 @@ class SplashAttentionApiTest(parameterized.TestCase):
     )
     chex.assert_trees_all_close(out, ref_out, atol=1e-4, rtol=1e-4)
 
+  @parameterized.parameters(
+      ("per_head", "base"),
+      ("scalar", "mosaic_tpu"),
+      ("per_head", "mosaic_tpu"),
+  )
+  def test_max_logit_value(self, mode, implementation):
+    if implementation == "mosaic_tpu" and (
+        "mosaic_tpu" not in api.IMPLEMENTATIONS
+        or jax.default_backend() != "tpu"
+    ):
+      self.skipTest("mosaic_tpu only runs on TPU.")
+
+    num_heads, seq_len, head_dim = 4, 128, 64
+    q_s = jax.ShapeDtypeStruct((num_heads, seq_len, head_dim), jnp.float32)
+    q, k, v, do = numerics.random_initialize((q_s, q_s, q_s, q_s), seed=105)
+    q = q * (head_dim**-0.5)
+    max_logit_value = (
+        4.0
+        if mode == "scalar"
+        else jnp.array([3.5, 4.0, 4.5, 5.0], dtype=jnp.float32)
+    )
+
+    fn = lambda q_, k_, v_: api.splash_attention(
+        q_,
+        k_,
+        v_,
+        mask=base.CAUSAL_MASK,
+        max_logit_value=max_logit_value,
+        implementation=implementation,
+    )
+    ref_fn = lambda q_, k_, v_: base.SplashAttention()(
+        q_, k_, v_, mask=base.CAUSAL_MASK
+    )
+    # Default float32 matmuls use bf16 on TPU and tf32 on GPU, which amplifies
+    # tiny log-sum-exp shift differences in the reference implementation.
+    with contextlib.ExitStack() as stack:
+      if implementation == "base":
+        stack.enter_context(jax.default_matmul_precision("highest"))
+      out, vjp_fn = jax.vjp(fn, q, k, v)
+      out_ref, vjp_ref = jax.vjp(ref_fn, q, k, v)
+      if jax.default_backend() == "cpu":
+        out_tol = dict(atol=1e-5, rtol=1e-5)
+        vjp_tol = dict(atol=2e-5, rtol=1e-5)
+      elif implementation == "mosaic_tpu":
+        out_tol = dict(atol=0.05, rtol=0.02)
+        vjp_tol = dict(atol=0.2, rtol=0.02)
+      else:
+        # Non-CPU reference VJP recomputes exp(logits - lse) through hardware
+        # exp/log approximations (~1.4e-3 diff observed on TPU v6e).
+        out_tol = dict(atol=1e-4, rtol=1e-4)
+        vjp_tol = dict(atol=2e-3, rtol=2e-3)
+      chex.assert_trees_all_close(out, out_ref, **out_tol)
+      chex.assert_trees_all_close(vjp_fn(do), vjp_ref(do), **vjp_tol)
+
+      # Non-shift-invariant check: a shift far below actual logits overflows
+      # float32 `exp(logits - max_logit_value)` only on the targeted head(s).
+      if mode == "scalar":
+        out_bad = api.splash_attention(
+            q,
+            k,
+            v,
+            mask=base.CAUSAL_MASK,
+            max_logit_value=-100.0,
+            implementation=implementation,
+        )
+        self.assertFalse(bool(jnp.all(jnp.isfinite(out_bad))))
+      else:
+        bad_mlv = jnp.array([3.5, -100.0, 4.5, 5.0], dtype=jnp.float32)
+        devices = jax.devices()
+        n_dev = min(len(devices), num_heads)
+        while num_heads % n_dev != 0:
+          n_dev -= 1
+        mesh = jax.sharding.Mesh(devices[:n_dev], ("x",))
+        q_sharding = jax.sharding.NamedSharding(
+            mesh, jax.sharding.PartitionSpec("x", None, None)
+        )
+        mlv_sharding = jax.sharding.NamedSharding(
+            mesh, jax.sharding.PartitionSpec("x")
+        )
+        out_bad = api.splash_attention(
+            jax.device_put(q, q_sharding),
+            jax.device_put(k, q_sharding),
+            jax.device_put(v, q_sharding),
+            mask=base.CAUSAL_MASK,
+            max_logit_value=jax.device_put(bad_mlv, mlv_sharding),
+            implementation=implementation,
+            q_sharding=q_sharding,
+        )
+        self.assertFalse(bool(jnp.all(jnp.isfinite(out_bad[1]))))
+        chex.assert_trees_all_close(
+            out_bad[jnp.array([0, 2, 3])],
+            out_ref[jnp.array([0, 2, 3])],
+            **out_tol,
+        )
+
+  def test_full_covering_mask_fallback_and_int_max_logit(self):
+    q_s = jax.ShapeDtypeStruct((4, 128, 64), jnp.float32)
+    q, k, v, do = numerics.random_initialize((q_s, q_s, q_s, q_s), seed=107)
+    q = q * 0.125
+    full_causal = mask_lib.CausalMask(shape=(128, 128), offset=128)
+    impl = (
+        ("mosaic_tpu", "base")
+        if "mosaic_tpu" in api.IMPLEMENTATIONS
+        else "base"
+    )
+    with contextlib.ExitStack() as stack:
+      if jax.default_backend() != "tpu":
+        stack.enter_context(jax.default_matmul_precision("highest"))
+      with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        out, vjp_fn = jax.vjp(
+            lambda q_, k_, v_: api.splash_attention(
+                q_,
+                k_,
+                v_,
+                mask=full_causal,
+                max_logit_value=10,
+                implementation=impl,
+            ),
+            q,
+            k,
+            v,
+        )
+        dq, dk, dv = vjp_fn(do)
+      out_ref, vjp_ref = jax.vjp(
+          lambda q_, k_, v_: api.splash_attention(
+              q_, k_, v_, mask=full_causal, implementation="base"
+          ),
+          q,
+          k,
+          v,
+      )
+      dq_ref, dk_ref, dv_ref = vjp_ref(do)
+    tol = (
+        dict(atol=1e-4, rtol=1e-4)
+        if jax.default_backend() != "tpu"
+        else dict(atol=0.05, rtol=0.02)
+    )
+    vjp_tol = (
+        dict(atol=1e-4, rtol=1e-4)
+        if jax.default_backend() != "tpu"
+        else dict(atol=0.2, rtol=0.02)
+    )
+    chex.assert_trees_all_close(out, out_ref, **tol)
+    chex.assert_trees_all_close(dq, dq_ref, **vjp_tol)
+    chex.assert_trees_all_close(dk, dk_ref, **vjp_tol)
+    chex.assert_trees_all_close(dv, dv_ref, **vjp_tol)
+
+  def test_splash_attention_k_sharding_requires_q_sharding(self):
+    devices = jax.devices()[:1]
+    mesh = jax.sharding.Mesh(devices, ("x",))
+    k_only_sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec("x", None, None)
+    )
+    with self.assertRaisesRegex(ValueError, "q_sharding must be specified"):
+      api.splash_attention(
+          jnp.ones((4, 128, 64), dtype=jnp.float32),
+          jnp.ones((4, 128, 64), dtype=jnp.float32),
+          jnp.ones((4, 128, 64), dtype=jnp.float32),
+          k_sharding=k_only_sharding,
+      )
+
 
 class SplashAttentionVirtualTpuTest(parameterized.TestCase):
 
@@ -617,6 +787,186 @@ class SplashAttentionVirtualTpuTest(parameterized.TestCase):
             .lower(lowering_platforms=("tpu",))
         )
         self.assertNotIn("tpu_custom_call", lowered_default.as_text())
+
+  def test_tpu_exports_and_vjp_layout_propagation(self):
+    assert tpu_ops is not None
+    seq_minor = tpu_ops.QKVLayout.SEQ_MINOR
+    head_minor = tpu_ops.QKVLayout.HEAD_DIM_MINOR
+
+    splash_cfg = tpu_ops.SplashAttentionConfig(
+        block_q=128,
+        block_kv=128,
+        block_kv_compute=128,
+        q_layout=seq_minor,
+        k_layout=seq_minor,
+        v_layout=head_minor,
+        use_experimental_scheduler=True,
+        use_base2_exp=False,
+    )
+    splash_op = tpu_ops.SplashAttention(config=splash_cfg)
+    self.assertIsInstance(splash_op.vjp, tpu_ops.SplashAttentionVjp)
+    assert isinstance(splash_op.vjp, tpu_ops.SplashAttentionVjp)
+    self.assertEqual(splash_op.vjp.q_layout, seq_minor)
+    self.assertEqual(splash_op.vjp.k_layout, seq_minor)
+    self.assertEqual(splash_op.vjp.v_layout, head_minor)
+    self.assertFalse(splash_op.vjp.use_base2_exp)
+
+    splash_cfg2 = dataclasses.replace(splash_cfg, v_layout=seq_minor)
+    splash_op2 = splash_op.replace(config=splash_cfg2)
+    assert isinstance(splash_op2.vjp, tpu_ops.SplashAttentionVjp)
+    self.assertEqual(splash_op2.vjp.v_layout, seq_minor)
+
+    custom_vjp = tpu_ops.SplashAttentionVjp(q_layout=head_minor)
+    splash_custom = tpu_ops.SplashAttention(config=splash_cfg, vjp=custom_vjp)
+    splash_custom2 = splash_custom.replace(config=splash_cfg2)
+    self.assertIs(splash_custom2.vjp, custom_vjp)
+
+  def test_vjp_autotuning_cache_filters_layouts_and_base2(self):
+    assert tpu_ops is not None and pallas_mosaic_tpu is not None
+    seq_minor = tpu_ops.QKVLayout.SEQ_MINOR
+    head_minor = tpu_ops.QKVLayout.HEAD_DIM_MINOR
+    cpu_device = jax.devices("cpu")[0]
+    tpu_v7 = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=1, platform="tpu"
+    )
+    mesh_v7 = jax.sharding.AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=tpu_v7,
+    )
+
+    sp_default = tpu_ops.SplashAttentionVjp()
+    sp_seq = tpu_ops.SplashAttentionVjp(
+        q_layout=seq_minor,
+        k_layout=seq_minor,
+        v_layout=seq_minor,
+        use_base2_exp=False,
+    )
+    sp_default_cache = sp_default.get_autotuning_cache("TPU7x")
+    self.assertNotEmpty(sp_default_cache)
+    for data in sp_default_cache.values():
+      for cfg in data:
+        self.assertEqual(cfg.q_layout, head_minor)
+        self.assertEqual(cfg.k_layout, head_minor)
+        self.assertEqual(cfg.v_layout, head_minor)
+        self.assertTrue(cfg.use_base2_exp)
+    self.assertEmpty(sp_seq.get_autotuning_cache("TPU7x"))
+
+    # Verify filtered view writes through without clobbering other configs.
+    sample_key, sample_data = next(iter(sp_default_cache.items()))
+    sample_cfg, sample_ev = next(iter(sample_data.items()))
+    seq_cfg = dataclasses.replace(
+        sample_cfg,
+        q_layout=seq_minor,
+        k_layout=seq_minor,
+        v_layout=seq_minor,
+        use_base2_exp=False,
+    )
+    seq_data = type(sample_data)({seq_cfg: sample_ev})
+    shared_raw_cache = {sample_key: sample_data}
+    filter_fn = pallas_mosaic_tpu.pallas_mosaic_tpu_vjp.filter_autotuning_cache
+    filtered_default = filter_fn(shared_raw_cache, sp_default._matches_config)
+    filtered_seq = filter_fn(shared_raw_cache, sp_seq._matches_config)
+    self.assertIsNone(filtered_seq.pop(sample_key, None))
+    self.assertIn(sample_key, shared_raw_cache)
+
+    filtered_seq[sample_key] = seq_data
+    self.assertIn(sample_cfg, shared_raw_cache[sample_key])
+    self.assertIn(seq_cfg, shared_raw_cache[sample_key])
+
+    filtered_seq.clear()
+    self.assertNotIn(sample_key, filtered_seq)
+    self.assertEqual(set(shared_raw_cache[sample_key].keys()), {sample_cfg})
+
+    filtered_seq.update({sample_key: seq_data})
+    self.assertIn(seq_cfg, shared_raw_cache[sample_key])
+    filtered_default.pop(sample_key)
+    self.assertEqual(set(shared_raw_cache[sample_key].keys()), {seq_cfg})
+    del filtered_seq[sample_key]
+    self.assertNotIn(sample_key, shared_raw_cache)
+
+    # Verify cached TPU7x shapes use cache for default VJP, heuristics for seq.
+    with (
+        mock.patch.object(
+            backend, "get_default_device", return_value=cpu_device
+        ),
+        jax.sharding.use_abstract_mesh(mesh_v7),
+    ):
+      sp_res = (
+          jax.ShapeDtypeStruct((64, 8192), jnp.float32),
+          jax.ShapeDtypeStruct((64, 8192), jnp.float32),
+      )
+      sp_q = jax.ShapeDtypeStruct((64, 8192, 128), jnp.bfloat16)
+      sp_k = jax.ShapeDtypeStruct((8, 8192, 128), jnp.bfloat16)
+      resolved_configs = {}
+
+      def resolve_configs(s_res, s_q, s_k):
+        resolved_configs["sp_default"] = sp_default.bind(
+            s_res,
+            s_q,
+            s_q,
+            s_q,
+            s_k,
+            s_k,
+            mask=base.CAUSAL_MASK,
+            is_mqa=False,
+            mask_value=base.DEFAULT_MASK_VALUE,
+        ).default_config
+        resolved_configs["sp_seq"] = sp_seq.bind(
+            s_res,
+            s_q,
+            s_q,
+            s_q,
+            s_k,
+            s_k,
+            mask=base.CAUSAL_MASK,
+            is_mqa=False,
+            mask_value=base.DEFAULT_MASK_VALUE,
+        ).default_config
+        return s_q
+
+      jax.eval_shape(resolve_configs, sp_res, sp_q, sp_k)
+
+    sp_default_cfg = resolved_configs["sp_default"]
+    self.assertEqual(sp_default_cfg.q_layout, head_minor)
+    self.assertTrue(sp_default_cfg.use_base2_exp)
+
+    sp_seq_cfg = resolved_configs["sp_seq"]
+    self.assertEqual(sp_seq_cfg.q_layout, seq_minor)
+    self.assertEqual(sp_seq_cfg.k_layout, seq_minor)
+    self.assertEqual(sp_seq_cfg.v_layout, seq_minor)
+    self.assertFalse(sp_seq_cfg.use_base2_exp)
+
+    self.assertNotIn(
+        "__class__",
+        sp_default.get_autotuning_cache.__code__.co_freevars,
+    )
+    self.assertNotIn(
+        "__class__",
+        pallas_mosaic_tpu.PallasMosaicTpuSplashAttention.replace.__code__.co_freevars,
+    )
+    with (
+        warnings.catch_warnings(),
+        mock.patch.object(
+            backend, "get_default_device", return_value=cpu_device
+        ),
+        jax.sharding.use_abstract_mesh(mesh_v7),
+    ):
+      warnings.simplefilter("error", UserWarning)
+      ba_int_box = {}
+
+      def bind_int(s_q, s_k):
+        ba_int_box[
+            "ba"
+        ] = pallas_mosaic_tpu.PallasMosaicTpuSplashAttention().bind(
+            s_q, s_k, s_k, max_logit_value=10
+        )
+        return s_q
+
+      jax.eval_shape(bind_int, sp_q, sp_k)
+      self.assertEqual(ba_int_box["ba"].kwargs["max_logit_value"], 10.0)
+      self.assertIsInstance(ba_int_box["ba"].kwargs["max_logit_value"], float)
 
 
 if __name__ == "__main__":

@@ -62,6 +62,9 @@ from tokamax._src.ops.sparse_mla.training_pallas_mosaic_tpu import Config as Spa
 from tokamax._src.ops.sparse_mla.training_pallas_mosaic_tpu import PallasMosaicTpuSparseMlaTraining as SparseMlaTraining
 from tokamax._src.ops.splash_attention.pallas_mosaic_tpu import Config as SplashAttentionConfig
 from tokamax._src.ops.splash_attention.pallas_mosaic_tpu import PallasMosaicTpuSplashAttention as SplashAttention
+from tokamax._src.ops.splash_attention.pallas_mosaic_tpu_vjp import Config as SplashAttentionVjpConfig
+from tokamax._src.ops.splash_attention.pallas_mosaic_tpu_vjp import PallasMosaicTpuSplashAttentionVjp as SplashAttentionVjp
+from tokamax._src.ops.splash_attention.splash_attention_kernel import QKVLayout
 from tokamax._src.ops.topk.pallas_mosaic_tpu import Config as TopKConfig
 from tokamax._src.ops.topk.pallas_mosaic_tpu import PallasTpuTopK as TopK
 from tokamax._src.ops.triangle_multiplication.pallas_mosaic_tpu import Config as TriangleMultiplicationConfig
@@ -102,6 +105,7 @@ __all__ = (
     "MhcPre",
     "ProjAndSaveState",
     "ProjAndSaveStateConfig",
+    "QKVLayout",
     "RaggedDot",
     "RaggedDotConfig",
     "RaggedGather",
@@ -115,6 +119,8 @@ __all__ = (
     "SparseMlaTrainingConfig",
     "SplashAttention",
     "SplashAttentionConfig",
+    "SplashAttentionVjp",
+    "SplashAttentionVjpConfig",
     "TopK",
     "TopKConfig",
     "TriangleMultiplication",
