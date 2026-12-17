@@ -71,9 +71,9 @@ def _mesh_axis_size(
   return math.prod(mesh.shape[name] for name in axis_names)
 
 
-def _has_default_q_sequence(mask: mask_lib._ComputableMask) -> bool:
-  return np.array_equal(
-      mask.q_sequence, np.arange(mask.shape[0], dtype=np.int32)
+def _has_default_q_sequence(mask: mask_lib._ComputableMask) -> bool:  # pylint: disable=protected-access
+  return mask.q_sequence is not None and np.array_equal(
+      mask.q_sequence, np.arange(mask.shape[0], dtype=mask.q_sequence.dtype)
   )
 
 

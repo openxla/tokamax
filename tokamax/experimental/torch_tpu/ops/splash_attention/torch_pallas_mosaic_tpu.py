@@ -32,8 +32,8 @@ QKVLayout = jax_pallas_mosaic_tpu.QKVLayout
 PallasMosaicTpuSplashAttentionVjp = (
     torch_pallas_mosaic_tpu_vjp.PallasMosaicTpuSplashAttentionVjp
 )
-_EXPECTED_FWD_CONFIG_FIELDS = 17
-_FWD_CONFIG_PREFIX_LEN = 18
+_EXPECTED_FWD_CONFIG_FIELDS = 18
+_FWD_CONFIG_PREFIX_LEN = 19
 
 
 def _encode_optional_float(value: float | None) -> tuple[int, int]:
@@ -94,6 +94,7 @@ class _PallasMosaicTpuSplashAttention(
         has_mlc,
         mlc_bits,
         int(config.fuse_reciprocal),
+        int(config.fold_q_seq_heads),
         has_name,
         *name_bytes,
     )
@@ -106,7 +107,7 @@ class _PallasMosaicTpuSplashAttention(
         f"Expected at least {_FWD_CONFIG_PREFIX_LEN} elements in fwd config,"
         f" got {len(config)}."
     )
-    has_name = bool(config[17])
+    has_name = bool(config[18])
     if not has_name:
       assert len(config) == _FWD_CONFIG_PREFIX_LEN, (
           f"Expected {_FWD_CONFIG_PREFIX_LEN} elements in fwd config when"
@@ -136,6 +137,7 @@ class _PallasMosaicTpuSplashAttention(
             int(config[14]), int(config[15])
         ),
         fuse_reciprocal=bool(config[16]),
+        fold_q_seq_heads=bool(config[17]),
         residual_checkpoint_name=residual_checkpoint_name,
     )
 

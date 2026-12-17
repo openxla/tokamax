@@ -170,6 +170,103 @@ def slice_mask_info(
   )
 
 
+def fold_q_heads(x: jax.Array) -> jax.Array:
+  """Folds head pairs `(*B, H, T, D) -> (*B, H // 2, 2 * T, D)`."""
+  *batch, heads, seq_len, dim = x.shape
+  return (
+      x.reshape(*batch, heads // 2, 2, seq_len, dim)
+      .swapaxes(-3, -2)
+      .reshape(*batch, heads // 2, seq_len * 2, dim)
+  )
+
+
+def unfold_q_heads(x: jax.Array) -> jax.Array:
+  """Unfolds head pairs `(*B, H // 2, 2 * T, D) -> (*B, H, T, D)`."""
+  *batch, half_heads, folded_seq, dim = x.shape
+  return (
+      x.reshape(*batch, half_heads, folded_seq // 2, 2, dim)
+      .swapaxes(-3, -2)
+      .reshape(*batch, half_heads * 2, folded_seq // 2, dim)
+  )
+
+
+def fold_q_residuals(x: jax.Array) -> jax.Array:
+  """Folds residual pairs `(*B, H, T) -> (*B, H // 2, 2 * T)`."""
+  *batch, heads, seq_len = x.shape
+  return (
+      x.reshape(*batch, heads // 2, 2, seq_len)
+      .swapaxes(-2, -1)
+      .reshape(*batch, heads // 2, seq_len * 2)
+  )
+
+
+def unfold_q_residuals(x: jax.Array) -> jax.Array:
+  """Unfolds residual pairs `(*B, H // 2, 2 * T) -> (*B, H, T)`."""
+  *batch, half_heads, folded_seq = x.shape
+  return (
+      x.reshape(*batch, half_heads, folded_seq // 2, 2)
+      .swapaxes(-2, -1)
+      .reshape(*batch, half_heads * 2, folded_seq // 2)
+  )
+
+
+def check_fold_q_seq_heads(
+    num_q_heads: int,
+    num_kv_heads: int,
+    is_mqa: bool,
+    *,
+    sinks: jax.Array | None = None,
+    dropout_rate: float = 0.0,
+) -> None:
+  """Validates `fold_q_seq_heads=True` preconditions for TPU Splash kernels."""
+  if is_mqa:
+    if num_q_heads % 2 != 0:
+      raise NotImplementedError(
+          "`fold_q_seq_heads` requires an even number of query heads for MQA."
+      )
+  elif num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
+    raise ValueError(
+        f"num_q_heads ({num_q_heads}) must be divisible by num_kv_heads"
+        f" ({num_kv_heads})."
+    )
+  elif (num_q_heads // num_kv_heads) % 2 != 0:
+    raise NotImplementedError(
+        "`fold_q_seq_heads` requires `(num_q_heads // num_kv_heads)` to be"
+        " even."
+    )
+  if sinks is not None:
+    raise NotImplementedError("`fold_q_seq_heads` does not support `sinks`.")
+  if dropout_rate != 0.0:
+    raise NotImplementedError("`fold_q_seq_heads` does not support dropout.")
+
+
+def build_splash_mask(
+    mask: base.Mask | mask_lib.Mask,
+    q_seq_len: int,
+    kv_seq_len: int,
+    q_seq_shards: int,
+    *,
+    fold_q_seq_heads: bool = False,
+):
+  """Builds a kernel mask object or boolean array from `mask`."""
+  if isinstance(mask, (base.Mask, mask_lib.Mask)):
+    splash_mask = base.resolve_splash_mask(
+        mask, q_seq_len, kv_seq_len, q_seq_shards
+    )
+  else:
+    splash_mask = mask
+
+  if fold_q_seq_heads:
+    if isinstance(splash_mask, (jax.Array, np.ndarray)):
+      raise NotImplementedError(
+          "`fold_q_seq_heads` does not support boolean array masks."
+      )
+    splash_mask = mask_lib.make_stacked_gqa_mask(
+        splash_mask, shard_count=q_seq_shards
+    )
+  return splash_mask
+
+
 @pydantic.dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
 class Config:
   """Configuration for Splash Attention Pallas TPU VJP kernel."""
@@ -189,12 +286,17 @@ class Config:
   k_layout: QKVLayout = QKVLayout.HEAD_DIM_MINOR
   v_layout: QKVLayout = QKVLayout.HEAD_DIM_MINOR
   use_base2_exp: bool = True
+  fold_q_seq_heads: bool = False
   dq_reduction_steps: int | None = None
   qk_diag_skip: bool = False
   qk_diag_grid: int = 2
   diag_band_skip: bool = False
 
   def __post_init__(self):
+    if self.fold_q_seq_heads and (self.qk_diag_skip or self.diag_band_skip):
+      raise ValueError(
+          "Diagonal skip options are incompatible with `fold_q_seq_heads=True`."
+      )
     if self.block_kv_dkv % self.block_kv_dkv_compute:
       block_kv_dkv = self.block_kv_dkv
       block_kv_dkv_compute = self.block_kv_dkv_compute
@@ -258,6 +360,7 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
   k_layout: QKVLayout = QKVLayout.HEAD_DIM_MINOR
   v_layout: QKVLayout = QKVLayout.HEAD_DIM_MINOR
   use_base2_exp: bool = True
+  fold_q_seq_heads: bool = False
 
   @jaxtyping.jaxtyped
   @override
@@ -289,6 +392,18 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
     if return_residuals:
       raise NotImplementedError("`return_residuals` not supported.")
 
+    config_dict = dataclasses.asdict(config)
+    fold_q_seq_heads = config_dict.pop("fold_q_seq_heads")
+    num_kv_heads = 1 if is_mqa else k.shape[-3]
+    if fold_q_seq_heads:
+      check_fold_q_seq_heads(
+          q.shape[-3],
+          num_kv_heads,
+          is_mqa,
+          sinks=sinks,
+          dropout_rate=dropout_rate,
+      )
+
     _, lse = residuals
     if config.use_base2_exp:
       lse = lse * LOG2E
@@ -298,8 +413,12 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
     )
     q_seq_len = q.shape[-2]
     kv_seq_len = k.shape[-2]
-    splash_mask = base.resolve_splash_mask(
-        mask, q_seq_len, kv_seq_len, q_seq_shards
+    splash_mask = build_splash_mask(
+        mask,
+        q_seq_len,
+        kv_seq_len,
+        q_seq_shards,
+        fold_q_seq_heads=fold_q_seq_heads,
     )
 
     if is_mqa and k.ndim == q.ndim:
@@ -317,7 +436,7 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
         block_q=config.block_q_dkv,
         block_kv=config.block_kv_dkv,
         block_kv_compute=config.block_kv_dkv_compute,
-        **dataclasses.asdict(config),
+        **config_dict,
     )
 
     orig_sinks_shape = None if sinks is None else sinks.shape
@@ -328,15 +447,26 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
     )
 
     if segment_ids is not None:
-      segment_ids = base.SegmentIds(
-          q=jax.lax.broadcast_to_rank(segment_ids.q, q.ndim - 2)
-          if isinstance(segment_ids.q, (jax.Array, np.ndarray))
-          else segment_ids.q,
-          kv=jax.lax.broadcast_to_rank(segment_ids.kv, q.ndim - 2)
-          if isinstance(segment_ids.kv, (jax.Array, np.ndarray))
-          else segment_ids.kv,
-      )
+      seg_q = segment_ids.q
+      if isinstance(seg_q, (jax.Array, np.ndarray)):
+        seg_q = jax.lax.broadcast_to_rank(seg_q, q.ndim - 2)
+        if fold_q_seq_heads:
+          seg_q = jnp.repeat(seg_q, 2, axis=-1)
+      seg_kv = segment_ids.kv
+      if isinstance(seg_kv, (jax.Array, np.ndarray)):
+        seg_kv = jax.lax.broadcast_to_rank(seg_kv, q.ndim - 2)
+      segment_ids = base.SegmentIds(q=seg_q, kv=seg_kv)
     sinks_bcast = broadcast_to_rank(sinks, q.ndim - 2)
+
+    if fold_q_seq_heads:
+      q_in = fold_q_heads(q)
+      out_in = fold_q_heads(out)
+      dout_in = fold_q_heads(dout)
+      lse = fold_q_residuals(lse)
+    else:
+      q_in = q
+      out_in = out
+      dout_in = dout
 
     if isinstance(splash_mask, (jax.Array, np.ndarray)):
       splash_mask = broadcast_to_rank(jnp.asarray(splash_mask), q.ndim - 1)
@@ -380,7 +510,15 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
         return dq, dk, dv, dsinks
 
       dq, dk, dv, dsinks = base.vmap_batch_dims(single_bwd_dynamic)(
-          dout, q, k_in, v_in, out, lse, splash_mask, segment_ids, sinks_bcast
+          dout_in,
+          q_in,
+          k_in,
+          v_in,
+          out_in,
+          lse,
+          splash_mask,
+          segment_ids,
+          sinks_bcast,
       )
     else:
       splash_maker = (
@@ -394,11 +532,11 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
           mask_value=mask_value,
           q_seq_shards=q_seq_shards,
       )
-      dkv_mask_info = (
-          slice_mask_info(attn_fn.dkv_mask_info, q_shard_idx, q_seq_shards)
-          if attn_fn.dkv_mask_info is not None
-          else None
-      )
+      dkv_mask_info = None
+      if attn_fn.dkv_mask_info is not None:
+        dkv_mask_info = slice_mask_info(
+            attn_fn.dkv_mask_info, q_shard_idx, q_seq_shards
+        )
 
       def single_bwd_static(dout, q, k, v, out, lse, segment_ids, sinks):
         res = (
@@ -429,8 +567,11 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
         return dq, dk, dv, dsinks
 
       dq, dk, dv, dsinks = base.vmap_batch_dims(single_bwd_static)(
-          dout, q, k_in, v_in, out, lse, segment_ids, sinks_bcast
+          dout_in, q_in, k_in, v_in, out_in, lse, segment_ids, sinks_bcast
       )
+
+    if fold_q_seq_heads:
+      dq = unfold_q_heads(dq)
 
     if is_mqa and k.ndim == q.ndim:
       dk = jnp.expand_dims(dk, axis=-3)
@@ -465,7 +606,7 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
         q, k, v, mask, dropout_rate
     )
 
-    is_causal = common.is_causal_zero_offset(mask)
+    is_causal = not self.fold_q_seq_heads and common.is_causal_zero_offset(mask)
     can_diag_band_skip = (
         is_causal and dropout_rate == 0.0 and block_q_dkv == block_kv_dkv
     )
@@ -511,6 +652,7 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
         k_layout=self.k_layout,
         v_layout=self.v_layout,
         use_base2_exp=self.use_base2_exp,
+        fold_q_seq_heads=self.fold_q_seq_heads,
         dq_reduction_steps=dq_reduction_steps,
         qk_diag_skip=qk_diag_skip,
         qk_diag_grid=qk_diag_grid,
@@ -524,12 +666,12 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
     v = ba.arguments["v"]
     mask = ba.arguments.get("mask")
     dropout_rate = ba.arguments.get("dropout_rate", 0.0)
-    q_seq_len = q.shape[-2]
+    q_seq_len = q.shape[-2] * 2 if self.fold_q_seq_heads else q.shape[-2]
     kv_seq_len = k.shape[-2]
     min_q_tile, min_kv_tile, max_tile = common.autotuning_tile_bounds(
         q, k, v, mask
     )
-    is_causal = common.is_causal_zero_offset(mask)
+    is_causal = not self.fold_q_seq_heads and common.is_causal_zero_offset(mask)
     has_bool = common.has_bool_mask(mask)
     gen5_dropout = common.is_gen5_dropout(v, dropout_rate)
 
@@ -599,6 +741,7 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
                 k_layout=self.k_layout,
                 v_layout=self.v_layout,
                 use_base2_exp=self.use_base2_exp,
+                fold_q_seq_heads=self.fold_q_seq_heads,
                 dq_reduction_steps=dq_reduction_steps,
             )
         )
@@ -620,6 +763,7 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
                     k_layout=self.k_layout,
                     v_layout=self.v_layout,
                     use_base2_exp=self.use_base2_exp,
+                    fold_q_seq_heads=self.fold_q_seq_heads,
                     dq_reduction_steps=dq_reduction_steps,
                     qk_diag_skip=True,
                     qk_diag_grid=qk_grid_size,
@@ -640,6 +784,7 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
                     k_layout=self.k_layout,
                     v_layout=self.v_layout,
                     use_base2_exp=self.use_base2_exp,
+                    fold_q_seq_heads=self.fold_q_seq_heads,
                     dq_reduction_steps=dq_reduction_steps,
                     qk_diag_skip=True,
                     qk_diag_grid=qk_grid_size,
@@ -661,6 +806,7 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
                     k_layout=self.k_layout,
                     v_layout=self.v_layout,
                     use_base2_exp=self.use_base2_exp,
+                    fold_q_seq_heads=self.fold_q_seq_heads,
                     dq_reduction_steps=1,
                     qk_diag_skip=True,
                     qk_diag_grid=qk_grid_size,
@@ -677,6 +823,7 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
         and cfg.k_layout == self.k_layout
         and cfg.v_layout == self.v_layout
         and cfg.use_base2_exp == self.use_base2_exp
+        and cfg.fold_q_seq_heads == self.fold_q_seq_heads
     )
 
   @override

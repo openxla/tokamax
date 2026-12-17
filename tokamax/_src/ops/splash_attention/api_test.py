@@ -18,6 +18,7 @@ import contextlib
 import dataclasses
 import functools
 import typing
+from typing import Any, cast
 from unittest import mock
 import warnings
 from absl.testing import absltest
@@ -967,6 +968,375 @@ class SplashAttentionVirtualTpuTest(parameterized.TestCase):
       jax.eval_shape(bind_int, sp_q, sp_k)
       self.assertEqual(ba_int_box["ba"].kwargs["max_logit_value"], 10.0)
       self.assertIsInstance(ba_int_box["ba"].kwargs["max_logit_value"], float)
+
+  def test_fold_q_seq_heads_virtual_tpu_and_fallback(self):
+    assert pallas_mosaic_tpu is not None and tpu_ops is not None
+
+    seq_minor = tpu_ops.QKVLayout.SEQ_MINOR
+    with self.assertRaisesRegex(ValueError, "fold_q_seq_heads"):
+      tpu_ops.SplashAttentionConfig(
+          block_q=128,
+          block_kv=128,
+          block_kv_compute=128,
+          q_layout=seq_minor,
+          k_layout=seq_minor,
+          v_layout=seq_minor,
+          use_experimental_scheduler=True,
+          fold_q_seq_heads=True,
+          qk_diag_skip=True,
+      )
+    with self.assertRaisesRegex(ValueError, "fold_q_seq_heads"):
+      tpu_ops.SplashAttentionVjpConfig(
+          block_q_dkv=128,
+          block_kv_dkv=128,
+          block_kv_dkv_compute=128,
+          fold_q_seq_heads=True,
+          qk_diag_skip=True,
+      )
+
+    folded_splash_cfg = tpu_ops.SplashAttentionConfig(
+        block_q=256,
+        block_kv=128,
+        block_kv_compute=128,
+        q_layout=seq_minor,
+        k_layout=seq_minor,
+        v_layout=seq_minor,
+        use_experimental_scheduler=True,
+        fold_q_seq_heads=True,
+    )
+    unfolded_splash_cfg = dataclasses.replace(
+        folded_splash_cfg, block_q=128, fold_q_seq_heads=False
+    )
+    folded_splash_op = tpu_ops.SplashAttention(config=folded_splash_cfg)
+    assert isinstance(folded_splash_op.vjp, tpu_ops.SplashAttentionVjp)
+    self.assertTrue(folded_splash_op.vjp.fold_q_seq_heads)
+
+    # Verify VJP cache filtering rejects fold_q_seq_heads=False entries.
+    sp_folded_vjp = tpu_ops.SplashAttentionVjp(fold_q_seq_heads=True)
+    self.assertEmpty(sp_folded_vjp.get_autotuning_cache("TPU7x"))
+    cpu_dev = jax.devices("cpu")[0]
+    tpu_dev7 = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=1, platform="tpu"
+    )
+    mesh_v7 = jax.sharding.AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=tpu_dev7,
+    )
+    with (
+        mock.patch.object(backend, "get_default_device", return_value=cpu_dev),
+        jax.sharding.use_abstract_mesh(mesh_v7),
+    ):
+      folded_resolved = {}
+
+      def resolve_folded_vjp(s_res, s_q, s_k):
+        folded_resolved["sp"] = sp_folded_vjp.bind(
+            s_res,
+            s_q,
+            s_q,
+            s_q,
+            s_k,
+            s_k,
+            mask=base.CAUSAL_MASK,
+            is_mqa=False,
+            mask_value=base.DEFAULT_MASK_VALUE,
+        ).default_config
+        return s_q
+
+      jax.eval_shape(
+          resolve_folded_vjp,
+          (
+              jax.ShapeDtypeStruct((64, 8192), jnp.float32),
+              jax.ShapeDtypeStruct((64, 8192), jnp.float32),
+          ),
+          jax.ShapeDtypeStruct((64, 8192, 128), jnp.bfloat16),
+          jax.ShapeDtypeStruct((8, 8192, 128), jnp.bfloat16),
+      )
+    self.assertTrue(folded_resolved["sp"].fold_q_seq_heads)
+
+    # Verify analytic LocalMask + 2x GQA mask keeps partial_mask_blocks=None.
+    splash_cfg = pallas_mosaic_tpu.splash_attention_kernel.SplashConfig(
+        block_q=256,
+        block_kv=128,
+        block_kv_compute=128,
+        block_q_dkv=256,
+        block_kv_dkv=128,
+        block_kv_dkv_compute=128,
+    )
+    splash_mask = pallas_mosaic_tpu.pallas_mosaic_tpu_vjp.build_splash_mask(
+        base.Mask(is_causal=True, window_size=(64, 0), offset=0),
+        128,
+        128,
+        1,
+        fold_q_seq_heads=True,
+    )
+    self.assertEqual(splash_mask.shape, (256, 128))
+    kernel = (
+        pallas_mosaic_tpu.splash_attention_kernel.make_splash_mha_single_device(
+            splash_mask, config=splash_cfg, save_residuals=True
+        )
+    )
+    self.assertIsNone(kernel.fwd_mask_info.partial_mask_blocks)
+    assert kernel.dkv_mask_info is not None
+    self.assertIsNone(kernel.dkv_mask_info.partial_mask_blocks)
+
+    # Negative control: virtual-TPU HLO reflects folded [2,2,256,64] Q tensor.
+    sharding = jax.sharding.NamedSharding(
+        mesh_v7, jax.sharding.PartitionSpec("x", None, None, None)
+    )
+    q_sp = jax.ShapeDtypeStruct(
+        (2, 4, 128, 64), jnp.bfloat16, sharding=sharding
+    )
+    k_sp = jax.ShapeDtypeStruct(
+        (2, 2, 128, 64), jnp.bfloat16, sharding=sharding
+    )
+    local_sp_mask = mask_lib.LocalMask(
+        (128, 128), window_size=(63, 0), offset=0
+    )
+
+    def lower_splash(impl):
+      fn = lambda q_, k_, v_: jnp.sum(
+          api.splash_attention(
+              q_,
+              k_,
+              v_,
+              mask=local_sp_mask,
+              max_logit_value=8.0,
+              implementation=impl,
+          )
+      )
+      return (
+          jax.jit(jax.value_and_grad(fn, argnums=(0, 1, 2)))
+          .trace(q_sp, k_sp, k_sp)
+          .lower(lowering_platforms=("tpu",))
+          .as_text()
+      )
+
+    with mock.patch.object(backend, "get_default_device", return_value=cpu_dev):
+      hlo_sp_folded = lower_splash(folded_splash_op)
+      hlo_sp_unfolded = lower_splash(
+          tpu_ops.SplashAttention(config=unfolded_splash_cfg)
+      )
+      self.assertIn("tpu_custom_call", hlo_sp_folded)
+      self.assertIn("tensor<2x2x256x64xbf16>", hlo_sp_folded)
+      self.assertNotIn("tensor<2x2x256x64xbf16>", hlo_sp_unfolded)
+
+    # Causal + window_size `base.Mask` must not emit pure-causal diagonal-skip
+    # autotuning candidates on either forward or VJP SplashAttention.
+    with (
+        mock.patch.object(backend, "get_default_device", return_value=cpu_dev),
+        jax.sharding.use_abstract_mesh(mesh_v7),
+    ):
+      q_tune = cast(Any, jax.ShapeDtypeStruct((4, 1024, 128), jnp.bfloat16))
+      splash_default = tpu_ops.SplashAttention()
+      assert isinstance(splash_default.vjp, tpu_ops.SplashAttentionVjp)
+      ba_pure_causal = splash_default.bind(
+          q_tune, q_tune, q_tune, mask=base.Mask(is_causal=True)
+      )
+      ba_window_causal = splash_default.bind(
+          q_tune,
+          q_tune,
+          q_tune,
+          mask=base.Mask(is_causal=True, window_size=(64, 0)),
+      )
+      ba_local = splash_default.bind(
+          q_tune,
+          q_tune,
+          q_tune,
+          mask=mask_lib.LocalMask((1024, 1024), window_size=(64, 0), offset=0),
+      )
+      self.assertIsNone(ba_local.arguments["mask"].bool_mask)
+      self.assertEqual(ba_local.arguments["mask"].window_size, (64, 0))
+      fwd_pure = splash_default._get_autotuning_configs(  # pylint: disable=protected-access
+          ba_pure_causal
+      )
+      fwd_window = splash_default._get_autotuning_configs(  # pylint: disable=protected-access
+          ba_window_causal
+      )
+      self.assertTrue(any(c.qk_diag_skip for c in fwd_pure))
+      self.assertFalse(
+          any(
+              c.qk_diag_skip or c.sv_diag_skip or c.diag_band_skip
+              for c in fwd_window
+          )
+      )
+      vjp_window = splash_default.vjp._get_autotuning_configs(  # pylint: disable=protected-access
+          splash_default.vjp.bind(**ba_window_causal.vjp_arg_spec)
+      )
+      self.assertFalse(
+          any(c.qk_diag_skip or c.diag_band_skip for c in vjp_window)
+      )
+
+    # Unsupported fold_q_seq_heads preconditions raise NotImplementedError on
+    # SplashAttention and fall back cleanly through `api.splash_attention`.
+    q_mha_s = jax.ShapeDtypeStruct((4, 128, 64), jnp.float32)
+    q_mha, k_mha, v_mha = numerics.random_initialize(
+        (q_mha_s, q_mha_s, q_mha_s), seed=51
+    )
+    k_gqa = k_mha[:2]
+    v_gqa = v_mha[:2]
+    q_odd_gqa = jnp.concatenate([q_mha, q_mha[:2]], axis=0)
+    q_odd_mqa = q_mha[:3]
+    k_mqa_2d = k_mha[0]
+    v_mqa_2d = v_mha[0]
+    bool_sp_mask = jnp.ones((128, 128), dtype=jnp.bool_)
+
+    folded_splash_bypass = folded_splash_op.replace(bypass_device_check=True)
+
+    sp_err_cases: tuple[
+        tuple[str, jax.Array, jax.Array, jax.Array, dict[str, Any], str], ...
+    ] = (
+        ("mha", q_mha, k_mha, v_mha, {}, "fold_q_seq_heads"),
+        ("odd_gqa", q_odd_gqa, k_gqa, v_gqa, {}, "fold_q_seq_heads"),
+        (
+            "odd_mqa",
+            q_odd_mqa,
+            k_mqa_2d,
+            v_mqa_2d,
+            dict(is_mqa=True),
+            "fold_q_seq_heads",
+        ),
+        (
+            "sinks",
+            q_mha,
+            k_gqa,
+            v_gqa,
+            dict(sinks=jnp.zeros((4,), dtype=jnp.float32)),
+            "sinks",
+        ),
+        (
+            "dropout",
+            q_mha,
+            k_gqa,
+            v_gqa,
+            dict(dropout_rate=0.1, prng_key=jax.random.PRNGKey(0)),
+            "dropout",
+        ),
+        (
+            "max_logit_value",
+            q_mha,
+            k_gqa,
+            v_gqa,
+            dict(max_logit_value=jnp.arange(4, dtype=jnp.float32)),
+            "max_logit_value",
+        ),
+        (
+            "bool_mask",
+            q_mha,
+            k_gqa,
+            v_gqa,
+            dict(mask=base.Mask(bool_mask=bool_sp_mask)),
+            "boolean",
+        ),
+    )
+    for case_name, sp_q, sp_k, sp_v, extra_kw, err_re in sp_err_cases:
+      with self.subTest(err_case=case_name):
+        call_kw: dict[str, Any] = dict(mask=base.CAUSAL_MASK)
+        call_kw.update(extra_kw)
+        with self.assertRaisesRegex(NotImplementedError, err_re):
+          folded_splash_bypass(sp_q, sp_k, sp_v, **call_kw)
+
+    # End-to-end API tuple fallback on virtual TPU (AOT lowering) and CPU
+    # execution (`jax.value_and_grad`).
+    with (
+        mock.patch.object(backend, "get_default_device", return_value=cpu_dev),
+        jax.sharding.use_abstract_mesh(mesh_v7),
+    ):
+      q_sp_mha = jax.ShapeDtypeStruct((2, 4, 128, 64), jnp.bfloat16)
+      hlo_sp_fb = (
+          jax.jit(
+              jax.value_and_grad(
+                  lambda q_, k_, v_: jnp.sum(
+                      api.splash_attention(
+                          q_,
+                          k_,
+                          v_,
+                          is_causal=True,
+                          implementation=(folded_splash_op, "base"),
+                      )
+                  ),
+                  argnums=(0, 1, 2),
+              )
+          )
+          .trace(q_sp_mha, q_sp_mha, q_sp_mha)
+          .lower(lowering_platforms=("tpu",))
+          .as_text()
+      )
+      self.assertNotIn("tpu_custom_call", hlo_sp_fb)
+
+    val_fb, grads_fb = jax.value_and_grad(
+        lambda qq, kk, vv: jnp.sum(
+            api.splash_attention(
+                qq,
+                kk,
+                vv,
+                is_causal=True,
+                implementation=(folded_splash_bypass, "base"),
+            )
+        ),
+        argnums=(0, 1, 2),
+    )(q_mha, k_mha, v_mha)
+    val_ref, grads_ref = jax.value_and_grad(
+        lambda qq, kk, vv: jnp.sum(
+            api.splash_attention(
+                qq, kk, vv, is_causal=True, implementation="base"
+            )
+        ),
+        argnums=(0, 1, 2),
+    )(q_mha, k_mha, v_mha)
+    chex.assert_trees_all_close(val_fb, val_ref, atol=1e-5, rtol=1e-5)
+    chex.assert_trees_all_close(grads_fb, grads_ref, atol=1e-5, rtol=1e-5)
+
+  def test_fold_q_seq_heads_non_divisible_gqa_raises_value_error(self):
+    assert pallas_mosaic_tpu is not None and tpu_ops is not None
+    sp_vjp = pallas_mosaic_tpu.pallas_mosaic_tpu_vjp
+    for bad_q, bad_kv in ((5, 2), (4, 0)):
+      with (
+          self.subTest(num_q_heads=bad_q, num_kv_heads=bad_kv),
+          self.assertRaisesRegex(
+              ValueError, "must be divisible by num_kv_heads"
+          ),
+      ):
+        sp_vjp.check_fold_q_seq_heads(bad_q, bad_kv, False)
+
+    seq_minor = tpu_ops.QKVLayout.SEQ_MINOR
+    fwd_cfg = tpu_ops.SplashAttentionConfig(
+        block_q=128,
+        block_kv=128,
+        block_kv_compute=128,
+        q_layout=seq_minor,
+        k_layout=seq_minor,
+        v_layout=seq_minor,
+        use_experimental_scheduler=True,
+        fold_q_seq_heads=True,
+    )
+    vjp_cfg = tpu_ops.SplashAttentionVjpConfig(
+        block_q_dkv=128,
+        block_kv_dkv=128,
+        block_kv_dkv_compute=128,
+        fold_q_seq_heads=True,
+    )
+    q = jnp.zeros((5, 128, 64), dtype=jnp.bfloat16)
+    k = jnp.zeros((2, 128, 64), dtype=jnp.bfloat16)
+    v = jnp.zeros((2, 128, 64), dtype=jnp.bfloat16)
+    res = (
+        jnp.zeros((5, 128), dtype=jnp.float32),
+        jnp.zeros((5, 128), dtype=jnp.float32),
+    )
+
+    with self.assertRaisesRegex(
+        ValueError, "must be divisible by num_kv_heads"
+    ):
+      pallas_mosaic_tpu.PallasMosaicTpuSplashAttention()._fwd(  # pylint: disable=protected-access
+          q, k, v, mask=base.CAUSAL_MASK, config=fwd_cfg
+      )
+    with self.assertRaisesRegex(
+        ValueError, "must be divisible by num_kv_heads"
+    ):
+      sp_vjp.PallasMosaicTpuSplashAttentionVjp()._fwd(  # pylint: disable=protected-access
+          res, q, q, q, k, v, mask=base.CAUSAL_MASK, config=vjp_cfg
+      )
 
 
 if __name__ == "__main__":

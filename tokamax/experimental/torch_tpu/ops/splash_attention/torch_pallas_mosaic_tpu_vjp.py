@@ -28,7 +28,7 @@ from typing_extensions import override
 
 Config = jax_pallas_mosaic_tpu_vjp.Config
 QKVLayout = jax_pallas_mosaic_tpu_vjp.QKVLayout
-_EXPECTED_BWD_CONFIG_FIELDS = 13
+_EXPECTED_BWD_CONFIG_FIELDS = 14
 
 
 class _PallasMosaicTpuSplashAttentionVjp(
@@ -69,6 +69,7 @@ class _PallasMosaicTpuSplashAttentionVjp(
         int(config.qk_diag_skip),
         config.qk_diag_grid,
         int(config.diag_band_skip),
+        int(config.fold_q_seq_heads),
     )
 
   @override
@@ -93,6 +94,7 @@ class _PallasMosaicTpuSplashAttentionVjp(
         qk_diag_skip=bool(config[10]),
         qk_diag_grid=int(config[11]),
         diag_band_skip=bool(config[12]),
+        fold_q_seq_heads=bool(config[13]),
     )
 
   @override

@@ -982,6 +982,165 @@ class PallasMosaicTpuSplashAttentionTest(parameterized.TestCase):
     chex.assert_trees_all_close(dv_uf, 0.0, atol=1e-7)
     chex.assert_trees_all_close(dsinks_uf, 0.0, atol=1e-7)
 
+  @parameterized.parameters(
+      ("gqa_causal_seg_seqminor", 256, 8, 2, False, "causal", True, True, 10.0),
+      ("gqa_causal_dq_red3", 512, 8, 2, False, "causal", False, True, None),
+      ("gqa_local_mask", 256, 4, 2, False, "local", False, False, None),
+      ("mqa_full_head128", 256, 4, 1, True, "full", True, False, None),
+  )
+  def test_fold_q_seq_heads_forward_and_vjp(
+      self,
+      _,
+      seq_len,
+      num_q_heads,
+      num_kv_heads,
+      is_mqa,
+      mask_kind,
+      use_segment_ids,
+      seq_minor,
+      max_logit_value,
+  ):
+    head_dim = 128 if is_mqa else 64
+    q_s = jax.ShapeDtypeStruct((2, num_q_heads, seq_len, head_dim), jnp.float32)
+    if is_mqa:
+      k_s = jax.ShapeDtypeStruct((2, seq_len, head_dim), jnp.float32)
+    else:
+      k_s = jax.ShapeDtypeStruct(
+          (2, num_kv_heads, seq_len, head_dim), jnp.float32
+      )
+    q, k, v, do = numerics.random_initialize((q_s, k_s, k_s, q_s), seed=73)
+    q = q * (head_dim**-0.5)
+
+    if mask_kind == "causal":
+      mask = base.CAUSAL_MASK
+    elif mask_kind == "local":
+      mask = mask_lib.LocalMask(
+          (seq_len, seq_len), window_size=(63, 0), offset=0
+      )
+    else:
+      mask = base.FULL_MASK
+
+    segment_ids = None
+    if use_segment_ids:
+      half = seq_len // 2
+      seg = jnp.array([0] * half + [1] * half, dtype=jnp.int32)
+      segment_ids = base.SegmentIds(q=seg, kv=seg)
+
+    layout = (
+        pallas_mosaic_tpu.QKVLayout.SEQ_MINOR
+        if seq_minor
+        else pallas_mosaic_tpu.QKVLayout.HEAD_DIM_MINOR
+    )
+    config = pallas_mosaic_tpu.Config(
+        block_q=256,
+        block_kv=128,
+        block_kv_compute=128,
+        q_layout=layout,
+        k_layout=layout,
+        v_layout=layout,
+        use_experimental_scheduler=True,
+        fold_q_seq_heads=True,
+    )
+    op_folded = PallasTpuSplash(config=config)
+    op_ref = ReferenceSplash()
+
+    out_res, res_folded = op_folded(
+        q,
+        k,
+        v,
+        mask=mask,
+        segment_ids=segment_ids,
+        is_mqa=is_mqa,
+        max_logit_value=max_logit_value,
+        return_residuals=True,
+    )
+    _, res_ref = op_ref(
+        q,
+        k,
+        v,
+        mask=mask,
+        segment_ids=segment_ids,
+        is_mqa=is_mqa,
+        max_logit_value=max_logit_value,
+        return_residuals=True,
+    )
+    self.assertEqual(res_folded[0].shape, (2, num_q_heads, seq_len))
+    self.assertEqual(res_folded[1].shape, (2, num_q_heads, seq_len))
+    chex.assert_trees_all_close(res_folded[0], res_ref[0], atol=0.05, rtol=0.02)
+    chex.assert_trees_all_close(res_folded[1], res_ref[1], atol=0.05, rtol=0.02)
+
+    out, vjp_fn = jax.vjp(
+        lambda q_, k_, v_: op_folded(
+            q_,
+            k_,
+            v_,
+            mask=mask,
+            segment_ids=segment_ids,
+            is_mqa=is_mqa,
+            max_logit_value=max_logit_value,
+        ),
+        q,
+        k,
+        v,
+    )
+    out_base, vjp_base = jax.vjp(
+        lambda q_, k_, v_: op_ref(
+            q_,
+            k_,
+            v_,
+            mask=mask,
+            segment_ids=segment_ids,
+            is_mqa=is_mqa,
+            max_logit_value=max_logit_value,
+        ),
+        q,
+        k,
+        v,
+    )
+    dq, dk, dv = vjp_fn(do)
+    dq_base, dk_base, dv_base = vjp_base(do)
+
+    chex.assert_trees_all_close(out_res, out_base, atol=0.05)
+    chex.assert_trees_all_close(out, out_base, atol=0.05)
+    chex.assert_trees_all_close(dq, dq_base, atol=0.2, rtol=0.02)
+    chex.assert_trees_all_close(dk, dk_base, atol=0.2, rtol=0.02)
+    chex.assert_trees_all_close(dv, dv_base, atol=0.1, rtol=0.02)
+
+  def test_full_coverage_local_mask_fwd_and_vjp(self):
+    seq_len = 128
+    q_s = jax.ShapeDtypeStruct((2, 4, seq_len, 64), jnp.float32)
+    k_s = jax.ShapeDtypeStruct((2, 2, seq_len, 64), jnp.float32)
+    q, k, v, do = numerics.random_initialize((q_s, k_s, k_s, q_s), seed=79)
+    q = q * (64**-0.5)
+    mask = mask_lib.LocalMask(
+        (seq_len, seq_len), window_size=(seq_len, seq_len), offset=0
+    )
+    cfg = pallas_mosaic_tpu.Config(
+        block_q=256,
+        block_kv=128,
+        block_kv_compute=128,
+        q_layout=pallas_mosaic_tpu.QKVLayout.HEAD_DIM_MINOR,
+        k_layout=pallas_mosaic_tpu.QKVLayout.HEAD_DIM_MINOR,
+        v_layout=pallas_mosaic_tpu.QKVLayout.HEAD_DIM_MINOR,
+        use_experimental_scheduler=True,
+        fold_q_seq_heads=True,
+    )
+    op_tpu = PallasTpuSplash(config=cfg)
+    op_ref = ReferenceSplash()
+
+    out, vjp_fn = jax.vjp(
+        lambda q_, k_, v_: op_tpu(q_, k_, v_, mask=mask), q, k, v
+    )
+    out_ref, vjp_ref = jax.vjp(
+        lambda q_, k_, v_: op_ref(q_, k_, v_, mask=mask), q, k, v
+    )
+    dq, dk, dv = vjp_fn(do)
+    dq_ref, dk_ref, dv_ref = vjp_ref(do)
+    chex.assert_trees_all_close(out, out_ref, atol=0.05)
+    chex.assert_trees_all_close(dq, dq_ref, atol=0.2, rtol=0.02)
+    chex.assert_trees_all_close(dk, dk_ref, atol=0.2, rtol=0.02)
+    chex.assert_trees_all_close(dv, dv_ref, atol=0.1, rtol=0.02)
+
 
 if __name__ == "__main__":
   absltest.main()

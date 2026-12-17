@@ -1183,6 +1183,66 @@ class SplashAttentionBaseTest(parameterized.TestCase):
     )
     chex.assert_trees_all_close(out_jax_sharded, out_unsharded, atol=1e-5)
 
+  def test_local_mask_preserved_analytically(self):
+    with self.assertRaisesRegex(ValueError, "offset"):
+      base.Mask(offset=4)
+
+    q_s = jax.ShapeDtypeStruct((2, 4, 64, 32), jnp.float32)
+    q, k, v, do = numerics.random_initialize((q_s, q_s, q_s, q_s), seed=41)
+    local_mask = mask_lib.LocalMask((64, 64), window_size=(15, 0), offset=4)
+
+    bound = self.op.bind(q, k, v, mask=local_mask)
+    canon = bound.arguments["mask"]
+    self.assertIsInstance(canon, base.Mask)
+    self.assertIsNone(canon.bool_mask)
+    self.assertEqual(canon.window_size, (15, 0))
+    self.assertEqual(canon.offset, 4)
+    self.assertTrue(bool(canon))
+    chex.assert_trees_all_close(
+        canon.as_array(64, 64), jnp.asarray(local_mask[:, :]), atol=0
+    )
+    assert isinstance(self.op.vjp, base.SplashAttentionVjp)
+    analytic_vjp_mask = self.op.vjp.bind(
+        (jnp.zeros((2, 4, 64)), jnp.zeros((2, 4, 64))),
+        q,
+        do,
+        q,
+        k,
+        v,
+        mask=local_mask,
+    ).arguments["mask"]
+    self.assertIsNone(analytic_vjp_mask.bool_mask)
+    self.assertEqual(analytic_vjp_mask.window_size, (15, 0))
+    self.assertEqual(analytic_vjp_mask.offset, 4)
+
+    out, vjp_fn = jax.vjp(
+        lambda q_, k_, v_: self.op(q_, k_, v_, mask=local_mask), q, k, v
+    )
+    out_ref, vjp_ref = jax.vjp(
+        lambda q_, k_, v_: self.op(
+            q_, k_, v_, mask=jnp.asarray(local_mask[:, :])
+        ),
+        q,
+        k,
+        v,
+    )
+    chex.assert_trees_all_close(out, out_ref, atol=1e-5)
+    chex.assert_trees_all_close(vjp_fn(do), vjp_ref(do), atol=1e-5)
+
+    # Custom permuted `q_sequence` must fall back to exact boolean mask rather
+    # than dropping `q_sequence`.
+    perm_local_mask = mask_lib.LocalMask(
+        (64, 64), window_size=(15, 0), offset=4
+    )
+    perm_local_mask.q_sequence = (
+        np.arange(64, dtype=np.int32).reshape(4, 16).T.ravel()
+    )
+    bound_perm = self.op.bind(q, k, v, mask=perm_local_mask)
+    self.assertIsNotNone(bound_perm.arguments["mask"].bool_mask)
+    out_perm = self.op(q, k, v, mask=perm_local_mask)
+    out_perm_ref = self.op(q, k, v, mask=jnp.asarray(perm_local_mask[:, :]))
+    chex.assert_trees_all_close(out_perm, out_perm_ref, atol=1e-5)
+
 
 if __name__ == "__main__":
   absltest.main()

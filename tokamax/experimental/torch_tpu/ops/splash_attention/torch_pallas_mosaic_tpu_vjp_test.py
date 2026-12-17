@@ -304,6 +304,7 @@ class PallasMosaicTpuSplashAttentionVjpTest(parameterized.TestCase):
         v_layout=torch_pallas_mosaic_tpu_vjp.QKVLayout.HEAD_DIM_MINOR,
         use_base2_exp=False,
         dq_reduction_steps=3,
+        fold_q_seq_heads=True,
     )
     deconstructed = vjp_op.deconstruct_config(cfg)
     self.assertEqual(vjp_op.reconstruct_config(deconstructed), cfg)
