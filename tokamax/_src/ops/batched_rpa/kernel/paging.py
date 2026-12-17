@@ -140,6 +140,12 @@ class PageWindowBuffer:
     )
     return self.smem_ref[row_offset + local_p]
 
+  def phys_page_unclamped(
+      self, row_offset: Any, logical_page: Any
+  ) -> jax.Array:
+    """Reads the physical page without clamping; caller ensures in-bounds."""
+    return self.smem_ref[row_offset + self.ownership.local_page(logical_page)]
+
   def owns(self, logical_page: Any) -> Any:
     """Returns whether this rank owns `logical_page`."""
     return self.ownership.owns(logical_page)

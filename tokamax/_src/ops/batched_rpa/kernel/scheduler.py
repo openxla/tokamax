@@ -14,7 +14,7 @@
 # ==============================================================================
 """Metadata planner kernel: walks (seq, q_tile, k_tile) into RpaSchedule."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import dataclasses
 import functools
 import typing
@@ -227,6 +227,25 @@ class LoopCarry:
   tokens: _StepTokens
 
 
+def _write_step_wait_rows(
+    schedule_ref: schedule.RpaSchedule,
+    step: Any,
+    *,
+    kv_in: Any,
+    q_in: Any,
+    kv_out: Any = 0,
+    o_out: Any = 0,
+    lse_out: Any = 0,
+) -> None:
+  """Writes precomputed DMA wait row counts to `schedule_ref.waits[step]`."""
+  waits = schedule_ref.waits[step]
+  waits.kv_in = kv_in
+  waits.kv_out = kv_out
+  waits.q_in = q_in
+  waits.o_out = o_out
+  waits.lse_out = lse_out
+
+
 def _write_step_waits(
     schedule_ref: schedule.RpaSchedule,
     step: Any,
@@ -236,20 +255,264 @@ def _write_step_waits(
 ) -> None:
   """Writes per-step DMA wait row counts to `schedule_ref.waits[step]`."""
   layout = cfgs.layout
-  waits = schedule_ref.waits[step]
-  waits.kv_in = layout.tokens_to_wait_rows(
-      tokens.kv_in, layout.kv_bytes_per_token
+  _write_step_wait_rows(
+      schedule_ref,
+      step,
+      kv_in=layout.tokens_to_wait_rows(
+          tokens.kv_in, layout.kv_bytes_per_token
+      ),
+      kv_out=layout.tokens_to_wait_rows(
+          tokens.kv_out, layout.kv_bytes_per_token
+      ),
+      q_in=layout.tokens_to_wait_rows(tokens.q_in, layout.q_bytes_per_token),
+      o_out=layout.tokens_to_wait_rows(tokens.o_out, layout.o_bytes_per_token),
+      lse_out=layout.tokens_to_wait_rows(
+          tokens.o_out, layout.lse_bytes_per_token
+      ),
   )
-  waits.kv_out = layout.tokens_to_wait_rows(
-      tokens.kv_out, layout.kv_bytes_per_token
+
+
+def _write_tile_meta_and_q(
+    schedule_ref: schedule.RpaSchedule,
+    *,
+    step: Any,
+    lane: Any,
+    s_idx: Any,
+    k_idx: Any,
+    q_seq_pos: Any,
+    k_seq_pos: Any,
+    q_offset: Any,
+    kv_end: Any,
+    q_hbm_src: Any,
+    q_tokens: Any,
+    num_cached: jax.Array | int,
+    num_new: jax.Array | int,
+    is_last_k: jax.Array | bool,
+    do_writeback: jax.Array | bool,
+    cfgs: configs.RpaConfigs,
+) -> None:
+  """Writes logical tile metadata and the Q fetch descriptor for one lane."""
+  causal_offset = k_seq_pos - q_seq_pos
+  k_min = q_offset - k_seq_pos
+  k_max = kv_end - k_seq_pos
+  is_interior = tile_is_interior(
+      causal_offset=causal_offset,
+      q_tokens=q_tokens,
+      num_cached=num_cached,
+      num_new=num_new,
+      k_min=k_min,
+      k_max=k_max,
+      is_last_k=is_last_k,
+      do_writeback=do_writeback,
+      cfgs=cfgs,
   )
-  waits.q_in = layout.tokens_to_wait_rows(tokens.q_in, layout.q_bytes_per_token)
-  waits.o_out = layout.tokens_to_wait_rows(
-      tokens.o_out, layout.o_bytes_per_token
+  meta = schedule_ref.tile_meta[step, lane]
+  meta.s_idx = s_idx
+  meta.is_last_k = (
+      int(is_last_k)
+      if isinstance(is_last_k, bool)
+      else jnp.where(is_last_k, 1, 0)
   )
-  waits.lse_out = layout.tokens_to_wait_rows(
-      tokens.o_out, layout.lse_bytes_per_token
+  meta.set_flags(
+      int(do_writeback) if isinstance(do_writeback, bool) else do_writeback,
+      is_interior,
   )
+  meta.causal_offset = causal_offset
+  meta.k_min = k_min
+  meta.k_max = k_max
+  if cfgs.serve.has_page_bitmask:
+    typing.cast(
+        schedule.PageBitmaskTileMeta | schedule.SeqAlongLanePageBitmaskTileMeta,
+        meta,
+    ).k_idx = k_idx
+
+  q_dma = schedule_ref.dma_q[step, lane]
+  q_dma.src_hbm = q_hbm_src
+  q_dma.length = q_tokens
+
+
+def _maybe_flush_chunk_to_hbm(
+    carry: LoopCarry,
+    schedule_ref: schedule.RpaSchedule,
+    schedule_hbm_ref: schedule.RpaSchedule,
+    dma_sem: jax.Ref,
+    *,
+    cfgs: configs.RpaConfigs,
+) -> LoopCarry:
+  """Flushes a full SMEM schedule chunk when `carry.step` hits capacity."""
+  max_steps_ub = schedule.RpaSchedule.max_steps_ub(cfgs)
+
+  def _flush(flush_carry: LoopCarry) -> LoopCarry:
+    schedule_ref.write_chunk_to_hbm(
+        schedule_hbm_ref,
+        flush_carry.hbm_offset,
+        max_steps_ub,
+        dma_sem,
+    )
+    zero = jnp.int32(0)
+    return LoopCarry(
+        flush_carry.hbm_offset + max_steps_ub, zero, zero, _StepTokens.zero()
+    )
+
+  return jax.lax.cond(
+      carry.step < max_steps_ub,
+      lambda flush_carry: flush_carry,
+      _flush,
+      carry,
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class _QTileContext:
+  """Per-Q-tile state shared by the bulk interior scheduling helpers."""
+
+  s_idx: Any
+  q_offset: Any
+  q_hbm_src: Any
+  q_tokens: Any
+  q_seq_pos: Any
+  kv_cache_len: Any
+  kv_len: Any
+  kv_end: Any
+  seq_page_offset: Any
+  page_buf: paging.PageWindowBuffer
+  schedule_ref: schedule.RpaSchedule
+  schedule_hbm_ref: schedule.RpaSchedule
+  dma_sem: jax.Ref
+  cfgs: configs.RpaConfigs
+
+
+def _write_full_lane(
+    ctx: _QTileContext,
+    step: Any,
+    lane: int,
+    k_idx: Any,
+) -> None:
+  """Writes one full, cached-only, non-final KV tile to `(step, lane)`."""
+  cfgs = ctx.cfgs
+  bkv_sz = cfgs.bkv_sz
+  _write_tile_meta_and_q(
+      ctx.schedule_ref,
+      step=step,
+      lane=lane,
+      s_idx=ctx.s_idx,
+      k_idx=k_idx,
+      q_seq_pos=ctx.q_seq_pos,
+      k_seq_pos=k_idx * bkv_sz,
+      q_offset=ctx.q_offset,
+      kv_end=ctx.kv_end,
+      q_hbm_src=ctx.q_hbm_src,
+      q_tokens=ctx.q_tokens,
+      num_cached=bkv_sz,
+      num_new=0,
+      is_last_k=False,
+      do_writeback=False,
+      cfgs=cfgs,
+  )
+  kv_p_start = k_idx * cfgs.bkv_p
+  for i in range(cfgs.bkv_p_cache):
+    cache_dma = ctx.schedule_ref.dma_kv_cache[step, lane, i]
+    cache_dma.src_hbm = ctx.page_buf.phys_page_unclamped(
+        ctx.seq_page_offset, kv_p_start + i
+    )
+    cache_dma.length = cfgs.serve.page_size
+  for i in range(cfgs.bkv_p_new):
+    ctx.schedule_ref.dma_kv_new[step, lane, i].clear()
+
+
+def _schedule_bulk_interior(
+    ctx: _QTileContext,
+    *,
+    start_k_idx: Any,
+    end_k_idx: Any,
+    q_carry: LoopCarry,
+    for_each_k_tile: Callable[[Any, LoopCarry], LoopCarry],
+) -> LoopCarry:
+  """Schedules `[start_k_idx, end_k_idx)` with a bulk full-step interior loop."""
+  cfgs = ctx.cfgs
+  batch_size = cfgs.batch_size
+  bkv_sz = cfgs.bkv_sz
+  bkv_p = cfgs.bkv_p
+  assert (
+      cfgs.bkv_p_cache == bkv_p and bkv_sz == bkv_p * cfgs.serve.page_size
+  ), (
+      f"Bulk interior loop requires {cfgs.bkv_p_cache=} == {bkv_p=} and "
+      f"{bkv_sz=} == {bkv_p * cfgs.serve.page_size=}."
+  )
+  max_steps_ub = schedule.RpaSchedule.max_steps_ub(cfgs)
+
+  # Split [start_k_idx, end_k_idx) into guaranteed full cached interior tiles
+  # [start_k_idx, full_end_k) and trailing boundary tiles
+  # [full_end_k, end_k_idx). Interior tiles also stay inside the sequence's page
+  # row: the bulk path reads page ids unclamped, so tiles past the row go
+  # through `for_each_k_tile`, which clamps them via `phys_page`.
+  cache_avail = ctx.kv_len if cfgs.serve.skip_kv_update else ctx.kv_cache_len
+  full_end_k = jnp.maximum(
+      start_k_idx,
+      jnp.minimum(
+          jnp.minimum(end_k_idx - 1, cache_avail // bkv_sz),
+          cfgs.serve.pages_per_seq // bkv_p,
+      ),
+  )
+
+  # 1. Align to lane == 0 for any partial step carried from the previous seq.
+  k_cur: Any = jnp.int32(start_k_idx)
+  if batch_size > 1:
+    k_cur, q_carry = jax.lax.while_loop(
+        lambda state: (state[0] < full_end_k) & (state[1].lane != 0),
+        lambda state: (state[0] + 1, for_each_k_tile(state[0], state[1])),
+        (k_cur, q_carry),
+    )
+
+  # 2. Bulk full-step interior loop (lane == 0, chunk-level flush).
+  layout = cfgs.layout
+  full_kv_in_wait = layout.tokens_to_wait_rows(
+      batch_size * bkv_sz, layout.kv_bytes_per_token
+  )
+  full_q_in_wait = layout.tokens_to_wait_rows(
+      batch_size * ctx.q_tokens, layout.q_bytes_per_token
+  )
+
+  def _bulk_body(state: tuple[Any, LoopCarry]) -> tuple[Any, LoopCarry]:
+    k_start, carry = state
+    avail_steps = (full_end_k - k_start) // batch_size
+    chunk_steps = jnp.minimum(avail_steps, max_steps_ub - carry.step)
+
+    def _full_step_body(step_offset, k_idx):
+      step = carry.step + step_offset
+      for lane in range(batch_size):
+        _write_full_lane(ctx, step, lane, k_idx + lane)
+      _write_step_wait_rows(
+          ctx.schedule_ref,
+          step,
+          kv_in=full_kv_in_wait,
+          q_in=full_q_in_wait,
+      )
+      return k_idx + batch_size
+
+    k_next = jax.lax.fori_loop(0, chunk_steps, _full_step_body, k_start)
+    next_carry = LoopCarry(
+        carry.hbm_offset,
+        carry.step + chunk_steps,
+        jnp.int32(0),
+        _StepTokens.zero(),
+    )
+    return k_next, _maybe_flush_chunk_to_hbm(
+        next_carry,
+        ctx.schedule_ref,
+        ctx.schedule_hbm_ref,
+        ctx.dma_sem,
+        cfgs=cfgs,
+    )
+
+  k_cur, q_carry = jax.lax.while_loop(
+      lambda state: state[0] + batch_size <= full_end_k,
+      _bulk_body,
+      (k_cur, q_carry),
+  )
+
+  # 3. Remaining (< batch_size) interior tiles + trailing boundary tiles.
+  return jax.lax.fori_loop(k_cur, end_k_idx, for_each_k_tile, q_carry)
 
 
 def _build_schedule(
@@ -317,41 +580,28 @@ def _build_schedule(
 
         # 2. Write logical tile metadata & Q fetch descriptor.
         is_last_k = k_idx == end_k_idx - 1
-        causal_offset = k_seq_pos - q_seq_pos
-        k_min = q_offset - k_seq_pos
         # CACHE_ONLY attends to the cached prefix. Non-causal attention (FULL
         # scope only) attends to the whole sequence, so its bound also keeps
         # queries off the stale tail of a partial last tile.
         kv_end = kv_cache_len if cfgs.model.causal else kv_len
-        k_max = kv_end - k_seq_pos
-        is_interior = tile_is_interior(
-            causal_offset=causal_offset,
+        _write_tile_meta_and_q(
+            schedule_ref,
+            step=step,
+            lane=lane,
+            s_idx=s_idx,
+            k_idx=k_idx,
+            q_seq_pos=q_seq_pos,
+            k_seq_pos=k_seq_pos,
+            q_offset=q_offset,
+            kv_end=kv_end,
+            q_hbm_src=q_hbm_src,
             q_tokens=q_tokens,
             num_cached=num_cached,
             num_new=num_new,
-            k_min=k_min,
-            k_max=k_max,
             is_last_k=is_last_k,
             do_writeback=do_writeback,
             cfgs=cfgs,
         )
-        meta = schedule_ref.tile_meta[step, lane]
-        meta.s_idx = s_idx
-        meta.is_last_k = jnp.where(is_last_k, 1, 0)
-        meta.set_flags(do_writeback, is_interior)
-        meta.causal_offset = causal_offset
-        meta.k_min = k_min
-        meta.k_max = k_max
-        if cfgs.serve.has_page_bitmask:
-          typing.cast(
-              schedule.PageBitmaskTileMeta
-              | schedule.SeqAlongLanePageBitmaskTileMeta,
-              meta,
-          ).k_idx = k_idx
-
-        q_dma = schedule_ref.dma_q[step, lane]
-        q_dma.src_hbm = q_hbm_src
-        q_dma.length = q_tokens
 
         # 3. Write KV cache fetches, new-KV fetch/writebacks, & stitch offsets.
         write_kv_fn = (
@@ -390,7 +640,53 @@ def _build_schedule(
             k_carry, schedule_ref, schedule_hbm_ref, dma_sem, cfgs=cfgs
         )
 
-      return jax.lax.fori_loop(start_k_idx, end_k_idx, for_each_k_tile, q_carry)
+      max_k_tiles = cfgs.serve.pages_per_seq // cfgs.bkv_p
+      if cfgs.model.sliding_window is not None:
+        max_k_tiles = min(
+            max_k_tiles,
+            pl.cdiv(cfgs.model.sliding_window, cfgs.bkv_sz),
+        )
+      uses_default_pos_hooks = (
+          type(scheduler).get_q_start is BaseScheduler.get_q_start
+          and type(scheduler).get_kv_start is BaseScheduler.get_kv_start
+      )
+      can_fast_interior = (
+          not cfgs.is_seq_along_lane
+          and not page_buf.ownership.is_striped
+          and cfgs.serve.attention_scope
+          != configs.AttentionScope.NEW_TOKENS_ONLY
+          and cfgs.bkv_p_cache == cfgs.bkv_p
+          and uses_default_pos_hooks
+          # Strict `>`: the last K tile is always excluded from the bulk loop.
+          and max_k_tiles > cfgs.batch_size
+      )
+      if not can_fast_interior:
+        return jax.lax.fori_loop(
+            start_k_idx, end_k_idx, for_each_k_tile, q_carry
+        )
+      ctx = _QTileContext(
+          s_idx=s_idx,
+          q_offset=q_offset,
+          q_hbm_src=q_hbm_src,
+          q_tokens=q_tokens,
+          q_seq_pos=q_idx * cfgs.bq_sz + q_offset,
+          kv_cache_len=kv_cache_len,
+          kv_len=kv_len,
+          kv_end=kv_cache_len if cfgs.model.causal else kv_len,
+          seq_page_offset=seq_page_offset,
+          page_buf=page_buf,
+          schedule_ref=schedule_ref,
+          schedule_hbm_ref=schedule_hbm_ref,
+          dma_sem=dma_sem,
+          cfgs=cfgs,
+      )
+      return _schedule_bulk_interior(
+          ctx,
+          start_k_idx=start_k_idx,
+          end_k_idx=end_k_idx,
+          q_carry=q_carry,
+          for_each_k_tile=for_each_k_tile,
+      )
 
     return jax.lax.fori_loop(0, num_q, for_each_q_tile, seq_carry)
 
@@ -504,7 +800,6 @@ def _advance_carry(
     cfgs: configs.RpaConfigs,
 ) -> LoopCarry:
   """Writes waits on step end, advances `(step, lane)`, and flushes if full."""
-  max_steps_ub = schedule.RpaSchedule.max_steps_ub(cfgs)
   zero = jnp.int32(0)
   zero_tokens = _StepTokens.zero()
   if cfgs.batch_size == 1:
@@ -524,20 +819,12 @@ def _advance_carry(
     next_lane = jnp.where(wrap, zero, raw_lane)
     next_tokens = jax.tree.map(lambda t: jnp.where(wrap, zero, t), carry.tokens)
 
-  def _flush(c: LoopCarry) -> LoopCarry:
-    schedule_ref.write_chunk_to_hbm(
-        schedule_hbm_ref,
-        c.hbm_offset,
-        max_steps_ub,
-        dma_sem,
-    )
-    return LoopCarry(c.hbm_offset + max_steps_ub, zero, zero, zero_tokens)
-
-  return jax.lax.cond(
-      next_step < max_steps_ub,
-      lambda c: c,
-      _flush,
+  return _maybe_flush_chunk_to_hbm(
       LoopCarry(carry.hbm_offset, next_step, next_lane, next_tokens),
+      schedule_ref,
+      schedule_hbm_ref,
+      dma_sem,
+      cfgs=cfgs,
   )
 
 
