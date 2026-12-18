@@ -73,3 +73,9 @@ and `jvp` to compute a full forward and JVP pass via `jax.jvp`. Benchmarking
 `vjp` alone can result in OOMs, because the forward pass is computed outside
 the returned standardized function, with all intermediates baked into the HLO
 which remains resident in HBM memory.
+
+### Comparing a Change Against Its Base
+
+To benchmark an op on all of its `ArgSpecs` before and after a change, and get a
+report for your pull request, see
+[Benchmark Diffs](https://openxla.org/tokamax/benchmark_diff).
