@@ -15,6 +15,8 @@
 """Tokamax experimental TPU operation implementations and configurations."""
 
 # pylint: disable=g-importing-member,useless-import-alias
+from tokamax._src.ops.experimental.causal_conv1d.pallas_mosaic_tpu import Config as CausalConv1dConfig
+from tokamax._src.ops.experimental.causal_conv1d.pallas_mosaic_tpu import PallasMosaicTpuCausalConv1d as CausalConv1d
 from tokamax._src.ops.experimental.fused_fp8_matmul.pallas_mosaic_tpu import Config as FusedFp8MatmulConfig
 from tokamax._src.ops.experimental.fused_fp8_matmul.pallas_mosaic_tpu import PallasMosaicTpuFusedFp8Matmul as FusedFp8Matmul
 from tokamax._src.ops.experimental.fused_moe.pallas_mosaic_tpu import Config as FusedMoeConfig
@@ -37,6 +39,8 @@ from tokamax._src.ops.experimental.routing_moe.adaptor.pallas_mosaic_tpu import 
 # pylint: enable=g-importing-member,useless-import-alias
 
 __all__ = (
+    "CausalConv1d",
+    "CausalConv1dConfig",
     "FusedFp8Matmul",
     "FusedFp8MatmulConfig",
     "FusedMoe",
