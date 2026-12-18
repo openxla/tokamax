@@ -317,6 +317,112 @@ def min_block_q(dtype) -> int:
   return 8 * max(1, 4 // jnp.dtype(dtype).itemsize)
 
 
+def _pad_lanes(n: int) -> int:
+  return ((n + 127) // 128) * 128
+
+
+def _side_vmem_bytes(tq: int, tk: int) -> int:
+  """VMEM for double-buffered `qpos`, `qseg`, and `kseg` (TPU 8x128 padded)."""
+  return 4 * tq * 128 * 4 + 2 * 8 * tk * 4
+
+
+def dq_vmem_bytes(
+    tq: int,
+    tk: int,
+    h: int,
+    d: int,
+    q_itemsize: int,
+    w_itemsize: int,
+    ds_itemsize: int,
+) -> int:
+  """Upper estimate of `_dq_kernel` VMEM usage for query block `tq`."""
+  hd = h * d
+  hp = _pad_lanes(h)
+  return (
+      4 * tq * hd * q_itemsize  # q_ref + dq_ref (double-buffered)
+      + 2 * tq * hd * 4  # u_acc f32 + Mosaic stack/spill headroom
+      + 4 * tq * hp * w_itemsize  # w_ref + dw_ref (double-buffered)
+      + 3 * tq * hp * 4  # dw_acc + local dw + iota (f32/i32)
+      + 3 * tk * d * q_itemsize  # k_ref (double-buffered) + local k
+      + 2 * tq * tk * ds_itemsize  # ds_ref (double-buffered)
+      + 4 * tq * tk * 4  # per-head [tq, tk] temporaries
+      + _side_vmem_bytes(tq, tk)
+  )
+
+
+def dk_vmem_bytes(
+    tq: int,
+    tk: int,
+    h: int,
+    d: int,
+    q_itemsize: int,
+    w_itemsize: int,
+    ds_itemsize: int,
+) -> int:
+  """Upper estimate of `_dk_kernel` VMEM usage for `(tq, tk)`."""
+  hd = h * d
+  hp = _pad_lanes(h)
+  return (
+      2 * tq * hd * q_itemsize  # q_ref (double-buffered)
+      + 2 * tq * hp * w_itemsize  # w_ref (double-buffered)
+      + 2 * tq * hp * 4  # local w + iota (f32/i32)
+      + 5 * tk * d * q_itemsize  # k_ref + dk_ref (double-buffered) + local k
+      + 2 * tk * d * 4  # dk_acc + local acc (f32)
+      + 2 * tq * tk * ds_itemsize  # ds_ref (double-buffered)
+      + 4 * tq * tk * 4  # per-head [tq, tk] temporaries
+      + _side_vmem_bytes(tq, tk)
+  )
+
+
+def fwd_vmem_bytes(
+    tq: int,
+    tk: int,
+    h: int,
+    d: int,
+    q_itemsize: int,
+    w_itemsize: int,
+) -> int:
+  """Upper estimate of `_fwd_kernel` VMEM usage for `(tq, tk)`."""
+  hd = h * d
+  hp = _pad_lanes(h)
+  return (
+      2 * tq * hd * q_itemsize  # q_ref (double-buffered)
+      + 2 * tq * hp * w_itemsize  # w_ref (double-buffered)
+      + 2 * tq * hp * 4  # local w + iota (f32/i32)
+      + 3 * tk * d * q_itemsize  # k_ref (double-buffered) + local k
+      + 5 * tq * tk * 4  # o_ref (double-buffered) + acc/g/vis f32 locals
+      + _side_vmem_bytes(tq, tk)
+  )
+
+
+def fit_dq_block_q(
+    t: int,
+    tq: int,
+    tk: int,
+    h: int,
+    d: int,
+    q_dtype,
+    w_dtype,
+    ds_dtype,
+    limit: int,
+) -> int:
+  """Halves `_dq_kernel` query block until its VMEM estimate fits `limit`."""
+  q_itemsize = jnp.dtype(q_dtype).itemsize
+  w_itemsize = jnp.dtype(w_dtype).itemsize
+  ds_itemsize = jnp.dtype(ds_dtype).itemsize
+  min_tq = max(
+      min_block_q(q_dtype), min_block_q(w_dtype), min_block_q(ds_dtype)
+  )
+  while (
+      dq_vmem_bytes(tq, tk, h, d, q_itemsize, w_itemsize, ds_itemsize) > limit
+      and tq // 2 >= min_tq
+      and (tq // 2) % min_tq == 0
+      and t % (tq // 2) == 0
+  ):
+    tq //= 2
+  return tq
+
+
 def _check_shapes(
     q,
     w,
@@ -655,7 +761,8 @@ def scores_bwd(
     kv_segment_ids: `[B, S]` int32 segment of each key.
     dscores: `[B, T, S]` cotangent of the scores.
     causal: Mask keys after the query position.
-    block_q: Query rows per grid step.
+    block_q: Query rows per grid step. The `dq` pass may halve `block_q` to fit
+      within `vmem_limit_bytes` while `dk` uses the requested `block_q`.
     block_kv: Key columns per grid step.
     block_skip: Skip tiles with no visible pair.
     vmem_limit_bytes: Scoped VMEM limit. Defaults to a fraction of the TPU
@@ -695,37 +802,58 @@ def scores_bwd(
   )
   semantics = (pltpu.PARALLEL, pltpu.PARALLEL, pltpu.ARBITRARY)
 
-  kv_idx = _kv_index(block_skip, nq, nk, tk)
+  tq_dq = fit_dq_block_q(
+      t, tq, tk, h, d, q.dtype, weights.dtype, dscores.dtype, vmem_limit_bytes
+  )
+  nq_dq = t // tq_dq
+  if tq_dq == tq:
+    qt_dq, kt_dq = qt, kt
+  else:
+    qt_dq, kt_dq = tile_tables(
+        q_positions,
+        q_segment_ids,
+        kv_segment_ids,
+        block_q=tq_dq,
+        block_kv=tk,
+        causal=causal,
+    )
+  static_dq = dict(static, nq=nq_dq)
+
+  kv_idx = _kv_index(block_skip, nq_dq, nk, tk)
   dq, dw = pl.pallas_call(
-      functools.partial(_dq_kernel, **static),
+      functools.partial(_dq_kernel, **static_dq),
       grid_spec=pltpu.PrefetchScalarGridSpec(
           num_scalar_prefetch=2,
-          grid=(b, nq, nk),
+          grid=(b, nq_dq, nk),
           in_specs=[
-              pl.BlockSpec((None, tq, h * d), lambda bi, i, j, *_: (bi, i, 0)),
-              pl.BlockSpec((None, tq, h), lambda bi, i, j, *_: (bi, i, 0)),
+              pl.BlockSpec(
+                  (None, tq_dq, h * d), lambda bi, i, j, *_: (bi, i, 0)
+              ),
+              pl.BlockSpec((None, tq_dq, h), lambda bi, i, j, *_: (bi, i, 0)),
               pl.BlockSpec(
                   (None, tk, d),
                   lambda bi, i, j, qt, kt: (bi, kv_idx(bi, i, j, qt, kt), 0),
               ),
-              pl.BlockSpec((None, tq, 1), lambda bi, i, j, *_: (bi, i, 0)),
-              pl.BlockSpec((None, tq, 1), lambda bi, i, j, *_: (bi, i, 0)),
+              pl.BlockSpec((None, tq_dq, 1), lambda bi, i, j, *_: (bi, i, 0)),
+              pl.BlockSpec((None, tq_dq, 1), lambda bi, i, j, *_: (bi, i, 0)),
               pl.BlockSpec(
                   (None, 1, tk),
                   lambda bi, i, j, qt, kt: (bi, 0, kv_idx(bi, i, j, qt, kt)),
               ),
               pl.BlockSpec(
-                  (None, tq, tk),
+                  (None, tq_dq, tk),
                   lambda bi, i, j, qt, kt: (bi, i, kv_idx(bi, i, j, qt, kt)),
               ),
           ],
           out_specs=[
-              pl.BlockSpec((None, tq, h * d), lambda bi, i, j, *_: (bi, i, 0)),
-              pl.BlockSpec((None, tq, h), lambda bi, i, j, *_: (bi, i, 0)),
+              pl.BlockSpec(
+                  (None, tq_dq, h * d), lambda bi, i, j, *_: (bi, i, 0)
+              ),
+              pl.BlockSpec((None, tq_dq, h), lambda bi, i, j, *_: (bi, i, 0)),
           ],
           scratch_shapes=[
-              pltpu.VMEM((tq, h * d), _F32),
-              pltpu.VMEM((tq, h), _F32),
+              pltpu.VMEM((tq_dq, h * d), _F32),
+              pltpu.VMEM((tq_dq, h), _F32),
           ],
       ),
       out_shape=[
@@ -735,7 +863,7 @@ def scores_bwd(
       compiler_params=_compiler_params(semantics, vmem_limit_bytes),
       interpret=interpret,
       name="lightning_indexer_scores_dq",
-  )(qt, kt, q2, weights, k, qpos, qseg, kseg, dscores)
+  )(qt_dq, kt_dq, q2, weights, k, qpos, qseg, kseg, dscores)
 
   q_idx = _q_index(block_skip, nq, nk, tk)
 

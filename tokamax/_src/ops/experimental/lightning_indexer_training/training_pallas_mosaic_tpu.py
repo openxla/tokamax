@@ -31,10 +31,6 @@ from tokamax._src.ops.experimental.lightning_indexer_training import training_sc
 
 _BLOCK_Q_CANDIDATES = (512, 256, 128, 64, 32, 16, 8)
 _BLOCK_KV_CANDIDATES = (1024, 512, 256, 128)
-# VMEM bytes per element of a `[block_q, H * D]` query block: double-buffered
-# query and dq blocks plus the float32 dq accumulator (20 bytes at float32
-# inputs), and 4 bytes of headroom for the `block_kv` tiles.
-_BYTES_PER_QUERY_BLOCK_ELEMENT = 24
 
 
 @pydantic.dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
@@ -51,18 +47,53 @@ def _largest_divisor(n: int, candidates: tuple[int, ...]) -> int | None:
 
 
 def _fits_vmem(
-    q, block_q: int, block_kv: int, vmem_limit_bytes: int
+    q,
+    block_q: int,
+    block_kv: int,
+    vmem_limit_bytes: int,
+    *,
+    w=None,
+    dscores=None,
 ) -> bool:
+  """Returns whether fwd, dk, and (optionally halved) dq fit in VMEM."""
   _, _, h, d = q.shape
   if not h * d:
     return False
-  # Peak VMEM across `_dq_kernel` and `_dk_kernel` plus `[block_q, block_kv]`.
-  dq_bytes = 20 * block_q * h * d + 8 * block_kv * d
-  dk_bytes = 8 * block_q * h * d + 20 * block_kv * d
-  score_bytes = 16 * block_q * block_kv
+  q_dtype = q.dtype
+  w_dtype = w.dtype if w is not None else jnp.float32
+  ds_dtype = dscores.dtype if dscores is not None else jnp.float32
+  q_itemsize = jnp.dtype(q_dtype).itemsize
+  w_itemsize = jnp.dtype(w_dtype).itemsize
+  ds_itemsize = jnp.dtype(ds_dtype).itemsize
+  if (
+      max(
+          training_scores.fwd_vmem_bytes(
+              block_q, block_kv, h, d, q_itemsize, w_itemsize
+          ),
+          training_scores.dk_vmem_bytes(
+              block_q, block_kv, h, d, q_itemsize, w_itemsize, ds_itemsize
+          ),
+      )
+      > vmem_limit_bytes
+  ):
+    return False
+  tq_dq = training_scores.fit_dq_block_q(
+      block_q,
+      block_q,
+      block_kv,
+      h,
+      d,
+      q_dtype,
+      w_dtype,
+      ds_dtype,
+      vmem_limit_bytes,
+  )
   return (
-      _BYTES_PER_QUERY_BLOCK_ELEMENT * block_q * h * d <= vmem_limit_bytes
-      and max(dq_bytes, dk_bytes) + score_bytes <= vmem_limit_bytes
+      tq_dq >= block_q // 2
+      and training_scores.dq_vmem_bytes(
+          tq_dq, block_kv, h, d, q_itemsize, w_itemsize, ds_itemsize
+      )
+      <= vmem_limit_bytes
   )
 
 
@@ -73,7 +104,6 @@ def _block_q_candidates(
   _, _, h, d = q.shape
   if not h * d:
     return ()
-  max_bq = vmem_limit_bytes // (_BYTES_PER_QUERY_BLOCK_ELEMENT * h * d)
   min_bq = max(
       training_scores.min_block_q(q.dtype), training_scores.min_block_q(w.dtype)
   )
@@ -82,18 +112,18 @@ def _block_q_candidates(
   return tuple(
       c
       for c in _BLOCK_Q_CANDIDATES
-      if min_bq <= c <= max_bq and _fits_vmem(q, c, 128, vmem_limit_bytes)
+      if c >= min_bq
+      and _fits_vmem(q, c, 128, vmem_limit_bytes, w=w, dscores=dscores)
   )
 
 
 def _heuristics_config(ba: op.BoundArguments) -> Config:
   """Picks block sizes that fit in VMEM, preferring the largest divisors."""
   q, w, k = ba.arguments["q"], ba.arguments["weights"], ba.arguments["k"]
+  dout = ba.arguments.get("dout")
   t, s = q.shape[1], k.shape[1]
   vmem_limit_bytes = training_scores.default_vmem_limit_bytes()
-  candidates = _block_q_candidates(
-      q, w, vmem_limit_bytes, dscores=ba.arguments.get("dout")
-  )
+  candidates = _block_q_candidates(q, w, vmem_limit_bytes, dscores=dout)
   if not candidates:
     raise NotImplementedError(
         f"No block_q fits {q.shape[2]} heads x head_dim {q.shape[3]} in"
@@ -101,7 +131,9 @@ def _heuristics_config(ba: op.BoundArguments) -> Config:
     )
   bq = _largest_divisor(t, candidates) or candidates[-1]
   bkv_candidates = tuple(
-      c for c in (512, 256, 128) if _fits_vmem(q, bq, c, vmem_limit_bytes)
+      c
+      for c in (512, 256, 128)
+      if _fits_vmem(q, bq, c, vmem_limit_bytes, w=w, dscores=dout)
   )
   bkv = _largest_divisor(s, bkv_candidates) or bkv_candidates[-1]
   return Config(
@@ -113,19 +145,18 @@ def _heuristics_config(ba: op.BoundArguments) -> Config:
 
 def _autotuning_configs(ba: op.BoundArguments) -> set[Config]:
   q, w, k = ba.arguments["q"], ba.arguments["weights"], ba.arguments["k"]
+  dout = ba.arguments.get("dout")
   t, s = q.shape[1], k.shape[1]
   vmem_limit_bytes = training_scores.default_vmem_limit_bytes()
   configs = {_heuristics_config(ba)}
   for bq, bkv in itertools.product(
-      _block_q_candidates(
-          q, w, vmem_limit_bytes, dscores=ba.arguments.get("dout")
-      ),
+      _block_q_candidates(q, w, vmem_limit_bytes, dscores=dout),
       _BLOCK_KV_CANDIDATES,
   ):
     if (
         t % bq == 0
         and s % bkv == 0
-        and _fits_vmem(q, bq, bkv, vmem_limit_bytes)
+        and _fits_vmem(q, bq, bkv, vmem_limit_bytes, w=w, dscores=dout)
     ):
       configs.add(
           Config(block_q=bq, block_kv=bkv, vmem_limit_bytes=vmem_limit_bytes)

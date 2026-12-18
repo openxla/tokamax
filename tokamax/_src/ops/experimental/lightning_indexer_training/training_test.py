@@ -696,6 +696,155 @@ class TrainingKernelTest(parameterized.TestCase):
           *inputs.values(), block_q=32, block_kv=128, **kwargs
       )
 
+  def test_fit_dq_block_q(self):
+    limit = training_scores.INTERPRET_VMEM_LIMIT_BYTES
+    fit = training_scores.fit_dq_block_q
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    self.assertEqual(fit(512, 256, 512, 64, 256, bf16, f32, f32, limit), 128)
+    self.assertEqual(fit(512, 256, 512, 64, 128, bf16, f32, f32, limit), 256)
+    self.assertEqual(fit(512, 256, 512, 32, 256, bf16, f32, f32, limit), 256)
+    # Double-buffered f32 shapes that exceed 48 MiB on TPU7x without halving.
+    self.assertEqual(fit(512, 256, 512, 64, 128, f32, f32, f32, limit), 128)
+    self.assertEqual(fit(256, 128, 512, 128, 128, f32, f32, f32, limit), 64)
+    self.assertEqual(fit(512, 256, 1024, 64, 128, f32, f32, f32, limit), 128)
+    self.assertEqual(fit(64, 32, 128, 32, 128, f32, bf16, f32, 1), 16)
+    self.assertEqual(fit(64, 32, 128, 32, 128, f32, f32, bf16, 1), 16)
+
+    op = training_pallas_mosaic_tpu.PallasMosaicTpuLightningIndexerScores(
+        bypass_device_check=True
+    )
+    assert isinstance(
+        op.vjp,
+        training_pallas_mosaic_tpu.PallasMosaicTpuLightningIndexerScoresVjp,
+    )
+    inputs = _make_inputs(t=512, s=1024, h=64, d=256, dtype="bfloat16")
+    with mock.patch.object(
+        training_scores, "default_vmem_limit_bytes", return_value=limit
+    ):
+      ba = op.bind(inputs["q"], inputs["weights"], inputs["k"])
+      self.assertEqual(ba.heuristics_config.block_q, 256)
+      self.assertIn(
+          256,
+          {c.block_q for c in op._get_autotuning_configs(ba)},  # pylint: disable=protected-access
+      )
+      vjp_ba = op.vjp.bind(**ba.vjp_arg_spec)
+      self.assertEqual(vjp_ba.heuristics_config.block_q, 256)
+      self.assertIn(
+          256,
+          {c.block_q for c in op.vjp._get_autotuning_configs(vjp_ba)},  # pylint: disable=protected-access
+      )
+
+  @parameterized.parameters(False, True)
+  def test_bwd_dq_block_halving_matches_reference(self, block_skip):
+    t, s, h, d = 64, 256, 32, 128
+    inputs = _make_inputs(
+        t=t, s=s, h=h, d=d, dtype="bfloat16", num_segments=2, seed=47
+    )
+    ds = jax.random.normal(jax.random.key(48), (1, t, s), jnp.float32)
+    est_32 = training_scores.dq_vmem_bytes(32, 128, h, d, 2, 4, 4)
+    est_64 = training_scores.dq_vmem_bytes(64, 128, h, d, 2, 4, 4)
+    limit = (est_32 + est_64) // 2
+    self.assertEqual(
+        training_scores.fit_dq_block_q(
+            t, 64, 128, h, d, jnp.bfloat16, jnp.float32, jnp.float32, limit
+        ),
+        32,
+    )
+    actual = training_scores.scores_bwd(
+        *inputs.values(),
+        ds,
+        causal=True,
+        block_q=64,
+        block_kv=128,
+        block_skip=block_skip,
+        vmem_limit_bytes=limit,
+        interpret=_interpret(),
+    )
+    explicit_32 = training_scores.scores_bwd(
+        *inputs.values(),
+        ds,
+        causal=True,
+        block_q=32,
+        block_kv=128,
+        block_skip=block_skip,
+        vmem_limit_bytes=limit,
+        interpret=_interpret(),
+    )
+    explicit_64 = training_scores.scores_bwd(
+        *inputs.values(),
+        ds,
+        causal=True,
+        block_q=64,
+        block_kv=128,
+        block_skip=block_skip,
+        vmem_limit_bytes=training_scores.INTERPRET_VMEM_LIMIT_BYTES,
+        interpret=_interpret(),
+    )
+    np.testing.assert_array_equal(actual[0], explicit_32[0])
+    np.testing.assert_array_equal(actual[1], explicit_32[1])
+    np.testing.assert_array_equal(actual[2], explicit_64[2])
+    side = {
+        n: inputs[n] for n in ("q_positions", "q_segment_ids", "kv_segment_ids")
+    }
+
+    def ref(q, w, k):
+      return training_reference.indexer_scores(q, w, k, mask_value=0.0, **side)
+
+    _, f_vjp = jax.vjp(ref, inputs["q"], inputs["weights"], inputs["k"])
+    for name, a, e in zip(("dq", "dw", "dk"), actual, f_vjp(ds)):
+      with self.subTest(name):
+        a, e = np.asarray(a, np.float32), np.asarray(e, np.float32)
+        scale = float(np.max(np.abs(e)))
+        np.testing.assert_allclose(a, e, rtol=2e-2, atol=2e-2 * scale)
+
+  def test_bwd_wide_head_dim_tpu(self):
+    if not _on_tpu():
+      self.skipTest("TPU VMEM test only runs on TPU.")
+    t, s, h, d = 512, 1024, 64, 256
+    # 3 segments split across s=1024 ensure dq/dk exercise both two-live-tile
+    # accumulation and dead-tile skipping across nk=2, nq>=2.
+    inputs = _make_inputs(
+        t=t, s=s, h=h, d=d, dtype="bfloat16", num_segments=3, seed=49
+    )
+    ds = jax.random.normal(jax.random.key(50), (1, t, s), jnp.float32)
+    actual = training_scores.scores_bwd(
+        *inputs.values(),
+        ds,
+        causal=True,
+        block_q=256,
+        block_kv=512,
+        block_skip=True,
+    )
+    side = {
+        n: inputs[n] for n in ("q_positions", "q_segment_ids", "kv_segment_ids")
+    }
+
+    def ref(q, w, k):
+      return training_reference.indexer_scores(q, w, k, mask_value=0.0, **side)
+
+    _, f_vjp = jax.vjp(ref, inputs["q"], inputs["weights"], inputs["k"])
+    expected = f_vjp(ds)
+    for name, a, e in zip(("dq", "dw", "dk"), actual, expected):
+      with self.subTest(("scores_bwd", name)):
+        a, e = np.asarray(a, np.float32), np.asarray(e, np.float32)
+        scale = float(np.max(np.abs(e)))
+        np.testing.assert_allclose(a, e, rtol=2e-2, atol=2e-2 * scale)
+
+    def loss(q, w, k):
+      out = api.lightning_indexer_scores(
+          q, w, k, mask_value=0.0, implementation="mosaic", **side
+      )
+      return jnp.sum(out * ds)
+
+    api_grads = jax.grad(loss, argnums=(0, 1, 2))(
+        inputs["q"], inputs["weights"], inputs["k"]
+    )
+    for name, a, e in zip(("dq", "dw", "dk"), api_grads, expected):
+      with self.subTest(("api_mosaic", name)):
+        a, e = np.asarray(a, np.float32), np.asarray(e, np.float32)
+        scale = float(np.max(np.abs(e)))
+        np.testing.assert_allclose(a, e, rtol=2e-2, atol=2e-2 * scale)
+
 
 class TrainingApiTest(parameterized.TestCase):
 
@@ -1042,12 +1191,17 @@ class TrainingApiTest(parameterized.TestCase):
   def test_mosaic_falls_back_when_no_block_q_fits(self):
     inputs = _make_inputs(t=16, s=128, h=4096, dtype="bfloat16")
     op = training_pallas_mosaic_tpu.PallasMosaicTpuLightningIndexerScores()
-    ba = op.bind(inputs["q"], inputs["weights"], inputs["k"])
-    with self.assertRaisesRegex(NotImplementedError, "No block_q fits"):
-      _ = ba.heuristics_config
-    actual = api.lightning_indexer_scores(
-        **inputs, implementation=("mosaic", "xla")
-    )
+    with mock.patch.object(
+        training_scores,
+        "default_vmem_limit_bytes",
+        return_value=training_scores.INTERPRET_VMEM_LIMIT_BYTES,
+    ):
+      ba = op.bind(inputs["q"], inputs["weights"], inputs["k"])
+      with self.assertRaisesRegex(NotImplementedError, "No block_q fits"):
+        _ = ba.heuristics_config
+      actual = api.lightning_indexer_scores(
+          **inputs, implementation=("mosaic", "xla")
+      )
     expected = training_reference.indexer_scores(**inputs)
     np.testing.assert_array_equal(actual, expected)
 
@@ -1061,18 +1215,29 @@ class TrainingApiTest(parameterized.TestCase):
     np.testing.assert_array_equal(actual, expected)
 
   @parameterized.product(
-      shape=((32, 512), (64, 256), (128, 128)), dtype=("float32", "bfloat16")
+      shape=((32, 128, 512), (64, 128, 512), (128, 128, 256), (32, 256, 512)),
+      dtype=("float32", "bfloat16"),
   )
   def test_mosaic_heuristic_blocks_at_vmem_budget(self, shape, dtype):
     if not _on_tpu():
       self.skipTest("Mosaic only runs on TPU.")
-    h, t = shape
+    h, d, t = shape
     s = 1024
-    inputs = _make_inputs(t=t, s=s, h=h, num_segments=2, seed=h, dtype=dtype)
+    inputs = _make_inputs(
+        t=t, s=s, h=h, d=d, num_segments=2, seed=h + d, dtype=dtype
+    )
     q, w, k = inputs.pop("q"), inputs.pop("weights"), inputs.pop("k")
     op = training_pallas_mosaic_tpu.PallasMosaicTpuLightningIndexerScores()
     cfg = op.bind(q, w, k).heuristics_config
-    self.assertEqual((cfg.block_q, cfg.block_kv), (t, 512))
+    has_extra_vmem = (
+        training_scores.default_vmem_limit_bytes()
+        > training_scores.INTERPRET_VMEM_LIMIT_BYTES
+    )
+    if dtype == "bfloat16" or (h, d) == (32, 128) or has_extra_vmem:
+      expected_bq = t
+    else:
+      expected_bq = t // 2
+    self.assertEqual((cfg.block_q, cfg.block_kv), (expected_bq, 512))
     ds = jax.random.normal(jax.random.key(6), (1, t, s), jnp.float32)
 
     def grads(impl):
@@ -1100,7 +1265,15 @@ class TrainingApiTest(parameterized.TestCase):
     self.assertEqual(1024 % cfg.block_kv, 0)
     self.assertGreaterEqual(cfg.block_q, training_scores.min_block_q(dtype))
     self.assertIsNotNone(cfg.vmem_limit_bytes)
-    self.assertLessEqual(cfg.block_q * 128 * 128 * 24, cfg.vmem_limit_bytes)
+    self.assertTrue(
+        training_pallas_mosaic_tpu._fits_vmem(  # pylint: disable=protected-access
+            inputs["q"],
+            cfg.block_q,
+            cfg.block_kv,
+            cfg.vmem_limit_bytes,
+            w=inputs["weights"],
+        )
+    )
     self.assertIn(cfg, op._get_autotuning_configs(ba))  # pylint: disable=protected-access
     self.assertIsInstance(op, training_base.LightningIndexerScores)
 
@@ -1307,21 +1480,21 @@ class TrainingApiTest(parameterized.TestCase):
     np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
 
   def test_heuristics_config_respects_joint_vmem_bound(self):
-    # `h=1, d=16384` at 48 MiB VMEM: query-only bound allows `block_q=128` and
-    # `64`, while `_dk_kernel` (`8 * block_q * h * d + 20 * block_kv * d`) plus
-    # score tiles rejects both at `block_kv=128`, leaving `(32, 16, 8)`.
-    q = jnp.zeros((1, 128, 1, 16384), jnp.float32)
+    # `h=1, d=12288` at 48 MiB VMEM: `dq_vmem_bytes` allows `block_q=64`, while
+    # `dk_vmem_bytes` rejects `128` and `64` at `block_kv=128`, leaving
+    # `(32, 16, 8)`.
+    q = jnp.zeros((1, 128, 1, 12288), jnp.float32)
     w = jnp.zeros((1, 128, 1), jnp.float32)
     vmem = training_scores.INTERPRET_VMEM_LIMIT_BYTES
     candidates = training_pallas_mosaic_tpu._block_q_candidates(q, w, vmem)  # pylint: disable=protected-access
     self.assertEqual(candidates, (32, 16, 8))
     for bq in candidates:
       self.assertTrue(
-          training_pallas_mosaic_tpu._fits_vmem(q, bq, 128, vmem)  # pylint: disable=protected-access
+          training_pallas_mosaic_tpu._fits_vmem(q, bq, 128, vmem, w=w)  # pylint: disable=protected-access
       )
 
   def test_vjp_heuristics_respect_dout_dtype(self):
-    q = jnp.zeros((1, 128, 1, 16384), jnp.float32)
+    q = jnp.zeros((1, 128, 1, 12288), jnp.float32)
     w = jnp.zeros((1, 128, 1), jnp.float32)
     bf16_dout = jnp.zeros((1, 128, 128), jnp.bfloat16)
     vmem = training_scores.INTERPRET_VMEM_LIMIT_BYTES
