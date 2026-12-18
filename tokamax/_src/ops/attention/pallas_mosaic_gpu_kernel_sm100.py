@@ -931,6 +931,10 @@ def flash_attention_kernel(
               o_smem[si] = acc
               plgpu.commit_smem()
               plgpu.copy_smem_to_gmem(o_smem.at[si], o_gmem_.at[:, ds])
+            mgpu_lib.tcgen05_wait_ld()
+            mgpu_lib.tcgen05_fence_before_thread_sync()
+            if collective:  # Not all threads arrive on the barrier.
+              mgpu_lib.warpgroup_barrier()
 
           def write_zeros():
             if return_residuals:
