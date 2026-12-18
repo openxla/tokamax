@@ -33,18 +33,26 @@ def _dequantize_cache_kv(
     cache_kv: jax.Array,
     actual_head_dim: int,
     kv_layout: KVLayout,
-) -> tuple[jax.Array, jax.Array]:
-  """Unpacks packed uint8 `cache_kv` into `(fp8_keys, scales)` per page/token.
+) -> tuple[jax.Array, jax.Array | None]:
+  """Unpacks `cache_kv` into `(keys, scales)` per page/token.
 
   Args:
-    cache_kv: Packed uint8 KV cache in `HEAD_ALONG_SUBLANE` or `SEQ_ALONG_LANE`.
+    cache_kv: `uint8` (FP8 keys + UE8M0 scales) or `bfloat16` (unscaled keys)
+      KV cache in `HEAD_ALONG_SUBLANE` or `SEQ_ALONG_LANE`.
     actual_head_dim: Unpadded query/key head dimension.
     kv_layout: Memory layout of `cache_kv`.
 
   Returns:
-    keys: `float8_e4m3fn[total_num_pages, page_size, actual_head_dim]`
-    scales: `bfloat16[total_num_pages, page_size]`
+    keys: `[total_num_pages, page_size, actual_head_dim]`, `float8_e4m3fn` for
+      `uint8` caches, else the cache dtype.
+    scales: `bfloat16[total_num_pages, page_size]`, or None for unscaled
+      caches.
+
+  Raises:
+    ValueError: If `cache_kv` is not a 4-D `uint8` or `bfloat16` array of the
+      `kv_layout` shape, or `actual_head_dim` is not positive.
   """
+  kernel_config.validate_cache_kv(cache_kv, actual_head_dim, kv_layout)
   head_dim = _align_to(actual_head_dim, 128)
   if kv_layout == KVLayout.SEQ_ALONG_LANE:
     total_num_pages, _, _, page_size = cache_kv.shape
@@ -55,6 +63,8 @@ def _dequantize_cache_kv(
     flat = cache_kv.reshape(total_num_pages, page_size, width)
 
   key_bytes = flat[:, :, :actual_head_dim]
+  if cache_kv.dtype != jnp.uint8:
+    return key_bytes, None
   scale_bytes = flat[:, :, head_dim]
   keys = lax.bitcast_convert_type(key_bytes, jnp.float8_e4m3fn)
   scales = lax.bitcast_convert_type(scale_bytes, jnp.float8_e8m0fnu).astype(
@@ -77,7 +87,7 @@ def _dequantize_cache_kv(
 )
 def lightning_indexer(
     q: jax.Array,
-    indexer_weights: jax.Array,
+    indexer_weights: jax.Array | None,
     cache_kv: jax.Array,
     seq_lens: jax.Array,
     page_indices: jax.Array,
@@ -95,11 +105,17 @@ def lightning_indexer(
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
   """Pure JAX reference implementation for Lightning Indexer retrieval.
 
+  The score of compressed position `j` for query token `t` is
+  `s_j * sum_h w[t, h] * relu(q[t, h] . key_j)`, where `s_j` is the per-token
+  scale of `uint8` caches (1 for `bfloat16` caches) and `w` is
+  `indexer_weights` (1 when None).
+
   Args:
     q: Query tensor of shape [max_num_tokens, num_q_heads, head_dim].
     indexer_weights: Indexer head weights of shape [max_num_tokens,
-      num_q_heads].
-    cache_kv: Packed uint8 KV cache based on kv_layout
+      num_q_heads], or None to weight every head by 1.
+    cache_kv: `uint8` (FP8 keys + UE8M0 scales) or `bfloat16` (unscaled keys)
+      KV cache based on kv_layout
     seq_lens: Uncompressed KV sequence lengths of shape [max_num_seqs]
     page_indices: Flattened page table
     cu_q_lens: Cumulative query token counts
@@ -168,18 +184,22 @@ def lightning_indexer(
     s = seq_ids[t]
     seq_pages = page_table[s]
     seq_k = keys[seq_pages].reshape(max_kv_len, actual_head_dim)
-    seq_scale = scales[seq_pages].reshape(max_kv_len).astype(jnp.float32)
 
     q_t = q[t].astype(jnp.float32)
-    w_t = indexer_weights[t].astype(jnp.float32)
     dots = jnp.einsum(
         "hd,kd->hk",
         q_t,
         seq_k.astype(jnp.float32),
         preferred_element_type=jnp.float32,
     )
-    weighted = (jnp.maximum(dots, 0.0) * w_t[:, None]).sum(axis=0)
-    raw_scores = weighted * seq_scale
+    relu = jnp.maximum(dots, 0.0)
+    if indexer_weights is not None:
+      relu = relu * indexer_weights[t].astype(jnp.float32)[:, None]
+    raw_scores = relu.sum(axis=0)
+    if scales is not None:
+      raw_scores = raw_scores * scales[seq_pages].reshape(max_kv_len).astype(
+          jnp.float32
+      )
 
     q_start = cu_q_lens[s]
     q_len = cu_q_lens[s + 1] - q_start

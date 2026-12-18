@@ -18,7 +18,7 @@ import dataclasses
 from typing import Any, override
 
 import jax
-from jaxtyping import Array, Float, Int, UInt8  # pylint: disable=g-multiple-import,g-importing-member
+from jaxtyping import Array, BFloat16, Float, Int, UInt8  # pylint: disable=g-multiple-import,g-importing-member
 import numpy as np
 from tokamax._src import jaxtyping
 from tokamax._src.ops import op
@@ -27,21 +27,34 @@ from tokamax._src.ops.lightning_indexer.kernel import config as kernel_config
 
 KVLayout = kernel_config.KVLayout
 AbstractArray = jax.ShapeDtypeStruct | jax.core.ShapedArray
+# `uint8`: FP8 keys + per-token UE8M0 scales, 4 per 32-bit word.
+# `bfloat16`: unscaled keys, 2 per 32-bit word.
+CacheKV = UInt8[Array, "P _ 4 _"] | BFloat16[Array, "P _ 2 _"]
+AbstractCacheKV = (
+    UInt8[Array | AbstractArray, "P _ 4 _"]
+    | BFloat16[Array | AbstractArray, "P _ 2 _"]
+)
 
 
 @dataclasses.dataclass(frozen=True)
 class LightningIndexer[C](
     op.Op[Any, jax.Array | tuple[jax.Array, jax.Array], None, C, Any]
 ):
-  """Tokamax base operator for Lightning Indexer retrieval."""
+  """Tokamax base operator for Lightning Indexer retrieval.
+
+  The score of compressed KV position `j` for query token `t` is
+  `s_j * sum_h w[t, h] * relu(q[t, h] . key_j)`, where `s_j` is the per-token
+  UE8M0 scale of `uint8` caches (1 for `bfloat16` caches) and `w` is
+  `indexer_weights` (1 for every head when None).
+  """
 
   @override
   @jaxtyping.jaxtyped
   def bind(
       self,
       q: Float[Array | AbstractArray, "T H D"],
-      indexer_weights: Float[Array | AbstractArray, "T H"],
-      cache_kv: UInt8[Array | AbstractArray, "P _ 4 _"],
+      indexer_weights: Float[Array | AbstractArray, "T H"] | None,
+      cache_kv: AbstractCacheKV,
       seq_lens: Int[Array | np.ndarray | AbstractArray, "B"],
       page_indices: Int[Array | np.ndarray | AbstractArray, "_"],
       cu_q_lens: Int[Array | np.ndarray | AbstractArray, "_"],
@@ -108,8 +121,8 @@ class LightningIndexer[C](
   def _fwd(
       self,
       q: Float[Array, "T H D"],
-      indexer_weights: Float[Array, "T H"],
-      cache_kv: UInt8[Array, "P _ 4 _"],
+      indexer_weights: Float[Array, "T H"] | None,
+      cache_kv: CacheKV,
       seq_lens: Int[Array, "B"],
       page_indices: Int[Array, "_"],
       cu_q_lens: Int[Array, "_"],

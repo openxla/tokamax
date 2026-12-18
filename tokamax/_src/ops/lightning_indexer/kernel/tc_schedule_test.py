@@ -504,5 +504,176 @@ class InactiveRowsTest(_TpuV7TestCase):
     np.testing.assert_array_equal(np.asarray(got_sc), np.asarray(want_sc))
 
 
+def _bf16_cache(
+    num_pages: int, page_size: int, kv_layout: tck.KVLayout, rng
+) -> jax.Array:
+  keys = jnp.asarray(rng.standard_normal((num_pages, page_size, 128)))
+  keys = keys.astype(jnp.bfloat16)
+  if kv_layout == tck.KVLayout.SEQ_ALONG_LANE:
+    return keys.swapaxes(1, 2).reshape(num_pages, 64, 2, page_size)
+  return keys.reshape(num_pages, page_size // 2, 2, 128)
+
+
+class KvCacheShapeTest(parameterized.TestCase):
+  """`get_kv_cache_shape` for scaled `uint8` and unscaled `bfloat16` caches."""
+
+  @parameterized.parameters(
+      (tck.KVLayout.HEAD_ALONG_SUBLANE, jnp.uint8, (3, 64, 4, 256)),
+      (tck.KVLayout.SEQ_ALONG_LANE, jnp.uint8, (3, 33, 4, 256)),
+      (tck.KVLayout.HEAD_ALONG_SUBLANE, jnp.bfloat16, (3, 128, 2, 128)),
+      (tck.KVLayout.SEQ_ALONG_LANE, jnp.bfloat16, (3, 64, 2, 256)),
+  )
+  def test_shape(self, kv_layout, dtype, want):
+    self.assertEqual(
+        tck.get_kv_cache_shape(3, 256, 128, kv_layout, cache_dtype=dtype), want
+    )
+
+  def test_rejects_unsupported_dtype(self):
+    with self.assertRaisesRegex(ValueError, "uint8 .* or bfloat16"):
+      tck.get_kv_cache_shape(3, 256, 128, cache_dtype=jnp.float32)
+
+  @parameterized.parameters((0, 256, 128), (3, 0, 128), (3, 256, -1))
+  def test_rejects_non_positive_sizes(self, num_pages, page_size, head_dim):
+    with self.assertRaisesRegex(ValueError, "must be positive"):
+      tck.get_kv_cache_shape(num_pages, page_size, head_dim)
+
+
+class KvCacheValidationTest(parameterized.TestCase):
+  """`tc_streamindex_topk` rejects malformed caches before running."""
+
+  def _call(self, cache_kv, kv_layout=tck.KVLayout.HEAD_ALONG_SUBLANE):
+    num_tokens, h = 2, 8
+    return tck.tc_streamindex_topk(
+        jnp.zeros((num_tokens, h, 128), jnp.bfloat16),
+        jnp.ones((num_tokens, h), jnp.float32),
+        cache_kv,
+        jnp.full((2,), 1024, jnp.int32),
+        jnp.arange(4, dtype=jnp.int32),
+        jnp.asarray([0, 1, 2], jnp.int32),
+        jnp.asarray([2, 2, 2], jnp.int32),
+        k=128,
+        compression_ratio=4,
+        num_kv_pages_per_block=1,
+        num_queries_per_block=4,
+        kv_layout=kv_layout,
+    )
+
+  @parameterized.parameters(
+      # Record width must be `align_to(128 + 1, 128) = 256` bytes.
+      (4, 64, 4, 128),
+      # Each 32-bit word must pack 4 tokens.
+      (4, 128, 2, 256),
+  )
+  def test_rejects_malformed_uint8_has_cache(self, *shape):
+    with self.assertRaisesRegex(
+        ValueError,
+        r"HEAD_ALONG_SUBLANE expects uint8 cache_kv of shape \(4, 64, 4, 256\)",
+    ):
+      self._call(jnp.zeros(shape, jnp.uint8))
+
+  @parameterized.parameters(
+      tck.KVLayout.HEAD_ALONG_SUBLANE, tck.KVLayout.SEQ_ALONG_LANE
+  )
+  def test_rejects_non_4d_cache(self, kv_layout):
+    with self.assertRaisesRegex(ValueError, "cache_kv must be 4-D"):
+      self._call(jnp.zeros((4, 256, 256), jnp.uint8), kv_layout=kv_layout)
+
+
+class Bf16KvRowsTest(_TpuV7TestCase):
+  """Empty rows and page clamping with bf16 caches, four heads, no weights."""
+
+  @parameterized.product(
+      q_lens=((1, 1, 1, 1), (5, 3)),
+      kv_layout=(
+          tck.KVLayout.HEAD_ALONG_SUBLANE,
+          tck.KVLayout.SEQ_ALONG_LANE,
+      ),
+  )
+  def test_inactive_rows(self, q_lens, kv_layout):
+    rng = np.random.default_rng(len(q_lens))
+    page_size, pages_per_seq, h = 256, 2, 4
+    num_active = len(q_lens)
+    num_seqs = num_active + 2
+    num_pages = num_seqs * pages_per_seq
+    cache_kv = _bf16_cache(num_pages, page_size, kv_layout, rng)
+    page_indices = jnp.asarray(rng.permutation(num_pages), jnp.int32)
+    active_tokens = sum(q_lens)
+    num_tokens = active_tokens + 5
+    q = jnp.asarray(rng.standard_normal((num_tokens, h, 128)), jnp.bfloat16)
+    seq_lens = np.full((num_seqs,), 4 * pages_per_seq * page_size, np.int32)
+    cu = np.concatenate([[0], np.cumsum(q_lens), [active_tokens] * 2])
+    decode = all(t == 1 for t in q_lens)
+    dist = [num_active] * 3 if decode else [0, 0, num_active]
+    kw = dict(
+        k=128,
+        compression_ratio=4,
+        num_kv_pages_per_block=1,
+        num_queries_per_block=4,
+        decode_req_batch_size=2,
+        kv_layout=kv_layout,
+        return_scores=True,
+    )
+    got = tck.tc_streamindex_topk(
+        q,
+        None,
+        cache_kv,
+        jnp.asarray(seq_lens),
+        page_indices,
+        jnp.asarray(cu, jnp.int32),
+        jnp.asarray(dist, jnp.int32),
+        **kw,
+    )
+    want = tck.tc_streamindex_topk(
+        q[:active_tokens],
+        None,
+        cache_kv,
+        jnp.asarray(seq_lens[:num_active]),
+        page_indices[: num_active * pages_per_seq],
+        jnp.asarray(cu[: num_active + 1], jnp.int32),
+        jnp.asarray([min(d, num_active) for d in dist], jnp.int32),
+        **kw,
+    )
+    for g, wt, empty in zip(got, want, (-1, tck.BITS_NEG_INF), strict=True):
+      g_arr = np.asarray(g)
+      np.testing.assert_array_equal(g_arr[:active_tokens], np.asarray(wt))
+      np.testing.assert_array_equal(g_arr[active_tokens:], empty)
+
+  @parameterized.product(
+      kv_layout=(
+          tck.KVLayout.HEAD_ALONG_SUBLANE,
+          tck.KVLayout.SEQ_ALONG_LANE,
+      ),
+      bkv_p=(1, 2),
+  )
+  def test_negative_page_indices_clamped(self, kv_layout, bkv_p):
+    rng = np.random.default_rng(7 + bkv_p)
+    page_size, h, num_seqs, num_pages = 256, 4, 2, 3
+    cache_kv = _bf16_cache(num_pages, page_size, kv_layout, rng)
+    q = jnp.asarray(rng.standard_normal((num_seqs, h, 128)), jnp.bfloat16)
+    # Seq 1 uses only 1 page; its padded second slot holds sentinel -1.
+    seq_lens = jnp.array([8 * page_size, 4 * page_size], jnp.int32)
+    cu = jnp.array([0, 1, 2], jnp.int32)
+    dist = jnp.array([2, 2, 2], jnp.int32)
+    kw = dict(
+        k=64,
+        compression_ratio=4,
+        num_kv_pages_per_block=bkv_p,
+        num_queries_per_block=1,
+        decode_req_batch_size=2,
+        kv_layout=kv_layout,
+        return_scores=True,
+    )
+    got_idx, got_sc = tck.tc_streamindex_topk(
+        q, None, cache_kv, seq_lens, jnp.array([0, 1, 2, -1], jnp.int32), cu,
+        dist, **kw,
+    )
+    want_idx, want_sc = tck.tc_streamindex_topk(
+        q, None, cache_kv, seq_lens, jnp.array([0, 1, 2, 0], jnp.int32), cu,
+        dist, **kw,
+    )
+    np.testing.assert_array_equal(np.asarray(got_idx), np.asarray(want_idx))
+    np.testing.assert_array_equal(np.asarray(got_sc), np.asarray(want_sc))
+
+
 if __name__ == "__main__":
   absltest.main()

@@ -19,7 +19,7 @@ from typing import Final, Literal
 
 import immutabledict
 import jax
-from jaxtyping import Array, Float, Int, UInt8  # pylint: disable=g-multiple-import,g-importing-member
+from jaxtyping import Array, Float, Int  # pylint: disable=g-multiple-import,g-importing-member
 from tokamax._src.ops.lightning_indexer import base
 from tokamax._src.ops.lightning_indexer.kernel import config
 
@@ -46,8 +46,8 @@ del _IMPLEMENTATIONS
 
 def lightning_indexer(
     q: Float[Array, "T H D"],
-    indexer_weights: Float[Array, "T H"],
-    cache_kv: UInt8[Array, "P _ 4 _"],
+    indexer_weights: Float[Array, "T H"] | None,
+    cache_kv: base.CacheKV,
     seq_lens: Int[Array, "B"],
     page_indices: Int[Array, "_"],
     cu_q_lens: Int[Array, "_"],
@@ -65,11 +65,19 @@ def lightning_indexer(
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
   """Computes Lightning Indexer retrieval using the selected implementation.
 
+  The score of compressed KV position `j` for query token `t` is
+  `s_j * sum_h w[t, h] * relu(q[t, h] . key_j)`, where `s_j` is the per-token
+  UE8M0 scale of `uint8` caches (1 for `bfloat16` caches) and `w` is
+  `indexer_weights` (1 for every head when None). A positive uniform factor
+  does not change the Top-K order, so callers that need scaled scores can
+  multiply the returned scores (or fold the factor into `indexer_weights`).
+
   Args:
     q: Query tensor of shape [max_num_tokens, num_q_heads, head_dim].
-    indexer_weights: Indexer weights of shape [max_num_tokens, num_q_heads].
-    cache_kv: Packed uint8 KV cache in HEAD_ALONG_SUBLANE or SEQ_ALONG_LANE
-      layout.
+    indexer_weights: Indexer weights of shape [max_num_tokens, num_q_heads], or
+      None to weight every head by 1.
+    cache_kv: KV cache in HEAD_ALONG_SUBLANE or SEQ_ALONG_LANE layout, either
+      packed uint8 (FP8 keys + UE8M0 scales) or unscaled bfloat16 keys.
     seq_lens: Uncompressed KV sequence lengths.
     page_indices: Flattened page look-up table
     cu_q_lens: Cumulative query token counts.

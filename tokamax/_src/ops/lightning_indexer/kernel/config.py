@@ -14,9 +14,14 @@
 # ==============================================================================
 """StreamIndex Top-K Configuration."""
 
+from collections.abc import Sequence
 import enum
 import itertools
 import threading
+from typing import Any
+
+import jax
+import jax.numpy as jnp
 
 
 class MlaCase(enum.Enum):
@@ -136,3 +141,135 @@ def reset_scheduling_group_ids() -> None:
   global _scheduling_group_ids
   with _scheduling_group_ids_lock:
     _scheduling_group_ids = itertools.count(1)
+
+
+def _align_to(x: int, a: int) -> int:
+  return (x + a - 1) // a * a
+
+
+def kv_page_size(cache_kv_shape: Sequence[int], kv_layout: KVLayout) -> int:
+  """Returns the number of compressed KV positions per cache page."""
+  if kv_layout == KVLayout.SEQ_ALONG_LANE:
+    return cache_kv_shape[-1]
+  return cache_kv_shape[1] * cache_kv_shape[2]
+
+
+def is_scaled_kv_cache(dtype: Any) -> bool:
+  """Returns whether `cache_kv` holds FP8 keys with per-token UE8M0 scales.
+
+  `uint8` caches pack FP8 (e4m3) keys followed by a UE8M0 scale per token.
+  `bfloat16` caches hold unscaled keys.
+
+  Args:
+    dtype: The `cache_kv` dtype.
+
+  Raises:
+    ValueError: If `dtype` is neither `uint8` nor `bfloat16`.
+  """
+  dtype = jnp.dtype(dtype)
+  if dtype == jnp.uint8:
+    return True
+  if dtype == jnp.bfloat16:
+    return False
+  raise ValueError(
+      "cache_kv must be uint8 (FP8 keys + UE8M0 scales) or bfloat16, got"
+      f" {dtype}."
+  )
+
+
+def get_kv_cache_shape(
+    total_num_pages: int,
+    page_size: int,
+    actual_head_dim: int,
+    kv_layout: KVLayout | str = KVLayout.HEAD_ALONG_SUBLANE,
+    cache_dtype: Any = jnp.uint8,
+) -> tuple[int, ...]:
+  """Returns the index KV cache shape for a given layout and dtype.
+
+  With `D = align_to(actual_head_dim, 128)` and `p` the number of `cache_dtype`
+  values per 32-bit word (4 for `uint8`, 2 for `bfloat16`):
+
+  * `uint8` (FP8 keys + UE8M0 scales): `HEAD_ALONG_SUBLANE` is
+    `[pages, page_size // 4, 4, align_to(D + D // 128, 128)]` and
+    `SEQ_ALONG_LANE` is `[pages, D // 4 + 1, 4, page_size]`.
+  * `bfloat16` (unscaled keys): `HEAD_ALONG_SUBLANE` is
+    `[pages, page_size // 2, 2, D]` and `SEQ_ALONG_LANE` is
+    `[pages, D // 2, 2, page_size]`.
+
+  Args:
+    total_num_pages: Number of pages in the cache.
+    page_size: Compressed KV positions per page.
+    actual_head_dim: Unpadded key head dimension.
+    kv_layout: Memory layout of the cache.
+    cache_dtype: `uint8` or `bfloat16`.
+
+  Raises:
+    ValueError: If any size is non-positive, `cache_dtype` is unsupported, or
+      `page_size` does not fit `kv_layout`.
+  """
+  if total_num_pages <= 0 or page_size <= 0 or actual_head_dim <= 0:
+    raise ValueError(
+        "total_num_pages, page_size and actual_head_dim must be positive, got"
+        f" {total_num_pages=}, {page_size=}, {actual_head_dim=}."
+    )
+  kv_layout = KVLayout.parse(kv_layout)
+  scaled = is_scaled_kv_cache(cache_dtype)
+  kv_packing = 32 // jax.dtypes.itemsize_bits(cache_dtype)
+  head_dim = _align_to(actual_head_dim, 128)
+  if kv_layout == KVLayout.SEQ_ALONG_LANE:
+    if page_size % 128 != 0:
+      raise ValueError(
+          "SEQ_ALONG_LANE requires page_size to be a multiple of the 128-lane"
+          f" register width, got {page_size=}."
+      )
+    return (
+        total_num_pages,
+        head_dim // kv_packing + (1 if scaled else 0),
+        kv_packing,
+        page_size,
+    )
+  if page_size % kv_packing != 0:
+    raise ValueError(
+        "HEAD_ALONG_SUBLANE requires page_size to be a multiple of"
+        f" {kv_packing}, got {page_size=}."
+    )
+  record_width = head_dim + head_dim // 128 if scaled else head_dim
+  return (
+      total_num_pages,
+      page_size // kv_packing,
+      kv_packing,
+      _align_to(record_width, 128),
+  )
+
+
+def validate_cache_kv(
+    cache_kv: jax.Array, actual_head_dim: int, kv_layout: KVLayout
+) -> int:
+  """Checks `cache_kv` against `get_kv_cache_shape` and returns `page_size`.
+
+  Args:
+    cache_kv: Index cache, `uint8` or `bfloat16`.
+    actual_head_dim: Unpadded key head dimension.
+    kv_layout: Memory layout of `cache_kv`.
+
+  Returns:
+    The number of compressed KV positions per cache page.
+
+  Raises:
+    ValueError: If `cache_kv` is not 4-D or its shape does not match
+      `get_kv_cache_shape` for its dtype and `kv_layout`.
+  """
+  if cache_kv.ndim != 4:
+    raise ValueError(
+        f"cache_kv must be 4-D for {kv_layout.name}, got {cache_kv.shape}."
+    )
+  page_size = kv_page_size(cache_kv.shape, kv_layout)
+  expected_shape = get_kv_cache_shape(
+      cache_kv.shape[0], page_size, actual_head_dim, kv_layout, cache_kv.dtype
+  )
+  if cache_kv.shape != expected_shape:
+    raise ValueError(
+        f"{kv_layout.name} expects {cache_kv.dtype} cache_kv of shape"
+        f" {expected_shape}, got {cache_kv.shape}."
+    )
+  return page_size

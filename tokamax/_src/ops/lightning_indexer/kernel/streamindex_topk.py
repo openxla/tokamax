@@ -447,12 +447,18 @@ def kernel(
     def qk(rows):
       if seq_along_lane:
         # bkv is [head_dim, bkv_sz]: the MXU-native contraction layout.
-        return jnp.einsum(
-            "nd,dm->nm", rows, bkv, preferred_element_type=jnp.float32
+        return lax.dot_general(
+            rows,
+            bkv,
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
         )
       # bkv is [bkv_sz, head_dim].
-      return jnp.einsum(
-          "nd,md->nm", rows, bkv, preferred_element_type=jnp.float32
+      return lax.dot_general(
+          rows,
+          bkv,
+          (((1,), (1,)), ((), ())),
+          preferred_element_type=jnp.float32,
       )
 
     if n_tok == 1:
@@ -641,8 +647,11 @@ def kernel(
 
       def qk(q_rows, keys):
         # keys is [head_dim, lane_chunk]: the MXU-native contraction layout.
-        return jnp.einsum(
-            "nd,dm->nm", q_rows, keys, preferred_element_type=jnp.float32
+        return lax.dot_general(
+            q_rows,
+            keys,
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
         )
 
     else:
@@ -659,8 +668,11 @@ def kernel(
 
       def qk(q_rows, keys):
         # keys is [lane_chunk, head_dim].
-        return jnp.einsum(
-            "nd,md->nm", q_rows, keys, preferred_element_type=jnp.float32
+        return lax.dot_general(
+            q_rows,
+            keys,
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
         )
 
     def reduce_token_block(sts, tb):
@@ -860,41 +872,30 @@ def prepare_outputs(out):
 # 8-bit KV data packs 4 values into every 32-bit sublane word.
 KV_PACKING = 4
 
+is_scaled_kv_cache = tc_streamindex_topk.is_scaled_kv_cache
+
 
 def get_kv_cache_shape(
     total_num_pages: int,
     page_size: int,
     actual_head_dim: int,
     kv_layout: KVLayout | str = KVLayout.HEAD_ALONG_SUBLANE,
+    cache_dtype: Any = jnp.uint8,
 ) -> tuple[int, ...]:
-  """Returns the packed uint8 index KV cache shape for a given layout."""
-  kv_layout = KVLayout.parse(kv_layout)
-  head_dim = align_to(actual_head_dim, 128)
-  if kv_layout == KVLayout.SEQ_ALONG_LANE:
-    if page_size % 128 != 0:
-      raise ValueError(
-          "SEQ_ALONG_LANE requires page_size to be a multiple of the 128-lane"
-          f" register width, got {page_size=}."
-      )
-    return (
-        total_num_pages,
-        head_dim // KV_PACKING + 1,
-        KV_PACKING,
-        page_size,
-    )
-  if page_size % KV_PACKING != 0:
-    raise ValueError(
-        "HEAD_ALONG_SUBLANE requires page_size to be a multiple of"
-        f" {KV_PACKING}, got {page_size=}."
-    )
-  # `head_dim // 128` scale bytes are reserved to mirror the compressor's
-  # record format, then the record is padded to the lane width.
-  record_width = head_dim + head_dim // 128
-  return (
-      total_num_pages,
-      page_size // KV_PACKING,
-      KV_PACKING,
-      align_to(record_width, 128),
+  """Returns the index KV cache shape for a given layout and dtype.
+
+  See `tc_streamindex_topk.get_kv_cache_shape`; `bfloat16` (unscaled) caches
+  are only supported with `tc_topk=True`.
+
+  Args:
+    total_num_pages: Number of pages in the cache.
+    page_size: Compressed KV positions per page.
+    actual_head_dim: Unpadded key head dimension.
+    kv_layout: Memory layout of the cache.
+    cache_dtype: `uint8` or `bfloat16`.
+  """
+  return tc_streamindex_topk.get_kv_cache_shape(
+      total_num_pages, page_size, actual_head_dim, kv_layout, cache_dtype
   )
 
 
@@ -999,10 +1000,12 @@ def _effective_row_lengths(
 )
 def streamindex_topk(
     q: jax.Array,  # [max_num_tokens, actual_num_q_heads, actual_head_dim]
-    indexer_weights: jax.Array,  # [max_num_tokens, actual_num_q_heads]
+    indexer_weights: jax.Array | None,  # [max_num_tokens, actual_num_q_heads]
     # D = align_to(actual_head_dim, 128); W = align_to(D + D // 128, 128)
     # HEAD_ALONG_SUBLANE: uint8[pages, page_size // 4, 4, W]
+    #                     or bfloat16[pages, page_size // 2, 2, D]
     # SEQ_ALONG_LANE:     uint8[pages, D // 4 + 1, 4, page_size]
+    #                     or bfloat16[pages, D // 2, 2, page_size]
     cache_kv: jax.Array,
     seq_lens: jax.Array,  # i32[max_num_seqs]
     page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
@@ -1030,7 +1033,8 @@ def streamindex_topk(
 
   Args:
     q: concatenated all sequences' queries.
-    indexer_weights: concatenated all sequences' indexer weights.
+    indexer_weights: concatenated all sequences' indexer weights, or None to
+      weight every head by 1.
     cache_kv: the current kv cache, packed as uint8. Its shape depends on
       `kv_layout`. With `D = align_to(actual_head_dim, 128)`: *
       `HEAD_ALONG_SUBLANE`: `[total_num_pages, page_size // 4, 4, align_to(D + D
@@ -1042,6 +1046,8 @@ def streamindex_topk(
       dimension; sublane rows `[0, D)` hold the FP8 key bytes, row `D` holds the
       per-token UE8M0 scale, and rows `D+1 .. D+3` are padding that completes
       the final packed sublane group. For `D=128` that is 132 bytes per token.
+      With `tc_topk=True`, `cache_kv` may instead hold unscaled `bfloat16` keys
+      (see `get_kv_cache_shape`).
     seq_lens: the length of each sequence in the kv cache (uncompressed).
     page_indices: flattened page indices look-up table by (seq_id, page_id).
     cu_q_lens: the cumulative sum of the effective query lengths. Similar to
@@ -1127,7 +1133,18 @@ def streamindex_topk(
         uniform_q_len=uniform_q_len,
     )
 
+  if not is_scaled_kv_cache(cache_kv.dtype):
+    raise NotImplementedError(
+        f"{cache_kv.dtype} cache_kv is only supported with tc_topk=True."
+    )
+  # The SparseCore path materializes the uniform head weights.
+  if indexer_weights is None:
+    indexer_weights = jnp.ones(q.shape[:2], jnp.float32)
+
   kv_layout = KVLayout.parse(kv_layout)
+  page_size = tc_streamindex_topk.validate_cache_kv(
+      cache_kv, q.shape[-1], kv_layout
+  )
 
   if cp_size < 1:
     raise ValueError(f"cp_size must be >= 1, got {cp_size}.")
@@ -1195,32 +1212,12 @@ def streamindex_topk(
     decode_req_batch_size = 4
 
   original_dtype = q.dtype
-  actual_head_dim = q.shape[-1]
 
   prepared_indexer_weights = prepare_index_weights(
       indexer_weights, original_dtype
   )
   q = prepare_q_inputs(q)
-  head_dim = q.shape[-1]
 
-  if kv_layout == KVLayout.SEQ_ALONG_LANE:
-    total_num_pages, kv_sublane_groups, kv_packing, page_size = cache_kv.shape
-    expected_shape = get_kv_cache_shape(
-        total_num_pages, page_size, actual_head_dim, kv_layout
-    )
-    if cache_kv.shape != expected_shape:
-      raise ValueError(
-          "SEQ_ALONG_LANE expects cache_kv of shape"
-          f" {expected_shape}, got {cache_kv.shape}."
-      )
-    if kv_sublane_groups * kv_packing != head_dim + kv_packing:
-      raise ValueError(
-          f"Inconsistent SEQ_ALONG_LANE cache: {kv_sublane_groups=},"
-          f" {kv_packing=} does not match {head_dim=}."
-      )
-  else:
-    _, page_size_per_kv_packing, kv_packing, _ = cache_kv.shape
-    page_size = page_size_per_kv_packing * kv_packing
   pages_per_seq = page_indices.shape[0] // max_num_seqs
 
   for bkv_p in num_kv_pages_per_blocks:

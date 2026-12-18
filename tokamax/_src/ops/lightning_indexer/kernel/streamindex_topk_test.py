@@ -1109,6 +1109,70 @@ class StreamIndexTopKTest(parameterized.TestCase):
           tc_topk=tc_topk,
       )
 
+  def _sparsecore_guard_kwargs(self):
+    """Small SparseCore-path (`tc_topk=False`) inputs without `cache_kv`."""
+    b, t, h_i = 2, 4, 4
+    num_pages = b * 2
+    return num_pages, dict(
+        q=jnp.ones((b * t, h_i, 128), dtype=jnp.float8_e4m3fn),
+        indexer_weights=jnp.ones((b * t, h_i), dtype=jnp.float32),
+        seq_lens=jnp.array([128] * b, dtype=jnp.int32),
+        page_indices=jnp.arange(num_pages, dtype=jnp.int32),
+        cu_q_lens=jnp.array([0, t, 2 * t], dtype=jnp.int32),
+        distribution=jnp.array([0, 0, b], dtype=jnp.int32),
+        k=16,
+        compression_ratio=1,
+        num_kv_pages_per_block=2,
+        num_queries_per_block=4,
+        tc_topk=False,
+    )
+
+  def test_sparsecore_rejects_bf16_cache(self):
+    num_pages, kwargs = self._sparsecore_guard_kwargs()
+    cache_kv = jnp.zeros((num_pages, 32, 2, 128), dtype=jnp.bfloat16)
+    with self.assertRaisesRegex(
+        NotImplementedError, "only supported with tc_topk=True"
+    ):
+      streamindex_topk(cache_kv=cache_kv, **kwargs)
+
+  @parameterized.named_parameters(
+      # Each 32-bit word must pack 4 tokens.
+      (
+          "malformed_4d",
+          (4, 64, 2, 256),
+          r"SUBLANE expects uint8 cache_kv of shape \(4, 32, 4, 256\)",
+      ),
+      ("non_4d", (4, 128, 256), "cache_kv must be 4-D"),
+  )
+  def test_sparsecore_rejects_malformed_uint8_cache(self, shape, regex):
+    _, kwargs = self._sparsecore_guard_kwargs()
+    with self.assertRaisesRegex(ValueError, regex):
+      streamindex_topk(cache_kv=jnp.zeros(shape, jnp.uint8), **kwargs)
+
+  def test_sparsecore_uniform_weights_match_unit_weights(self):
+    """`indexer_weights=None` equals explicit unit weights on SparseCore."""
+    self._require_topk_backend(False)
+    inputs = self._ee_inputs([1, 1, 3, 5], [4096, 300, 2000, 4096], seed=3)
+    del inputs["indexer_weights"]
+    arrays = {name: jnp.asarray(value) for name, value in inputs.items()}
+
+    def run(indexer_weights):
+      return streamindex_topk(
+          **arrays,
+          indexer_weights=indexer_weights,
+          k=64,
+          compression_ratio=1,
+          num_kv_pages_per_block=_EE_BKV_P,
+          num_queries_per_block=_EE_BQ_SZ,
+          return_scores=True,
+          tc_topk=False,
+      )
+
+    got = run(None)
+    want = run(jnp.ones(arrays["q"].shape[:2], jnp.float32))
+    for g, w in zip(got, want, strict=True):
+      np.testing.assert_array_equal(np.asarray(g), np.asarray(w))
+
 
 CHUNK_DECODE_REQ_BATCH_SIZE = 4
 

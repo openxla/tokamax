@@ -31,6 +31,18 @@ from tokamax._src.ops.lightning_indexer.kernel import config as kernel_config
 
 KVLayout = kernel_config.KVLayout
 
+# Four heads, unscaled bf16 keys, no indexer weights (every head weighs 1).
+_BF16_KV_UNIFORM_WEIGHTS = dict(
+    num_q_heads=4,
+    k=512,
+    page_size=1024,
+    compression_ratio=4,
+    kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
+    q_dtype=jnp.bfloat16,
+    indexer_weights_dtype=None,
+    cache_kv_dtype=jnp.bfloat16,
+)
+
 
 class ApiTest(parameterized.TestCase):
 
@@ -129,6 +141,9 @@ class ApiTest(parameterized.TestCase):
         "decode_b256_q1_kv9216_k512_bf16q",
         "decode_b256_q1_kv9216_k512_p512",
         "decode_b256_q1_kv9216_k512_fragmented_pages",
+        "decode_b16_q1_kv131072_k512_h4_bf16kv",
+        "spec_verify_b8_q4_kv131072_k512_h4_bf16kv",
+        "prefill_b2_q2048_kv131072_k512_h4_bf16kv",
     )
     for name in representative_names:
       with self.subTest(name):
@@ -217,6 +232,56 @@ class ApiTest(parameterized.TestCase):
               shuffle_page_indices=True,
           ),
       ),
+      dict(
+          testcase_name="bf16_kv_uniform_weights_decode",
+          spec_kwargs=dict(
+              _BF16_KV_UNIFORM_WEIGHTS,
+              batch_size=16,
+              q_len=1,
+              s_list=[8192, 100, 2047, 2048, 4000, 6000, 8191, 300] * 2,
+          ),
+      ),
+      dict(
+          testcase_name="bf16_kv_uniform_weights_decode_seq_along_lane",
+          spec_kwargs=dict(
+              _BF16_KV_UNIFORM_WEIGHTS,
+              batch_size=16,
+              q_len=1,
+              s_list=[8192, 100, 2047, 2048, 4000, 6000, 8191, 300] * 2,
+              kv_layout=KVLayout.SEQ_ALONG_LANE,
+          ),
+      ),
+      dict(
+          # Eight heads fill each 8-sublane part with a single row.
+          testcase_name="bf16_kv_uniform_weights_decode_8_heads",
+          spec_kwargs=dict(
+              _BF16_KV_UNIFORM_WEIGHTS,
+              num_q_heads=8,
+              batch_size=8,
+              q_len=1,
+              s_list=[8192, 100, 2047, 2048, 4000, 6000, 8191, 300],
+          ),
+      ),
+      dict(
+          testcase_name="bf16_kv_uniform_weights_spec_verify",
+          spec_kwargs=dict(
+              _BF16_KV_UNIFORM_WEIGHTS,
+              batch_size=8,
+              q_len=4,
+              s_list=[8192, 1000, 4096, 3000, 8192, 600, 2048, 7000],
+              uniform_q_len=4,
+          ),
+      ),
+      dict(
+          testcase_name="bf16_kv_uniform_weights_prefill_scores",
+          spec_kwargs=dict(
+              _BF16_KV_UNIFORM_WEIGHTS,
+              batch_size=2,
+              t_list=[128, 64],
+              s_list=[8192, 1800],
+              return_scores=True,
+          ),
+      ),
   )
   def test_argspec_modes_mosaic_matches_xla(self, spec_kwargs):
     # pylint: disable=protected-access
@@ -241,15 +306,21 @@ class ApiTest(parameterized.TestCase):
             (num_pages, compressed_page_size, head_dim), dtype=np.float32
         )
     )
-    cache_kv = test_base.quantize_and_pack_cache(keys, kv_layout=kv_layout)
+    if cache_struct.dtype == jnp.bfloat16:
+      cache_kv = test_base.pack_bf16_cache(keys, kv_layout=kv_layout)
+    else:
+      cache_kv = test_base.quantize_and_pack_cache(keys, kv_layout=kv_layout)
     self.assertEqual(cache_kv.shape, cache_struct.shape)
+    self.assertEqual(cache_kv.dtype, cache_struct.dtype)
 
     q = jnp.asarray(
         rng.standard_normal(q_struct.shape, dtype=np.float32)
     ).astype(q_struct.dtype)
-    weights = jnp.asarray(
-        rng.uniform(0.25, 1.75, size=w_struct.shape).astype(np.float32)
-    ).astype(w_struct.dtype)
+    weights = None
+    if w_struct is not None:
+      weights = jnp.asarray(
+          rng.uniform(0.25, 1.75, size=w_struct.shape).astype(np.float32)
+      ).astype(w_struct.dtype)
 
     call_kwargs: dict[str, Any] = {
         k: jnp.asarray(v) if isinstance(v, np.ndarray) else v

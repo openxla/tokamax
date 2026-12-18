@@ -38,6 +38,10 @@ BITS_NEG_INF = tc_topk.BITS_NEG_INF
 MlaCase = config.MlaCase
 KVLayout = config.KVLayout
 DEFAULT_BUFFER_COUNT = config.DEFAULT_BUFFER_COUNT
+is_scaled_kv_cache = config.is_scaled_kv_cache
+get_kv_cache_shape = config.get_kv_cache_shape
+validate_cache_kv = config.validate_cache_kv
+_kv_page_size = config.kv_page_size
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 
 cp_local_length = metadata.cp_local_length
@@ -75,13 +79,6 @@ def get_dtype_packing(dtype: Any) -> int:
   return 32 // get_dtype_bitwidth(dtype)
 
 
-def _kv_page_size(cache_kv_shape: Sequence[int], kv_layout: KVLayout) -> int:
-  """Returns the number of compressed KV positions per cache page."""
-  if kv_layout == KVLayout.SEQ_ALONG_LANE:
-    return cache_kv_shape[-1]
-  return cache_kv_shape[1] * cache_kv_shape[2]
-
-
 def prepare_q_inputs(q: jax.Array) -> jax.Array:
   """Zero-pads `q` heads to the dtype packing and `head_dim` to 128 lanes."""
   _, actual_num_q_heads, actual_head_dim = q.shape
@@ -101,7 +98,12 @@ def prepare_q_inputs(q: jax.Array) -> jax.Array:
   return q
 
 
-def prepare_index_weights(index_weights: jax.Array, q_dtype: Any) -> jax.Array:
+def prepare_index_weights(
+    index_weights: jax.Array | None, q_dtype: Any
+) -> jax.Array | None:
+  """Casts `index_weights` to float32 and zero-pads heads like `q`."""
+  if index_weights is None:
+    return None
   _, actual_num_q_heads = index_weights.shape
   index_weights = index_weights.astype(jnp.float32)
   num_q_heads = align_to(actual_num_q_heads, get_dtype_packing(q_dtype))
@@ -112,41 +114,6 @@ def prepare_index_weights(index_weights: jax.Array, q_dtype: Any) -> jax.Array:
         constant_values=0,
     )
   return index_weights
-
-
-def get_kv_cache_shape(
-    total_num_pages: int,
-    page_size: int,
-    actual_head_dim: int,
-    kv_layout: KVLayout | str = KVLayout.HEAD_ALONG_SUBLANE,
-) -> tuple[int, ...]:
-  """Returns the packed uint8 index KV cache shape for a given layout."""
-  kv_layout = KVLayout.parse(kv_layout)
-  head_dim = align_to(actual_head_dim, 128)
-  if kv_layout == KVLayout.SEQ_ALONG_LANE:
-    if page_size % 128 != 0:
-      raise ValueError(
-          "SEQ_ALONG_LANE requires page_size to be a multiple of the 128-lane"
-          f" register width, got {page_size=}."
-      )
-    return (
-        total_num_pages,
-        head_dim // KV_PACKING + 1,
-        KV_PACKING,
-        page_size,
-    )
-  if page_size % KV_PACKING != 0:
-    raise ValueError(
-        "HEAD_ALONG_SUBLANE requires page_size to be a multiple of"
-        f" {KV_PACKING}, got {page_size=}."
-    )
-  record_width = head_dim + head_dim // 128
-  return (
-      total_num_pages,
-      page_size // KV_PACKING,
-      KV_PACKING,
-      align_to(record_width, 128),
-  )
 
 
 # --------------------------------------------------------------------------- #
@@ -925,19 +892,26 @@ def _fori(
 
 
 def _sublane_transpose_sum(parts: Sequence[jax.Array]) -> jax.Array:
-  """Reduces 8 `(8, n)` parts into one `(8, n)` tile (`out[r] = sum(parts[r])`).
+  """Reduces `n` `(8, m)` parts into one `(8, m)` tile of per-row sums.
 
-  Uses a 3-stage (`d = 4, 2, 1`) sublane butterfly roll-and-blend so all 8 rows
-  reduce across their 8 sublanes concurrently without scalar gathers.
+  With `n == 8`, part `r` holds the 8 terms of output row `r` (`out[r] =
+  sum(parts[r])`). With `n` in `(1, 2, 4)`, part `j` packs rows `j + i * n`
+  (`i < 8 // n`), each in its own `n` sublanes `[i * n, (i + 1) * n)`, so
+  `out[j + i * n] = sum(parts[j][i * n : (i + 1) * n])`.
+
+  Uses a sublane butterfly roll-and-blend (`d = n // 2, ..., 1`) so all rows
+  reduce across their sublanes concurrently without scalar gathers.
 
   Args:
-    parts: Eight `(8, n)` arrays, one per output sublane `r`.
+    parts: `n` `(8, m)` arrays, `n` a power of two `<= 8`.
 
   Returns:
-    `(8, n)` array whose sublane `r` equals `parts[r].sum(axis=0)`.
+    `(8, m)` array whose sublane `r` holds the sum of output row `r`.
   """
+  if len(parts) not in (1, 2, 4, 8):
+    raise ValueError(f"Expected 1, 2, 4 or 8 parts, got {len(parts)}.")
   sub = lax.broadcasted_iota(jnp.int32, parts[0].shape, 0)
-  d = 4
+  d = len(parts) // 2
   while d >= 1:
     half = len(parts) // 2
     keep = (sub & d) == 0
@@ -960,7 +934,7 @@ def _tc_kernel_body(
     sched: ScheduleRef,
     cp_rank_ref,  # [1]
     q_hbm_ref,  # [max_num_tokens, num_q_heads, head_dim]
-    indexer_weights_hbm_ref,  # [max_num_tokens, num_q_heads]
+    indexer_weights_hbm_ref,  # [max_num_tokens, num_q_heads] or None
     cache_kv_hbm_ref,
     out_hbm_ref,
     cfg: _PassConfig,
@@ -979,6 +953,11 @@ def _tc_kernel_body(
   interleave_c = cfg.interleave_c
   seq_along_lane = cfg.kv_layout == KVLayout.SEQ_ALONG_LANE
   chunk_tokens = out_hbm_ref.shape[0]
+  # Without `indexer_weights`, every head has weight 1.
+  has_weights = indexer_weights_hbm_ref is not None
+  # Unscaled (`bfloat16`) caches hold the keys only: no scale bytes to load.
+  scaled_kv = is_scaled_kv_cache(cache_kv_hbm_ref.dtype)
+  key_dtype = jnp.float8_e4m3fn if scaled_kv else cache_kv_hbm_ref.dtype
 
   _, num_q_heads, head_dim = q_hbm_ref.shape
   page_size = _kv_page_size(cache_kv_hbm_ref.shape, cfg.kv_layout)
@@ -1017,11 +996,12 @@ def _tc_kernel_body(
   # HEAD_ALONG_SUBLANE single-token rows (`bq_sz == 1`) are scored straight
   # into `(8, 128)` top-k tiles one key chunk at a time (see
   # `_decode_score_tiles`), so per-row keys never stay live across the block.
+  # Fewer than 8 heads pack `8 // num_q_heads` rows per 8-sublane part.
   decode_tiles = (
       not seq_along_lane
       and bq_sz == 1
       and not prefill_cfg.enabled
-      and num_q_heads % 8 == 0
+      and (num_q_heads % 8 == 0 or 8 % num_q_heads == 0)
   )
 
   single_bkv = pages_per_seq <= bkv_p
@@ -1060,11 +1040,6 @@ def _tc_kernel_body(
   q_spec = pl.BlockSpec(
       (pl.BoundedSlice(bq_total), num_q_heads, head_dim),
       lambda p_id: (q_blk_id(p_id), 0, 0),
-      pipeline_mode=in_mode,
-  )
-  weights_spec = pl.BlockSpec(
-      (pl.BoundedSlice(bq_total), num_q_heads),
-      lambda p_id: (q_blk_id(p_id), 0),
       pipeline_mode=in_mode,
   )
   if seq_along_lane:
@@ -1107,16 +1082,23 @@ def _tc_kernel_body(
       ),
       **tok_fields,
   )
-  weights_alloc = dataclasses.replace(
-      QBlockTokenBufferedRef.input(
-          weights_spec,
-          indexer_weights_hbm_ref,
-          buffer_count=buffer_count,
-          grid_rank=1,
-          use_lookahead=True,
-      ),
-      **tok_fields,
-  )
+  weights_alloc = None
+  if has_weights:
+    weights_spec = pl.BlockSpec(
+        (pl.BoundedSlice(bq_total), num_q_heads),
+        lambda p_id: (q_blk_id(p_id), 0),
+        pipeline_mode=in_mode,
+    )
+    weights_alloc = dataclasses.replace(
+        QBlockTokenBufferedRef.input(
+            weights_spec,
+            indexer_weights_hbm_ref,
+            buffer_count=buffer_count,
+            grid_rank=1,
+            use_lookahead=True,
+        ),
+        **tok_fields,
+    )
   kv_alloc = dataclasses.replace(
       QBlockKVBufferedRef.input(
           kv_spec,
@@ -1148,10 +1130,17 @@ def _tc_kernel_body(
   has_rec_tiles = cache_kv_hbm_ref.shape[-1] // 128
   has_key_tiles = head_dim // 128
   groups_per_tile = 128 // kv_packing
-  qk_spec = "nd,dm->nm" if seq_along_lane else "nd,md->nm"
+  # Contract `q_rows` dim 1 with the key head dim: `[D, bkv]` keys in
+  # SEQ_ALONG_LANE, `[bkv, D]` keys in HEAD_ALONG_SUBLANE.
+  rhs_dim = 0 if seq_along_lane else 1
 
   def qk(q_rows, keys):
-    return jnp.einsum(qk_spec, q_rows, keys, preferred_element_type=jnp.float32)
+    return lax.dot_general(
+        q_rows,
+        keys,
+        (((1,), (rhs_dim,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
 
   def kv_block_rows(bkv_vmem):
     if seq_along_lane:
@@ -1188,13 +1177,13 @@ def _tc_kernel_body(
             pl.ds(base, kv_head_dim_groups, stride=lane_tiles_per_page),
             :,
         ]
-        tiles.append(pltpu.bitcast(words, jnp.float8_e4m3fn))
+        tiles.append(pltpu.bitcast(words, key_dtype))
       return jnp.concatenate(tiles, axis=1)
     return jnp.concatenate(
         [
             pltpu.bitcast(
                 _has_words(rows, batch_idx, tile_start, num_tiles, t),
-                jnp.float8_e4m3fn,
+                key_dtype,
             )
             for t in range(has_key_tiles)
         ],
@@ -1228,10 +1217,16 @@ def _tc_kernel_body(
 
   def load_kv_tiles(rows, batch_idx, tile_start: int, num_tiles: int):
     """Loads `(keys, scales)` for 128-token tiles `[tile_start, +num_tiles)`."""
-    return (
-        load_kv_keys(rows, batch_idx, tile_start, num_tiles),
-        load_kv_scales(rows, batch_idx, tile_start, num_tiles),
-    )
+    keys = load_kv_keys(rows, batch_idx, tile_start, num_tiles)
+    if not scaled_kv:
+      return keys, None  # Unscaled caches have no scales.
+    return keys, load_kv_scales(rows, batch_idx, tile_start, num_tiles)
+
+  def scale_scores(scores, kv_scales):
+    """Applies the per-position KV scales (None for unscaled caches)."""
+    if kv_scales is not None:
+      scores = scores * kv_scales
+    return scores
 
   def transpose_to_head_major(bq_rows, n_tok):
     return bq_rows.transpose(1, 0, 2).reshape(num_q_heads * n_tok, head_dim)
@@ -1242,23 +1237,30 @@ def _tc_kernel_body(
     pad = jnp.zeros((hm_tok - n_tok, *bq_rows.shape[1:]), bq_rows.dtype)
     return jnp.concatenate([bq_rows, pad], axis=0)
 
-  def reduce_heads(bq_rows, bkv, bq_weights, head_major=False):
-    n_tok = bq_weights.shape[0]
-    w = bq_weights.astype(jnp.float32)
+  def reduce_heads(bq_rows, bkv, bq_weights, n_tok, head_major=False):
+    """Returns `sum_h w_h * relu(q_h . k)` (`w_h = 1` without weights)."""
+    w = None if bq_weights is None else bq_weights.astype(jnp.float32)
     if n_tok == 1:
       st = qk(bq_rows, bkv).reshape(n_tok, num_q_heads, -1)
-      st = jnp.maximum(st, 0.0) * w[:, :, None]
+      st = jnp.maximum(st, 0.0)
+      if w is not None:
+        st = st * w[:, :, None]
       return st.sum(axis=1)
 
     if head_major:
       rows_hm, rows_tok = bq_rows, hm_tok
-      w = jnp.pad(w, ((0, rows_tok - n_tok), (0, 0)))
+      if w is not None:
+        w = jnp.pad(w, ((0, rows_tok - n_tok), (0, 0)))
     else:
       rows_hm, rows_tok = transpose_to_head_major(bq_rows, n_tok), n_tok
     st = qk(rows_hm, bkv).reshape(num_q_heads, rows_tok, -1)
-    acc = jnp.maximum(st[0], 0.0) * w[:, 0:1]
-    for h in range(1, num_q_heads):
-      acc = acc + jnp.maximum(st[h], 0.0) * w[:, h : h + 1]
+    acc = None
+    for h in range(num_q_heads):
+      term = jnp.maximum(st[h], 0.0)
+      if w is not None:
+        term = term * w[:, h : h + 1]
+      acc = term if acc is None else acc + term
+    assert acc is not None
     return acc[:n_tok]
 
   def _active_q_groups(p_id):
@@ -1349,10 +1351,11 @@ def _tc_kernel_body(
   wb_spec = None
   if prefill_cfg.enabled:
     q_hm_spec = pltpu.VMEM((num_q_heads * bq_sz, head_dim), q_hbm_ref.dtype)
-    wb_spec = pltpu.VMEM(
-        (prefill_cfg.num_tok_blks, num_q_heads, prefill_cfg.tok_blk, 128),
-        prefill_cfg.wb_dtype,
-    )
+    if has_weights:
+      wb_spec = pltpu.VMEM(
+          (prefill_cfg.num_tok_blks, num_q_heads, prefill_cfg.tok_blk, 128),
+          prefill_cfg.wb_dtype,
+      )
   elif seq_batch_size == 1 and bq_sz > 1:
     q_hm_spec = pltpu.VMEM((num_q_heads * hm_tok, head_dim), q_hbm_ref.dtype)
 
@@ -1501,45 +1504,96 @@ def _tc_kernel_body(
         scores_tile_ref[g, m_p] = tile
 
     def _decode_score_tiles(q_vmem, weights_vmem, kv_rows, cur_bkv):
-      """Scores `bq_sz == 1` HAS rows directly into `(8, 128)` top-k tiles."""
+      """Scores `bq_sz == 1` HAS rows directly into `(8, 128)` top-k tiles.
+
+      With `num_q_heads >= 8`, each row's heads are summed into one `(8, n)`
+      part. With fewer heads, the `8 // num_q_heads` rows `j + i * num_q_heads`
+      share part `j` (see `_sublane_transpose_sum`), so no sublane is padding.
+
+      Args:
+        q_vmem: `[bq_total, num_q_heads, head_dim]` queries.
+        weights_vmem: `[bq_total, num_q_heads]` head weights, or None.
+        kv_rows: 32-bit rows of the KV block (see `kv_block_rows`).
+        cur_bkv: Index of the KV block within the query block.
+      """
+      rows_per_part = max(1, 8 // num_q_heads)
 
       def _run(dec_wb_ref):
-        w_rows = weights_vmem[...].astype(jnp.float32)
-        for b in range(bq_total):
-          dec_wb_ref[b] = jnp.broadcast_to(
-              w_rows[b, :, None], (num_q_heads, 128)
-          )
+        if dec_wb_ref is not None:
+          w_rows = weights_vmem[...].astype(jnp.float32)
+          for b in range(bq_total):
+            dec_wb_ref[b] = jnp.broadcast_to(
+                w_rows[b, :, None], (num_q_heads, 128)
+            )
         num_rows = bq_total * num_partitions
         tpc = math.gcd(m_part, 2)
         n = tpc * 128
+
+        def _row_weights(b):
+          w = dec_wb_ref[b]
+          return jnp.concatenate([w] * tpc, axis=1) if tpc > 1 else w
+
         for g in range(num_q_groups):
           for c0 in range(0, m_part, tpc):
-            parts = []
+            row_st = []
             scales = []
             for r in range(8):
               row = g * 8 + r
               if row >= num_rows:
-                parts.append(jnp.zeros((8, n), jnp.float32))
-                scales.append(jnp.ones((1, n), jnp.float32))
+                row_st.append(None)
+                if scaled_kv:
+                  scales.append(jnp.ones((1, n), jnp.float32))
                 continue
               b, p = divmod(row, num_partitions)
               keys = load_kv_keys(kv_rows, b, p * m_part + c0, tpc)
-              st = qk(q_vmem[b], keys)
-              part = None
-              for hv in range(num_q_heads // 8):
-                w8 = dec_wb_ref[b, pl.ds(hv * 8, 8), :]
-                if tpc > 1:
-                  w8 = jnp.concatenate([w8] * tpc, axis=1)
-                term = jnp.maximum(st[hv * 8 : (hv + 1) * 8], 0.0) * w8
-                part = term if part is None else part + term
-              parts.append(part)
-              scales.append(
-                  load_kv_scales(kv_rows, b, p * m_part + c0, tpc).astype(
-                      jnp.float32
+              row_st.append((b, qk(q_vmem[b], keys)))
+              if scaled_kv:
+                scales.append(
+                    load_kv_scales(kv_rows, b, p * m_part + c0, tpc).astype(
+                        jnp.float32
+                    )
+                )
+            parts = []
+            if rows_per_part == 1:
+              for entry in row_st:
+                if entry is None:
+                  parts.append(jnp.zeros((8, n), jnp.float32))
+                  continue
+                b, st = entry
+                part = None
+                for hv in range(num_q_heads // 8):
+                  term = jnp.maximum(st[hv * 8 : (hv + 1) * 8], 0.0)
+                  if dec_wb_ref is not None:
+                    w8 = dec_wb_ref[b, pl.ds(hv * 8, 8), :]
+                    if tpc > 1:
+                      w8 = jnp.concatenate([w8] * tpc, axis=1)
+                    term = term * w8
+                  part = term if part is None else part + term
+                parts.append(part)
+            else:
+              zeros = jnp.zeros((num_q_heads, n), jnp.float32)
+              for j in range(num_q_heads):
+                members = [
+                    row_st[j + i * num_q_heads] for i in range(rows_per_part)
+                ]
+                part = jnp.maximum(
+                    jnp.concatenate(
+                        [zeros if e is None else e[1] for e in members], axis=0
+                    ),
+                    0.0,
+                )
+                if dec_wb_ref is not None:
+                  part = part * jnp.concatenate(
+                      [
+                          zeros if e is None else _row_weights(e[0])
+                          for e in members
+                      ],
+                      axis=0,
                   )
-              )
-            tile = _sublane_transpose_sum(parts) * jnp.concatenate(
-                scales, axis=0
+                parts.append(part)
+            tile = scale_scores(
+                _sublane_transpose_sum(parts),
+                jnp.concatenate(scales, axis=0) if scaled_kv else None,
             )
             if num_rows < (g + 1) * 8:
               sub = lax.broadcasted_iota(jnp.int32, (8, n), 0)
@@ -1549,7 +1603,12 @@ def _tc_kernel_body(
                   g, cur_bkv, c0 + j, tile[:, j * 128 : (j + 1) * 128]
               )
 
-      pl.run_scoped(_run, pltpu.VMEM((bq_total, num_q_heads, 128), jnp.float32))
+      if has_weights:
+        pl.run_scoped(
+            _run, pltpu.VMEM((bq_total, num_q_heads, 128), jnp.float32)
+        )
+      else:
+        _run(None)
 
     def _score_blocked_prefill(kv_rows, cur_bkv):
       """Scores multi-MXU blocked prefill chunks into `(8, 128)` tiles."""
@@ -1567,14 +1626,17 @@ def _tc_kernel_body(
           for g_h, st in enumerate(sts):
             r0 = local_tb * rows_per_group_tok_blk + i * tok_blk
             st_h = st[r0 : r0 + tok_blk]
-            w_h = wb_ref[tb, i * num_head_groups + g_h]
-            if tiles_per_chunk > 1:
-              w_h = jnp.concatenate([w_h] * tiles_per_chunk, axis=1)
             if prefill_cfg.bf16_reduce:
-              r = jnp.maximum(st_h.astype(jnp.bfloat16), 0)
-              term = r.astype(jnp.float32) * w_h.astype(jnp.float32)
+              term = jnp.maximum(st_h.astype(jnp.bfloat16), 0).astype(
+                  jnp.float32
+              )
             else:
-              term = jnp.maximum(st_h, 0.0) * w_h
+              term = jnp.maximum(st_h, 0.0)
+            if wb_ref is not None:
+              w_h = wb_ref[tb, i * num_head_groups + g_h]
+              if tiles_per_chunk > 1:
+                w_h = jnp.concatenate([w_h] * tiles_per_chunk, axis=1)
+              term = term * w_h.astype(jnp.float32)
             acc = term if acc is None else acc + term
         assert acc is not None
         return acc
@@ -1591,7 +1653,8 @@ def _tc_kernel_body(
         keys, scales = load_kv_tiles(
             kv_rows, 0, c * tiles_per_chunk, tiles_per_chunk
         )
-        scales = scales.astype(jnp.float32)
+        if scales is not None:
+          scales = scales.astype(jnp.float32)
         for tb0 in range(0, prefill_cfg.num_tok_blks, tbs_per_batch):
           sts = [
               qk(
@@ -1608,7 +1671,7 @@ def _tc_kernel_body(
           ]
           for local_tb in range(tbs_per_batch):
             tb = tb0 + local_tb
-            acc = _reduce_token_block(sts, tb, local_tb) * scales
+            acc = scale_scores(_reduce_token_block(sts, tb, local_tb), scales)
             if use_select:
               assert (
                   eff_lens is not None
@@ -1646,15 +1709,25 @@ def _tc_kernel_body(
       else:
         q_data = q_vmem[...].reshape(seq_batch_size, -1, head_dim)
         bq_vec = [q_data[b] for b in range(seq_batch_size)]
-      w_data = weights_vmem[...].reshape(seq_batch_size, -1, num_q_heads)
+      w_data = (
+          None
+          if weights_vmem is None
+          else weights_vmem[...].reshape(seq_batch_size, -1, num_q_heads)
+      )
 
       per_seq = []
       for b in range(seq_batch_size):
         keys, scales = load_kv_tiles(kv_rows, b, 0, num_lane_tiles_bkv)
         s_summed = reduce_heads(
-            bq_vec[b].reshape(-1, head_dim), keys, w_data[b], head_major=q_is_hm
+            bq_vec[b].reshape(-1, head_dim),
+            keys,
+            None if w_data is None else w_data[b],
+            bq_sz,
+            head_major=q_is_hm,
         )
-        per_seq.append((s_summed * scales).reshape(-1, num_sublanes_bkv, 128))
+        per_seq.append(
+            scale_scores(s_summed, scales).reshape(-1, num_sublanes_bkv, 128)
+        )
       scores = jnp.concatenate(per_seq, axis=0)
 
       if num_partitions > 1:
@@ -1948,7 +2021,11 @@ def _tc_kernel_body(
 
         _for_group_pairs(n_act, _finalize_groups)
 
-    def step_body(step, q_vmem, weights_vmem, bkv_vmem, out_vmem):
+    def step_body(step, *refs):
+      if has_weights:
+        q_vmem, weights_vmem, bkv_vmem, out_vmem = refs
+      else:
+        (q_vmem, bkv_vmem, out_vmem), weights_vmem = refs, None
       p_id = step.index[0]
       seq_idx, bq_idx, cur_bkv, is_last_bkv, _ = sched.lookup(p_id)
 
@@ -1957,7 +2034,9 @@ def _tc_kernel_body(
         _init_query_block(seq_idx, bq_idx)
         if prefill_cfg.enabled:
           tok_blk = prefill_cfg.tok_blk
-          w = weights_vmem[...].astype(jnp.float32)
+          w = None
+          if weights_vmem is not None:
+            w = weights_vmem[...].astype(jnp.float32)
           for tb in range(prefill_cfg.num_tok_blks):
             t0 = tb * tok_blk
             q_rows = transpose_to_head_major(
@@ -1967,9 +2046,10 @@ def _tc_kernel_body(
               q_hm_ref[pl.ds(prefill_cfg.cache_row(h, tb), tok_blk)] = q_rows[
                   h * tok_blk : (h + 1) * tok_blk
               ]
-              wb_ref[tb, h] = jnp.broadcast_to(
-                  w[t0 : t0 + tok_blk, h : h + 1], (tok_blk, 128)
-              ).astype(wb_ref.dtype)
+              if w is not None:
+                wb_ref[tb, h] = jnp.broadcast_to(
+                    w[t0 : t0 + tok_blk, h : h + 1], (tok_blk, 128)
+                ).astype(wb_ref.dtype)
         elif q_hm_ref is not None:
           q_hm_ref[...] = transpose_to_head_major(
               pad_tokens(q_vmem[...], bq_sz), hm_tok
@@ -1985,30 +2065,34 @@ def _tc_kernel_body(
 
       _finish_step_topk(p_id, cur_bkv, is_last_bkv, out_vmem)
 
-    q_buf, weights_buf, kv_buf, o_buf = final_allocs
+    window_refs = (cu_q_lens_ref, sched)
+    in_bufs = list(final_allocs[:-1])
+    in_srcs = [(q_hbm_ref, *window_refs)]
+    if has_weights:
+      in_srcs.append((indexer_weights_hbm_ref, *window_refs))
+    in_srcs.append((cache_kv_hbm_ref, page_indices_ref, sched))
+    o_buf = final_allocs[-1]
     pipeline_fn = pltpu.emit_pipeline(
         step_body,
         grid=(sched.num_steps,),
-        in_specs=(q_buf.spec, weights_buf.spec, kv_buf.spec),
+        in_specs=tuple(buf.spec for buf in in_bufs),
         out_specs=o_buf.spec,
         _explicit_indices=True,
     )
-    window_refs = (cu_q_lens_ref, sched)
 
     @pl.when(sched.num_steps > 0)
     def _():
       pipeline_fn(
-          (q_hbm_ref, *window_refs),
-          (indexer_weights_hbm_ref, *window_refs),
-          (cache_kv_hbm_ref, page_indices_ref, sched),
+          *in_srcs,
           (out_hbm_ref, *window_refs),
-          allocations=(q_buf, weights_buf, kv_buf, o_buf),
+          allocations=(*in_bufs, o_buf),
       )
 
+  allocs = (q_alloc, weights_alloc, kv_alloc, o_alloc)
   pl.run_scoped(
       _run_with_scratches,
       scratch_spec,
-      (q_alloc, weights_alloc, kv_alloc, o_alloc),
+      tuple(a for a in allocs if a is not None),
   )
 
 
@@ -2068,8 +2152,9 @@ def tc_kernel(
     dist_ref: `[3]` SMEM request distribution `(decode, prefill, total)`.
     cp_rank_ref: `[1]` SMEM context-parallel rank.
     q_hbm_ref: `[max_num_tokens, num_q_heads, head_dim]` HBM queries.
-    indexer_weights_hbm_ref: `[max_num_tokens, num_q_heads]` HBM weights.
-    cache_kv_hbm_ref: Packed `uint8` HBM KV cache.
+    indexer_weights_hbm_ref: `[max_num_tokens, num_q_heads]` HBM weights, or
+      None for uniform head weights.
+    cache_kv_hbm_ref: `uint8` (FP8 + UE8M0 scales) or `bfloat16` HBM KV cache.
     *out_refs: HBM output ref(s); the last ref holds the packed Top-K output.
     cfg: Static pass configuration.
     fill_tail: Whether to fill rows after the active tokens with `-1` / `-inf`.
@@ -2174,7 +2259,7 @@ def tc_kernel(
 )
 def tc_streamindex_topk(
     q: jax.Array,
-    indexer_weights: jax.Array,
+    indexer_weights: jax.Array | None,
     cache_kv: jax.Array,
     seq_lens: jax.Array,
     page_indices: jax.Array,
@@ -2205,11 +2290,18 @@ def tc_streamindex_topk(
   both run in one TensorCore Pallas kernel per pass, with the same tie-breaking
   as `jax.lax.top_k` (higher score first, then lower index).
 
+  The score of compressed position `j` for query token `t` is
+  `s_j * sum_h w[t, h] * relu(q[t, h] . key_j)`, where `s_j` is the UE8M0
+  scale of `uint8` caches (1 for `bfloat16` caches) and `w` is
+  `indexer_weights` (1 when None).
+
   Args:
     q: Concatenated queries of all sequences, `[num_tokens, num_heads, D]`.
-    indexer_weights: Concatenated indexer weights, `[num_tokens, num_heads]`.
-    cache_kv: Packed `uint8` FP8 index cache; its shape depends on
-      `kv_layout` (see `streamindex_topk.streamindex_topk`).
+    indexer_weights: Concatenated indexer weights, `[num_tokens, num_heads]`,
+      or None to weight every head by 1.
+    cache_kv: Index cache, `uint8` (FP8 keys + UE8M0 scales) or `bfloat16`
+      (unscaled keys); its shape depends on `kv_layout` and the dtype (see
+      `get_kv_cache_shape`).
     seq_lens: Uncompressed length of each sequence in the KV cache.
     page_indices: Flattened page table indexed by `(seq_id, page_id)`.
     cu_q_lens: Cumulative sum of the per-sequence query lengths.
@@ -2253,6 +2345,7 @@ def tc_streamindex_topk(
   distribution = jnp.asarray(distribution, jnp.int32)
   if topk_impl not in _TOPK_IMPLS:
     raise ValueError(f"topk_impl must be one of {_TOPK_IMPLS}, got {topk_impl}")
+  page_size = validate_cache_kv(cache_kv, q.shape[-1], kv_layout)
 
   if cp_size < 1:
     raise ValueError(f"cp_size must be >= 1, got {cp_size}.")
@@ -2312,23 +2405,12 @@ def tc_streamindex_topk(
     decode_req_batch_size = 8
 
   original_dtype = q.dtype
-  actual_head_dim = q.shape[-1]
 
   prepared_indexer_weights = prepare_index_weights(
       indexer_weights, original_dtype
   )
   q = prepare_q_inputs(q)
 
-  page_size = _kv_page_size(cache_kv.shape, kv_layout)
-  if kv_layout == KVLayout.SEQ_ALONG_LANE:
-    expected_shape = get_kv_cache_shape(
-        cache_kv.shape[0], page_size, actual_head_dim, kv_layout
-    )
-    if cache_kv.shape != expected_shape:
-      raise ValueError(
-          "SEQ_ALONG_LANE expects cache_kv of shape"
-          f" {expected_shape}, got {cache_kv.shape}."
-      )
   pages_per_seq = page_indices.shape[0] // max_num_seqs
 
   for bkv_p in num_kv_pages_per_blocks:
@@ -2459,8 +2541,17 @@ def tc_streamindex_topk(
         for spec in pass_specs
     ]
     cfgs = tuple(c for _, c in named)
+    has_weights = prepared_indexer_weights is not None
+    if has_weights:
+      inputs = (q, prepared_indexer_weights, cache_kv)
+    else:
+      inputs = (q, cache_kv)
 
     def kernel(*refs):
+      if not has_weights:
+        # Scalar prefetches, then `q`; the weights ref is absent.
+        num_before_weights = len(scalar_prefetches) + 1
+        refs = (*refs[:num_before_weights], None, *refs[num_before_weights:])
       for i, pass_cfg in enumerate(cfgs):
         # Only an unchunked call's last pass writes the empty tail rows.
         tc_kernel(
@@ -2484,7 +2575,7 @@ def tc_streamindex_topk(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=len(scalar_prefetches),
-                in_specs=[hbm_spec, hbm_spec, hbm_spec],
+                in_specs=[hbm_spec] * len(inputs),
                 out_specs=hbm_spec,
                 grid=(1,),
                 scratch_shapes=[],
@@ -2501,9 +2592,7 @@ def tc_streamindex_topk(
             name=scope_name,
         )
     )
-    out = pallas_kernel(
-        *scalar_prefetches, q, prepared_indexer_weights, cache_kv
-    )
+    out = pallas_kernel(*scalar_prefetches, *inputs)
     if scheduling_group_id is not None:
       out = xla_metadata.set_xla_metadata(
           out, _scheduling_group_id=scheduling_group_id

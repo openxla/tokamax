@@ -125,5 +125,193 @@ class StreamTopkExactTest(parameterized.TestCase):
       np.testing.assert_array_equal(order, np.arange(len(order)))
 
 
+# Four query heads, unscaled bf16 keys, no indexer weights (every head weighs
+# 1), 4-token compressed groups, k = 512.
+_BF16_H = 4
+_BF16_PAGE = 256
+_BF16_CR = 4
+
+
+def _make_bf16(
+    mode,
+    kv_layout,
+    seq_lens,
+    q_len,
+    pages_per_seq,
+    seed,
+):
+  """Returns `tc_streamindex_topk` args and the bf16 keys for the reference."""
+  rng = np.random.default_rng(seed)
+  num_seqs = len(seq_lens)
+  num_tokens = num_seqs * q_len
+  num_pages = num_seqs * pages_per_seq
+  q = rng.standard_normal((num_tokens, _BF16_H, _D))
+  keys = rng.standard_normal((num_pages, _BF16_PAGE, _D))
+  if mode == "ties":
+    # ~90% of the keys have `q . k < 0` for every head and score exactly 0.
+    sign = np.where(rng.random(_D) < 0.5, -1.0, 1.0)
+    q = np.abs(q) * sign
+    against = rng.random((num_pages, _BF16_PAGE, 1)) < 0.9
+    keys = np.where(against, -np.abs(keys) * sign, keys)
+  q = jnp.asarray(q, jnp.bfloat16)
+  keys = jnp.asarray(keys, jnp.bfloat16)
+  if kv_layout == tck.KVLayout.SEQ_ALONG_LANE:
+    cache_kv = keys.swapaxes(1, 2).reshape(num_pages, _D // 2, 2, _BF16_PAGE)
+  else:
+    cache_kv = keys.reshape(num_pages, _BF16_PAGE // 2, 2, _D)
+  page_indices = jnp.asarray(rng.permutation(num_pages).astype(np.int32))
+  cu_q_lens = jnp.arange(num_seqs + 1, dtype=jnp.int32) * q_len
+  if q_len == 1:
+    dist = jnp.array([num_seqs] * 3, jnp.int32)
+  else:
+    dist = jnp.array([0, num_seqs, num_seqs], jnp.int32)
+  args = (
+      q,
+      None,
+      cache_kv,
+      jnp.asarray(seq_lens, jnp.int32),
+      page_indices,
+      cu_q_lens,
+      dist,
+  )
+  return args, keys
+
+
+def _bf16_reference(args, keys, k):
+  """Naive NumPy top-k: score desc, then index asc; `-1` past the visible."""
+  q, _, _, seq_lens, page_indices, cu_q_lens, _ = args
+  q = np.asarray(q, np.float32)
+  seq_lens = np.asarray(seq_lens)
+  cu_q_lens = np.asarray(cu_q_lens)
+  keys = np.asarray(keys, np.float32)
+  num_seqs = len(seq_lens)
+  pages = np.asarray(page_indices).reshape(num_seqs, -1)
+  out = np.full((q.shape[0], k), -1, np.int32)
+  for s in range(num_seqs):
+    seq_keys = keys[pages[s]].reshape(-1, _D)
+    lo, hi = int(cu_q_lens[s]), int(cu_q_lens[s + 1])
+    seq_len = int(seq_lens[s])
+    for t in range(lo, hi):
+      pos = seq_len - (hi - lo) + (t - lo)
+      vis = min(seq_len // _BF16_CR, pos // _BF16_CR + 1)
+      sc = np.maximum(q[t] @ seq_keys[:vis].T, 0).sum(0)
+      order = np.lexsort((np.arange(vis), -sc))[:k]
+      out[t, : len(order)] = order
+  return out
+
+
+def _bf16_cases():
+  cases = []
+  for layout, mode in itertools.product(
+      (tck.KVLayout.HEAD_ALONG_SUBLANE, tck.KVLayout.SEQ_ALONG_LANE),
+      ("random", "ties"),
+  ):
+    tag = f"{layout.name.lower()}_{mode}"
+    # (name, mode, layout, seq_lens, q_len, pages_per_seq, bkv_p, bq, dec_bs)
+    cases.append((
+        f"decode_b16_{tag}",
+        mode,
+        layout,
+        [8192, 100, 2047, 2048, 4000, 6000, 8191, 300] * 2,
+        1,
+        8,
+        2,
+        1,
+        16,
+    ))
+    cases.append((
+        f"decode_b4_{tag}",
+        mode,
+        layout,
+        [8192, 3000, 1500, 64],
+        1,
+        8,
+        2,
+        1,
+        4,
+    ))
+    cases.append((
+        f"verify_b8_q4_{tag}",
+        mode,
+        layout,
+        [8192, 1000, 4096, 3000, 8192, 600, 2048, 7000],
+        4,
+        8,
+        2,
+        4,
+        8,
+    ))
+    cases.append(
+        (f"prefill_b2_q64_{tag}", mode, layout, [8192, 1800], 64, 8, 2, 64, 1)
+    )
+  return cases
+
+
+class Bf16KvUniformWeightsTest(parameterized.TestCase):
+  """Unscaled bf16 caches, uniform head weights and four heads."""
+
+  def setUp(self):
+    super().setUp()
+    if jax.default_backend() != "tpu":
+      self.skipTest("Only supported on TPUs.")
+    if pltpu.get_tpu_info().generation < 7:
+      self.skipTest("Requires TPU v7 or newer.")
+
+  @parameterized.named_parameters(*_bf16_cases())
+  def test_stream_matches_direct_and_reference(
+      self, mode, kv_layout, seq_lens, q_len, pages_per_seq, bkv_p, bq, dec_bs
+  ):
+    k = 512
+    args, keys = _make_bf16(
+        mode, kv_layout, seq_lens, q_len, pages_per_seq, seed=len(seq_lens)
+    )
+    kw = dict(
+        k=k,
+        compression_ratio=_BF16_CR,
+        kv_layout=kv_layout,
+        num_queries_per_block=bq,
+        decode_req_batch_size=dec_bs,
+        uniform_q_len=None if q_len == 1 else q_len,
+        return_scores=True,
+    )
+    s_idx, s_sc = tck.tc_streamindex_topk(
+        *args, num_kv_pages_per_block=bkv_p, **kw
+    )
+    d_idx, d_sc = tck.tc_streamindex_topk(
+        *args, num_kv_pages_per_block=pages_per_seq, **kw
+    )
+    s_idx, s_sc, d_idx, d_sc = map(np.asarray, (s_idx, s_sc, d_idx, d_sc))
+    np.testing.assert_array_equal(s_idx, d_idx)
+    np.testing.assert_array_equal(s_sc, d_sc)
+
+    want = _bf16_reference(args, keys, k)
+    np.testing.assert_array_equal(
+        np.sum(s_idx == -1, axis=-1), np.sum(want == -1, axis=-1)
+    )
+    np.testing.assert_array_equal(np.sort(s_idx, -1), np.sort(want, -1))
+    # Descending scores, ties by ascending index.
+    sc = s_sc.view(np.float32)
+    for row in range(s_idx.shape[0]):
+      valid = s_idx[row] >= 0
+      order = np.lexsort((s_idx[row][valid], -sc[row][valid]))
+      np.testing.assert_array_equal(order, np.arange(len(order)))
+
+  def test_rejects_mismatched_bf16_cache_shape(self):
+    args, _ = _make_bf16(
+        "random", tck.KVLayout.HEAD_ALONG_SUBLANE, [1024], 1, 1, seed=0
+    )
+    bad_cache = args[2].reshape(args[2].shape[0], -1, 4, _D)
+    with self.assertRaisesRegex(ValueError, "expects"):
+      tck.tc_streamindex_topk(
+          *args[:2],
+          bad_cache,
+          *args[3:],
+          k=64,
+          compression_ratio=_BF16_CR,
+          num_kv_pages_per_block=1,
+          num_queries_per_block=1,
+      )
+
+
 if __name__ == "__main__":
   absltest.main()

@@ -28,9 +28,11 @@ from tokamax._src.ops.lightning_indexer import api
 from tokamax._src.ops.lightning_indexer import arg_specs
 from tokamax._src.ops.lightning_indexer import base
 from tokamax._src.ops.lightning_indexer import pallas_mosaic_tpu
+from tokamax._src.ops.lightning_indexer import reference
 from tokamax._src.ops.lightning_indexer import test_base
 from tokamax._src.ops.lightning_indexer.kernel import config as kernel_config
 from tokamax._src.ops.lightning_indexer.kernel import metadata
+from tokamax._src.ops.lightning_indexer.kernel import streamindex_topk as kernel_lib
 
 KVLayout = kernel_config.KVLayout
 
@@ -63,6 +65,133 @@ class LightningIndexerBaseTest(test_base.LightningIndexerTestBase):
     }
     with self.assertRaisesRegex(ValueError, "page_indices length"):
       op.bind(**bad_pages, k=16)
+
+  @parameterized.parameters(
+      KVLayout.HEAD_ALONG_SUBLANE, KVLayout.SEQ_ALONG_LANE
+  )
+  def test_bf16_kv_uniform_weights_matches_numpy(self, kv_layout):
+    q_lens = [1, 1, 3]
+    seq_lens = [2048, 200, 1024]
+    page_size, pages_per_seq, compression_ratio, k = 128, 4, 4, 128
+    inputs = test_base.make_test_inputs(
+        q_lens,
+        seq_lens,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+        kv_layout=kv_layout,
+        seed=5,
+        cache_dtype=jnp.bfloat16,
+        q_dtype=jnp.bfloat16,
+        uniform_weights=True,
+    )
+    self.assertIsNone(inputs["indexer_weights"])
+    self.assertEqual(
+        inputs["cache_kv"].shape,
+        kernel_lib.get_kv_cache_shape(
+            inputs["cache_kv"].shape[0],
+            page_size,
+            128,
+            kv_layout,
+            cache_dtype=jnp.bfloat16,
+        ),
+    )
+    idxs, bits = base.LightningIndexer()(
+        **inputs,
+        k=k,
+        compression_ratio=compression_ratio,
+        kv_layout=kv_layout,
+        return_scores=True,
+    )
+    idxs, scores = np.asarray(idxs), np.asarray(bits).view(np.float32)
+
+    # Independent float64 recomputation of the documented score.
+    q = np.asarray(inputs["q"].astype(jnp.float32), np.float64)
+    cache = np.asarray(inputs["cache_kv"].astype(jnp.float32), np.float64)
+    if kv_layout == KVLayout.SEQ_ALONG_LANE:
+      keys = cache.reshape(cache.shape[0], -1, page_size).swapaxes(1, 2)
+    else:
+      keys = cache.reshape(cache.shape[0], page_size, -1)
+    pages = np.asarray(inputs["page_indices"]).reshape(len(q_lens), -1)
+    cu = np.concatenate([[0], np.cumsum(q_lens)])
+    for s, (q_len, seq_len) in enumerate(zip(q_lens, seq_lens)):
+      seq_keys = keys[pages[s]].reshape(-1, 128)
+      for i in range(q_len):
+        t = cu[s] + i
+        visible = min(
+            seq_len // compression_ratio,
+            (seq_len - q_len + i) // compression_ratio + 1,
+        )
+        want = np.maximum(q[t] @ seq_keys[:visible].T, 0).sum(0)
+        # Highest score first, then lowest index.
+        order = np.lexsort((np.arange(visible), -want))[:k]
+        num_valid = min(k, visible)
+        np.testing.assert_array_equal(idxs[t, :num_valid], order)
+        np.testing.assert_array_equal(idxs[t, num_valid:], -1)
+        np.testing.assert_allclose(
+            scores[t, :num_valid], want[order], rtol=1e-5, atol=1e-6
+        )
+        self.assertTrue(np.all(np.isneginf(scores[t, num_valid:])))
+
+  def test_uniform_weights_equal_explicit_unit_weights(self):
+    inputs = test_base.make_test_inputs(
+        [1, 1, 4], [512, 300, 512], seed=3, uniform_weights=True
+    )
+    op = base.LightningIndexer()
+    kwargs = dict(k=32, compression_ratio=1, return_scores=True)
+    uniform = op(**inputs, **kwargs)
+    explicit = op(
+        **dict(
+            inputs, indexer_weights=jnp.ones(inputs["q"].shape[:2], jnp.float32)
+        ),
+        **kwargs,
+    )
+    for a, b in zip(uniform, explicit, strict=True):
+      np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+  @parameterized.named_parameters(
+      (
+          "unsupported_dtype",
+          (8, 32, 4, 256),
+          jnp.float32,
+          "uint8 .* or bfloat16",
+      ),
+      # The uint8 record width must be `align_to(128 + 1, 128) = 256` bytes.
+      ("malformed_shape", (8, 32, 4, 128), jnp.uint8, "expects uint8"),
+      ("non_4d", (8, 128, 256), jnp.uint8, "must be 4-D"),
+  )
+  def test_reference_rejects_bad_cache(self, shape, dtype, regex):
+    inputs = test_base.make_test_inputs([1, 2], [128, 256], seed=0)
+    inputs["cache_kv"] = jnp.zeros(shape, dtype)
+    with self.assertRaisesRegex(ValueError, regex):
+      reference.lightning_indexer(**inputs, k=16)
+
+  def test_relu_ties_break_by_lowest_index(self):
+    inputs = test_base.make_test_inputs(
+        [1, 1],
+        [2048, 2048],
+        page_size=128,
+        pages_per_seq=4,
+        seed=9,
+        cache_dtype=jnp.bfloat16,
+        q_dtype=jnp.bfloat16,
+        uniform_weights=True,
+        relu_ties=True,
+    )
+    idxs, bits = base.LightningIndexer()(
+        **inputs, k=256, compression_ratio=4, return_scores=True
+    )
+    idxs, scores = np.asarray(idxs), np.asarray(bits).view(np.float32)
+    for row in range(idxs.shape[0]):
+      zero = scores[row] == 0
+      self.assertGreater(np.sum(zero), 0)
+      self.assertTrue(np.all(scores[row][~zero] > 0))
+      # The zero-score slots hold the lowest zero-score indices, ascending.
+      positive = set(idxs[row][~zero].tolist())
+      expected_zero = [i for i in range(512) if i not in positive][
+          : np.sum(zero)
+      ]
+      zero_idxs = idxs[row][zero]
+      np.testing.assert_array_equal(zero_idxs, expected_zero)
 
   @parameterized.parameters(2, 8)
   def test_context_parallel_reconstructs_global_topk(self, cp_size: int):
@@ -293,7 +422,7 @@ class LightningIndexerArgSpecsTest(parameterized.TestCase):
       )
     with self.assertRaisesRegex(ValueError, "uniform_q_len must be positive"):
       make_spec(name="bad_u", uniform_q_len=0)
-    with self.assertRaisesRegex(ValueError, "multiple of 128"):
+    with self.assertRaisesRegex(ValueError, "multiple of the 128-lane"):
       make_spec(
           name="bad_sal_page",
           page_size=256,

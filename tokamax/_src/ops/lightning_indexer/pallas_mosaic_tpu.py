@@ -21,7 +21,7 @@ from typing import Annotated, ClassVar, override
 
 import jax
 from jax.experimental.pallas import tpu as pltpu
-from jaxtyping import Array, Float, Int, UInt8  # pylint: disable=g-multiple-import,g-importing-member
+from jaxtyping import Array, Float, Int  # pylint: disable=g-multiple-import,g-importing-member
 import pydantic
 from tokamax._src import jaxtyping
 from tokamax._src.ops import op
@@ -62,6 +62,25 @@ def _tc_kv_pages(max_pages: int, pages_per_seq: int, page_size: int) -> int:
   pages_per_lane_tile = 128 // math.gcd(page_size, 128)
   pages = min(max_pages, pages_per_seq)
   return max(1, -(-pages // pages_per_lane_tile)) * pages_per_lane_tile
+
+
+def _use_tc_topk(cache_kv: jax.Array | base.AbstractArray) -> bool:
+  """Returns whether to score and select top-k on the TensorCore.
+
+  TPUs without a full SparseCore always use the TensorCore kernel, as do
+  unscaled (`bfloat16`) caches, which only the TensorCore kernel supports.
+
+  Args:
+    cache_kv: The KV cache (or its abstract value).
+  """
+  return (
+      not tc_topk.has_full_sparsecore_topk()
+      or not kernel_lib.is_scaled_kv_cache(cache_kv.dtype)
+  )
+
+
+def _ba_use_tc_topk(ba: op.BoundArguments) -> bool:
+  return _use_tc_topk(ba.arguments["cache_kv"])
 
 
 @pydantic.dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
@@ -269,8 +288,8 @@ class PallasTpuLightningIndexer(base.LightningIndexer[Config]):
   def _fwd(
       self,
       q: Float[Array, "T H D"],
-      indexer_weights: Float[Array, "T H"],
-      cache_kv: UInt8[Array, "P _ 4 _"],
+      indexer_weights: Float[Array, "T H"] | None,
+      cache_kv: base.CacheKV,
       seq_lens: Int[Array, "B"],
       page_indices: Int[Array, "_"],
       cu_q_lens: Int[Array, "_"],
@@ -316,13 +335,13 @@ class PallasTpuLightningIndexer(base.LightningIndexer[Config]):
         interleave_size=interleave_size,
         return_scores=return_scores,
         uniform_q_len=uniform_q_len,
-        tc_topk=not tc_topk.has_full_sparsecore_topk(),
+        tc_topk=_use_tc_topk(cache_kv),
     )
     return out, None
 
   @override
   def _get_heuristics_config(self, ba: op.BoundArguments) -> Config:
-    if not tc_topk.has_full_sparsecore_topk():
+    if _ba_use_tc_topk(ba):
       return _tc_heuristics_config(ba)
     tpu_info = pltpu.get_tpu_info()
     vmem_limit_bytes = int(tpu_info.vmem_capacity_bytes * 0.90)
@@ -371,7 +390,7 @@ class PallasTpuLightningIndexer(base.LightningIndexer[Config]):
 
   @override
   def _get_autotuning_configs(self, ba: op.BoundArguments) -> set[Config]:
-    if not tc_topk.has_full_sparsecore_topk():
+    if _ba_use_tc_topk(ba):
       num_tokens, max_num_seqs, pages_per_seq, page_size = (
           _tc_topk_shape_params(ba)
       )

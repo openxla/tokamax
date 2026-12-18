@@ -27,8 +27,6 @@ from tokamax._src.ops.lightning_indexer.kernel import config as kernel_config
 ShapeDtype = jax.ShapeDtypeStruct
 KVLayout = kernel_config.KVLayout
 
-_KV_PACKING = 4
-
 
 class _HashableNPArray(np.ndarray):
   """Numpy array that can be retained as a concrete argument in an ArgSpec."""
@@ -56,10 +54,6 @@ def _cdiv(a: int, b: int) -> int:
   return (a + b - 1) // b
 
 
-def _align_to(x: int, a: int) -> int:
-  return _cdiv(x, a) * a
-
-
 def _make_argspec(
     *,
     name: str,
@@ -83,7 +77,10 @@ def _make_argspec(
     return_scores: bool = False,
     uniform_q_len: int | None = None,
     q_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
-    indexer_weights_dtype: jax.typing.DTypeLike = jnp.float32,
+    # None passes no weights: every head weighs 1.
+    indexer_weights_dtype: jax.typing.DTypeLike | None = jnp.float32,
+    # `uint8` (FP8 keys + UE8M0 scales) or `bfloat16` (unscaled keys).
+    cache_kv_dtype: jax.typing.DTypeLike = jnp.uint8,
     tags: tuple[arg_spec.Tag, ...] = ("forward_only",),
 ) -> arg_spec.ArgSpec:
   """Creates an argspec for Lightning Indexer."""
@@ -127,19 +124,6 @@ def _make_argspec(
     )
 
   compressed_page_size = page_size // compression_ratio
-  if kv_layout == KVLayout.SEQ_ALONG_LANE and compressed_page_size % 128 != 0:
-    raise ValueError(
-        "SEQ_ALONG_LANE requires compressed_page_size"
-        f" ({compressed_page_size}) to be a multiple of 128."
-    )
-  if (
-      kv_layout == KVLayout.HEAD_ALONG_SUBLANE
-      and compressed_page_size % _KV_PACKING != 0
-  ):
-    raise ValueError(
-        "HEAD_ALONG_SUBLANE requires compressed_page_size"
-        f" ({compressed_page_size}) to be a multiple of {_KV_PACKING}."
-    )
 
   if cp_size == 1:
     required_pages_per_seq = max(1, _cdiv(max(s_list), page_size))
@@ -184,23 +168,9 @@ def _make_argspec(
       page_indices_arr = np.arange(total_pages, dtype=np.int32)
 
   num_tokens = sum(t_list)
-  padded_head_dim = _align_to(head_dim, 128)
-
-  if kv_layout == KVLayout.SEQ_ALONG_LANE:
-    cache_shape = (
-        total_pages,
-        padded_head_dim // _KV_PACKING + 1,
-        _KV_PACKING,
-        compressed_page_size,
-    )
-  else:
-    width = _align_to(padded_head_dim + padded_head_dim // 128, 128)
-    cache_shape = (
-        total_pages,
-        compressed_page_size // _KV_PACKING,
-        _KV_PACKING,
-        width,
-    )
+  cache_shape = kernel_config.get_kv_cache_shape(
+      total_pages, compressed_page_size, head_dim, kv_layout, cache_kv_dtype
+  )
 
   num_decodes = 0
   while num_decodes < batch_size and t_list[num_decodes] == 1:
@@ -220,10 +190,12 @@ def _make_argspec(
 
   args: dict[str, Any] = {
       "q": ShapeDtype((num_tokens, num_q_heads, head_dim), q_dtype),
-      "indexer_weights": ShapeDtype(
-          (num_tokens, num_q_heads), indexer_weights_dtype
+      "indexer_weights": (
+          None
+          if indexer_weights_dtype is None
+          else ShapeDtype((num_tokens, num_q_heads), indexer_weights_dtype)
       ),
-      "cache_kv": ShapeDtype(cache_shape, jnp.uint8),
+      "cache_kv": ShapeDtype(cache_shape, cache_kv_dtype),
       "seq_lens": _int32_array(s_list),
       "page_indices": _int32_array(page_indices_arr),
       "cu_q_lens": _int32_array(cu_q_lens),
@@ -549,6 +521,44 @@ _COMPRESSED_SPECS: Final[tuple[arg_spec.ArgSpec, ...]] = (
     ),
 )
 
+# Four-head indexer with unscaled bfloat16 keys and uniform head weights.
+_BF16_KV_COMMON = dict(
+    num_q_heads=4,
+    head_dim=128,
+    k=512,
+    compression_ratio=4,
+    page_size=1024,
+    kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
+    q_dtype=jnp.bfloat16,
+    indexer_weights_dtype=None,
+    cache_kv_dtype=jnp.bfloat16,
+)
+
+_BF16_KV_SPECS: Final[tuple[arg_spec.ArgSpec, ...]] = (
+    _make_argspec(
+        name="decode_b16_q1_kv131072_k512_h4_bf16kv",
+        batch_size=16,
+        q_len=1,
+        kv_len=131072,
+        **_BF16_KV_COMMON,
+    ),
+    _make_argspec(
+        name="spec_verify_b8_q4_kv131072_k512_h4_bf16kv",
+        batch_size=8,
+        q_len=4,
+        kv_len=131072,
+        uniform_q_len=4,
+        **_BF16_KV_COMMON,
+    ),
+    _make_argspec(
+        name="prefill_b2_q2048_kv131072_k512_h4_bf16kv",
+        batch_size=2,
+        q_len=2048,
+        kv_len=131072,
+        **_BF16_KV_COMMON,
+    ),
+)
+
 _UNCOMPRESSED_COMMON = dict(
     num_q_heads=32,
     head_dim=128,
@@ -654,5 +664,5 @@ _UNCOMPRESSED_SPECS: Final[tuple[arg_spec.ArgSpec, ...]] = (
 )
 
 ARG_SPECS: Final[tuple[arg_spec.ArgSpec, ...]] = (
-    _COMPRESSED_SPECS + _UNCOMPRESSED_SPECS
+    _COMPRESSED_SPECS + _BF16_KV_SPECS + _UNCOMPRESSED_SPECS
 )
