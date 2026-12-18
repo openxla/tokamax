@@ -182,6 +182,113 @@ class FlashLcePallasMosaicTpuTest(parameterized.TestCase):
     self.assertTrue(bool(jnp.all(inf_grad_w[:, 0] == -jnp.inf)))
     self.assertTrue(bool(jnp.all(inf_grad_w[:, 1:] == jnp.inf)))
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="bf16_default",
+          dtype=jnp.bfloat16,
+          precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32,
+          tol=3e-2,
+      ),
+      dict(
+          testcase_name="bf16_x3",
+          dtype=jnp.bfloat16,
+          precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
+          tol=1e-2,
+      ),
+      dict(
+          testcase_name="bf16_highest",
+          dtype=jnp.bfloat16,
+          precision=jax.lax.Precision.HIGHEST,
+          tol=1e-2,
+      ),
+      dict(
+          testcase_name="f32_high",
+          dtype=jnp.float32,
+          precision=jax.lax.Precision.HIGH,
+          tol=1e-3,
+      ),
+      dict(
+          testcase_name="f32_highest",
+          dtype=jnp.float32,
+          precision=jax.lax.Precision.HIGHEST,
+          tol=1e-4,
+      ),
+  )
+  def test_op_wrapper_precision(self, dtype, precision, tol):
+    x, labels, w = generate_random_data(
+        jax.random.key(42), 1024, 512, 2048, dtype=dtype
+    )
+    fn_pallas = PallasMosaicTpuLinearSoftmaxCrossEntropyLoss()
+    fn_reference = LinearSoftmaxCrossEntropyLoss()
+
+    kernel_loss, (kernel_dx, kernel_dw) = jax.value_and_grad(
+        fn_pallas, argnums=(0, 2)
+    )(x, labels, w, reduction="mean", precision=precision)
+    ref_loss, (ref_dx, ref_dw) = jax.value_and_grad(
+        fn_reference, argnums=(0, 2)
+    )(x, labels, w, reduction="mean", precision=precision)
+
+    self.assertTrue(jnp.allclose(ref_loss, kernel_loss, atol=tol, rtol=tol))
+    self.assertTrue(jnp.allclose(ref_dx, kernel_dx, atol=tol, rtol=tol))
+    self.assertTrue(jnp.allclose(ref_dw, kernel_dw, atol=tol, rtol=tol))
+
+  def test_op_wrapper_unsupported_precision_raises(self):
+    x, labels, w = generate_random_data(jax.random.key(42), 1024, 512, 2048)
+    fn_pallas = PallasMosaicTpuLinearSoftmaxCrossEntropyLoss()
+    with self.assertRaisesRegex(NotImplementedError, "is not supported"):
+      fn_pallas(
+          x, labels, w, precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X9
+      )
+
+  @parameterized.named_parameters(
+      ("zero_mean", 0, "mean"),
+      ("partial_none", 300, "none"),
+      ("straddle_sum", 1500, "sum"),
+      ("full_mean", 2048, "mean"),
+      ("above_b_mean", 4096, "mean"),
+  )
+  def test_op_wrapper_num_valid_rows_matches_xla(self, nv, reduction):
+    b_dim, h_dim, v_dim = 2048, 512, 2048
+    x, labels, w = generate_random_data(
+        jax.random.key(42), b_dim, h_dim, v_dim, dtype=jnp.float32
+    )
+    clamped_nv = max(0, min(nv, b_dim))
+    x_poisoned = x.at[clamped_nv:].set(jnp.nan)
+    labels_poisoned = labels.at[clamped_nv:].set(-1)
+    nv_arg = jnp.array([nv], dtype=jnp.int32) if nv % 2 == 0 else jnp.int32(nv)
+
+    fn_pallas = PallasMosaicTpuLinearSoftmaxCrossEntropyLoss()
+    fn_xla = LinearSoftmaxCrossEntropyLoss()
+
+    def run_vjp(op_fn):
+      loss, vjp_fn = jax.vjp(
+          lambda xi, wi: op_fn(
+              xi,
+              labels_poisoned,
+              wi,
+              reduction=reduction,
+              num_valid_rows=nv_arg,
+          ),
+          x_poisoned,
+          w,
+      )
+      if reduction == "none":
+        dout = jnp.linspace(0.5, 1.5, b_dim, dtype=jnp.float32)
+        dout = dout.at[clamped_nv:].set(jnp.nan)
+      else:
+        dout = jnp.array(1.0, dtype=jnp.float32)
+      dx, dw = vjp_fn(dout)
+      return loss, dx, dw
+
+    loss, dx, dw = run_vjp(fn_pallas)
+    ref_loss, ref_dx, ref_dw = run_vjp(fn_xla)
+    self.assertTrue(jnp.all(dx[clamped_nv:] == 0.0))
+    if reduction == "none":
+      self.assertTrue(jnp.all(loss[clamped_nv:] == 0.0))
+    self.assertTrue(jnp.allclose(loss, ref_loss, atol=5e-2, rtol=5e-2))
+    self.assertTrue(jnp.allclose(dx, ref_dx, atol=5e-2, rtol=5e-2))
+    self.assertTrue(jnp.allclose(dw, ref_dw, atol=5e-2, rtol=5e-2))
+
 
 def _mock_tpu_info(**overrides: int) -> pallas_mosaic_tpu.pltpu.TpuInfo:
   """Returns a hermetic TpuInfo based on TPU v6e with the given overrides."""

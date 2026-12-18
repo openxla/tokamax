@@ -157,6 +157,145 @@ class FlashLceReferenceTest(parameterized.TestCase):
     self.assertTrue(jnp.allclose(ref_grad_x, jax_grad_x, atol=3e-2, rtol=3e-2))
     self.assertTrue(jnp.allclose(ref_grad_w, jax_grad_w, atol=3e-2, rtol=3e-2))
 
+  @parameterized.named_parameters(
+      ("highest", jax.lax.Precision.HIGHEST),
+      ("bf16_x3", jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3),
+  )
+  def test_reference_precision_bwd_matches_jax_grad(self, precision):
+    x, labels, w = test_utils.generate_random_data(
+        jax.random.key(42), 256, 128, 512
+    )
+    (jax_dx, jax_dw), lse = jax.grad(
+        reference.linear_softmax_cross_entropy_loss_fwd_reference,
+        argnums=(0, 2),
+        has_aux=True,
+    )(x, labels, w, reduction="mean", precision=precision)
+    ref_dx, ref_dw = reference.linear_softmax_cross_entropy_loss_bwd_reference(
+        1.0, lse, x, labels, w, reduction="mean", precision=precision
+    )
+    self.assertTrue(jnp.allclose(ref_dx, jax_dx, atol=1e-4, rtol=1e-4))
+    self.assertTrue(jnp.allclose(ref_dw, jax_dw, atol=1e-4, rtol=1e-4))
+
+  @parameterized.named_parameters(
+      ("zero_mean", 0, "mean"),
+      ("partial_sum", 100, "sum"),
+      ("partial_mean", 100, "mean"),
+      ("partial_none", 100, "none"),
+      ("above_b_mean", 500, "mean"),
+  )
+  def test_reference_num_valid_rows_matches_sliced(self, nv, reduction):
+    b_dim, h_dim, v_dim = 256, 64, 512
+    x, labels, w = test_utils.generate_random_data(
+        jax.random.key(42), b_dim, h_dim, v_dim
+    )
+    clamped_nv = max(0, min(nv, b_dim))
+    x_poisoned = x.at[clamped_nv:].set(jnp.nan)
+    labels_poisoned = labels.at[clamped_nv:].set(-1)
+    if reduction == "none":
+      dout = (
+          jnp.linspace(0.5, 1.5, b_dim, dtype=jnp.float32)
+          .at[clamped_nv:]
+          .set(jnp.nan)
+      )
+    else:
+      dout = jnp.array(1.0, dtype=jnp.float32)
+    nv_arr = jnp.int32(nv)
+    loss, lse = reference.linear_softmax_cross_entropy_loss_fwd_reference(
+        x_poisoned,
+        labels_poisoned,
+        w,
+        reduction=reduction,
+        num_valid_rows=nv_arr,
+    )
+    dx, dw = reference.linear_softmax_cross_entropy_loss_bwd_reference(
+        dout,
+        lse,
+        x_poisoned,
+        labels_poisoned,
+        w,
+        reduction=reduction,
+        num_valid_rows=nv_arr,
+    )
+    self.assertTrue(jnp.all(lse[clamped_nv:] == 0.0))
+    self.assertTrue(jnp.all(dx[clamped_nv:] == 0.0))
+    if reduction == "none":
+      self.assertTrue(jnp.all(loss[clamped_nv:] == 0.0))
+    if clamped_nv == 0:
+      for arr in (loss, lse, dx, dw):
+        self.assertTrue(jnp.all(arr == 0.0))
+      return
+
+    ref_loss, ref_lse = (
+        reference.linear_softmax_cross_entropy_loss_fwd_reference(
+            x[:clamped_nv], labels[:clamped_nv], w, reduction=reduction
+        )
+    )
+    ref_dout = dout[:clamped_nv] if reduction == "none" else dout
+    ref_dx, ref_dw = reference.linear_softmax_cross_entropy_loss_bwd_reference(
+        ref_dout,
+        ref_lse,
+        x[:clamped_nv],
+        labels[:clamped_nv],
+        w,
+        reduction=reduction,
+    )
+    if reduction == "none":
+      self.assertTrue(
+          jnp.allclose(loss[:clamped_nv], ref_loss, atol=1e-4, rtol=1e-4)
+      )
+    else:
+      self.assertTrue(jnp.allclose(loss, ref_loss, atol=1e-4, rtol=1e-4))
+    self.assertTrue(
+        jnp.allclose(lse[:clamped_nv], ref_lse, atol=1e-4, rtol=1e-4)
+    )
+    self.assertTrue(jnp.allclose(dx[:clamped_nv], ref_dx, atol=3e-2, rtol=3e-2))
+    self.assertTrue(jnp.allclose(dw, ref_dw, atol=3e-2, rtol=3e-2))
+
+  def test_num_valid_rows_clamps_wide_python_ints(self):
+    x, labels, w = test_utils.generate_random_data(
+        jax.random.key(42), 64, 32, 128, dtype=jnp.float32
+    )
+    loss_hi, lse_hi = reference.linear_softmax_cross_entropy_loss_fwd_reference(
+        x, labels, w, reduction="mean", num_valid_rows=2**40
+    )
+    dx_hi, dw_hi = reference.linear_softmax_cross_entropy_loss_bwd_reference(
+        jnp.float32(1.0),
+        lse_hi,
+        x,
+        labels,
+        w,
+        reduction="mean",
+        num_valid_rows=2**40,
+    )
+    ref_loss, ref_lse = (
+        reference.linear_softmax_cross_entropy_loss_fwd_reference(
+            x, labels, w, reduction="mean"
+        )
+    )
+    ref_dx, ref_dw = reference.linear_softmax_cross_entropy_loss_bwd_reference(
+        jnp.float32(1.0), ref_lse, x, labels, w, reduction="mean"
+    )
+    self.assertTrue(jnp.allclose(loss_hi, ref_loss, atol=1e-5, rtol=1e-5))
+    self.assertTrue(jnp.allclose(dx_hi, ref_dx, atol=1e-5, rtol=1e-5))
+    self.assertTrue(jnp.allclose(dw_hi, ref_dw, atol=1e-5, rtol=1e-5))
+
+    loss_lo, lse_lo = reference.linear_softmax_cross_entropy_loss_fwd_reference(
+        x, labels, w, reduction="mean", num_valid_rows=-(2**40)
+    )
+    dx_lo, dw_lo = reference.linear_softmax_cross_entropy_loss_bwd_reference(
+        jnp.float32(1.0),
+        lse_lo,
+        x,
+        labels,
+        w,
+        reduction="mean",
+        num_valid_rows=-(2**40),
+    )
+    self.assertEqual(float(loss_lo), 0.0)
+    self.assertTrue(jnp.all(lse_lo == 0.0))
+    self.assertTrue(jnp.all(dx_lo == 0.0))
+    self.assertTrue(jnp.all(dw_lo == 0.0))
+
 
 if __name__ == "__main__":
   absltest.main()
