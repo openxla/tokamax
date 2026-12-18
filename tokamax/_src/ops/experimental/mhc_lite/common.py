@@ -208,7 +208,7 @@ def resolve_config(
     check_bwd: bool = True,
 ) -> MhcKernelConfig:
   """Resolves `None` tiling and VMEM fields with safe hardware defaults."""
-  del streams, num_permutations, dtype
+  del dtype
   tpu_info = get_tpu_info()
   num_lanes, num_sublanes = tpu_info.num_lanes, tpu_info.num_sublanes
   validate_config_fields(
@@ -233,7 +233,19 @@ def resolve_config(
     )
     fwd_pipe = _default(config.fwd_pipeline_blocks, default_pipe)
     chunk = chunk_tokens(tokens, block_size, fwd_pipe)
-    bwd_block_size = _default(config.bwd_block_size, default_blk)
+    default_bwd_blk = default_blk
+    if not config.interpret:
+      flat = streams * embedding
+      res_b = 2 * flat * (2 * streams + num_permutations) * 4
+      cap = (vmem_limit // 2 - res_b) // max(1, 24 * flat)
+      cap = max(num_sublanes, (cap // num_sublanes) * num_sublanes)
+      bwd_cands = [
+          b
+          for b in range(min(default_blk, cap), num_sublanes - 1, -num_sublanes)
+          if tokens % b == 0
+      ]
+      default_bwd_blk = bwd_cands[0] if bwd_cands else min(default_blk, cap)
+    bwd_block_size = _default(config.bwd_block_size, default_bwd_blk)
     num_bwd_blocks = max(1, tokens // max(1, bwd_block_size))
 
   max_strip_elems = 12 * num_lanes * 512
