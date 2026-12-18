@@ -14,6 +14,8 @@
 # ==============================================================================
 """Unit tests for compute.matmul, run as regular JAX outside a kernel."""
 
+import dataclasses
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -343,6 +345,96 @@ class MatmulTest(parameterized.TestCase):
           bias,
           [jnp.ones((_TILE_M, 1), dtype=jnp.float32)],
       )
+
+
+_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+class E4m3ScaleTest(parameterized.TestCase):
+
+  def test_packed_e4m3_scale_decode_is_exact(self):
+    # Every finite e4m3 code (all but the two NaNs) as a block scale.
+    k, n, block_size = 256, 128, 16
+    # float4_e2m1fn has no NaN and no infinity.
+    # For e4m3: e4m3 is 8 bits, so there are 2^8 = 256 bit patterns.
+    # 0x7F: binary 0111 1111. The e4m3 layout is S EEEE MMM.
+    # float8_e4m3fn also has no infinity, but it does have a NaN: 0x7F (+NaN)
+    # and 0xFF (−NaN).
+    # c & 0x7F != 0x7F: c & 0x7F drops the sign bit and keeps the other 7. If
+    # those 7 bits are all ones, the code is NaN, so it's skipped. That leaves
+    # 254 finite codes, every possible scale value.
+    # uint8: these are raw bit patterns, not numbers. The test stores them as
+    # 8-bit unsigned integers, then jax.lax.bitcast_convert_type(...,
+    # jnp.float8_e4m3fn) reinterprets the same bits as e4m3 without changing
+    # them.
+    codes = np.array([c for c in range(256) if c & 0x7F != 0x7F], np.uint8)
+    num_blocks = k // block_size
+    w_scale = jax.lax.bitcast_convert_type(
+        jnp.asarray(np.resize(codes, (num_blocks, n))),
+        jnp.float8_e4m3fn,
+    )
+    rng = np.random.default_rng(0)
+    values = np.array(_E2M1_VALUES)
+    values = np.concatenate([values, -values])
+    w_q = jnp.asarray(rng.choice(values, (k, n)), jnp.float4_e2m1fn)
+    # `matmul_dtype = bf16``: the activation stays bf16 and isn't quantized.
+    # `WEIGHT_ONLY_SCALE_BEFORE``: the block size is 16, smaller than the MXU,
+    # and `x` isn't quantized.
+    cfg = dataclasses.replace(
+        _compute_config(
+            config.MatmulMode.WEIGHT_ONLY_SCALE_BEFORE,
+            jnp.bfloat16,
+            jnp.float4_e2m1fn,
+        ),
+        w_quant=spec.E4m3SubchannelQuantSpec(
+            block_size=block_size, is_replicated_scale=False
+        ),
+    )
+
+    # The identity reads out the dequantized weights. Each e2m1 x e4m3 product
+    # is exact in bf16, so the decode must match bit for bit.
+    x = jnp.eye(k, dtype=jnp.bfloat16)
+    # The kernel tile holds the scales packed: [num_blocks // 4, 4, n].
+    packed_scale = w_scale.reshape(num_blocks // 4, 4, n)
+    actual = compute.matmul(cfg, x, w_q, packed_scale, None)
+
+    expected = _reference(x, w_q, w_scale[:, None, :].astype(jnp.float32), None)
+    np.testing.assert_array_equal(np.asarray(actual, np.float32), expected)
+
+  @parameterized.product(
+      mode=[
+          config.MatmulMode.WEIGHT_ONLY_SCALE_BEFORE,
+          config.MatmulMode.WEIGHT_ONLY_SCALE_AFTER,
+          config.MatmulMode.QUANTIZED,
+      ],
+      has_bias=[False, True],
+  )
+  def test_global_scale_multiplies_output_before_bias(
+      self, mode: config.MatmulMode, has_bias: bool
+  ):
+    x, w, bias = _inputs(has_bias)
+    w_q, w_scale = _quantize_w(w, jnp.float8_e4m3fn, 128)
+    matmul_dtype = (
+        jnp.float8_e4m3fn
+        if mode == config.MatmulMode.QUANTIZED
+        else jnp.bfloat16
+    )
+    cfg = _compute_config(mode, matmul_dtype, jnp.float8_e4m3fn)
+    w_global_scale = jax.random.uniform(
+        jax.random.key(1), (1, _TILE_N), jnp.float32, 0.5, 2.0
+    )
+
+    actual = compute.matmul(
+        cfg, x, w_q, w_scale, bias, w_global_scale=w_global_scale
+    )
+
+    expected = compute.matmul(cfg, x, w_q, w_scale, None).astype(jnp.float32)
+    expected *= w_global_scale
+    if bias is not None:
+      expected += bias
+    helper_assert.assert_close(
+        actual.astype(jnp.float32), expected, rtol=2e-2, atol=2e-2
+    )
 
 
 if __name__ == "__main__":

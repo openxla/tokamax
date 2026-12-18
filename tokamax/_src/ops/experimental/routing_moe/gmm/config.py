@@ -647,28 +647,44 @@ class RoutingGmmConfig:
           f"tile_k2 ({self.plan.tile_k2}) must be a multiple of"
           f" {self.tpu_info.num_lanes}."
       )
-    w2_quant = self.spec.w2.quant
-    if w2_quant is not None:
-      if isinstance(w2_quant, tensor_spec.BlockScaledQuantSpec):
-        if self.num_k2 > 1:
-          raise NotImplementedError(
-              "k2 tiling is not supported with BlockScaledQuantSpec."
-          )
-      elif isinstance(w2_quant, tensor_spec.SubchannelQuantSpec):
-        sizes = (self.plan.tile_k2, w2_quant.block_size)
-        if max(sizes) % min(sizes) != 0:
-          raise ValueError(
-              f"tile_k2 ({self.plan.tile_k2}) and the w2 quantization block"
-              f" size ({w2_quant.block_size}) must divide one"
-              " another."
-          )
-      else:
-        raise NotImplementedError(
-            f"Fused w2 does not support {type(w2_quant).__name__}."
-        )
+    self._validate_w2_quant_tiling(size_k2)
     if self.plan.tile_n != self.spec.size_out_n:
       raise NotImplementedError(
           "N dim tiling is not supported when w2 is fused."
+      )
+
+  def _validate_w2_quant_tiling(self, size_k2: int) -> None:
+    """Validates the k2 tiling of the fused w2 against its quantization."""
+    assert self.spec.w2 is not None and self.plan.tile_k2 is not None
+    w2_quant = self.spec.w2.quant
+    if w2_quant is None:
+      return
+    if isinstance(w2_quant, tensor_spec.BlockScaledQuantSpec):
+      if self.num_k2 > 1:
+        raise NotImplementedError(
+            "k2 tiling is not supported with BlockScaledQuantSpec."
+        )
+    elif isinstance(w2_quant, tensor_spec.SubchannelQuantSpec):
+      sizes = (self.plan.tile_k2, w2_quant.block_size)
+      if max(sizes) % min(sizes) != 0:
+        raise ValueError(
+            f"tile_k2 ({self.plan.tile_k2}) and the w2 quantization block"
+            f" size ({w2_quant.block_size}) must divide one"
+            " another."
+        )
+      if not plan_lib.k2_slice_holds_whole_scale_words(
+          self.plan.tile_k2, size_k2, self.spec.w2
+      ):
+        num_blocks = max(1, self.plan.tile_k2 // w2_quant.block_size)
+        raise ValueError(
+            f"tile_k2 ({self.plan.tile_k2}) holds {num_blocks} scale"
+            " blocks per slice, which must be a multiple of"
+            f" {self.spec.w2.scale_packing} unless tile_k2 equals"
+            f" size_k2 ({size_k2})."
+        )
+    else:
+      raise NotImplementedError(
+          f"Fused w2 does not support {type(w2_quant).__name__}."
       )
 
   def _validate_n_tiling(self) -> None:

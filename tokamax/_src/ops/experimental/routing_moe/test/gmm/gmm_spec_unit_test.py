@@ -204,6 +204,118 @@ class SubchannelWeightWrapperTest(absltest.TestCase):
     )
     self.assertEqual(wrapped.spec.scale_shape, (4, 16, 1, 64))
 
+  def test_infers_unpacked_4d_e4m3_scale_as_subchannel(self):
+    # A [group, num_blocks, 1, out] scale holds one block per row whatever its
+    # dtype, so it is a plain subchannel scale, not a packed one.
+    weight = jnp.zeros((4, 512, 64), dtype=jnp.float8_e4m3fn)
+    scale = jnp.ones((4, 32, 1, 64), dtype=jnp.float8_e4m3fn)
+    wrapped = arg.SingleWeightWrapper.create(weight, scale)
+    self.assertEqual(
+        wrapped.spec.quant,
+        spec.SubchannelQuantSpec(block_size=16, is_replicated_scale=False),
+    )
+
+
+def _e4m3_weight_spec() -> spec.WeightSpec:
+  return spec.WeightSpec(
+      group_size=4,
+      in_size=512,
+      out_size=64,
+      dtype=jnp.dtype(jnp.float4_e2m1fn),
+      quant=spec.E4m3SubchannelQuantSpec(
+          block_size=16, is_replicated_scale=False
+      ),
+      has_bias=False,
+      fused_gate_up=False,
+  )
+
+
+class E4m3SubchannelWeightSpecTest(absltest.TestCase):
+
+  def test_scale_and_global_scale_shapes_and_dtypes(self):
+    w = _e4m3_weight_spec()
+    self.assertEqual(w.scale_dtype, jnp.dtype(jnp.float8_e4m3fn))
+    # 512 / 16 = 32 blocks, packed 4 per 32-bit word: [4, 32 // 4, 4, 64].
+    self.assertEqual(w.scale_shape, (4, 8, 4, 64))
+    self.assertTrue(w.has_global_scale)
+    self.assertEqual(w.global_scale_dtype, jnp.dtype(jnp.float32))
+    self.assertEqual(w.global_scale_shape, (4, 1, 64))
+
+  def test_other_quant_specs_have_no_global_scale(self):
+    self.assertFalse(_make_spec(8).w.has_global_scale)
+    self.assertFalse(_block_scaled_weight_spec().has_global_scale)
+
+  def test_rejects_num_blocks_not_multiple_of_packing(self):
+    # 48 / 16 = 3 blocks, which can't be packed 4 per 32-bit word.
+    with self.assertRaisesRegex(ValueError, r"num_blocks \(3\).*4"):
+      dataclasses.replace(_e4m3_weight_spec(), in_size=48)
+
+
+def _e2m1_weight() -> jax.Array:
+  return jnp.zeros((4, 512, 64), dtype=jnp.float4_e2m1fn)
+
+
+def _e4m3_scale() -> jax.Array:
+  return jnp.ones((4, 8, 4, 64), dtype=jnp.float8_e4m3fn)
+
+
+def _global_scale(shape: tuple[int, ...] = (4, 1, 64)) -> jax.Array:
+  return jnp.ones(shape, dtype=jnp.float32)
+
+
+class E4m3SubchannelWeightWrapperTest(absltest.TestCase):
+
+  def test_create_infers_spec_from_4d_e4m3_scale(self):
+    wrapped = arg.SingleWeightWrapper.create(
+        _e2m1_weight(), _e4m3_scale(), global_scale=_global_scale()
+    )
+    self.assertEqual(
+        wrapped.spec.quant,
+        spec.E4m3SubchannelQuantSpec(block_size=16, is_replicated_scale=False),
+    )
+    self.assertIsNotNone(wrapped.global_scale)
+
+  def test_rejects_e4m3_scale_without_global_scale(self):
+    with self.assertRaisesRegex(ValueError, "global scale"):
+      arg.SingleWeightWrapper.create(_e2m1_weight(), _e4m3_scale())
+
+  def test_rejects_global_scale_with_f32_subchannel_scale(self):
+    weight = jnp.zeros((4, 512, 64), dtype=jnp.float8_e4m3fn)
+    with self.assertRaisesRegex(ValueError, "global scale"):
+      arg.SingleWeightWrapper.create(
+          weight,
+          jnp.ones((4, 4, 1, 64), dtype=jnp.float32),
+          global_scale=_global_scale(),
+      )
+
+  def test_rejects_global_scale_with_wrong_shape(self):
+    with self.assertRaisesRegex(ValueError, r"\(4, 1, 64\).*\(4, 64\)"):
+      arg.SingleWeightWrapper.create(
+          _e2m1_weight(), _e4m3_scale(), global_scale=_global_scale((4, 64))
+      )
+
+  def test_rejects_global_scale_with_wrong_dtype(self):
+    with self.assertRaisesRegex(ValueError, "float32.*bfloat16"):
+      arg.SingleWeightWrapper.create(
+          _e2m1_weight(),
+          _e4m3_scale(),
+          global_scale=jnp.ones((4, 1, 64), dtype=jnp.bfloat16),
+      )
+
+  def test_rejects_non_e4m3_scale_with_explicit_quant(self):
+    # If the caller says "these are NVFP4 weights"
+    # (quant=E4m3SubchannelQuantSpec(...)), the scale has to be e4m3.
+    quant = spec.E4m3SubchannelQuantSpec(
+        block_size=16, is_replicated_scale=False
+    )
+    with self.assertRaisesRegex(ValueError, "float8_e4m3fn.*float32"):
+      arg.SingleWeightWrapper.create(
+          _e2m1_weight(),
+          jnp.ones((4, 8, 4, 64), dtype=jnp.float32),
+          global_scale=_global_scale(),
+          quant=quant,
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

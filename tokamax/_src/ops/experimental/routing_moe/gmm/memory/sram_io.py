@@ -1031,10 +1031,12 @@ class PipelineBlockSpecs:
     assert w_spec.quant is not None
     match w_spec.quant:
       case spec_lib.SubchannelQuantSpec(block_size=block_size):
-        # A per-channel scale (one block over the full K) also covers a k2
-        # slice of w2 that is smaller than the block.
+        # [group, num_blocks // packing, packing, out] scales. A per-channel
+        # scale (one block over the full K) also covers a k2 slice of w2 that
+        # is smaller than the block.
         num_blocks = max(1, tile_k // block_size)
-        block_shape = (None, num_blocks, 1, tile_n)
+        packing = w_spec.scale_packing
+        block_shape = (None, num_blocks // packing, packing, tile_n)
         index_map = functools.partial(
             self.index_map_provider.scale_index, is_w2=is_w2
         )
@@ -1070,6 +1072,18 @@ class PipelineBlockSpecs:
     block_shape = (None, 1, tile_n)
     return pl.BlockSpec(
         block_shape=block_shape,
+        index_map=functools.partial(
+            self.index_map_provider.bias_index, is_w2=is_w2
+        ),
+        memory_space=pltpu.VMEM,
+    )
+
+  def get_global_scale_spec(
+      self, tile_n: int, *, is_w2: bool = False
+  ) -> pl.BlockSpec:
+    """Returns the BlockSpec for a `[group, 1, out]` global scale."""
+    return pl.BlockSpec(
+        block_shape=(None, 1, tile_n),
         index_map=functools.partial(
             self.index_map_provider.bias_index, is_w2=is_w2
         ),
@@ -1136,7 +1150,10 @@ class PipelineInputs[T]:
     assert isinstance(self.w, data_ref.SingleWeightRef)
     if cfg.contiguous_fused_w:
       w_fused = data_ref.ContiguousFusedWeightRef(
-          weight=self.w.weight, scale=self.w.scale, bias=self.w.bias
+          weight=self.w.weight,
+          scale=self.w.scale,
+          bias=self.w.bias,
+          global_scale=self.w.global_scale,
       )
       return dataclasses.replace(self, w=w_fused)
     n = cfg.spec.w.out_size // 2
@@ -1191,12 +1208,28 @@ def _make_weight_bref(
         use_lookahead=cfg.plan.weight_lookahead,
         grid_rank=4,
     )
+  global_scale_bref = None
+  if w_spec.has_global_scale:
+    assert w_hbm_ref.global_scale is not None
+    global_scale_bref = pltpu.BufferedRef.input(
+        spec=block_specs.get_global_scale_spec(dma_tile_n, is_w2=is_w2),
+        dtype_or_type=w_hbm_ref.global_scale.dtype,
+        buffer_count=cfg.plan.num_w_buffers,
+        use_lookahead=cfg.plan.weight_lookahead,
+        grid_rank=4,
+    )
   if contiguous_fused:
     return data_ref.ContiguousFusedWeightRef(
-        weight=weight_bref, scale=scale_bref, bias=bias_bref
+        weight=weight_bref,
+        scale=scale_bref,
+        bias=bias_bref,
+        global_scale=global_scale_bref,
     )
   w_bref = data_ref.SingleWeightRef(
-      weight=weight_bref, scale=scale_bref, bias=bias_bref
+      weight=weight_bref,
+      scale=scale_bref,
+      bias=bias_bref,
+      global_scale=global_scale_bref,
   )
   if fuse_act:
     return data_ref.FusedWeightRef(gate=w_bref, up=w_bref)

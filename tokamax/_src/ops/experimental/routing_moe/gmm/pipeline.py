@@ -47,11 +47,20 @@ def _matmul(
   weight = reg_io.load_weight(w_ref)
   weight_scale = weight_bias = None
   if w_spec.has_scale:
-    weight_scale = reg_io.load_weight_scale(w_ref)
+    weight_scale = reg_io.load_weight_scale(w_ref, compute_cfg.matmul_mode)
   if apply_bias and w_spec.has_bias:
     weight_bias = reg_io.load_weight_bias(w_ref)
+  weight_global_scale = None
+  if w_spec.has_global_scale:
+    weight_global_scale = reg_io.load_weight_global_scale(w_ref)
   return compute.matmul(
-      compute_cfg, act, weight, weight_scale, weight_bias, act_scale
+      compute_cfg,
+      act,
+      weight,
+      weight_scale,
+      weight_bias,
+      act_scale,
+      w_global_scale=weight_global_scale,
   )
 
 

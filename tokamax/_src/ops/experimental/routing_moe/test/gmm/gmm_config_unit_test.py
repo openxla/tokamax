@@ -53,6 +53,7 @@ def _make_config(
     with_w2: bool = False,
     routed: bool = True,
     top_k: int = 10,
+    e4m3_scale: bool = False,
 ) -> gmm_config.RoutingGmmConfig:
   """Builds a RoutingGmmConfig for a 512-expert, top-`top_k` MoE layer."""
   num_experts, ep_size = 512, 4
@@ -65,11 +66,14 @@ def _make_config(
       quant=None,
   )
   w_quant = None
-  if quantize_w:
-    w_quant = spec.SubchannelQuantSpec(
-        block_size=w_q_block_size, is_replicated_scale=False
-    )
   w_dtype = jnp.dtype(jnp.float8_e4m3fn) if quantize_w else resolved_x_dtype
+  if quantize_w:
+    quant_cls = (
+        spec.E4m3SubchannelQuantSpec if e4m3_scale else spec.SubchannelQuantSpec
+    )
+    w_quant = quant_cls(block_size=w_q_block_size, is_replicated_scale=False)
+    if e4m3_scale:
+      w_dtype = jnp.dtype(jnp.float4_e2m1fn)
   w = spec.WeightSpec(
       group_size=num_experts // ep_size,
       in_size=size_k,
@@ -395,6 +399,26 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         with_w2=with_w2,
     )
     self.assertEqual(cfg.contiguous_fused_w, expected)
+
+  def test_explicit_tile_k2_must_hold_whole_e4m3_scale_words(self):
+    def make(tile_k2: int) -> gmm_config.RoutingGmmConfig:
+      # k2 = 1024 has 16 blocks of 64 rows, packed 4 per 32-bit word.
+      return _make_config(
+          8,
+          gmm_plan.RoutingGmmPlan(tile_k2=tile_k2, fuse_up_and_down=True),
+          size_n=2048,
+          w_q_block_size=64,
+          fuse_act="silu",
+          with_w2=True,
+          e4m3_scale=True,
+      )
+
+    self.assertEqual(make(256).plan.tile_k2, 256)
+    # 128 / 64 = 2 blocks per slice, not a multiple of 4.
+    with self.assertRaisesRegex(
+        ValueError, r"tile_k2 \(128\) holds 2 .* multiple of 4"
+    ):
+      make(128)
 
   def _block_scaled_fixture(self):
     if not block_scaled.is_available():

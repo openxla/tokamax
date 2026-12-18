@@ -67,6 +67,25 @@ def _make_x_spec(
   )
 
 
+def _make_routing_specs(
+    routed_rows: int,
+    *,
+    with_gather: bool,
+    with_scatter: bool,
+    remote_scatter: bool,
+) -> tuple[spec.RoutingSpec | None, spec.RoutingSpec | None]:
+  """Builds the gather and scatter routing specs of `_make_spec`."""
+  gather = scatter = None
+  if with_gather:
+    gather = spec.RoutingSpec(num_indices=routed_rows, remote_axis=None)
+  if with_scatter:
+    scatter = spec.RoutingSpec(
+        num_indices=routed_rows,
+        remote_axis=("ep",) if remote_scatter else None,
+    )
+  return gather, scatter
+
+
 def _make_spec(
     num_tokens: int,
     *,
@@ -91,6 +110,7 @@ def _make_spec(
     fused_gate_up: bool | None = None,
     prequantized_x: bool = False,
     size_out_m_override: int | None = None,
+    e4m3_scale: bool = False,
 ) -> gmm_spec_lib.RoutingGmmSpec:
   """Builds a RoutingGmmSpec, by default for a 512-expert, top-10 MoE layer."""
   if with_down:
@@ -117,7 +137,12 @@ def _make_spec(
   ) -> spec.WeightSpec:
     quant = None
     if quantized:
-      quant = spec.SubchannelQuantSpec(
+      quant_cls = (
+          spec.E4m3SubchannelQuantSpec
+          if e4m3_scale
+          else spec.SubchannelQuantSpec
+      )
+      quant = quant_cls(
           block_size=w_q_block_size or in_size // num_w_q_blocks,
           is_replicated_scale=False,
       )
@@ -137,13 +162,12 @@ def _make_spec(
   w2 = weight_spec(size_n // 2, size_k) if with_down else None
   gather = scatter = None
   if routed:
-    if with_gather:
-      gather = spec.RoutingSpec(num_indices=routed_rows, remote_axis=None)
-    if with_scatter:
-      scatter = spec.RoutingSpec(
-          num_indices=routed_rows,
-          remote_axis=("ep",) if remote_scatter else None,
-      )
+    gather, scatter = _make_routing_specs(
+        routed_rows,
+        with_gather=with_gather,
+        with_scatter=with_scatter,
+        remote_scatter=remote_scatter,
+    )
   return gmm_spec_lib.RoutingGmmSpec(
       x=x,
       w=w,
@@ -1742,6 +1766,97 @@ class VmemEstimateTest(parameterized.TestCase):
         + block_scaled.activation_scale_vmem_bytes(tile_m, k)
         for w, k in weights
     )
+    self.assertEqual(estimate(True) - estimate(False), expected)
+
+
+class E4m3SubchannelPlanTest(parameterized.TestCase):
+  """Checks the planner for e4m3 block scales (nvfp4) with a global scale."""
+
+  @parameterized.named_parameters(
+      # 64 blocks: slices of 64, 32, 16 or 8 blocks are whole packed words.
+      dict(
+          testcase_name="whole_scale_words",
+          size_k2=1024,
+          block_size=16,
+          expected=[1024, 512, 256, 128],
+      ),
+      # 48 blocks: slices of 48, 24, 16 or 8 blocks.
+      dict(
+          testcase_name="whole_scale_words_768",
+          size_k2=768,
+          block_size=16,
+          expected=[768, 384, 256, 128],
+      ),
+      # 8 blocks: slices of 256 or 128 rows hold 2 or 1 blocks, not a whole
+      # packed word of 4.
+      dict(
+          testcase_name="fewer_than_four_blocks_per_slice",
+          size_k2=1024,
+          block_size=128,
+          expected=[1024, 512],
+      ),
+  )
+  def test_tile_k2_candidates(
+      self, size_k2: int, block_size: int, expected: list[int]
+  ):
+    # The w2 matmul goes over k2. The kernel can split k2 into slices of tile_k2
+    # rows and load one slice at a time. The existing rules for a slice:
+    # - it divides k2 evenly and it is a multiple of 128.
+    # New rule: each slice also loads its own block scales, which are packed 4
+    # blocks per 32-bit word ([num_blocks // 4, 4, out]). A slice must hold a
+    # multiple of 4 blocks, unless it is the whole k2 dim.
+    w2 = _make_spec(
+        8,
+        with_down=True,
+        size_k2=size_k2,
+        w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+        w_q_block_size=block_size,
+        e4m3_scale=True,
+    ).w2
+    assert w2 is not None
+    self.assertEqual(
+        gmm_plan._tile_k2_candidates(size_k2, w2, _tpu_info()), expected
+    )
+
+  def test_vmem_estimate_charges_e4m3_scales_and_global_scale(self):
+    num_w_buffers = 3
+
+    def make_spec(e4m3_scale: bool) -> gmm_spec_lib.RoutingGmmSpec:
+      return _make_spec(
+          8,
+          with_down=True,
+          w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+          w_q_block_size=16,
+          e4m3_scale=e4m3_scale,
+      )
+
+    def estimate(e4m3_scale: bool) -> int:
+      gmm_spec = make_spec(e4m3_scale)
+      return gmm_plan._vmem_estimate(
+          x=gmm_spec.x,
+          w=gmm_spec.w,
+          w2=gmm_spec.w2,
+          is_fused_act=gmm_spec.is_fused_act,
+          matmul_dtype=gmm_spec.x.dtype,
+          acc_dtype=jnp.dtype(jnp.bfloat16),
+          out_dtype=gmm_spec.x.dtype,
+          tile_m=128,
+          tile_k=gmm_spec.size_k,
+          tile_k2=gmm_spec.size_k2,
+          tile_n=gmm_spec.size_out_n,
+          num_xo_buffers=2,
+          num_w_buffers=num_w_buffers,
+          tpu_info=_tpu_info(),
+      )
+
+    # Per weight buffer, each block scale drops from 4 bytes (f32) to 1 byte
+    # (e4m3), and each output column adds a 4-byte global scale.
+    gmm_spec = make_spec(e4m3_scale=True)
+    expected = 0
+    for w in (gmm_spec.w, gmm_spec.w2):
+      assert w is not None
+      num_blocks = w.in_size // 16
+      expected += num_w_buffers * w.out_size * (num_blocks * (1 - 4) + 4)
     self.assertEqual(estimate(True) - estimate(False), expected)
 
 

@@ -902,6 +902,102 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         atol=5e-2,
     )
 
+  def _nvfp4_case(self) -> gmm_test_lib.GmmCase:
+    """Returns a case with NVFP4 w1 and w2 and per-channel global scales."""
+    shape = helper_shapes.MoEShape(
+        "nvfp4",
+        num_experts=8,
+        top_k=2,
+        hidden_size=2048,
+        intermediate_size=1024,
+    )
+    case_spec = helper_cases.Case("nvfp4_256", shape, num_tokens=256)
+    helper_util.check_gmm_supported(
+        case_spec, w_dtype=jnp.float4_e2m1fn, weight_only=True
+    )
+    case = gmm_test_lib.GmmCase.make_case(case_spec)
+
+    def nvfp4(
+        w: arg.SingleWeightWrapper[jax.Array], fused_gate_up: bool
+    ) -> arg.SingleWeightWrapper[jax.Array]:
+      q, scale, global_scale = helper_inputs.nvfp4_quantize(w.weight)
+      return arg.SingleWeightWrapper.create(
+          q, scale, global_scale=global_scale, fused_gate_up=fused_gate_up
+      )
+
+    return dataclasses.replace(
+        case, w1=nvfp4(case.w1, True), w2=nvfp4(case.w2, False)
+    )
+
+  @parameterized.named_parameters(
+      # One N tile over the whole output: gate and up weights are fetched
+      # together.
+      dict(testcase_name="contiguous_gate_up", tile_n=1024),
+      # Four N tiles: gate and up weights are fetched as separate tiles.
+      dict(testcase_name="split_gate_up", tile_n=256),
+  )
+  def test_nvfp4_e4m3_scale_gather_gmm(self, tile_n: int):
+    case = self._nvfp4_case()
+    routing = case.routing
+    kwargs = dict(
+        gather=routing.gather, fuse_act="silu", **routing.kernel_kwargs
+    )
+    actual = kernel.routing_gmm(
+        case.x_compact,
+        case.w1,
+        custom_plan=gmm_plan.RoutingGmmPlan(tile_n=tile_n),
+        **kwargs,
+    )
+    expected = helper_reference.reference_routing_gmm(
+        case.x_compact, case.w1, **kwargs
+    )
+    rows = routing.sorted_rows
+    helper_assert.assert_close(
+        gmm_test_lib.to_large_layout(actual)[rows],
+        gmm_test_lib.to_large_layout(expected)[rows],
+        rtol=5e-2,
+        atol=5e-2,
+    )
+
+  @parameterized.named_parameters(
+      # Fused with the whole k2 dim in one slice.
+      dict(testcase_name="fused", fuse_up_and_down=True, tile_k2=1024),
+      # Two separate gmm calls; k2 is not tiled.
+      dict(testcase_name="unfused", fuse_up_and_down=False, tile_k2=None),
+      # Two k2 slices of 32 block scale rows each.
+      dict(testcase_name="split_k2", fuse_up_and_down=True, tile_k2=512),
+  )
+  def test_nvfp4_e4m3_scale_gather_gmm_gmm_scatter(
+      self, fuse_up_and_down: bool, tile_k2: int | None
+  ):
+    case = self._nvfp4_case()
+    routing = case.routing
+    kwargs = dict(
+        w2=case.w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        **routing.kernel_kwargs,
+    )
+    actual = kernel.routing_gmm(
+        case.x_compact,
+        case.w1,
+        custom_plan=gmm_plan.RoutingGmmPlan(
+            fuse_up_and_down=fuse_up_and_down, tile_k2=tile_k2
+        ),
+        **kwargs,
+    )
+    expected = helper_reference.reference_routing_gmm(
+        case.x_compact, case.w1, **kwargs
+    )
+    rows = routing.scattered_rows
+    helper_assert.assert_close(
+        gmm_test_lib.to_large_layout(actual)[rows],
+        gmm_test_lib.to_large_layout(expected)[rows],
+        rtol=5e-2,
+        atol=5e-2,
+    )
+
   @parameterized.product(
       case_spec=(
           helper_cases.DECODE_1,

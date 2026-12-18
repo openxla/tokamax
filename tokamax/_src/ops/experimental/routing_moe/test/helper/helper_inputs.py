@@ -287,6 +287,37 @@ def sub_channel_quantize(
   return jnp.concat(w_lst, axis=1), jnp.concat(scale_lst, axis=1)[:, :, None]
 
 
+def nvfp4_quantize(
+    w: jax.Array, block_size: int = 16
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Quantizes `[group, k, n]` `w` to NVFP4 along k.
+
+  Args:
+    w: Weights to quantize.
+    block_size: Number of k rows sharing one block scale.
+
+  Returns:
+    `(q, scale, global_scale)`: `float4_e2m1fn` `[group, k, n]` values,
+    `float8_e4m3fn` `[group, k // block_size, n]` block scales and a float32
+    `[group, 1, n]` per-output-channel global scale, with
+    `x ~= q * scale * global_scale`.
+  """
+  e2m1_max = float(jnp.finfo(jnp.float4_e2m1fn).max)
+  e4m3_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
+  group, k, n = w.shape
+  w = w.astype(jnp.float32)
+  global_scale = jnp.abs(w).max(axis=1, keepdims=True) / (e2m1_max * e4m3_max)
+  global_scale = jnp.where(global_scale == 0, 1.0, global_scale)
+  blocks = w.reshape(group, k // block_size, block_size, n)
+  scale = jnp.abs(blocks).max(axis=2) / e2m1_max / global_scale
+  scale = scale.astype(jnp.float8_e4m3fn)
+  full_scale = scale.astype(jnp.float32)[:, :, None] * global_scale[:, None]
+  full_scale = jnp.where(full_scale == 0, 1.0, full_scale)
+  q = (blocks / full_scale).astype(jnp.float4_e2m1fn).reshape(group, k, n)
+  packing = layout_util.get_packing(jnp.dtype(jnp.float8_e4m3fn))
+  return q, scale.reshape(group, -1, packing, n), global_scale
+
+
 @jax.jit(static_argnames=("quant_dtype", "k_shards"))
 def block_scaled_quantize(
     x: jax.Array,

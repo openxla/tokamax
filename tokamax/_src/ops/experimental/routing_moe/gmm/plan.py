@@ -652,6 +652,44 @@ def _tile_m_candidates(
   return sorted(candidates, reverse=True)
 
 
+def k2_slice_holds_whole_scale_words(
+    tile_k2: int, size_k2: int, w2: tensor_spec.WeightSpec
+) -> bool:
+  """Whether a k2 slice holds whole packed subchannel scale words.
+
+  A slice that covers all of k2 always does.
+
+  Args:
+    tile_k2: Size of the k2 slice.
+    size_k2: Full k2 size.
+    w2: Spec of w2, which must use subchannel quantization.
+
+  Returns:
+    Whether the slice holds whole packed scale words.
+  """
+  assert isinstance(w2.quant, tensor_spec.SubchannelQuantSpec)
+  if tile_k2 == size_k2:
+    return True
+  # A slice narrower than a block still loads one block's scale.
+  num_blocks = max(1, tile_k2 // w2.quant.block_size)
+  return num_blocks % w2.scale_packing == 0
+
+
+def _tile_k2_fits_w2_quant(
+    tile_k2: int, size_k2: int, w2: tensor_spec.WeightSpec
+) -> bool:
+  """Whether a k2 slice of `tile_k2` is compatible with w2's quantization."""
+  if w2.quant is None:
+    return True
+  if not isinstance(w2.quant, tensor_spec.SubchannelQuantSpec):
+    return False
+  sizes = (tile_k2, w2.quant.block_size)
+  if max(sizes) % min(sizes) != 0:
+    return False
+  # A slice must hold whole packed scale words unless it covers all of k2.
+  return k2_slice_holds_whole_scale_words(tile_k2, size_k2, w2)
+
+
 def _tile_k2_candidates(
     size_k2: int,
     w2: tensor_spec.WeightSpec,
@@ -665,13 +703,8 @@ def _tile_k2_candidates(
     tile_k2 = size_k2 // num_k2_tiles
     if tile_k2 % tpu_info.num_lanes != 0:
       continue
-    if w2.quant is not None:
-      if not isinstance(w2.quant, tensor_spec.SubchannelQuantSpec):
-        continue
-      sizes = (tile_k2, w2.quant.block_size)
-      if max(sizes) % min(sizes) != 0:
-        continue
-    candidates.append(tile_k2)
+    if _tile_k2_fits_w2_quant(tile_k2, size_k2, w2):
+      candidates.append(tile_k2)
   return candidates
 
 
@@ -1342,9 +1375,12 @@ def _matmul_vmem_bytes(
       pass
     case tensor_spec.SubchannelQuantSpec(block_size=block_size):
       num_blocks = pl.cdiv(k_tile, block_size)
+      scale_bytes = jnp.dtype(weight.scale_dtype).itemsize
       scale_vmem = (
-          num_w_refs * num_w_buffers * num_blocks * n_tile * bytes_per_fp32
+          num_w_refs * num_w_buffers * num_blocks * n_tile * scale_bytes
       )
+      if weight.has_global_scale:
+        scale_vmem += num_w_refs * num_w_buffers * n_tile * bytes_per_fp32
     case tensor_spec.BlockScaledQuantSpec():
       scale_vmem = (
           num_w_refs

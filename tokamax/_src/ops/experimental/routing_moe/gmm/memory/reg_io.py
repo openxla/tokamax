@@ -117,8 +117,29 @@ def load_weight(w_ref: data_ref.WeightRef[hijax.TransformedRef]) -> jax.Array:
       raise TypeError(f"Unsupported weight ref: {type(w_ref)}")
 
 
+def _upcast_subchannel_scale(
+    scale: jax.Array, matmul_mode: config.MatmulMode
+) -> jax.Array:
+  """Upcasts subchannel scales to f32 so the gate/up interleave is free.
+
+  Interleaving 128-lane chunks only moves whole vregs in a 32-bit layout.
+  Block-scaled scales are returned as is.
+
+  Args:
+    scale: Weight scale tile.
+    matmul_mode: Matmul mode that consumes the scale.
+
+  Returns:
+    The scale.
+  """
+  if matmul_mode != config.MatmulMode.BLOCK_SCALED:
+    return scale.astype(jnp.float32)
+  return scale
+
+
 def load_weight_scale(
     w_ref: data_ref.WeightRef[hijax.TransformedRef],
+    matmul_mode: config.MatmulMode,
 ) -> jax.Array:
   """Loads expert weight scales into VREG, interleaving fused lanes."""
   match w_ref:
@@ -127,11 +148,16 @@ def load_weight_scale(
       return scale[...]
     case data_ref.FusedWeightRef(gate=gate, up=up):
       assert gate.scale is not None and up.scale is not None
-      return layout_util.large_interleave_lane(gate.scale[...], up.scale[...])
+      return layout_util.large_interleave_lane(
+          _upcast_subchannel_scale(gate.scale[...], matmul_mode),
+          _upcast_subchannel_scale(up.scale[...], matmul_mode),
+      )
     case data_ref.ContiguousFusedWeightRef(scale=scale):
       assert scale is not None
       # Split along last axis: subchannel scales are 3D, block scales are 2D.
-      s_gate, s_up = jnp.split(scale[...], 2, axis=-1)
+      s_gate, s_up = jnp.split(
+          _upcast_subchannel_scale(scale[...], matmul_mode), 2, axis=-1
+      )
       return layout_util.large_interleave_lane(s_gate, s_up)
     case _:
       raise TypeError(f"Unsupported weight ref: {type(w_ref)}")
@@ -152,6 +178,27 @@ def load_weight_bias(
       assert bias is not None
       b_gate, b_up = jnp.split(bias[...], 2, axis=1)
       return layout_util.large_interleave_lane(b_gate, b_up)
+    case _:
+      raise TypeError(f"Unsupported weight ref: {type(w_ref)}")
+
+
+def load_weight_global_scale(
+    w_ref: data_ref.WeightRef[hijax.TransformedRef],
+) -> jax.Array:
+  """Loads an expert `[1, out]` global scale tile, interleaving fused lanes."""
+  match w_ref:
+    case data_ref.SingleWeightRef(global_scale=global_scale):
+      assert global_scale is not None
+      return global_scale[...]
+    case data_ref.FusedWeightRef(gate=gate, up=up):
+      assert gate.global_scale is not None and up.global_scale is not None
+      return layout_util.large_interleave_lane(
+          gate.global_scale[...], up.global_scale[...]
+      )
+    case data_ref.ContiguousFusedWeightRef(global_scale=global_scale):
+      assert global_scale is not None
+      g_gate, g_up = jnp.split(global_scale[...], 2, axis=1)
+      return layout_util.large_interleave_lane(g_gate, g_up)
     case _:
       raise TypeError(f"Unsupported weight ref: {type(w_ref)}")
 

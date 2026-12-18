@@ -29,11 +29,13 @@ class SingleWeightRef[T]:
     weight: Expert weight tensor, BlockSpec, BufferedRef, or VMEM ref.
     scale: Optional quantization scale reference, or None when unquantized.
     bias: Optional bias reference, or None when unbiased.
+    global_scale: Optional `[group, 1, out]` global scale reference, or None.
   """
 
   weight: T
   scale: T | None
   bias: T | None
+  global_scale: T | None = None
 
 
 @jax.tree_util.register_dataclass
@@ -59,11 +61,13 @@ class ContiguousFusedWeightRef[T]:
     weight: Concatenated `[gate | up]` weight reference.
     scale: Optional concatenated quantization scale reference, or None.
     bias: Optional concatenated bias reference, or None.
+    global_scale: Optional concatenated global scale reference, or None.
   """
 
   weight: T
   scale: T | None
   bias: T | None
+  global_scale: T | None = None
 
 
 type WeightRef[T] = (
