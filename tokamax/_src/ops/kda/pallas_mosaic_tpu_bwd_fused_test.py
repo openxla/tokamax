@@ -282,3 +282,79 @@ def test_local_backward_clears_unwritten_chunks(dtype):
     assert np.isfinite(values).all()
     mask = live[..., None] if grad.ndim == 4 else live
     np.testing.assert_array_equal(np.asarray(jnp.where(mask, 0, grad)), 0)
+
+def test_compact_tiling_reserves_aligned_segment_ids(monkeypatch):
+  from tokamax._src.ops.kda import compact_backward as kernel
+
+  # 2 batches x 9 chunks x 64 tokens pad to 2 x 16 x 128 int32s.
+  monkeypatch.setattr(
+      kernel, "_bwd_mega_scratch_shapes", lambda **kw: (kw["CHUNK_BATCH"], {})
+  )
+  monkeypatch.setattr(kernel, "_bwd_mega_vmem_bytes", lambda cb, _: cb * 2000)
+  kwargs = dict(
+      H=8, K=128, V=128, NT=9, BT=64, dtypes={}, chunk_batch=3,
+      mini_batch=8, vmem_limit_bytes=24 * 1024,
+  )
+  assert kernel._select_bwd_mega_tiling(B=1, **kwargs) == (8, 3)
+  assert kernel._select_bwd_mega_tiling(B=2, **kwargs) == (8, 1)
+
+
+@pytest.mark.parametrize("labels", [(1, 1, 1), (1, 2, 2)])
+def test_wy_terminal_gate_ignores_trailing_padding(labels):
+  from tokamax._src.ops.kda.compact_backward_math import compute_wy_backward
+
+  def run(pad):
+    ids = jnp.array([labels + (0,) * pad], jnp.int32)
+    t = ids.shape[1]
+    x = jnp.broadcast_to((ids > 0)[..., None], (1, t, 4)).astype(jnp.float32)
+    h = jnp.ones((1, 4, 4), jnp.float32)
+    g = jnp.where(ids[..., None] > 0, -jnp.cumsum(x, axis=1), -200.0)
+    result = compute_wy_backward(
+        x, x, x, x, h, h, x, x, g, x[..., 0], jnp.eye(t)[None],
+        0.5, None, segment_ids=ids,
+    )
+    return tuple(a[:, :3] for a in result[:5])
+
+  for actual, expected in zip(run(2), run(0), strict=True):
+    assert jnp.isfinite(actual).all()
+    assert jnp.array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("layout", ["short", "inplace", "permuted"])
+def test_backward_dispatch_respects_forward_tape(layout):
+  # Configure forward and VJP independently to exercise the residual ABI.
+  args, _ = forward_tests._inputs(jnp.float32, False)
+  xs = args[:5]
+  ids = jnp.array([[1] * 17 + [2] * 79 + [0] * 32], jnp.int32)
+  options = dict(
+      scale=128**-0.5, initial_state=None, output_final_state=False,
+      use_qk_l2norm=False, use_gate_in_kernel=False, per_channel_gate=True,
+      chunk_size=64, segment_ids=None if layout == "short" else ids,
+      max_num_segments=None if layout == "short" else 2, lower_bound=None,
+      a_log=None, delta_time_bias=None, context_parallel_metadata=None,
+      return_residuals=True,
+  )
+  op = mosaic.PallasMosaicTpuKimiDeltaAttention()
+  if layout == "permuted":
+    order = jnp.roll(jnp.arange(128)[None], 23, axis=1)
+    options["_packing_order"] = jnp.stack([order, jnp.argsort(order, axis=1)])
+  out, tape = op._fwd(*xs, config=mosaic.Config(), **options)
+  if layout == "inplace":
+    assert tape.cu_seqlens is None and tape.segment_ids is not None
+  if layout == "permuted":
+    assert tape.token_unpermute is not None and tape.cu_seqlens is not None
+  dout = jax.random.normal(jax.random.key(42), out[0].shape)
+  if layout == "short":
+    # A 128-token padded tape with only 65 public cotangents.
+    dout = dout[:, :, :65]
+    xs = tuple(x[:, :, :65] for x in xs)
+  results = []
+  for fuse in (False, True):
+    cfg = mosaic.Config(
+        fuse_backward=fuse, packed_backward=fuse, packed_gradients=fuse
+    )
+    grads, _ = op.vjp._fwd(tape, out, (dout, None), *xs, config=cfg, **options)
+    results.append(grads)
+    for name, x in zip(("query", "key", "value", "gate", "beta"), xs):
+      assert grads[name].shape == x.shape
+  forward_tests._assert_close(results[1], results[0], tolerance=1e-5)

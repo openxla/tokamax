@@ -132,7 +132,12 @@ def compute_wy_backward(
   if segment_ids is not None:
     valid = segment_ids != 0
     first_fragment = valid & (segment_ids == segment_ids[..., :1])
-    last_fragment = valid & (segment_ids == segment_ids[..., -1:])
+    pos = jnp.arange(BT, dtype=jnp.int32)
+    last_pos = jnp.max(jnp.where(valid, pos, -1), axis=-1, keepdims=True)
+    last_id = jnp.max(
+        jnp.where(pos == last_pos, segment_ids, 0), axis=-1, keepdims=True
+    )
+    last_fragment = valid & (segment_ids == last_id)
     dq_acc = dq_acc * first_fragment.astype(dq_acc.dtype)[..., None]
     b_dw = b_dw * first_fragment.astype(b_dw.dtype)[..., None]
     dk_acc = dk_acc * last_fragment.astype(dk_acc.dtype)[..., None]
@@ -145,19 +150,21 @@ def compute_wy_backward(
   db_acc = (b_dvb * bv).sum(axis=2)
 
   g_exp = jnp.exp2(bg)
-  g_exp_last = g_exp[:, BT - 1, :]
-  state_b_dgk = (bh * dh).sum(axis=2) * g_exp_last
+  if segment_ids is None:
+    terminal_g = bg[:, -1:, :]
+    kg_exp = terminal_g - bg
+  else:
+    from tokamax._src.ops.kda.compact_segments import segmented_suffix_last
+
+    terminal_g = segmented_suffix_last(bg, segment_ids)
+    kg_exp = jnp.where(segment_ids[..., None] != 0, terminal_g - bg, 0.0)
+  state_b_dgk = (bh * dh).sum(axis=2) * jnp.exp2(terminal_g[:, 0, :])
   if segment_ids is not None:
-    # h enters at the first fragment while dh leaves from the final fragment.
-    # They belong to the same recurrence only when both chunk edges have the
-    # same non-padding segment ID. Keep the local k*dk term below unchanged.
-    same_edge_segment = (segment_ids[:, 0] != 0) & (
-        segment_ids[:, 0] == segment_ids[:, BT - 1]
-    )
-    state_b_dgk = jnp.where(same_edge_segment[:, None], state_b_dgk, 0.0)
+    same_edge = (last_id != 0) & (segment_ids[:, :1] == last_id)
+    state_b_dgk = jnp.where(same_edge, state_b_dgk, 0.0)
   b_dgk = state_b_dgk
   dq_acc = dq_acc * g_exp
-  dk_acc = dk_acc * jnp.exp2(bg[:, BT - 1 : BT, :] - bg)
+  dk_acc = dk_acc * jnp.exp2(kg_exp)
 
   gb = g_exp * bb[:, :, None]
   kg_local = bk * g_exp
@@ -178,7 +185,13 @@ def compute_wy_backward(
   kdk = bk * dk_acc
   b_dgk = b_dgk + kdk.sum(axis=1)
   dg_acc = bq * dq_acc - kdk + kg_local * dkgb * bb[:, :, None]
-  if not return_b_dgk:
+  if segment_ids is not None and mask_last is None:
+    # The deferred intra epilogue always writes the physical last row.
+    # Place the terminal gate contribution here for padded segments.
+    terminal = pos[None, :, None] == last_pos[..., None]
+    dg_acc = dg_acc + jnp.where(terminal, b_dgk[:, None, :], 0.0)
+    b_dgk = None
+  elif not return_b_dgk:
     if mask_last is None:
       idx = jnp.arange(BT, dtype=jnp.int32)
       mask_last = (idx == BT - 1).astype(jnp.float32)

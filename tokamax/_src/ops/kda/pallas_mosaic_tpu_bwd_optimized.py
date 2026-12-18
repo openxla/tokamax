@@ -1136,6 +1136,9 @@ def chunk_kda_bwd_custom(
         token_order=residuals.token_order,
     )
     cu_seqlens_bwd = aligned_cu
+  elif do.shape[2] < q.shape[2]:
+    T_orig = do.shape[2]
+    do = jnp.pad(do, ((0, 0), (0, 0), (0, q.shape[2] - T_orig), (0, 0)))
 
   if (
       context_parallel_metadata is not None
@@ -1494,52 +1497,31 @@ def chunk_kda_bwd_custom(
 
   cu_seqlens = original_cu_seqlens
   if cu_seqlens is not None:
-    if packed_gradients and not _cp_active:
-      # Gate reductions and normalization are complete. Casting commutes with
-      # token selection and reduces the compactor's input/output traffic.
-      dq = compact_output(dq.astype(q.dtype), cu_seqlens, aligned_cu, T_orig)
-      dk = compact_output(dk.astype(k.dtype), cu_seqlens, aligned_cu, T_orig)
-      dv = compact_output(dv.astype(v.dtype), cu_seqlens, aligned_cu, T_orig)
-      dg = compact_output(
-          dg.astype(g_dtype_marker.dtype), cu_seqlens, aligned_cu, T_orig
-      )
-    else:
-      dq = _unalign_output(
-          dq,
-          cu_seqlens,
-          aligned_cu,
-          T_orig,
+    def restore(x, *, feature=True):
+      if (
+          feature and packed_gradients and not _cp_active
+          and residuals.token_unpermute is None
+      ):
+        return compact_output(
+            x, cu_seqlens, aligned_cu, T_orig, zero_guard=residuals.padding_guard
+        )
+      return _unalign_output(
+          x, cu_seqlens, aligned_cu, T_orig,
           token_order=residuals.token_unpermute,
+          zero_guard=residuals.padding_guard,
       )
-      dk = _unalign_output(
-          dk,
-          cu_seqlens,
-          aligned_cu,
-          T_orig,
-          token_order=residuals.token_unpermute,
-      )
-      dv = _unalign_output(
-          dv,
-          cu_seqlens,
-          aligned_cu,
-          T_orig,
-          token_order=residuals.token_unpermute,
-      )
-      dg = _unalign_output(
-          dg,
-          cu_seqlens,
-          aligned_cu,
-          T_orig,
-          token_order=residuals.token_unpermute,
-      )
-    # Scalar beta uses the existing gather, matching the source migration.
-    db = _unalign_output(
-        db,
-        cu_seqlens,
-        aligned_cu,
-        T_orig,
-        token_order=residuals.token_unpermute,
-    )
+
+    dq = restore(dq.astype(q.dtype))
+    dk = restore(dk.astype(k.dtype))
+    dv = restore(dv.astype(v.dtype))
+    dg = restore(dg.astype(g_dtype_marker.dtype))
+    db = restore(db.astype(beta.dtype), feature=False)
+  elif T_orig is not None:
+    dq = dq[:, :, :T_orig, :]
+    dk = dk[:, :, :T_orig, :]
+    dv = dv[:, :, :T_orig, :]
+    dg = dg[:, :, :T_orig, :]
+    db = db[:, :, :T_orig]
 
   if dh0 is not None and dh0.ndim == 4 and has_initial_state:
     dh0 = dh0[:, None]

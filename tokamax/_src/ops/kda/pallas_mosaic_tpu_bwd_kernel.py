@@ -3801,8 +3801,16 @@ def chunk_kda_bwd_custom(
     Float[Array, "H V"] | None,
 ]:
   """Runs the full KDA backward pipeline from forward residuals."""
+  # A separately configured VJP may receive the default in-place tape.
+  # Only the staged implementation handles its per-token segment masks.
+  inplace_tape = (
+      residuals.cu_seqlens is None
+      and residuals.aligned_segment_ids is None
+      and residuals.segment_ids is not None
+  )
   if (
-      not two_pass_bf16
+      not inplace_tape
+      and not two_pass_bf16
       and per_channel_gate
       and chunk_size == 64
       and residuals.q_raw is None

@@ -150,8 +150,6 @@ class KdaBenchmark(parameterized.TestCase):
               fuse_backward=implementation
               in (
                   "mosaic_fused",
-                  "mosaic_packed_inputs",
-                  "mosaic_packed_outputs",
                   "mosaic_packed_backward",
                   "mosaic_packed_gradients",
                   "mosaic_remat",

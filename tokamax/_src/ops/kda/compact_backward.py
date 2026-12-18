@@ -183,6 +183,7 @@ def _bwd_mega_vmem_bytes(state, backward) -> int:
 
 def _select_bwd_mega_tiling(
   *,
+  B,
   H,
   K,
   V,
@@ -218,7 +219,9 @@ def _select_bwd_mega_tiling(
   budget = min(vmem_limit_bytes, KDA_BWD_SCOPED_VMEM_LIMIT_BYTES)
   # Scratch refs are only a lower bound on the compiled live set. Reserve
   # 12.5% for layout conversions, FP32 intermediates and compiler spill slots.
-  scratch_budget = budget * 7 // 8
+  # The int32 [B, NT, BT] ID tile is live alongside the scoped scratch.
+  ids_bytes = B * align_up(NT, 8) * align_up(BT, 128) * jnp.dtype(jnp.int32).itemsize
+  scratch_budget = budget * 7 // 8 - ids_bytes
   for MB in head_groups:
     if H % MB or (MB != H and MB % 8):
       continue
@@ -651,7 +654,7 @@ def _bwd_mega_kernel(
                 segment_rows == segment_rows[:, :1]
               )
               last_fragment = valid_rows & (
-                segment_rows == segment_rows[:, -1:]
+                segment_rows == last_segment_id
               )
             else:
               g_exp_last = jnp.exp2(bg[:, BT - 1, :])
@@ -699,7 +702,7 @@ def _bwd_mega_kernel(
             dh_next = dh * g_exp_last[:, :, None]
             if segment_math:
               same_edge_segment = (segment_tile[0] != 0) & (
-                segment_tile[0] == segment_tile[BT - 1]
+                segment_tile[0] == last_segment_id
               )
               dh_next = jnp.where(
                 same_edge_segment, dh_next, jnp.zeros_like(dh_next)
@@ -1056,6 +1059,7 @@ def chunk_kda_bwd_fusion(
     get_tpu_config().vmem_limit_bytes, KDA_BWD_SCOPED_VMEM_LIMIT_BYTES
   )
   MB, chunk_batch = _select_bwd_mega_tiling(
+    B=B,
     H=H,
     K=K,
     V=V,

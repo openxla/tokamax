@@ -1375,6 +1375,7 @@ class PallasMosaicTpuKimiDeltaAttentionVjp(
     packed_inputs = None
     if (
         config.packed_backward
+        and residuals.token_order is None
         and config.fuse_backward
         and (use_saved_state or config.fuse_rematerialization)
         and residuals.cu_seqlens is not None
