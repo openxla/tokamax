@@ -77,17 +77,17 @@ class RoutingMoEPlan:
   gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None
   pack_plan: pack_plan_lib.InputPackPlan | None = None
   combine_plan: combine_plan_lib.OutputReducePlan | None = None
-  # Minimum per-shard tokens to auto-enable quantized activation all-gather.
-  quant_gather_min_local_tokens: int | None = None
+  # Minimum global tokens to auto-enable quantized activation all-gather.
+  quant_gather_min_global_tokens: int | None = None
 
   def __post_init__(self) -> None:
     if (
-        self.quant_gather_min_local_tokens is not None
-        and self.quant_gather_min_local_tokens < 0
+        self.quant_gather_min_global_tokens is not None
+        and self.quant_gather_min_global_tokens < 0
     ):
       raise ValueError(
-          "quant_gather_min_local_tokens must be non-negative, got"
-          f" {self.quant_gather_min_local_tokens}."
+          "quant_gather_min_global_tokens must be non-negative, got"
+          f" {self.quant_gather_min_global_tokens}."
       )
 
 
@@ -98,15 +98,15 @@ def _should_use_quant_gather(
     tpu_info: extended_tpu_info.ExtendedTpuInfo | None,
 ) -> jnp.dtype | None:
   """Returns quantized `gather_format` dtype when auto-enabled, else None."""
-  min_local_tokens = (
-      256
-      if plan.quant_gather_min_local_tokens is None
-      else plan.quant_gather_min_local_tokens
+  min_global_tokens = (
+      1024
+      if plan.quant_gather_min_global_tokens is None
+      else plan.quant_gather_min_global_tokens
   )
   if (
       tpu_info is None
       or spec.num_gather_shards <= 1
-      or spec.local_num_tokens < min_local_tokens
+      or spec.num_tokens < min_global_tokens
       or spec.x.dtype != jnp.bfloat16
   ):
     return None
@@ -138,7 +138,7 @@ def _should_use_quant_gather(
 
 @dataclass_util.resolves_from(
     RoutingMoEPlan,
-    dropped=("quant_gather_min_local_tokens",),
+    dropped=("quant_gather_min_global_tokens",),
 )
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class ResolvedMoEPlan:

@@ -181,12 +181,21 @@ class MoEAotUnitTest(parameterized.TestCase):
   @parameterized.named_parameters(
       dict(
           testcase_name="prefill_auto_fp8_gather",
+          topology_name="tpu7x=2x2x1",
           local_num_tokens=256,
           hidden=1024,
           expected_hlo_dtype="f8e4m3fn",
       ),
       dict(
+          testcase_name="large_ep_auto_fp8_gather",
+          topology_name="tpu7x=2x2x4",
+          local_num_tokens=32,
+          hidden=1024,
+          expected_hlo_dtype="f8e4m3fn",
+      ),
+      dict(
           testcase_name="decode_stays_bf16_gather",
+          topology_name="tpu7x=2x2x1",
           local_num_tokens=64,
           hidden=1024,
           expected_hlo_dtype="bf16",
@@ -195,6 +204,7 @@ class MoEAotUnitTest(parameterized.TestCase):
   def test_routing_moe_auto_fp8_gather_aot(
       self,
       *,
+      topology_name: str,
       local_num_tokens: int,
       hidden: int,
       expected_hlo_dtype: str,
@@ -210,7 +220,7 @@ class MoEAotUnitTest(parameterized.TestCase):
         w1_scale,
         w2_scale,
     ) = self._make_ep_aot_inputs(
-        topology_name="tpu7x=2x2x1",
+        topology_name=topology_name,
         local_num_tokens=local_num_tokens,
         hidden=hidden,
     )
