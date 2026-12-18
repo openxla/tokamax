@@ -121,23 +121,40 @@ def _combine_arrivals(
     """
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
-    mirror_sublanes, tile_m = arrival_scales.shape
     hidden = lane_blocks * lanes
-    # A gather clamps an out-of-range index to the last one; a DMA does not,
-    # and a sublane index clamped on its own would pair the last sublane with
-    # the wrong lane. Neither position is ever negative.
     rows = jnp.minimum(pos, recv_rows - 1)
-    scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
-    if use_sc:
-        # The mirror is row-major [sublanes, tile_m], so the flat position is
-        # the mirror position itself.
-        row_scales = sc_routing.sc_gather_scales(arrival_scales, scl)
+    # BF16 carries unquantized rows with unit scales (arrival_scales is None),
+    # skipping the scale-mirror gather (XLA or SparseCore) and scalar multiply.
+    if arrival_scales is not None:
+        if mirror_pos is None:
+            raise ValueError(
+                "mirror_pos is required when arrival_scales is provided"
+            )
+        mirror_sublanes, tile_m = arrival_scales.shape
+        # A gather clamps an out-of-range index to the last one; a DMA does not,
+        # and a sublane index clamped on its own would pair the last sublane with
+        # the wrong lane. Neither position is ever negative.
+        scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
+        if use_sc:
+            # The mirror is row-major [sublanes, tile_m], so the flat position is
+            # the mirror position itself.
+            row_scales = sc_routing.sc_gather_scales(arrival_scales, scl)
+        else:
+            shift = pow2_shift(tile_m, "the mirror's lane count")
+            row_scales = arrival_scales[
+                jnp.right_shift(scl, shift), scl & (tile_m - 1)
+            ]
+        coef = row_scales * topk_weights.astype(jnp.float32)
     else:
-        shift = pow2_shift(tile_m, "the mirror's lane count")
-        row_scales = arrival_scales[
-            jnp.right_shift(scl, shift), scl & (tile_m - 1)
-        ]
-    coef = row_scales * topk_weights.astype(jnp.float32)
+        if jnp.dtype(arrivals.dtype) not in (
+            jnp.dtype(jnp.bfloat16),
+            jnp.dtype(jnp.float16),
+            jnp.dtype(jnp.float32),
+        ):
+            raise ValueError(
+                f"arrival_scales is required for wire dtype {arrivals.dtype}"
+            )
+        coef = topk_weights.astype(jnp.float32)
     if combine_step_tokens(t_local):
         combine = build_combine_kernel(
             t_local=t_local,
@@ -778,13 +795,14 @@ def fused_ep_moe_v2(
                 routing.arrival_row, (me * t_local, 0), (t_local, topk)
             )
         )
-        mirror_pos = (
-            routing.mirror_pos
-            if sharded_plan
-            else lax.dynamic_slice(
+        if arrival_scales is None:
+            mirror_pos = None
+        elif sharded_plan:
+            mirror_pos = routing.mirror_pos
+        else:
+            mirror_pos = lax.dynamic_slice(
                 routing.mirror_row, (me * t_local, 0), (t_local, topk)
             )
-        )
         combined = _combine_arrivals(
             arrivals,
             arrival_scales,
