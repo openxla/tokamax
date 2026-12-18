@@ -18,12 +18,13 @@
 import dataclasses
 import functools
 import math
-from typing import Literal, Sequence
+from typing import Literal, Sequence, overload
 import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import jaxtyping as jt
+from tokamax._src import precision as precision_lib
 
 Array = jt.Array
 Integer = jt.Integer
@@ -138,6 +139,7 @@ def _calculate_fwd_vmem_bytes(
     dtype: jnp.dtype = jnp.float32,  # pyrefly: ignore[bad-function-definition]
     *,
     w_dtype: jax.typing.DTypeLike | None = None,
+    precision: jax.lax.PrecisionLike = None,
 ) -> int:
   """Calculates VMEM memory usage in bytes for the forward kernel."""
   x_dtype_bytes = _effective_vmem_dtype(dtype).itemsize
@@ -145,6 +147,17 @@ def _calculate_fwd_vmem_bytes(
       dtype if w_dtype is None else w_dtype
   ).itemsize
   h_alloc = 1 << (h_block_size - 1).bit_length()
+  tpu_precision = _resolve_tpu_precision(precision)
+  # Multi-pass contraction (bf16x3 / fp32) activates only when at least one
+  # operand is float32 and spills extra f32 operand/split tiles to VMEM.
+  if tpu_precision == jax.lax.Precision.DEFAULT or (
+      x_dtype_bytes < 4 and w_dtype_bytes < 4
+  ):
+    precision_bytes = 0
+  elif tpu_precision == jax.lax.Precision.HIGH:
+    precision_bytes = (b_block_size * h_alloc + h_alloc * v_block_size) * 4
+  else:
+    precision_bytes = 2 * (b_block_size * h_alloc + h_alloc * v_block_size) * 4
   return (
       # x tile (B, H) in input dtype (double buffered for pallas_call input)
       2 * b_block_size * h_alloc * x_dtype_bytes
@@ -157,6 +170,7 @@ def _calculate_fwd_vmem_bytes(
       # 4 simultaneous (B, V) float32 buffers (16 bytes/elem):
       # xw_tiled, labels_one_hot, diff = xw_tiled - max, and exp(diff).
       + 4 * b_block_size * v_block_size * 4
+      + precision_bytes
   )
 
 
@@ -174,6 +188,8 @@ def _calculate_bwd_vmem_bytes(
     *,
     w_dtype: jax.typing.DTypeLike | None = None,
     single_w_h1: bool = False,
+    compute_w_grad: bool = True,
+    precision: jax.lax.PrecisionLike = None,
 ) -> int:
   """Calculates VMEM memory usage in bytes for the backward kernel."""
   x_dtype_bytes = _effective_vmem_dtype(dtype).itemsize
@@ -197,6 +213,25 @@ def _calculate_bwd_vmem_bytes(
     x_grad_bytes = grad_bytes
     w_in_bytes = 4 * w_dtype_bytes
     xw_scratch_slots = 3
+  w_grad_bytes = grad_bytes if compute_w_grad else 0
+  tpu_precision = _resolve_tpu_precision(precision)
+  # In backward, s (B, V) is always float32, so multi-pass contractions
+  # activate even for bf16 x/w (Mosaic upcasts bf16 operands to f32) and
+  # HIGHEST (bf16x6 / fp32) spills software-split f32 operand tiles to VMEM.
+  if tpu_precision == jax.lax.Precision.DEFAULT:
+    precision_bytes = 0
+  elif tpu_precision == jax.lax.Precision.HIGH:
+    precision_bytes = (
+        b_block_size * v_block_size * 4
+        + (4 - x_dtype_bytes) * b_block_size * h_alloc
+        + (4 - w_dtype_bytes) * h_alloc * v_block_size
+    )
+  else:
+    precision_bytes = (
+        2 * b_block_size * v_block_size
+        + h_alloc * v_block_size
+        + b_block_size * h_alloc
+    ) * 4
   return (
       # (B, H) shapes:
       # x tile (B, H) in input dtype (double buff for in_specs: 2 * dt)
@@ -211,11 +246,12 @@ def _calculate_bwd_vmem_bytes(
       # w tiles (1 or 2 double-buffered in_specs tiles)
       # + w_grad tile accumulator (H, V) in float32 (total_buffers * 4B)
       # + dot_general intermediate result in accumulate_w_grad (float32: 4B)
-      + h_alloc * v_block_size * (w_in_bytes + grad_bytes)
+      + h_alloc * v_block_size * (w_in_bytes + w_grad_bytes)
       # (B, V) shapes:
       # explicit xw_scratch_ref buffers (1 slot when single_w_h1, else 2)
       # + 1 simultaneous float32 stack buffer during compute_s.
       + xw_scratch_slots * b_block_size * v_block_size * 4
+      + precision_bytes
       # Compiler stack, descriptor, and 2D layout alignment padding (~384KB)
       + 384 * 1024
   )
@@ -252,6 +288,8 @@ def _get_heuristic_config(
     w_dtype: jax.typing.DTypeLike | None = None,
     vmem_limit_bytes: int | None = None,
     buffer_count: tuple[int, int] | int = (2, 2),
+    compute_w_grad: bool = True,
+    precision: jax.lax.PrecisionLike = None,
 ) -> Config:
   """Calculates heuristic config based on VMEM size, dtype, and divisibility."""
   x_dtype = _effective_vmem_dtype(dtype)
@@ -272,6 +310,8 @@ def _get_heuristic_config(
           w_dtype=eff_w_dtype,
           buffer_count=buffer_count,
           single_w_h1=_is_single_w_h1(h_dim, h, tpu_info.generation),
+          compute_w_grad=compute_w_grad,
+          precision=precision,
       )
     return _calculate_fwd_vmem_bytes(
         b,
@@ -279,6 +319,7 @@ def _get_heuristic_config(
         v,
         dtype=x_dtype,  # pyrefly: ignore[bad-argument-type]
         w_dtype=eff_w_dtype,
+        precision=precision,
     )
 
   # 1. Choose b_block_size and h_block_size.
@@ -391,6 +432,7 @@ def get_heuristic_fwd_config(
     vmem_limit_bytes: int | None = None,
     *,
     w_dtype: jax.typing.DTypeLike | None = None,
+    precision: jax.lax.PrecisionLike = None,
 ) -> Config:
   """Returns heuristic config for forward pass based on VMEM size and dtype."""
   x_dtype = _effective_vmem_dtype(dtype)
@@ -403,6 +445,7 @@ def get_heuristic_fwd_config(
       dtype=x_dtype,  # pyrefly: ignore[bad-argument-type]
       w_dtype=eff_w_dtype,
       vmem_limit_bytes=vmem_limit_bytes,
+      precision=precision,
   )
   if vmem_limit_bytes is None:
     bt, ht, vt = _select_effective_fwd_blocks(
@@ -414,6 +457,7 @@ def get_heuristic_fwd_config(
         b_block_size=cfg.b_block_size,
         h_block_size=cfg.h_block_size,
         v_block_size=cfg.v_block_size,
+        precision=precision,
     )
     vmem_cap = _get_vmem_limit_bytes(fraction=0.95)
     if (
@@ -423,6 +467,7 @@ def get_heuristic_fwd_config(
             vt,
             dtype=x_dtype,  # pyrefly: ignore[bad-argument-type]
             w_dtype=eff_w_dtype,
+            precision=precision,
         )
         <= vmem_cap
     ):
@@ -439,6 +484,8 @@ def get_heuristic_bwd_config(
     buffer_count: tuple[int, int] | int = (2, 2),
     *,
     w_dtype: jax.typing.DTypeLike | None = None,
+    compute_w_grad: bool = True,
+    precision: jax.lax.PrecisionLike = None,
 ) -> Config:
   """Returns heuristic config for backward pass based on VMEM size and dtype."""
   x_dtype = _effective_vmem_dtype(dtype)
@@ -452,6 +499,8 @@ def get_heuristic_bwd_config(
       w_dtype=eff_w_dtype,
       vmem_limit_bytes=vmem_limit_bytes,
       buffer_count=buffer_count,
+      compute_w_grad=compute_w_grad,
+      precision=precision,
   )
   if vmem_limit_bytes is None:
     bt, ht, vt = _select_effective_bwd_blocks(
@@ -464,6 +513,8 @@ def get_heuristic_bwd_config(
         h_block_size=cfg.h_block_size,
         v_block_size=cfg.v_block_size,
         buffer_count=cfg.buffer_count,
+        compute_w_grad=compute_w_grad,
+        precision=precision,
     )
     tpu_info = pltpu.get_tpu_info()
     vmem_cap = _get_vmem_limit_bytes(fraction=0.95)
@@ -477,6 +528,8 @@ def get_heuristic_bwd_config(
             w_dtype=eff_w_dtype,
             buffer_count=buffer_count,
             single_w_h1=single_w_h1,
+            compute_w_grad=compute_w_grad,
+            precision=precision,
         )
         <= vmem_cap
     ):
@@ -531,6 +584,7 @@ def _select_effective_fwd_blocks(
     b_block_size: int,
     h_block_size: int,
     v_block_size: int,
+    precision: jax.lax.PrecisionLike = None,
 ) -> tuple[int, int, int]:
   """Selects VMEM-derived forward block sizes for large-vocabulary inputs."""
   tpu_info = pltpu.get_tpu_info()
@@ -570,6 +624,7 @@ def _select_effective_fwd_blocks(
           v,
           dtype=x_vmem_dtype,  # pyrefly: ignore[bad-argument-type]
           w_dtype=w_vmem_dtype,
+          precision=precision,
       ),
       int(0.88 * ref_vmem),
       num_lanes,
@@ -604,6 +659,8 @@ def _select_effective_bwd_blocks(
     h_block_size: int,
     v_block_size: int,
     buffer_count: tuple[int, int] | int,
+    compute_w_grad: bool = True,
+    precision: jax.lax.PrecisionLike = None,
 ) -> tuple[int, int, int]:
   """Selects VMEM-derived backward block sizes for large-vocabulary inputs."""
   tpu_info = pltpu.get_tpu_info()
@@ -649,6 +706,8 @@ def _select_effective_bwd_blocks(
             w_dtype=w_vmem_dtype,
             buffer_count=buffer_count,
             single_w_h1=fused,
+            compute_w_grad=compute_w_grad,
+            precision=precision,
         ),
         limit_bytes,
         num_lanes,
@@ -817,6 +876,88 @@ def _read_masked_w(
   return w_val
 
 
+def _resolve_tpu_precision(
+    precision: jax.lax.PrecisionLike,
+) -> jax.lax.Precision:
+  """Resolves a PrecisionLike to a TPU MXU precision tier."""
+  # TODO: Pallas-MTPU doesn't support `DotAlgorithmPreset`.
+  canon = precision_lib.canonicalize_precision(precision)
+  # DotAlgorithm is a NamedTuple (a tuple subclass), so reject it before
+  # unpacking a 2-tuple of Precision values.
+  if isinstance(canon, jax.lax.DotAlgorithm):
+    raise NotImplementedError(
+        f"Precision {precision!r} is not supported by the Pallas Mosaic TPU"
+        " linear softmax cross-entropy kernel."
+    )
+  if isinstance(canon, tuple):
+    p0, p1 = canon
+    if p0 != p1:
+      raise NotImplementedError(
+          f"Mismatched operand precisions are not supported on TPU: {canon}"
+      )
+    return p0
+  match canon:
+    case (
+        jax.lax.DotAlgorithmPreset.DEFAULT
+        | jax.lax.DotAlgorithmPreset.BF16_BF16_F32
+    ):
+      return jax.lax.Precision.DEFAULT
+    case jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3:
+      return jax.lax.Precision.HIGH
+    case (
+        jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X6
+        | jax.lax.DotAlgorithmPreset.F32_F32_F32
+    ):
+      return jax.lax.Precision.HIGHEST
+    case _:
+      raise NotImplementedError(
+          f"Precision {precision!r} is not supported by the Pallas Mosaic TPU"
+          " linear softmax cross-entropy kernel."
+      )
+
+
+def _dot_general(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    dimension_numbers: jax.lax.DotDimensionNumbers,
+    *,
+    precision: jax.lax.Precision,
+    preferred_element_type: jax.typing.DTypeLike,
+) -> jax.Array:
+  """Executes `jax.lax.dot_general` with Mosaic TPU precision compatibility.
+
+  Mosaic's multi-pass contraction (`bf16x3` / `fp32`) in `LowerToLLO` requires
+  both operands to be `float32`. Older JAX releases (e.g. 0.12.x) do not yet
+  strip `precision` for `bf16 x bf16` matmuls or upcast mixed `bf16` operands
+  in the Pallas Mosaic lowering rule, so handle both here.
+
+  Args:
+    lhs: Left-hand matrix operand.
+    rhs: Right-hand matrix operand.
+    dimension_numbers: Contraction and batch dimension numbers.
+    precision: Resolved TPU MXU precision tier.
+    preferred_element_type: Preferred accumulation/output dtype.
+
+  Returns:
+    Result of `jax.lax.dot_general`.
+  """
+  if precision != jax.lax.Precision.DEFAULT:
+    if lhs.dtype != jnp.float32 and rhs.dtype != jnp.float32:
+      precision = jax.lax.Precision.DEFAULT
+    else:
+      if lhs.dtype == jnp.bfloat16:
+        lhs = lhs.astype(jnp.float32)
+      if rhs.dtype == jnp.bfloat16:
+        rhs = rhs.astype(jnp.float32)
+  return jax.lax.dot_general(
+      lhs,
+      rhs,
+      dimension_numbers=dimension_numbers,
+      precision=precision,
+      preferred_element_type=preferred_element_type,
+  )
+
+
 @jax.named_scope("calculate_xw_tiled")
 def calculate_xw_tiled(
     x_ref,
@@ -831,6 +972,7 @@ def calculate_xw_tiled(
     h_dim,
     v_dim,
     preferred_element_type: jnp.dtype,
+    precision: jax.lax.Precision = jax.lax.Precision.DEFAULT,
 ):
   """Calculates xw_tiled += x@w for forward/backward kernel common logic."""
   b_block_size, h_block_size, v_block_size = (
@@ -863,10 +1005,11 @@ def calculate_xw_tiled(
   )
 
   if num_h_blocks == 1:
-    xw_tiled[...] = jax.lax.dot_general(
+    xw_tiled[...] = _dot_general(
         x_val,
         w_val,
         dimension_numbers=(((1,), (0,)), ((), ())),
+        precision=precision,
         preferred_element_type=preferred_element_type,
     )
   else:
@@ -875,10 +1018,11 @@ def calculate_xw_tiled(
     def zero_xw():
       xw_tiled[...] = jnp.zeros_like(xw_tiled)
 
-    xw_tiled[...] += jax.lax.dot_general(
+    xw_tiled[...] += _dot_general(
         x_val,
         w_val,
         dimension_numbers=(((1,), (0,)), ((), ())),
+        precision=precision,
         preferred_element_type=preferred_element_type,
     )
 
@@ -975,6 +1119,7 @@ def linear_softmax_cross_entropy_loss_bwd_cost_estimate(
     w: Real[Array, "H V"] | jax.ShapeDtypeStruct,
     lse: Real[Array, "B"] | jax.ShapeDtypeStruct,
     out_type: Sequence[jax.ShapeDtypeStruct] | None = None,
+    compute_w_grad: bool = True,
 ) -> pl.CostEstimate:
   """Calculates the theoretical hardware cost estimate for the backward pass kernel.
 
@@ -998,13 +1143,13 @@ def linear_softmax_cross_entropy_loss_bwd_cost_estimate(
     3. Weight Gradient Matrix Multiplication (W_grad = X^T @ S):
        - Transposed activations X^T: (H, B), Softmax derivatives S: (B, V)
        - Output W_grad: (H, V)
-       - Matmul FLOPs: 2 * B * H * V.
+       - Matmul FLOPs: 2 * B * H * V (omitted when compute_w_grad is False).
     4. Activation Gradient Matrix Multiplication (X_grad = S @ W^T):
        - Softmax derivatives S: (B, V), Transposed weights W^T: (V, H)
        - Output X_grad: (B, H)
        - Matmul FLOPs: 2 * B * H * V.
 
-    Total FLOPs = 6 * B * H * V + 3 * B * V.
+    Total FLOPs = (6 if compute_w_grad else 4) * B * H * V + 3 * B * V.
 
   Transcendental Operations Breakdown:
     - Exponentiation (exp) in softmax probabilities: B * V ops.
@@ -1020,7 +1165,8 @@ def linear_softmax_cross_entropy_loss_bwd_cost_estimate(
     - Outputs written to HBM:
       - Activation gradients x_grad: (num_cores * B_aligned * H_aligned) or (B *
       H) * 4 bytes
-      - Weight gradients w_grad: (H_aligned * V_aligned) * 4 bytes
+      - Weight gradients w_grad: (H_aligned * V_aligned) * 4 bytes (omitted
+      when compute_w_grad is False)
     Total Bytes Accessed = sum(input_bytes) + sum(output_bytes).
 
   Args:
@@ -1031,6 +1177,7 @@ def linear_softmax_cross_entropy_loss_bwd_cost_estimate(
     lse: Forward log-sum-exp tensor or ShapeDtypeStruct with shape (B,).
     out_type: Optional sequence of output ShapeDtypeStructs for x_grad and
       w_grad.
+    compute_w_grad: Whether weight gradients are computed.
 
   Returns:
     A `pl.CostEstimate` object containing flops, transcendentals, and
@@ -1040,7 +1187,7 @@ def linear_softmax_cross_entropy_loss_bwd_cost_estimate(
   h_dim = x.shape[1]
   v_dim = w.shape[1]
 
-  matmul_flops = 3 * (2 * b_dim * h_dim * v_dim)
+  matmul_flops = (3 if compute_w_grad else 2) * (2 * b_dim * h_dim * v_dim)
   softmax_flops = 3 * b_dim * v_dim
   total_flops = matmul_flops + softmax_flops
 
@@ -1051,7 +1198,9 @@ def linear_softmax_cross_entropy_loss_bwd_cost_estimate(
   if out_type is not None:
     output_bytes = sum(_bytes(t) for t in out_type)
   else:
-    output_bytes = (b_dim * h_dim + h_dim * v_dim) * 4
+    output_bytes = (
+        b_dim * h_dim + (h_dim * v_dim if compute_w_grad else 0)
+    ) * 4
 
   return pl.CostEstimate(
       flops=int(total_flops),
@@ -1072,6 +1221,7 @@ def linear_softmax_cross_entropy_loss_forward_pallas_kernel(
     b_block_size: int,
     h_block_size: int,
     v_block_size: int,
+    precision: jax.lax.PrecisionLike = None,
 ) -> tuple[Real[Scalar, ""] | Real[Array, "B"], Real[Array, "B"]]:
   """Pallas kernel for the forward pass of Linear Softmax Cross-Entropy Loss.
 
@@ -1096,10 +1246,19 @@ def linear_softmax_cross_entropy_loss_forward_pallas_kernel(
     b_block_size: Block size for batch dimension.
     h_block_size: Block size for hidden dimension.
     v_block_size: Block size for vocabulary dimension.
+    precision: Precision used for matrix multiplications. If `None`, uses
+      `jax.config.jax_default_matmul_precision` if set, or
+      `jax.lax.Precision.DEFAULT` otherwise.
 
   Returns:
     A tuple of (loss, lse).
   """
+  tpu_precision = _resolve_tpu_precision(precision)
+  prec_suffix = (
+      ""
+      if tpu_precision == jax.lax.Precision.DEFAULT
+      else f"_{tpu_precision.name.lower()}"
+  )
   b_dim = x.shape[0]
   num_b_blocks = math.ceil(b_dim / b_block_size)
   num_h_blocks = math.ceil(h_dim / h_block_size)
@@ -1152,7 +1311,10 @@ def linear_softmax_cross_entropy_loss_forward_pallas_kernel(
           disable_bounds_checks=True,
       ),
       cost_estimate=cost_estimate,
-      name=f"lce_fwd_bt_{b_block_size}_ht_{h_block_size}_vt_{v_block_size}",
+      name=(
+          f"lce_fwd_bt_{b_block_size}_ht_{h_block_size}_vt_{v_block_size}"
+          f"{prec_suffix}"
+      ),
   )
   def fwd_kernel(
       x_hbm_ref,
@@ -1200,6 +1362,7 @@ def linear_softmax_cross_entropy_loss_forward_pallas_kernel(
             h_dim=h_dim,
             v_dim=v_dim,
             preferred_element_type=preferred_element_type,
+            precision=tpu_precision,
         )
 
         @pl.when(h_index == num_h_blocks - 1)
@@ -1384,6 +1547,7 @@ def linear_softmax_cross_entropy_loss_forward_pallas_kernel(
         "v_block_size",
         "reduction",
         "preferred_element_type",
+        "precision",
     ],
 )
 def linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
@@ -1396,6 +1560,7 @@ def linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
     v_block_size: int = 2048,
     reduction: Literal["sum", "mean", "none"] = "sum",
     preferred_element_type: jnp.dtype = jnp.float32,  # pyrefly: ignore[bad-function-definition]
+    precision: jax.lax.PrecisionLike = None,
 ) -> tuple[Real[Scalar, ""] | Real[Array, "B"], Real[Array, "B"]]:
   """The pallas kernel implementation of linear softmax cross-entropy loss.
 
@@ -1415,6 +1580,10 @@ def linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
     v_block_size: The vocabulary block size.
     reduction: The reduction method ("sum", "mean" or "none") for the loss
       accumulation.
+    preferred_element_type: Preferred element type for computation.
+    precision: Precision used for matrix multiplications. If `None`, uses
+      `jax.config.jax_default_matmul_precision` if set, or
+      `jax.lax.Precision.DEFAULT` otherwise.
 
   Returns:
     The loss in scalar and the log-sum-exp of the used for backward pass.
@@ -1457,8 +1626,78 @@ def linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
       b_block_size=b_block_size,
       h_block_size=h_block_size,
       v_block_size=v_block_size,
+      precision=precision,
   )
   return loss, lse
+
+
+@overload
+def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
+    dout: Real[Array, "B"] | Real[Array, "1"],
+    x: Real[Array, "B H"],
+    labels: Integer[Array, "B"],
+    w: Real[Array, "H V"],
+    lse: Real[Array, "B"],
+    *,
+    b_dim: int,
+    h_dim: int,
+    v_dim: int,
+    preferred_element_type: jnp.dtype,
+    b_block_size: int,
+    h_block_size: int,
+    v_block_size: int,
+    buffer_count: tuple[int, int] | int = ...,
+    dout_is_scalar: bool = ...,
+    compute_w_grad: Literal[True] = ...,
+    precision: jax.lax.PrecisionLike = ...,
+) -> tuple[Real[Array, "B H"], Real[Array, "H V"]]:
+  ...
+
+
+@overload
+def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
+    dout: Real[Array, "B"] | Real[Array, "1"],
+    x: Real[Array, "B H"],
+    labels: Integer[Array, "B"],
+    w: Real[Array, "H V"],
+    lse: Real[Array, "B"],
+    *,
+    b_dim: int,
+    h_dim: int,
+    v_dim: int,
+    preferred_element_type: jnp.dtype,
+    b_block_size: int,
+    h_block_size: int,
+    v_block_size: int,
+    buffer_count: tuple[int, int] | int = ...,
+    dout_is_scalar: bool = ...,
+    compute_w_grad: Literal[False],
+    precision: jax.lax.PrecisionLike = ...,
+) -> Real[Array, "B H"]:
+  ...
+
+
+@overload
+def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
+    dout: Real[Array, "B"] | Real[Array, "1"],
+    x: Real[Array, "B H"],
+    labels: Integer[Array, "B"],
+    w: Real[Array, "H V"],
+    lse: Real[Array, "B"],
+    *,
+    b_dim: int,
+    h_dim: int,
+    v_dim: int,
+    preferred_element_type: jnp.dtype,
+    b_block_size: int,
+    h_block_size: int,
+    v_block_size: int,
+    buffer_count: tuple[int, int] | int = ...,
+    dout_is_scalar: bool = ...,
+    compute_w_grad: bool = ...,
+    precision: jax.lax.PrecisionLike = ...,
+) -> tuple[Real[Array, "B H"], Real[Array, "H V"]] | Real[Array, "B H"]:
+  ...
 
 
 def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
@@ -1477,7 +1716,9 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
     v_block_size: int,
     buffer_count: tuple[int, int] | int = (2, 2),
     dout_is_scalar: bool = False,
-) -> tuple[Real[Array, "B H"], Real[Array, "H V"]]:
+    compute_w_grad: bool = True,
+    precision: jax.lax.PrecisionLike = None,
+) -> tuple[Real[Array, "B H"], Real[Array, "H V"]] | Real[Array, "B H"]:
   """Pallas kernel for the backward pass of Linear Softmax Cross-Entropy Loss.
 
   Args:
@@ -1495,10 +1736,21 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
     v_block_size: Block size for vocabulary dimension.
     buffer_count: The buffer count configuration for input/output buffering.
     dout_is_scalar: Whether `dout` is a `(1,)` scalar tensor in SMEM.
+    compute_w_grad: When False, omit the `w_grad` output, skip `x^T @ s` and its
+      HBM traffic, and return `x_grad` alone.
+    precision: Precision used for matrix multiplications. If `None`, uses
+      `jax.config.jax_default_matmul_precision` if set, or
+      `jax.lax.Precision.DEFAULT` otherwise.
 
   Returns:
-    A tuple of (x_grad, w_grad).
+    A tuple of `(x_grad, w_grad)`, or `x_grad` when `compute_w_grad` is False.
   """
+  tpu_precision = _resolve_tpu_precision(precision)
+  prec_suffix = (
+      ""
+      if tpu_precision == jax.lax.Precision.DEFAULT
+      else f"_{tpu_precision.name.lower()}"
+  )
   num_b_blocks = math.ceil(b_dim / b_block_size)
   num_h_blocks = math.ceil(h_dim / h_block_size)
   num_v_blocks_unpadded = math.ceil(v_dim / v_block_size)
@@ -1521,31 +1773,37 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
 
   out_type = [
       jax.ShapeDtypeStruct((num_cores, b_dim, h_dim), dtype=jnp.float32),
-      jax.ShapeDtypeStruct(
-          (
-              h_dim,
-              v_dim if use_exact_w_grad else num_v_blocks * v_block_size,
-          ),
-          dtype=jnp.float32,
-      ),
   ]
+  if compute_w_grad:
+    out_type.append(
+        jax.ShapeDtypeStruct(
+            (
+                h_dim,
+                v_dim if use_exact_w_grad else num_v_blocks * v_block_size,
+            ),
+            dtype=jnp.float32,
+        )
+    )
   cost_dout = (
       jax.ShapeDtypeStruct((b_dim,), dtype=dout.dtype)
       if dout_is_scalar
       else dout
   )
+  cost_out_type = [out_type[0]]
+  if compute_w_grad:
+    cost_out_type.append(
+        jax.ShapeDtypeStruct(
+            (h_dim, num_v_blocks * v_block_size), dtype=jnp.float32
+        )
+    )
   cost_estimate = linear_softmax_cross_entropy_loss_bwd_cost_estimate(
       dout=cost_dout,
       x=x,
       labels=labels,
       w=w,
       lse=lse,
-      out_type=[
-          out_type[0],
-          jax.ShapeDtypeStruct(
-              (h_dim, num_v_blocks * v_block_size), dtype=jnp.float32
-          ),
-      ],
+      out_type=cost_out_type,
+      compute_w_grad=compute_w_grad,
   )
 
   @pl.kernel(
@@ -1563,8 +1821,9 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
       ),
       cost_estimate=cost_estimate,
       name=(
-          f"lce_bwd_bt_{b_block_size}_ht_{h_block_size}_vt_{v_block_size}"
-          f"_cores_{num_cores}"
+          f"lce_bwd{'' if compute_w_grad else '_dx'}_bt_{b_block_size}"
+          f"_ht_{h_block_size}_vt_{v_block_size}_cores_{num_cores}"
+          f"{prec_suffix}"
       ),
   )
   def bwd_kernel(
@@ -1574,9 +1833,13 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
       w_hbm_ref,
       lse_hbm_ref,
       x_grad_hbm_ref,
-      w_grad_hbm_ref,
-      xw_scratch_ref,
+      *rest_refs,
   ):
+    if compute_w_grad:
+      w_grad_hbm_ref, xw_scratch_ref = rest_refs
+    else:
+      w_grad_hbm_ref = None
+      (xw_scratch_ref,) = rest_refs
     c_index = jax.lax.axis_index("core")
     grid = (
         num_b_blocks,
@@ -1675,18 +1938,21 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
             lambda i, j, k: (c_index, get_b_ds(i), get_h_ds(k)),
             memory_space=pltpu.VMEM,
         ),
-        pl.BlockSpec(
-            (pl.BoundedSlice(h_block_size), pl.BoundedSlice(v_block_size)),
-            lambda i, j, k: (
-                get_h_ds(k),
-                get_v_ds_w_grad(
-                    c_index * num_v_blocks_per_core
-                    + (j if single_w_h1 else jnp.maximum(0, j - 1))
-                ),
-            ),
-            memory_space=pltpu.VMEM,
-        ),
     ]
+    if compute_w_grad:
+      out_specs.append(
+          pl.BlockSpec(
+              (pl.BoundedSlice(h_block_size), pl.BoundedSlice(v_block_size)),
+              lambda i, j, k: (
+                  get_h_ds(k),
+                  get_v_ds_w_grad(
+                      c_index * num_v_blocks_per_core
+                      + (j if single_w_h1 else jnp.maximum(0, j - 1))
+                  ),
+              ),
+              memory_space=pltpu.VMEM,
+          )
+      )
     out_only_buf_count = (
         buffer_count if isinstance(buffer_count, int) else buffer_count[1]
     )
@@ -1704,25 +1970,6 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
               buffer_count, num_h_blocks
           ),
       )
-    if num_b_blocks == 1 and num_h_blocks == 1:
-      w_grad_alloc = pltpu.BufferedRef.output(
-          out_specs[1],
-          jnp.float32,
-          buffer_count=(
-              1 if num_v_blocks_per_core == 1 else out_only_buf_count
-          ),
-      )
-    else:
-      w_grad_revisit = _w_grad_revisit_distance(
-          num_b_blocks, num_h_blocks, num_v_blocks_per_core
-      )
-      w_grad_alloc = pltpu.BufferedRef.input_output(
-          out_specs[1],
-          jnp.float32,
-          buffer_count=_safe_input_output_buffer_count(
-              buffer_count, w_grad_revisit
-          ),
-      )
     core_in_dtypes = (
         [x.dtype, labels.dtype, w.dtype, lse.dtype]
         if single_w_h1
@@ -1737,8 +1984,28 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
             for spec, dt in zip(in_specs, in_dtypes)
         ),
         x_grad_alloc,
-        w_grad_alloc,
     ]
+    if compute_w_grad:
+      if num_b_blocks == 1 and num_h_blocks == 1:
+        w_grad_alloc = pltpu.BufferedRef.output(
+            out_specs[1],
+            jnp.float32,
+            buffer_count=(
+                1 if num_v_blocks_per_core == 1 else out_only_buf_count
+            ),
+        )
+      else:
+        w_grad_revisit = _w_grad_revisit_distance(
+            num_b_blocks, num_h_blocks, num_v_blocks_per_core
+        )
+        w_grad_alloc = pltpu.BufferedRef.input_output(
+            out_specs[1],
+            jnp.float32,
+            buffer_count=_safe_input_output_buffer_count(
+                buffer_count, w_grad_revisit
+            ),
+        )
+      inner_allocs.append(w_grad_alloc)
 
     def bwd_pipeline(step, *refs):
       if dout_is_scalar:
@@ -1747,15 +2014,7 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
       else:
         dout_ref, *rest = refs
       if single_w_h1:
-        (
-            x_ref,
-            labels_ref,
-            w_v_ref,
-            lse_ref,
-            x_grad_ref,
-            w_grad_ref,
-            xw_scratch_ref,
-        ) = rest
+        x_ref, labels_ref, w_v_ref, lse_ref, x_grad_ref, *tail_refs = rest
         w_vm1_ref = w_v_ref
       else:
         (
@@ -1765,9 +2024,13 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
             w_vm1_ref,
             lse_ref,
             x_grad_ref,
-            w_grad_ref,
-            xw_scratch_ref,
+            *tail_refs,
         ) = rest
+      if compute_w_grad:
+        w_grad_ref, xw_scratch_ref = tail_refs
+      else:
+        w_grad_ref = None
+        (xw_scratch_ref,) = tail_refs
       b_index, v_step, h_index = step.index
       global_v = c_index * num_v_blocks_per_core + v_step
       v_vm1 = jnp.maximum(0, v_step - 1)
@@ -1838,7 +2101,7 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
             x_grad_ref[...] = jnp.zeros_like(x_grad_ref)
 
         def _fused_h1_step():
-          if num_b_blocks > 1:
+          if w_grad_ref is not None and num_b_blocks > 1:
 
             @pl.when(b_index == 0)
             def zero_w_grad_h1():
@@ -1847,32 +2110,50 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
           x_clean = get_clean_x()
           w_clean = get_clean_w_v()
           with jax.named_scope("calculate_xw"):
-            xw_scratch_ref.at[0][...] = jax.lax.dot_general(
+            xw_scratch_ref.at[0][...] = _dot_general(
                 x_clean,
                 w_clean,
                 dimension_numbers=(((1,), (0,)), ((), ())),
+                precision=tpu_precision,
                 preferred_element_type=preferred_element_type,
             )
           compute_s()
           s_cur = xw_scratch_ref.at[0][...]
-          if num_b_blocks == 1:
-            w_grad_ref[...] = jax.lax.dot_general(
-                x_clean, s_cur, (((0,), (0,)), ((), ()))
-            )
-          else:
-            w_grad_ref[...] += jax.lax.dot_general(
-                x_clean, s_cur, (((0,), (0,)), ((), ()))
-            )
+          if w_grad_ref is not None:
+            if num_b_blocks == 1:
+              w_grad_ref[...] = _dot_general(
+                  x_clean,
+                  s_cur,
+                  (((0,), (0,)), ((), ())),
+                  precision=tpu_precision,
+                  preferred_element_type=jnp.float32,
+              )
+            else:
+              w_grad_ref[...] += _dot_general(
+                  x_clean,
+                  s_cur,
+                  (((0,), (0,)), ((), ())),
+                  precision=tpu_precision,
+                  preferred_element_type=jnp.float32,
+              )
           if (
               num_v_blocks_per_core == 1
               and num_v_blocks == num_v_blocks_unpadded
           ):
-            x_grad_ref[...] = jax.lax.dot_general(
-                s_cur, w_clean, (((1,), (1,)), ((), ()))
+            x_grad_ref[...] = _dot_general(
+                s_cur,
+                w_clean,
+                (((1,), (1,)), ((), ())),
+                precision=tpu_precision,
+                preferred_element_type=jnp.float32,
             )
           else:
-            x_grad_ref[...] += jax.lax.dot_general(
-                s_cur, w_clean, (((1,), (1,)), ((), ()))
+            x_grad_ref[...] += _dot_general(
+                s_cur,
+                w_clean,
+                (((1,), (1,)), ((), ())),
+                precision=tpu_precision,
+                preferred_element_type=jnp.float32,
             )
 
         if num_v_blocks > num_v_blocks_unpadded:
@@ -1886,10 +2167,11 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
         return
       if num_h_blocks == 1:
         with jax.named_scope("calculate_xw"):
-          xw_scratch_ref.at[v_buf_idx][...] = jax.lax.dot_general(
+          xw_scratch_ref.at[v_buf_idx][...] = _dot_general(
               get_clean_x(),
               get_clean_w_v(),
               dimension_numbers=(((1,), (0,)), ((), ())),
+              precision=tpu_precision,
               preferred_element_type=preferred_element_type,
           )
         compute_s()
@@ -1907,10 +2189,11 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
                 xw_scratch_ref.at[v_buf_idx]
             )
 
-          xw_scratch_ref.at[v_buf_idx][...] += jax.lax.dot_general(
+          xw_scratch_ref.at[v_buf_idx][...] += _dot_general(
               get_clean_x(),
               get_clean_w_v(),
               dimension_numbers=(((1,), (0,)), ((), ())),
+              precision=tpu_precision,
               preferred_element_type=preferred_element_type,
           )
 
@@ -1928,7 +2211,7 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
             x_grad_ref[...] = jnp.zeros_like(x_grad_ref)
 
         def compute_valid_grads():
-          if num_b_blocks > 1:
+          if w_grad_ref is not None and num_b_blocks > 1:
 
             @pl.when(b_index == 0)
             def zero_w_grad():
@@ -1944,33 +2227,42 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
               rem_v=rem_v,
           )
 
-          if num_b_blocks == 1:
-            w_grad_ref[...] = jax.lax.dot_general(
-                get_clean_x(),
-                xw_scratch_ref.at[vm1_buf_idx][...],
-                (((0,), (0,)), ((), ())),
-            )
-          else:
-            w_grad_ref[...] += jax.lax.dot_general(
-                get_clean_x(),
-                xw_scratch_ref.at[vm1_buf_idx][...],
-                (((0,), (0,)), ((), ())),
-            )
+          if w_grad_ref is not None:
+            if num_b_blocks == 1:
+              w_grad_ref[...] = _dot_general(
+                  get_clean_x(),
+                  xw_scratch_ref.at[vm1_buf_idx][...],
+                  (((0,), (0,)), ((), ())),
+                  precision=tpu_precision,
+                  preferred_element_type=jnp.float32,
+              )
+            else:
+              w_grad_ref[...] += _dot_general(
+                  get_clean_x(),
+                  xw_scratch_ref.at[vm1_buf_idx][...],
+                  (((0,), (0,)), ((), ())),
+                  precision=tpu_precision,
+                  preferred_element_type=jnp.float32,
+              )
 
           if (
               num_v_blocks_per_core == 1
               and num_v_blocks == num_v_blocks_unpadded
           ):
-            x_grad_ref[...] = jax.lax.dot_general(
+            x_grad_ref[...] = _dot_general(
                 xw_scratch_ref.at[vm1_buf_idx][...],
                 w_vm1_val,
                 (((1,), (1,)), ((), ())),
+                precision=tpu_precision,
+                preferred_element_type=jnp.float32,
             )
           else:
-            x_grad_ref[...] += jax.lax.dot_general(
+            x_grad_ref[...] += _dot_general(
                 xw_scratch_ref.at[vm1_buf_idx][...],
                 w_vm1_val,
                 (((1,), (1,)), ((), ())),
+                precision=tpu_precision,
+                preferred_element_type=jnp.float32,
             )
 
         if num_v_blocks > num_v_blocks_unpadded:
@@ -1986,7 +2278,8 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
         (() if dout_is_scalar else (dout_hbm_ref,))
         + (x_hbm_ref, labels_hbm_ref, w_hbm_ref)
         + (() if single_w_h1 else (w_hbm_ref,))
-        + (lse_hbm_ref, x_grad_hbm_ref, w_grad_hbm_ref)
+        + (lse_hbm_ref, x_grad_hbm_ref)
+        + ((w_grad_hbm_ref,) if compute_w_grad else ())
     )
 
     def run_pipeline(allocations):
@@ -2009,14 +2302,77 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
 
     pl.run_scoped(run_pipeline, inner_allocs)
 
-  # pylint: disable-next=unpacking-non-sequence
-  x_grad_blocks, w_grad = bwd_kernel(dout, x, labels, w, lse)
+  outs = bwd_kernel(dout, x, labels, w, lse)
+  x_grad_blocks = outs[0]
   x_grad = (
       x_grad_blocks[0] if num_cores == 1 else jnp.sum(x_grad_blocks, axis=0)
   )
+  if not compute_w_grad:
+    return x_grad
+  w_grad = outs[1]
   if w_grad.shape[1] != v_dim:
     w_grad = w_grad[:, :v_dim]
   return x_grad, w_grad
+
+
+@overload
+def linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+    dout: Real[Scalar, ""] | Real[Array, "B"] | float,
+    lse: Real[Array, "B"],
+    x: Real[Array, "B H"],
+    labels: Integer[Array, "B"],
+    w: Real[Array, "H V"],
+    *,
+    b_block_size: int = ...,
+    h_block_size: int = ...,
+    v_block_size: int = ...,
+    reduction: Literal["sum", "mean", "none"] = ...,
+    preferred_element_type: jnp.dtype = ...,  # pyrefly: ignore[bad-function-definition]
+    buffer_count: tuple[int, int] | int = ...,
+    compute_w_grad: Literal[True] = ...,
+    precision: jax.lax.PrecisionLike = ...,
+) -> tuple[Real[Array, "B H"], Real[Array, "H V"]]:
+  ...
+
+
+@overload
+def linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+    dout: Real[Scalar, ""] | Real[Array, "B"] | float,
+    lse: Real[Array, "B"],
+    x: Real[Array, "B H"],
+    labels: Integer[Array, "B"],
+    w: Real[Array, "H V"],
+    *,
+    b_block_size: int = ...,
+    h_block_size: int = ...,
+    v_block_size: int = ...,
+    reduction: Literal["sum", "mean", "none"] = ...,
+    preferred_element_type: jnp.dtype = ...,  # pyrefly: ignore[bad-function-definition]
+    buffer_count: tuple[int, int] | int = ...,
+    compute_w_grad: Literal[False],
+    precision: jax.lax.PrecisionLike = ...,
+) -> Real[Array, "B H"]:
+  ...
+
+
+@overload
+def linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
+    dout: Real[Scalar, ""] | Real[Array, "B"] | float,
+    lse: Real[Array, "B"],
+    x: Real[Array, "B H"],
+    labels: Integer[Array, "B"],
+    w: Real[Array, "H V"],
+    *,
+    b_block_size: int = ...,
+    h_block_size: int = ...,
+    v_block_size: int = ...,
+    reduction: Literal["sum", "mean", "none"] = ...,
+    preferred_element_type: jnp.dtype = ...,  # pyrefly: ignore[bad-function-definition]
+    buffer_count: tuple[int, int] | int = ...,
+    compute_w_grad: bool = ...,
+    precision: jax.lax.PrecisionLike = ...,
+) -> tuple[Real[Array, "B H"], Real[Array, "H V"]] | Real[Array, "B H"]:
+  ...
 
 
 @partial(
@@ -2028,10 +2384,12 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
         "reduction",
         "preferred_element_type",
         "buffer_count",
+        "compute_w_grad",
+        "precision",
     ],
 )
 def linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
-    dout: Real[Array, ""] | Real[Array, "B"],
+    dout: Real[Scalar, ""] | Real[Array, "B"] | float,
     lse: Real[Array, "B"],
     x: Real[Array, "B H"],
     labels: Integer[Array, "B"],
@@ -2043,7 +2401,9 @@ def linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
     reduction: Literal["sum", "mean", "none"] = "sum",
     preferred_element_type: jnp.dtype = jnp.float32,  # pyrefly: ignore[bad-function-definition]
     buffer_count: tuple[int, int] | int = (2, 2),
-) -> tuple[Real[Array, "B H"], Real[Array, "H V"]]:
+    compute_w_grad: bool = True,
+    precision: jax.lax.PrecisionLike = None,
+) -> tuple[Real[Array, "B H"], Real[Array, "H V"]] | Real[Array, "B H"]:
   """Pallas kernel implementation of Linear Softmax Cross-Entropy Loss backward.
 
   Computes dense Softmax gradients and applies sparse target label subtraction
@@ -2066,9 +2426,14 @@ def linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
       "sum", "mean" or "none" explicitly.
     preferred_element_type: Preferred element type for computation.
     buffer_count: The buffer count configuration for input/output buffering.
+    compute_w_grad: When False, skip weight gradient computation and return
+      `x_grad` alone.
+    precision: Precision used for matrix multiplications. If `None`, uses
+      `jax.config.jax_default_matmul_precision` if set, or
+      `jax.lax.Precision.DEFAULT` otherwise.
 
   Returns:
-    The tuple of gradient of the loss with respect to x and w.
+    The tuple `(x_grad, w_grad)`, or `x_grad` when `compute_w_grad` is False.
   """
   validate_inputs(
       x,
@@ -2119,8 +2484,28 @@ def linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
   w = pltpu.with_memory_space_constraint(w, memory_space=pltpu.HBM)
 
   # Backward
-  # pylint: disable-next=unpacking-non-sequence
-  x_grad, w_grad = linear_softmax_cross_entropy_loss_backward_pallas_kernel(
+  if compute_w_grad:
+    x_grad, w_grad = linear_softmax_cross_entropy_loss_backward_pallas_kernel(
+        dout_arg,
+        x,
+        labels,
+        w,
+        lse,
+        b_dim=b_dim,
+        h_dim=h_dim,
+        v_dim=v_dim,
+        preferred_element_type=preferred_element_type,
+        b_block_size=b_block_size,
+        h_block_size=h_block_size,
+        v_block_size=v_block_size,
+        buffer_count=buffer_count,
+        dout_is_scalar=dout_is_scalar,
+        compute_w_grad=True,
+        precision=precision,
+    )
+    return (x_grad, w_grad)
+
+  return linear_softmax_cross_entropy_loss_backward_pallas_kernel(
       dout_arg,
       x,
       labels,
@@ -2135,7 +2520,6 @@ def linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
       v_block_size=v_block_size,
       buffer_count=buffer_count,
       dout_is_scalar=dout_is_scalar,
+      compute_w_grad=False,
+      precision=precision,
   )
-
-  # There is no gradient for the labels
-  return (x_grad, w_grad)

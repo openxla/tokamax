@@ -350,6 +350,82 @@ class LinearSoftmaxCrossEntropyLossBaseTest(parameterized.TestCase):
     self.assertEqual(op_grad_x.dtype, dtype)
     self.assertEqual(op_grad_w.dtype, dtype)
 
+  def test_precision_bind_canonicalization_and_vjp(self):
+    x, labels, w = test_utils.generate_random_data(
+        jax.random.key(42), 256, 128, 512
+    )
+    fn = base.LinearSoftmaxCrossEntropyLoss()
+    ba_default = fn.bind(x, labels, w)
+    self.assertEqual(
+        ba_default.arguments["precision"],
+        (jax.lax.Precision.DEFAULT, jax.lax.Precision.DEFAULT),
+    )
+    ba_high = fn.bind(x, labels, w, precision="high")
+    self.assertEqual(
+        ba_high.arguments["precision"],
+        (jax.lax.Precision.HIGH, jax.lax.Precision.HIGH),
+    )
+    ba_preset = fn.bind(x, labels, w, precision="BF16_BF16_F32_X3")
+    self.assertEqual(
+        ba_preset.arguments["precision"],
+        jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
+    )
+
+    prec = jax.lax.Precision.HIGHEST
+    op_loss, (op_dx, op_dw) = jax.value_and_grad(fn, argnums=(0, 2))(
+        x, labels, w, precision=prec
+    )
+    ref_loss, ref_lse = (
+        reference.linear_softmax_cross_entropy_loss_fwd_reference(
+            x, labels, w, precision=prec
+        )
+    )
+    ref_dx, ref_dw = reference.linear_softmax_cross_entropy_loss_bwd_reference(
+        1.0, ref_lse, x, labels, w, precision=prec
+    )
+    self.assertTrue(jnp.allclose(ref_loss, op_loss, atol=1e-4, rtol=1e-4))
+    self.assertTrue(jnp.allclose(ref_dx, op_dx, atol=1e-4, rtol=1e-4))
+    self.assertTrue(jnp.allclose(ref_dw, op_dw, atol=1e-4, rtol=1e-4))
+
+  @parameterized.named_parameters(
+      ("highest", jax.lax.Precision.HIGHEST),
+      ("bf16_x3", jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3),
+  )
+  def test_chunked_precision_matches_reference(self, precision):
+    x, labels, w = test_utils.generate_random_data(
+        jax.random.key(42), 256, 128, 512
+    )
+    loss, lse = base._linear_softmax_cross_entropy_loss_fwd_xla(
+        x,
+        labels,
+        w,
+        reduction="mean",
+        precision=precision,
+        b_block_size=128,
+        v_block_size=256,
+    )
+    dx, dw = base._linear_softmax_cross_entropy_loss_bwd_xla(
+        1.0,
+        lse,
+        x,
+        labels,
+        w,
+        reduction="mean",
+        precision=precision,
+        b_block_size=128,
+        v_block_size=256,
+    )
+    ref_loss, ref_lse = (
+        reference.linear_softmax_cross_entropy_loss_fwd_reference(
+            x, labels, w, reduction="mean", precision=precision
+        )
+    )
+    ref_dx, ref_dw = reference.linear_softmax_cross_entropy_loss_bwd_reference(
+        1.0, ref_lse, x, labels, w, reduction="mean", precision=precision
+    )
+    self.assertTrue(jnp.allclose(loss, ref_loss, atol=1e-4, rtol=1e-4))
+    self.assertTrue(jnp.allclose(dx, ref_dx, atol=1e-4, rtol=1e-4))
+    self.assertTrue(jnp.allclose(dw, ref_dw, atol=1e-4, rtol=1e-4))
 
 if __name__ == "__main__":
   absltest.main()
