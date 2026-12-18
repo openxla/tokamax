@@ -302,6 +302,27 @@ def mhc_lite_post_and_pre(
         else implementation
     )
 
+    if req_impl == "mosaic_tpu" or (
+        isinstance(req_impl, Sequence)
+        and not isinstance(req_impl, str)
+        and "mosaic_tpu" in req_impl
+    ):
+      tpu_info = common.get_tpu_info()
+      vmem_limit = config.vmem_limit_bytes or tpu_info.vmem_capacity_bytes
+      default_bwd = (
+          2 * tpu_info.num_lanes if embedding <= 1024 else tpu_info.num_lanes
+      )
+      bwd_blk = config.bwd_block_size or default_bwd
+      if (4096 + 96 * bwd_blk) * embedding > int(0.75 * vmem_limit):
+        x_next = mhc_lite_post(layer_output, context, config=config)
+        return mhc_lite_pre(
+            x_next,
+            next_weights,
+            permutations,
+            config=config,
+            implementation=req_impl,
+        )
+
     def _call(impl_name: str, op_instance: Any):
       op_fn = _configure_op(
           impl_name, op_instance, config, tokens=tokens, embedding=embedding

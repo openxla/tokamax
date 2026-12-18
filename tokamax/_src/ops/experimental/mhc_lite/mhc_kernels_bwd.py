@@ -273,7 +273,7 @@ def _pre_bwd_core(
   with jax.named_scope("load_params_and_inputs"):
     flattened_size = streams * embedding
     phi_value = phi_ref[...]
-    phi_cols = phi_value.shape[1]
+    phi_cols = phi_value.shape[0]
     num_permutations = phi_cols - 2 * streams
     gate_ab_value = gate_ab_ref[...]
     permutations_value = permutations_ref[...]
@@ -288,7 +288,7 @@ def _pre_bwd_core(
     with jax.named_scope("mxu_gate_proj"):
       raw_projected = jnp.dot(
           x_value,
-          phi_value,
+          phi_value.T,
           preferred_element_type=jnp.float32,
       )
     with jax.named_scope("vpu_dh_pre_and_sum_squares"):
@@ -366,8 +366,8 @@ def _pre_bwd_core(
     d_raw_projected = d_projected * inv_rms
     with jax.named_scope("mxu_accum_d_phi"):
       d_phi_ref[...] = d_phi_ref[...] + jnp.dot(
-          x_value.T,
-          d_raw_projected,
+          d_raw_projected.T,
+          x_value,
           preferred_element_type=jnp.float32,
       )
     with jax.named_scope("vpu_rmsnorm_scale_x"):
@@ -400,7 +400,7 @@ def _pre_bwd_dx_streams(
     with jax.named_scope("mxu_dx_projected_stream"):
       dx_proj_i = jnp.dot(
           d_raw_projected,
-          phi_value[f_slice, :].T,
+          phi_value[:, f_slice],
           preferred_element_type=jnp.float32,
       )
     dx_streams.append(
@@ -546,7 +546,7 @@ def _finalize_weight_grads(
   """Reduces chunk accumulators and backpropagates `d_phi` into `MhcWeights`."""
   with jax.named_scope("finalize_weight_grads"):
     with jax.named_scope("reduce_chunk_accumulators"):
-      d_phi = jnp.sum(d_phi_chunks, axis=0)
+      d_phi = jnp.sum(d_phi_chunks, axis=0).T
       d_ab_sum = jnp.sum(d_ab_chunks, axis=(0, 1))
       phi_cols = d_phi.shape[-1]
       d_bias = d_ab_sum[:phi_cols]
@@ -601,7 +601,7 @@ def _run_bwd_chunk_pipeline(
   num_chunks = math.gcd(num_blocks, bwd_num_chunks)
   blocks_per_chunk = num_blocks // num_chunks
   gate_ab, permutations_padded = _prepare_bwd_params(weights, permutations)
-  flattened_size, phi_cols = phi.shape
+  phi_cols, flattened_size = phi.shape
   streams = permutations.shape[-1]
   param_args = (phi, gate_ab, permutations_padded)
   in_args = (token_args[0], *param_args, *token_args[1:])
@@ -617,14 +617,14 @@ def _run_bwd_chunk_pipeline(
       _chunk_token_spec(shape, block_tokens, blocks_per_chunk)
       for shape, _ in token_out_shapes_dtypes
   ) + (
-      pl.BlockSpec((None, flattened_size, phi_cols), _chunk_accum_index_map),
+      pl.BlockSpec((None, phi_cols, flattened_size), _chunk_accum_index_map),
       pl.BlockSpec((None, num_sublanes, 2 * phi_cols), _chunk_accum_index_map),
   )
   out_shape = tuple(
       jax.ShapeDtypeStruct(shape, dtype)
       for shape, dtype in token_out_shapes_dtypes
   ) + (
-      jax.ShapeDtypeStruct((num_chunks, flattened_size, phi_cols), jnp.float32),
+      jax.ShapeDtypeStruct((num_chunks, phi_cols, flattened_size), jnp.float32),
       jax.ShapeDtypeStruct(
           (num_chunks, num_sublanes, 2 * phi_cols), jnp.float32
       ),
@@ -778,6 +778,15 @@ def pre_bwd(
     )
     flattened_size = streams * embedding
     block_tokens = config.bwd_block_size
+    if not interpret_flag:
+      block_tokens = common.shrink_token_block_for_vmem(
+          tokens,
+          embedding,
+          block_tokens,
+          vmem_limit,
+          common.get_tpu_info().num_sublanes,
+          is_bwd=True,
+      )
     x_in = x.reshape(tokens, flattened_size)
 
     (d_x_out,), d_weights = _run_bwd_chunk_pipeline(
@@ -788,7 +797,7 @@ def pre_bwd(
         tokens,
         block_tokens,
         config.bwd_num_chunks,
-        phi,
+        phi.T,
         weights,
         permutations,
         token_args=(
@@ -835,6 +844,15 @@ def post_bwd(
       interpret=interpret,
   )
   block_tokens = config.bwd_block_size
+  if not interpret_flag:
+    block_tokens = common.shrink_token_block_for_vmem(
+        tokens,
+        embedding,
+        block_tokens,
+        vmem_limit,
+        common.get_tpu_info().num_sublanes,
+        is_bwd=True,
+    )
   common.validate_token_block_size(tokens, block_tokens, name="bwd_block_size")
   sub_tokens = math.gcd(block_tokens, config.bwd_sub_tokens)
   in_args = (
@@ -935,6 +953,15 @@ def post_and_pre_bwd(
     d_next_layer_input, d_next_context = cotangents
 
     block_tokens = config.bwd_block_size
+    if not interpret_flag:
+      block_tokens = common.shrink_token_block_for_vmem(
+          tokens,
+          embedding,
+          block_tokens,
+          vmem_limit,
+          common.get_tpu_info().num_sublanes,
+          is_bwd=True,
+      )
     sub_tokens = math.gcd(block_tokens, config.bwd_sub_tokens)
     num_subtiles = block_tokens // sub_tokens
     x_in = x.reshape(tokens, flattened_size)
@@ -959,7 +986,7 @@ def post_and_pre_bwd(
         tokens,
         block_tokens,
         config.bwd_num_chunks,
-        phi,
+        phi.T,
         next_weights,
         permutations,
         token_args=(

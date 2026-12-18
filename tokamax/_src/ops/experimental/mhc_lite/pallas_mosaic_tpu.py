@@ -101,12 +101,16 @@ def _to_op_config(cfg_cls: type[Any], resolved: Any) -> Any:
 
 
 def _heuristics_from_ba(
-    ba: op.BoundArguments, interpret: bool
+    ba: op.BoundArguments,
+    interpret: bool,
+    vmem_limit_bytes: int | None = None,
 ) -> _Heuristics:
   """Resolves safe heuristic defaults for `ba`."""
   tokens, streams, embedding, dtype = base.dims_from_ba(ba)
   resolved = common.resolve_config(
-      common.MhcKernelConfig(interpret=interpret),
+      common.MhcKernelConfig(
+          interpret=interpret, vmem_limit_bytes=vmem_limit_bytes
+      ),
       tokens=tokens,
       streams=streams,
       embedding=embedding,
@@ -159,10 +163,14 @@ def _fwd_candidates(ba: op.BoundArguments, interpret: bool):
   return tokens, heur, num_lanes, num_sublanes, sorted(fwd_pairs), fwd_bands
 
 
-def _bwd_candidates(ba: op.BoundArguments, interpret: bool):
+def _bwd_candidates(
+    ba: op.BoundArguments,
+    interpret: bool,
+    vmem_limit_bytes: int | None = None,
+):
   """Returns backward block size candidates for `ba`."""
   tokens, _, _, _ = base.dims_from_ba(ba)
-  heur = _heuristics_from_ba(ba, interpret)
+  heur = _heuristics_from_ba(ba, interpret, vmem_limit_bytes)
   tpu_info = common.get_tpu_info()
   bwd_blocks = common.token_block_candidates(
       tokens, tpu_info.num_lanes, tpu_info.num_sublanes, (1, 2, 3, 4, 6, 8)
@@ -240,13 +248,18 @@ class PallasTpuMhcLitePreVjp(_PallasMhcMixin, base.MhcLitePreVjp[PreVjpConfig]):
 
   @override
   def _get_heuristics_config(self, ba: op.BoundArguments) -> PreVjpConfig:
-    return _to_op_config(PreVjpConfig, _heuristics_from_ba(ba, self.interpret))
+    return _to_op_config(
+        PreVjpConfig,
+        _heuristics_from_ba(ba, self.interpret, self.vmem_limit_bytes),
+    )
 
   @override
   def _get_autotuning_configs(
       self, ba: op.BoundArguments
   ) -> set[PreVjpConfig]:
-    tokens, heur, _, bwd_blocks = _bwd_candidates(ba, self.interpret)
+    tokens, heur, _, bwd_blocks = _bwd_candidates(
+        ba, self.interpret, self.vmem_limit_bytes
+    )
     configs = {_to_op_config(PreVjpConfig, heur)}
     for bwd_blk in bwd_blocks:
       num_bwd_blocks = max(1, tokens // bwd_blk)
@@ -369,14 +382,17 @@ class PallasTpuMhcLitePostVjp(
   @override
   def _get_heuristics_config(self, ba: op.BoundArguments) -> PostVjpConfig:
     return _to_op_config(
-        PostVjpConfig, _heuristics_from_ba(ba, self.interpret)
+        PostVjpConfig,
+        _heuristics_from_ba(ba, self.interpret, self.vmem_limit_bytes),
     )
 
   @override
   def _get_autotuning_configs(
       self, ba: op.BoundArguments
   ) -> set[PostVjpConfig]:
-    _, heur, num_sublanes, bwd_blocks = _bwd_candidates(ba, self.interpret)
+    _, heur, num_sublanes, bwd_blocks = _bwd_candidates(
+        ba, self.interpret, self.vmem_limit_bytes
+    )
     configs = {_to_op_config(PostVjpConfig, heur)}
     for bwd_blk in bwd_blocks:
       for bwd_sub in {
@@ -495,14 +511,17 @@ class PallasTpuMhcLitePostAndPreVjp(
       self, ba: op.BoundArguments
   ) -> PostAndPreVjpConfig:
     return _to_op_config(
-        PostAndPreVjpConfig, _heuristics_from_ba(ba, self.interpret)
+        PostAndPreVjpConfig,
+        _heuristics_from_ba(ba, self.interpret, self.vmem_limit_bytes),
     )
 
   @override
   def _get_autotuning_configs(
       self, ba: op.BoundArguments
   ) -> set[PostAndPreVjpConfig]:
-    tokens, heur, num_sublanes, bwd_blocks = _bwd_candidates(ba, self.interpret)
+    tokens, heur, num_sublanes, bwd_blocks = _bwd_candidates(
+        ba, self.interpret, self.vmem_limit_bytes
+    )
     configs = {_to_op_config(PostAndPreVjpConfig, heur)}
     for bwd_blk in bwd_blocks:
       num_bwd_blocks = max(1, tokens // bwd_blk)

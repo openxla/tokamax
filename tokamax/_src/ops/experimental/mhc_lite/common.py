@@ -196,6 +196,50 @@ def token_block_candidates(
   return sublane_divs or [num_lanes]
 
 
+def shrink_token_block_for_vmem(
+    tokens: int,
+    embedding: int,
+    block_tokens: int,
+    vmem_limit_bytes: int,
+    num_sublanes: int,
+    *,
+    is_bwd: bool = True,
+) -> int:
+  """Shrinks `block_tokens` (halving down to `num_sublanes`) to fit in VMEM.
+
+  With transposed `phi` / `d_phi` (`f32[phi_cols, 4*D]`), per-column VMEM is
+  roughly `(2560 + 58 * block_tokens) * D` bytes for backward and
+  `(1536 + 20 * block_tokens) * D` bytes for forward.
+
+  Args:
+    tokens: Total per-device token count (divisible by the chosen block).
+    embedding: Per-stream hidden dimension `D`.
+    block_tokens: Initial candidate token block size.
+    vmem_limit_bytes: Available VMEM budget in bytes.
+    num_sublanes: TPU sublane count (minimum allowed block size).
+    is_bwd: Whether to use the backward (True) or forward (False) VMEM model.
+
+  Returns:
+    The largest halved block size `>= num_sublanes` dividing `tokens` that fits
+    within 75% of `vmem_limit_bytes` (or `num_sublanes` if none fits).
+  """
+  fixed_per_col = 2560 if is_bwd else 1536
+  tok_per_col = 58 if is_bwd else 20
+  budget = int(0.75 * vmem_limit_bytes)
+  min_blk = num_sublanes
+  cand = block_tokens
+  while (
+      cand > min_blk
+      and (fixed_per_col + tok_per_col * cand) * embedding > budget
+  ):
+    nxt = cand // 2
+    if nxt >= min_blk and nxt % num_sublanes == 0 and tokens % nxt == 0:
+      cand = nxt
+    else:
+      break
+  return cand
+
+
 def resolve_config(
     config: MhcKernelConfig,
     *,
@@ -233,7 +277,8 @@ def resolve_config(
     )
     fwd_pipe = _default(config.fwd_pipeline_blocks, default_pipe)
     chunk = chunk_tokens(tokens, block_size, fwd_pipe)
-    bwd_block_size = _default(config.bwd_block_size, default_blk)
+    default_bwd_blk = default_blk
+    bwd_block_size = _default(config.bwd_block_size, default_bwd_blk)
     num_bwd_blocks = max(1, tokens // max(1, bwd_block_size))
 
   max_strip_elems = 12 * num_lanes * 512
