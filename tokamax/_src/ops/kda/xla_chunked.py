@@ -169,7 +169,6 @@ class XlaChunkedKimiDeltaAttention(base.KimiDeltaAttention[Config, Any]):
             w is not None for w in (conv_weight_q, conv_weight_k, conv_weight_v)
         ),
     )
-    base._validate_beta(beta)  # pylint: disable=protected-access
     output = chunk_kda_fwd(
         query,
         key,

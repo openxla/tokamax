@@ -192,20 +192,40 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
     selected: list[
         tuple[wrapper.configs.RpaCase, wrapper.configs.BlockSizes]
     ] = []
+    rpa_calls: list[dict[str, object]] = []
+    abstract_eval_depth = 0
+    rpa_cls = pallas_mosaic_tpu.PallasTpuBatchedRpa
+    orig_abstract_eval = rpa_cls._abstract_eval  # pylint: disable=protected-access
+    orig_rpa = wrapper.ragged_paged_attention
     orig_select = wrapper.tuning.select_block_sizes
+
+    def tracked_abstract_eval(op_self, ba):
+      nonlocal abstract_eval_depth
+      abstract_eval_depth += 1
+      try:
+        return orig_abstract_eval(op_self, ba)
+      finally:
+        abstract_eval_depth -= 1
+
+    def spy_rpa(*args, **kwargs):
+      if abstract_eval_depth == 0:
+        rpa_calls.append(kwargs)
+      return orig_rpa(*args, **kwargs)
 
     def spy_select(*args, **kwargs):
       block_sizes = orig_select(*args, **kwargs)
-      selected.append((kwargs["mode"], block_sizes))
+      if abstract_eval_depth == 0:
+        selected.append((kwargs["mode"], block_sizes))
       return block_sizes
 
     with (
+        mock.patch.object(rpa_cls, "_abstract_eval", tracked_abstract_eval),
         mock.patch.object(op_pallas, "get_autotuning_cache", return_value={}),
         mock.patch.object(
             wrapper,
             "ragged_paged_attention",
-            wraps=wrapper.ragged_paged_attention,
-        ) as mock_rpa,
+            side_effect=spy_rpa,
+        ),
         mock.patch.object(
             wrapper.tuning, "select_block_sizes", side_effect=spy_select
         ),
@@ -225,9 +245,9 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
       )
       out.block_until_ready()
 
-    mock_rpa.assert_called_once()
-    self.assertIsNone(mock_rpa.call_args.kwargs["decode_block_sizes"])
-    self.assertIsNone(mock_rpa.call_args.kwargs["prefill_block_sizes"])
+    self.assertLen(rpa_calls, 1)
+    self.assertIsNone(rpa_calls[0]["decode_block_sizes"])
+    self.assertIsNone(rpa_calls[0]["prefill_block_sizes"])
     selected_modes = [mode for mode, _ in selected]
     self.assertEqual(
         selected_modes,

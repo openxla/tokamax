@@ -623,7 +623,9 @@ class TestMhcAutotuningAndHeuristics(parameterized.TestCase):
 
     default_cfg = mhc_common.MhcKernelConfig(interpret=_interpret())
     bound_args = hlo_utils.get_bound_args(
-        jax.grad(functools.partial(_loss, cfg=default_cfg)), x, weights
+        jax.value_and_grad(functools.partial(_loss, cfg=default_cfg)),
+        x,
+        weights,
     )
     captured_ops = {type(ba.op).__name__ for ba in bound_args}
     self.assertEqual(

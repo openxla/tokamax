@@ -15,7 +15,7 @@
 """Base class for Lightning Indexer operator."""
 
 import dataclasses
-from typing import Any, ClassVar, override
+from typing import Any, override
 
 import jax
 from jaxtyping import Array, Float, Int, UInt8  # pylint: disable=g-multiple-import,g-importing-member
@@ -34,8 +34,6 @@ class LightningIndexer[C](
     op.Op[Any, jax.Array | tuple[jax.Array, jax.Array], None, C, Any]
 ):
   """Tokamax base operator for Lightning Indexer retrieval."""
-
-  supports_batched_args_capture: ClassVar[bool] = False
 
   @override
   @jaxtyping.jaxtyped

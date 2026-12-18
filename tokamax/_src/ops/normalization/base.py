@@ -28,6 +28,37 @@ type FusedInputArray = fuser.Fusion[[], jax.Array]
 type Residuals = tuple[jax.Array | None, jax.Array]  # mean, rstddev
 
 
+@jax.tree_util.register_pytree_node_class
+class _FusedInput(fuser.Fusion[[], jax.Array]):
+  """`fuser.Fusion` registered as a PyTree so closed-over arrays are tracked."""
+
+  def tree_flatten(self):
+    in_args, in_kwargs = self.in_type
+    aux_data = (
+        in_args,
+        tuple(sorted(in_kwargs.items())),
+        self.out_type,
+        self.strict_mode,
+    )
+    return (self.func,), aux_data
+
+  @classmethod
+  def tree_unflatten(cls, aux_data, children):
+    in_args, in_kwargs_items, out_type, strict_mode = aux_data
+    (func,) = children
+    return cls(func, (in_args, dict(in_kwargs_items)), out_type, strict_mode)
+
+  def __hash__(self):
+    in_args, in_kwargs = self.in_type
+    return hash((
+        self.func,
+        in_args,
+        tuple(sorted(in_kwargs.items())),
+        self.out_type,
+        self.strict_mode,
+    ))
+
+
 class Normalization[C, K](op.Op[Any, jax.Array, Residuals, C, K]):
   """Normalization op."""
 
@@ -67,8 +98,18 @@ class Normalization[C, K](op.Op[Any, jax.Array, Residuals, C, K]):
     Returns:
       The bound arguments.
     """
-    if callable(x) and not isinstance(x, fuser.Fusion):
-      x = fuser.Fusion(x, ((), {}), jax.eval_shape(x))
+    if callable(x):
+      if self.vjp is not None:
+        raise NotImplementedError(
+            "Callable `x` is not supported when `vjp` is set."
+        )
+      if isinstance(x, fuser.Fusion):
+        if not isinstance(x, _FusedInput):
+          x = _FusedInput(
+              op.convert_closure(x.func), x.in_type, x.out_type, x.strict_mode
+          )
+      else:
+        x = _FusedInput(op.convert_closure(x), ((), {}), jax.eval_shape(x))
 
     if scale is not None:
       (scale_dim,) = scale.shape

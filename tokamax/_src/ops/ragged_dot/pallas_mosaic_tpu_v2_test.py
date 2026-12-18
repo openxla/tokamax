@@ -972,16 +972,31 @@ class PallasMosaicTpuV2VjpConfigTest(parameterized.TestCase):
       out = op(x, w, group_sizes=group_sizes, preferred_element_type=x.dtype)
       return jnp.sum(out.astype(jnp.float32))
 
+    tile_infos: list[object] = []
+    abstract_eval_depth = 0
+    v2_cls = pallas_mosaic_tpu_v2.PallasMosaicTpuV2RaggedDot
+    orig_abstract_eval = v2_cls._abstract_eval  # pylint: disable=protected-access
+    orig_gmm_v2 = gmm_backend.gmm_v2
+
+    def tracked_abstract_eval(op_self, ba):
+      nonlocal abstract_eval_depth
+      abstract_eval_depth += 1
+      try:
+        return orig_abstract_eval(op_self, ba)
+      finally:
+        abstract_eval_depth -= 1
+
+    def recording_gmm_v2(*args, **kwargs):
+      if abstract_eval_depth == 0 and kwargs.get("transpose_rhs"):
+        tile_infos.append(kwargs["tile_info"])
+      return orig_gmm_v2(*args, **kwargs)
+
     jax.clear_caches()
-    with mock.patch.object(
-        gmm_backend, "gmm_v2", wraps=gmm_backend.gmm_v2
-    ) as gmm_spy:
+    with (
+        mock.patch.object(v2_cls, "_abstract_eval", tracked_abstract_eval),
+        mock.patch.object(gmm_backend, "gmm_v2", recording_gmm_v2),
+    ):
       grads = jax.grad(loss, argnums=(0, 1))(lhs, rhs)
-    tile_infos = [
-        call.kwargs["tile_info"]
-        for call in gmm_spy.call_args_list
-        if call.kwargs.get("transpose_rhs")
-    ]
     return grads, tile_infos
 
   def _inputs(self) -> tuple[jax.Array, jax.Array, jax.Array]:

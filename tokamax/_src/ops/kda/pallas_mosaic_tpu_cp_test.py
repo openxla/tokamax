@@ -35,6 +35,8 @@ from tokamax._src.ops.kda import pallas_mosaic_tpu_fwd_kernel
 
 def _count_primitive(jaxpr_or_closed, prim_name: str) -> int:
   jaxpr = getattr(jaxpr_or_closed, "jaxpr", jaxpr_or_closed)
+  if getattr(jaxpr, "is_high", False):
+    jaxpr = jax.interpreters.partial_eval.lower_jaxpr2(jaxpr)
   count = 0
   for eqn in jaxpr.eqns:
     if eqn.primitive.name == prim_name:

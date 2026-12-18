@@ -393,6 +393,12 @@ def _count_pallas_calls(jaxpr_or_closed) -> int:
   for eqn in jaxpr.eqns:
     if eqn.primitive.name == "pallas_call":
       count += 1
+    elif eqn.primitive.name == "call_hi_primitive":
+      prim = eqn.params["_prim"]
+      in_shapes = jax.tree.map(
+          lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), prim.in_avals
+      )
+      count += _count_pallas_calls(jax.make_jaxpr(prim.expand)(*in_shapes))
     for param_val in eqn.params.values():
       if hasattr(param_val, "jaxpr") or hasattr(param_val, "eqns"):
         count += _count_pallas_calls(param_val)
@@ -2313,7 +2319,8 @@ class GdnSingleKernelForwardTest(parameterized.TestCase):
       self.assertLess(_rel(g, g_ref), 2e-2, name)
 
   def test_mini_batch_sets_heads_per_step(self):
-    args, do = _gdn_inputs(jnp.bfloat16, h_qk=2, h_v=8)
+    (q, k, v, gate, beta), do = _gdn_inputs(jnp.bfloat16, h_qk=2, h_v=8)
+    args = (q, k, v, gate, jax.nn.sigmoid(beta).astype(beta.dtype))
     op = pallas_mosaic_tpu.PallasMosaicTpuGatedDeltaNet(
         config=pallas_mosaic_tpu.Config(chunk_size=64, mini_batch=4)
     )
@@ -2336,7 +2343,8 @@ class GdnSingleKernelForwardTest(parameterized.TestCase):
 
   @parameterized.parameters(False, True)
   def test_config_single_kernel_fwd(self, single_kernel_fwd):
-    args, do = _gdn_inputs(jnp.bfloat16)
+    (q, k, v, gate, beta), do = _gdn_inputs(jnp.bfloat16)
+    args = (q, k, v, gate, jax.nn.sigmoid(beta).astype(beta.dtype))
     op = pallas_mosaic_tpu.PallasMosaicTpuGatedDeltaNet(
         config=pallas_mosaic_tpu.Config(single_kernel_fwd=single_kernel_fwd)
     )

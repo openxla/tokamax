@@ -346,14 +346,26 @@ class AutotuningTest(parameterized.TestCase):
 
     op = _FakeOp()
     orig_fwd = op._fwd
+    orig_abstract_eval = op._abstract_eval
+    abstract_eval_depth = 0
     traced_configs = []
     called_configs = []
 
+    def tracked_abstract_eval(ba):
+      nonlocal abstract_eval_depth
+      abstract_eval_depth += 1
+      try:
+        return orig_abstract_eval(ba)
+      finally:
+        abstract_eval_depth -= 1
+
     def my_fwd(x: jax.Array, y: jax.Array, *, return_residuals: bool, config):
-      traced_configs.append(config)
+      if abstract_eval_depth == 0:
+        traced_configs.append(config)
       jax.experimental.io_callback(lambda: called_configs.append(config), None)
       return orig_fwd(x, y, return_residuals=return_residuals, config=config)
 
+    op._abstract_eval = tracked_abstract_eval
     op._fwd = my_fwd
     x = jnp.zeros((1, 2))
     y = jnp.zeros((2,))

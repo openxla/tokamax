@@ -90,16 +90,14 @@ def call_with_remat_vjp(
     call_args, call_kwargs = unflatten_inputs(arrs)
     call_kwargs["return_residuals"] = True
     out, res = op_self._fwd(*call_args, config=config, **call_kwargs)  # pylint: disable=protected-access
-    return out, op.Residuals(call_args, call_kwargs, out, res)
+    return out, (arrs, out, res)
 
-  def bwd(full_res: op.Residuals, dout: Output):
-    call_args = full_res.args
-    call_kwargs = dict(full_res.kwargs)
+  def bwd(full_res: tuple[Any, ...], dout: Output):
+    arrs, out, res = full_res
+    call_args, call_kwargs = unflatten_inputs(arrs)
     call_kwargs.pop("return_residuals", None)
     assert op_self.vjp is not None
-    grads = op_self.vjp(
-        full_res.residuals, full_res.out, dout, *call_args, **call_kwargs
-    )
+    grads = op_self.vjp(res, out, dout, *call_args, **call_kwargs)
     grads_ba = ba.signature.bind_partial(**grads)
     in_args = ba.signature.bind_partial(*call_args, **call_kwargs).arguments
     for k_name, v_val in in_args.items():

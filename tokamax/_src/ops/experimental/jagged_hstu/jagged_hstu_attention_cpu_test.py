@@ -43,6 +43,13 @@ from tokamax._src.ops.experimental.jagged_hstu import pallas_mosaic_tpu
 from tokamax._src.ops.experimental.jagged_hstu import pallas_mosaic_tpu_vjp
 
 
+def _lower_jaxpr(value: Any) -> Any:
+  jaxpr = getattr(value, 'jaxpr', value)
+  if getattr(jaxpr, 'is_high', False):
+    return jax.interpreters.partial_eval.lower_jaxpr2(jaxpr)
+  return jaxpr
+
+
 def _nested_eqns(root: Any, primitive_name: str) -> list[Any]:
   """Collects all equations named `primitive_name` across nested jaxprs."""
   matches = []
@@ -51,6 +58,7 @@ def _nested_eqns(root: Any, primitive_name: str) -> list[Any]:
   while queue:
     node = queue.popleft()
     if isinstance(node, jax.extend.core.Jaxpr):
+      node = _lower_jaxpr(node)
       if id(node) in seen:
         continue
       seen.add(id(node))
@@ -846,7 +854,8 @@ class JaggedHstuAttentionCpuTest(parameterized.TestCase):
           )(q, q, q, offsets, targets)
           self.assertEqual(jaxpr.out_avals[0].shape, (2048, 4, 128))
           self.assertIn(
-              'pallas_jagged_hstu_attention_fwd_fused', str(jaxpr)
+              'pallas_jagged_hstu_attention_fwd_fused',
+              str(_lower_jaxpr(jaxpr)),
           )
 
   def test_fwd_config_vmem_limit_bytes_enforced_and_propagated(self):
@@ -2165,7 +2174,7 @@ class JaggedHstuAttentionCpuTest(parameterized.TestCase):
               ),
           )
       )(packed, packed, packed, packed)
-      self.assertIn('bf16[512,4,128]', str(jaxpr))
+      self.assertIn('bf16[512,4,128]', str(_lower_jaxpr(jaxpr)))
       self.assertLen(_nested_eqns(jaxpr, 'run_scoped'), 2)
 
       # Explicit oversized chunk_rows still caps prefetch_blocks by max_seq_len,

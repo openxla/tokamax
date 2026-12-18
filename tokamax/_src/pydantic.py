@@ -76,6 +76,8 @@ if not typing.TYPE_CHECKING:
         v = fun
       elif (wrapped := getattr(v, '__wrapped__', None)) is not None:
         v = wrapped
+      elif isinstance(v, functools.partial):
+        v = v.func
       elif not isinstance(v, type) and hasattr(v, '__getstate__'):
         state = v.__getstate__()
         if isinstance(state, dict) and (fun := state.get('fun')) is not None:
@@ -84,7 +86,7 @@ if not typing.TYPE_CHECKING:
           break
       else:
         break
-    if (data := _ORIG_IMPORT_STRING_SERIALIZE(v)) is not None:
+    if isinstance((data := _ORIG_IMPORT_STRING_SERIALIZE(v)), str):
       return data
     if (module := getattr(v, '__module__', None)) is not None:
       if name := getattr(v, '__qualname__', getattr(v, '__name__', None)):

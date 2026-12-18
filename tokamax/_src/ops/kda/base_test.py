@@ -20,6 +20,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import chex
 import jax
+from jax.experimental import checkify
 import jax.numpy as jnp
 import jaxtyping as jt
 import numpy as np
@@ -384,6 +385,41 @@ class KimiDeltaAttentionTest(parameterized.TestCase):
             q, k, v, g, beta, implementation="unknown"
         )
 
+  def test_checkify_validate_beta(self):
+    q, k, v, g, beta, _ = _make_inputs(jnp.float32)
+    checked = jax.jit(
+        checkify.checkify(
+            lambda b: api.kimi_delta_attention(
+                q, k, v, g, b, implementation="xla"
+            )
+        )
+    )
+    err_ok, _ = checked(beta)
+    err_ok.throw()
+
+    msg = r"`beta` must contain finite values in \[0, 1\]"
+    for bad_val in (1.5, -0.1, jnp.nan):
+      bad_beta = beta.at[0, 0, 0].set(bad_val)
+      err_bad, _ = checked(bad_beta)
+      with self.assertRaisesRegex(checkify.JaxRuntimeError, msg):
+        err_bad.throw()
+
+    err_closed, _ = jax.jit(
+        checkify.checkify(
+            lambda: api.kimi_delta_attention(
+                q, k, v, g, beta.at[0, 0, 0].set(1.5), implementation="xla"
+            )
+        )
+    )()
+    with self.assertRaisesRegex(checkify.JaxRuntimeError, msg):
+      err_closed.throw()
+
+    # Abstract arrays should bind cleanly without executing checkify checks.
+    sds = lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype)
+    api.IMPLEMENTATIONS["xla"].bind(
+        sds(q), sds(k), sds(v), sds(g), sds(beta)
+    )
+
 
 class GatedDeltaNetTest(parameterized.TestCase):
 
@@ -666,6 +702,48 @@ class GatedDeltaNetTest(parameterized.TestCase):
     np.testing.assert_array_equal(np.asarray(out[:, :1]), 0.0)
     chex.assert_trees_all_close(out[:, 1:3], out_seg2, atol=1e-6, rtol=1e-6)
     chex.assert_trees_all_close(out[:, 3:4], out_seg3, atol=1e-6, rtol=1e-6)
+
+  def test_checkify_validate_beta(self):
+    b, t, h_qk, h_v, d = 1, 4, 2, 4, 8
+    q = jnp.ones((b, t, h_qk, d), jnp.float32)
+    k = jnp.ones((b, t, h_qk, d), jnp.float32)
+    v = jnp.ones((b, t, h_v, d), jnp.float32)
+    gate = -jnp.ones((b, t, h_v), jnp.float32)
+    beta = jnp.full((b, t, h_v), 0.5, jnp.float32)
+
+    def run(b_in, *, use_sigmoid: bool):
+      return api.gated_delta_net(
+          q,
+          k,
+          v,
+          gate,
+          b_in,
+          use_beta_sigmoid_in_kernel=use_sigmoid,
+          implementation="xla",
+      )
+
+    checked_no_sigmoid = jax.jit(
+        checkify.checkify(lambda b_in: run(b_in, use_sigmoid=False))
+    )
+    err_ok, _ = checked_no_sigmoid(beta)
+    err_ok.throw()
+
+    msg = r"`beta` must contain finite values in \[0, 1\]"
+    for bad_val in (1.5, -0.1, jnp.nan):
+      err_bad, _ = checked_no_sigmoid(beta.at[0, 0, 0].set(bad_val))
+      with self.assertRaisesRegex(checkify.JaxRuntimeError, msg):
+        err_bad.throw()
+
+    checked_sigmoid = jax.jit(
+        checkify.checkify(lambda b_in: run(b_in, use_sigmoid=True))
+    )
+    err_sig, _ = checked_sigmoid(beta.at[0, 0, 0].set(1.5))
+    err_sig.throw()
+
+    sds = lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype)
+    api.GDN_IMPLEMENTATIONS["xla"].bind(
+        sds(q), sds(k), sds(v), sds(gate), sds(beta)
+    )
 
 
 if __name__ == "__main__":

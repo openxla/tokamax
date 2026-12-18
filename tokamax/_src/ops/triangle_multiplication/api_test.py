@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 from collections.abc import Sequence
+import contextlib
 import typing
 from typing import Final
 from absl.testing import absltest
@@ -96,11 +97,29 @@ class TriangleMultiplicationTest(parameterized.TestCase):
         jax.random.normal(jax.random.key(0), (n, n, d), dtype=jnp.bfloat16) / n
     )
 
+    dev = jax.devices()[0]
+    use_cpu_ref = (
+        impl_key == "mosaic_tpu"
+        and dev.platform == "tpu"
+        and dev.device_kind == "TPU v5"
+        and getattr(dev, "num_cores", 1) > 1
+    )
+    if use_cpu_ref:
+      # Avoid TPU v5p Megacore XLA miscompilation on the XLA reference.
+      cpu_dev = jax.local_devices(backend="cpu")[0]
+      ref_params, ref_mask, ref_dout = jax.device_put(
+          (params, mask, dout), cpu_dev
+      )
+      ref_ctx = jax.default_device(cpu_dev)
+    else:
+      ref_params, ref_mask, ref_dout = params, mask, dout
+      ref_ctx = contextlib.nullcontext()
+
     @jax.jit
     def f_ref(params):
       return api.triangle_multiplication(
           **params,
-          mask=mask,
+          mask=ref_mask,
           triangle_type=triangle_type,
           implementation="xla",
       )
@@ -114,12 +133,14 @@ class TriangleMultiplicationTest(parameterized.TestCase):
           implementation=implementation,
       )
 
-    out_ref, vjp_ref = jax.vjp(f_ref, params)
+    with ref_ctx:
+      out_ref, vjp_ref = jax.vjp(f_ref, ref_params)
     out, vjp_fn = jax.vjp(f, params)
     chex.assert_trees_all_close(out, out_ref, atol=0.15, rtol=0.05)
 
     with self.subTest("grad"):
-      (grads_ref,) = jax.jit(vjp_ref)(dout)
+      with ref_ctx:
+        (grads_ref,) = jax.jit(vjp_ref)(ref_dout)
       (grads,) = jax.jit(vjp_fn)(dout)
       chex.assert_trees_all_close(grads, grads_ref, atol=0.5, rtol=0.05)
 

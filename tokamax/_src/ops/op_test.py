@@ -13,7 +13,9 @@
 # limitations under the License.
 # ==============================================================================
 
+from collections.abc import Callable
 import dataclasses
+import functools
 from typing import Any, ClassVar
 from unittest import mock
 
@@ -365,7 +367,6 @@ class OpTest(parameterized.TestCase):
     inner_op = _DeviceRestrictedVjpOp(vjp=inner_vjp)
 
     class _OuterNoCaptureOp(_DeviceRestrictedOp):
-      supports_batched_args_capture = False
 
       def _fwd(
           self,
@@ -425,6 +426,631 @@ class OpTest(parameterized.TestCase):
     with config_lib.cross_compile(True):
       out = _DeviceRestrictedOp()(x, y)
     self.assertTrue(jnp.array_equal(out, x + y))
+
+  def test_vmap_vjp_and_remat(self):
+    seen_vmap_axis_sizes = []
+
+    class _TrackedVjpOp(_FakeOp):
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self,
+          res: tuple[jax.Array, jax.Array],
+          out: jax.Array,
+          dout: jax.Array,
+          x: jax.Array,
+          y: jax.Array,
+          *,
+          return_residuals: bool = False,
+          config=None,
+      ):
+        return (dout, dout), None
+
+      def _get_heuristics_config(self, ba: op_lib.BoundArguments):
+        seen_vmap_axis_sizes.append(("vjp", ba.vmap_axis_sizes))
+        return _HEURISTICS_CONFIG
+
+    class _TrackedOp(_FakeOp):
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+      ):
+        return (x + y, (x, y)) if return_residuals else (x + y, None)
+
+      def _get_heuristics_config(self, ba: op_lib.BoundArguments):
+        seen_vmap_axis_sizes.append(("fwd", ba.vmap_axis_sizes))
+        return _HEURISTICS_CONFIG
+
+    op = _TrackedOp(vjp=_TrackedVjpOp())
+    x = jnp.zeros((4, 2))
+    y = jnp.ones((4, 2))
+
+    # 1. Test remat uses custom VJP
+    seen_vmap_axis_sizes.clear()
+    g_remat = jax.value_and_grad(
+        lambda x, y: jax.remat(op)(x, y).sum(), argnums=(0, 1)
+    )
+    _, (gx, gy) = g_remat(x, y)
+    self.assertTrue(jnp.array_equal(gx, jnp.ones_like(x)))
+    self.assertTrue(jnp.array_equal(gy, jnp.ones_like(y)))
+    self.assertIn(("vjp", ()), seen_vmap_axis_sizes)
+
+    # 2. Test vmap
+    seen_vmap_axis_sizes.clear()
+    f = jax.vmap(op)
+
+    # 2a. Forward
+    y_out = f(x, y)
+    self.assertTrue(jnp.array_equal(y_out, x + y))
+    self.assertEqual([s for s in seen_vmap_axis_sizes if s[1]], [("fwd", (4,))])
+
+    # 2b. VJP fwd
+    seen_vmap_axis_sizes.clear()
+    y_out, vjp_fn = jax.vjp(f, x, y)
+    self.assertTrue(jnp.array_equal(y_out, x + y))
+    self.assertEqual([s for s in seen_vmap_axis_sizes if s[1]], [("fwd", (4,))])
+
+    # 2c. VJP bwd
+    seen_vmap_axis_sizes.clear()
+    gx, gy = vjp_fn(jnp.ones_like(y_out))  # pyrefly: ignore[bad-argument-type]
+    self.assertTrue(jnp.array_equal(gx, jnp.ones_like(x)))
+    self.assertTrue(jnp.array_equal(gy, jnp.ones_like(y)))
+    self.assertEqual([s for s in seen_vmap_axis_sizes if s[1]], [("vjp", (4,))])
+
+    # 2d. VJP under vmap with an unbatched (None-axis) input
+    gx_unbatched = jax.vmap(
+        jax.grad(lambda a, b: op(a, b).sum()), in_axes=(0, None)
+    )(x, y[0])
+    self.assertTrue(jnp.array_equal(gx_unbatched, jnp.ones_like(x)))
+
+    # 3. Test direct JVP when `vjp=None` and `_fwd` supports it
+    primals_out, tangents_out = jax.jvp(
+        _TrackedOp(), (x, y), (jnp.ones_like(x), jnp.full_like(y, 2.0))
+    )
+    self.assertTrue(jnp.array_equal(primals_out, x + y))
+    self.assertTrue(jnp.array_equal(tangents_out, jnp.full_like(x, 3.0)))
+
+    # 4. Test remat with custom VJP when `_fwd` has no JVP
+    custom_no_jvp_p = jax.extend.core.Primitive("custom_no_jvp_p")
+    custom_no_jvp_p.def_impl(lambda x: x * 2.0)
+    custom_no_jvp_p.def_abstract_eval(lambda x: x)
+
+    class _NoJvpOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self, x: jax.Array, *, return_residuals: bool, config
+      ):
+        out = custom_no_jvp_p.bind(x)
+        return (out, x) if return_residuals else (out, None)
+
+    class _NoJvpVjpOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self,
+          res: jax.Array,
+          out: jax.Array,
+          dout: jax.Array,
+          x: jax.Array,
+          *,
+          return_residuals: bool = False,
+          config=None,
+      ):
+        return (dout * 2.0,), None
+
+    no_jvp_op = _NoJvpOp(vjp=_NoJvpVjpOp())
+    g_remat_fallback = jax.grad(lambda x: jax.remat(no_jvp_op)(x).sum())
+    self.assertTrue(jnp.array_equal(g_remat_fallback(x), jnp.full_like(x, 2.0)))
+
+    # 5. Backend NotImplementedError in `_fwd` propagates out of `jvp`
+    class _UnsupportedFwdOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self, x: jax.Array, *, return_residuals: bool, config
+      ):
+        raise NotImplementedError("backend unsupported")
+
+      def _abstract_eval(self, ba: op_lib.BoundArguments):
+        return ba.args[0], ba.args[0] if ba.kwargs["return_residuals"] else None
+
+    with self.assertRaisesRegex(NotImplementedError, "backend unsupported"):
+      jax.jvp(_UnsupportedFwdOp(), (x,), (jnp.ones_like(x),))
+
+  def test_remat_custom_vjp_and_zero_tangents(self):
+    class _VjpOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self,
+          res: jax.Array | None,
+          out: jax.Array,
+          dout: jax.Array,
+          x: jax.Array,
+          y: jax.Array,
+          *,
+          return_residuals: bool = False,
+          config=None,
+      ):
+        del res, out, x, y, return_residuals, config
+        return (dout * 2.0, dout * 3.0), None
+
+    class _IntResOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+      ):
+        del config
+        out = x * 2.0 + y * 3.0
+        res = jnp.zeros(x.shape, jnp.int32) if return_residuals else None
+        return out, res
+
+    op = _IntResOp(vjp=_VjpOp())
+    x = jnp.ones((4, 2), dtype=jnp.float32)
+    y = jnp.full((4, 2), 5.0, dtype=jnp.float32)
+
+    # Differentiate only wrt `x` so `y` receives a Zero tangent.
+    gx = jax.grad(lambda a: jax.remat(op)(a, y).sum())(x)
+    self.assertTrue(jnp.array_equal(gx, jnp.full_like(x, 2.0)))
+
+    # Non-differentiable int32 residuals with `return_residuals=True`.
+    gx_res = jax.grad(
+        lambda a: jax.remat(lambda u, v: op(u, v, return_residuals=True)[0])(
+            a, y
+        ).sum()
+    )(x)
+    self.assertTrue(jnp.array_equal(gx_res, jnp.full_like(x, 2.0)))
+
+    # All-zero tangents under remat should not fail or compute residuals.
+    gx_const = jax.grad(lambda a: a.sum() + jax.remat(op)(x, y).sum())(x)
+    self.assertTrue(jnp.array_equal(gx_const, jnp.ones_like(x)))
+
+    _, hvp = jax.jvp(
+        jax.grad(lambda a: jax.remat(op)(a, y).sum()),
+        (x,),
+        (jnp.ones_like(x),),
+    )
+    self.assertTrue(jnp.array_equal(hvp, jnp.zeros_like(x)))
+    _, hvp_res = jax.jvp(
+        jax.grad(
+            lambda a: jax.remat(
+                lambda u, v: op(u, v, return_residuals=True)[0]
+            )(a, y).sum()
+        ),
+        (x,),
+        (jnp.ones_like(x),),
+    )
+    self.assertTrue(jnp.array_equal(hvp_res, jnp.zeros_like(x)))
+
+  def test_infer_devices_inside_abstract_eval(self):
+    seen_devices = []
+
+    class _DeviceInspectingOp(_FakeOp):
+
+      def _abstract_eval(self, ba: op_lib.BoundArguments):
+        seen_devices.append(op_lib.infer_devices(ba))
+        return super()._abstract_eval(ba)
+
+    x = jnp.zeros((2, 2))
+    y = jnp.ones((2, 2))
+    _ = _DeviceInspectingOp()(x, y)
+    self.assertEqual(seen_devices, [x.devices()])
+
+  def test_infer_devices_inside_vjp_bwd(self):
+    seen_devices = []
+
+    class _FwdOp(_FakeOp):
+
+      def _fwd(
+          self,
+          x: jax.Array,
+          y: jax.Array,
+          *,
+          return_residuals: bool,
+          config,
+      ):
+        del return_residuals, config
+        return x + y, None
+
+    class _VjpDeviceInspectingOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self,
+          res: jax.Array | None,
+          out: jax.Array,
+          dout: jax.Array,
+          x: jax.Array,
+          y: jax.Array,
+          *,
+          return_residuals: bool,
+          config,
+      ):
+        del res, out, return_residuals, config
+        return (dout, jnp.zeros_like(y)), None
+
+      def _abstract_eval(self, ba: op_lib.BoundArguments):
+        seen_devices.append(op_lib.infer_devices(ba))
+        return super()._abstract_eval(ba)
+
+    vjp_op = _VjpDeviceInspectingOp()
+
+    def vjp_impl(res, out, dout, x, y, **kwargs):
+      with self.assertRaises(jax.errors.ConcretizationTypeError):
+        _ = x.devices()
+      with self.assertRaises(jax.errors.ConcretizationTypeError):
+        _ = y.devices()
+      return vjp_op(res, out, dout, x, y, **kwargs)
+
+    x = jnp.zeros((2, 2))
+    y = jnp.ones((2, 2))
+    op = _FwdOp(vjp=vjp_impl)
+    _, vjp_fn = jax.vjp(lambda a: op(a, y), x)
+    _ = jax.jit(lambda fn, g: fn(g))(vjp_fn, jnp.ones((2, 2)))
+    self.assertEqual(seen_devices, [y.devices()])
+
+  def test_nested_op_in_fwd_inherits_context(self):
+    seen_devices = []
+
+    class _InnerOp(_FakeOp):
+
+      def _abstract_eval(self, ba: op_lib.BoundArguments):
+        seen_devices.append(op_lib.infer_devices(ba))
+        return super()._abstract_eval(ba)
+
+    inner_op = _InnerOp()
+    test = self
+
+    class _OuterOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+      ):
+        del return_residuals, config
+        with test.assertRaises(jax.errors.ConcretizationTypeError):
+          _ = x.devices()
+        with test.assertRaises(jax.errors.ConcretizationTypeError):
+          _ = y.devices()
+        return inner_op(x, y), None
+
+    x = jnp.zeros((2, 2))
+    y = jnp.ones((2, 2))
+    outer_ok = _OuterOp(config=_HEURISTICS_CONFIG)
+    _ = jax.jit(lambda a: outer_ok(a, y))(x)
+    self.assertEqual(seen_devices, [y.devices()] * 2)
+
+    outer_strict = _OuterOp(
+        config=_HEURISTICS_CONFIG, autotuning_cache_miss_fallback="error"
+    )
+    with self.assertRaisesRegex(ValueError, "No config found"):
+      jax.jit(lambda a: outer_strict(a, y))(x)
+
+  def test_vjp_non_differentiable_and_omitted_inputs(self):
+    class _MaskedVjpOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self,
+          res: jax.Array | None,
+          out: jax.Array,
+          dout: jax.Array,
+          x: jax.Array,
+          y: jax.Array,
+          *,
+          mask: jax.Array,
+          group_sizes: ragged_dot_base.GroupSizes,
+          return_residuals: bool = False,
+          config=None,
+      ):
+        del res, out, x, group_sizes, return_residuals, config
+        dx = jnp.where(mask, dout, 0.0)
+        return (dx, jnp.zeros_like(y)), None
+
+    class _MaskedOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self,
+          x: jax.Array,
+          y: jax.Array,
+          *,
+          mask: jax.Array,
+          group_sizes: ragged_dot_base.GroupSizes,
+          return_residuals: bool,
+          config,
+      ):
+        del y, config
+        out = jnp.where(mask, x, 0.0) + jnp.asarray(group_sizes)[0].astype(
+            x.dtype
+        )
+        return (out, None) if not return_residuals else (out, x)
+
+    op = _MaskedOp(vjp=_MaskedVjpOp())
+    x = jnp.ones((4, 2), dtype=jnp.float32)
+    labels = jnp.arange(4, dtype=jnp.int32)
+    mask = jnp.array(
+        [[True, False], [False, True], [True, True], [False, False]]
+    )
+    gs = ragged_dot_base.GroupSizes(jnp.array([2, 2], dtype=jnp.int32), (2, 2))
+
+    # Reuse the same bool mask, int32 labels, and GroupSizes across two calls.
+    def loss(a):
+      y1 = op(a, labels, mask=mask, group_sizes=gs)
+      y2 = op(y1, labels, mask=mask, group_sizes=gs)
+      return y2.sum()
+
+    gx = jax.grad(loss)(x)
+    self.assertTrue(jnp.array_equal(gx, mask.astype(jnp.float32)))
+
+    # Also verify under vmap with broadcast non-differentiable inputs.
+    gx_vmap = jax.vmap(
+        jax.grad(
+            lambda a, m, g: op(a, labels, mask=m, group_sizes=g).sum()
+        ),
+        in_axes=(0, None, None),
+    )(jnp.stack([x, x]), mask, gs)
+    expected = jnp.stack([mask.astype(jnp.float32)] * 2)
+    self.assertTrue(jnp.array_equal(gx_vmap, expected))
+
+    gs_dyn = ragged_dot_base.GroupSizes(jnp.array([4, 0], dtype=jnp.int32), 4)
+    actual, _ = jax.vjp(
+        lambda a: op(a, labels, mask=mask, group_sizes=gs_dyn), x
+    )
+    self.assertTrue(
+        jnp.array_equal(actual, jnp.where(mask, x, 0.0) + 4.0)
+    )
+    actual_jit = jax.jit(
+        lambda a, g: op(
+            a, labels, mask=mask, group_sizes=g, return_residuals=True
+        )[0]
+    )(x, gs_dyn)
+    self.assertTrue(
+        jnp.array_equal(actual_jit, jnp.where(mask, x, 0.0) + 4.0)
+    )
+
+  def test_convert_closure(self):
+    class _ClosureOp(op_lib.Op[Any, jax.Array, None, op_lib.NullConfig, Any]):
+
+      def _fwd(
+          self,
+          x: jax.Array,
+          *,
+          fn: Callable[[jax.Array], jax.Array],
+          return_residuals: bool,
+          config: Any,
+      ):
+        del return_residuals, config
+        return fn(x), None
+
+    with self.subTest("plain_and_defaults"):
+      def plain(x):
+        return x + 1.0
+
+      self.assertIs(op_lib.convert_closure(plain), plain)
+      self.assertIs(op_lib.convert_closure(jnp.tanh), jnp.tanh)
+
+      def make_fn(scale):
+        def fn(x, bias=1.0, *, offset=2.0):
+          return x * scale + bias + offset
+
+        return fn
+
+      apply = jax.jit(lambda fn, val: fn(val))
+      closed = op_lib.convert_closure(make_fn(jnp.array(3.0)))
+      self.assertIs(op_lib.convert_closure(closed), closed)
+      x = jnp.array(4.0)
+      self.assertEqual(apply(closed, x), 15.0)
+      self.assertEqual(
+          jax.grad(lambda s: apply(op_lib.convert_closure(make_fn(s)), x))(
+              jnp.array(3.0)
+          ),
+          4.0,
+      )
+      part = op_lib.convert_closure(
+          functools.partial(make_fn(jnp.array(3.0)), bias=2.0, offset=5.0)
+      )
+      self.assertEqual(apply(part, x), 19.0)
+
+    op = _ClosureOp()
+
+    with self.subTest("kwdefaults_hashable"):
+      def make_kw_fn(bias):
+        def fn(x, *, scale=2.0, offset=bias):
+          return x * scale + offset
+
+        return fn
+
+      bias = jnp.array(3.0)
+      closed = op_lib.convert_closure(make_kw_fn(bias))
+      x = jnp.array(4.0)
+      ba = op.bind(x, fn=closed)
+      _ = hash(ba.autotuning_cache_key)
+      apply_op = jax.jit(
+          lambda a, b: op(a, fn=op_lib.convert_closure(make_kw_fn(b)))
+      )
+      self.assertEqual(apply_op(x, bias), 11.0)
+      self.assertEqual(
+          jax.grad(
+              lambda b: op(x, fn=op_lib.convert_closure(make_kw_fn(b)))
+          )(bias),
+          1.0,
+      )
+
+    with self.subTest("nested_partials_and_recursive"):
+      x = jnp.array([2.0, 4.0])
+      scale = jnp.array([3.0, 5.0])
+      bias = jnp.array([1.0, 7.0])
+
+      def make_outer(user_fn, s):
+        def outer(val):
+          return user_fn(val * s)
+
+        return outer
+
+      def run_nested(x_in, s_in, b_in):
+        inner = lambda z: z + b_in
+        return op(x_in, fn=op_lib.convert_closure(make_outer(inner, s_in)))
+
+      self.assertTrue(
+          jnp.allclose(
+              jax.jit(run_nested)(x, scale, bias), jnp.array([7.0, 27.0])
+          )
+      )
+      self.assertTrue(
+          jnp.allclose(
+              jax.jit(jax.vmap(run_nested, in_axes=(0, None, 0)))(
+                  x, scale[0], bias
+              ),
+              jnp.array([7.0, 19.0]),
+          )
+      )
+      dx, ds, db = jax.jit(
+          jax.grad(
+              lambda a, s, b: jnp.sum(run_nested(a, s, b)), argnums=(0, 1, 2)
+          )
+      )(x, scale, bias)
+      self.assertTrue(jnp.allclose(dx, scale))
+      self.assertTrue(jnp.allclose(ds, x))
+      self.assertTrue(jnp.allclose(db, jnp.ones_like(bias)))
+
+      def add_both(a_fn, val, *, kw_fn):
+        return a_fn(val) + kw_fn(val)
+
+      def run_partial(x_in, s_in, b_in):
+        p = functools.partial(
+            add_both, lambda v: v * s_in, kw_fn=lambda v: v + b_in
+        )
+        jt_partial = jax.tree_util.Partial(lambda v: v * s_in + b_in)
+        return op(x_in, fn=op_lib.convert_closure(p)) + op(
+            x_in, fn=op_lib.convert_closure(lambda v: jt_partial(v))  # pylint: disable=unnecessary-lambda
+        )
+
+      self.assertTrue(
+          jnp.allclose(
+              jax.jit(run_partial)(x, scale, bias), jnp.array([16.0, 58.0])
+          )
+      )
+      dx_p, ds_p, db_p = jax.jit(
+          jax.grad(
+              lambda a, s, b: jnp.sum(run_partial(a, s, b)), argnums=(0, 1, 2)
+          )
+      )(x, scale, bias)
+      self.assertTrue(jnp.allclose(dx_p, 2.0 * scale + 1.0))
+      self.assertTrue(jnp.allclose(ds_p, 2.0 * x))
+      self.assertTrue(jnp.allclose(db_p, 2.0 * jnp.ones_like(bias)))
+
+      # Self-recursive closure must not hit RecursionError.
+      def rec(n):
+        return 0 if n <= 0 else n + rec(n - 1)
+
+      self.assertEqual(op_lib.convert_closure(rec)(4), 10)
+
+  def test_op_dce(self):
+    seen_return_residuals = []
+    abstract_eval_calls = []
+
+    class _DceOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+      ):
+        del config
+        seen_return_residuals.append(return_residuals)
+        return (x + y, x) if return_residuals else (x + y, None)
+
+      def _abstract_eval(self, ba: op_lib.BoundArguments):
+        abstract_eval_calls.append(ba.kwargs["return_residuals"])
+        x, _ = ba.args
+        return x, x if ba.kwargs["return_residuals"] else None
+
+    op = _DceOp()
+    x = jnp.ones((4, 2))
+    y = jnp.ones((4, 2))
+
+    jax.jit(lambda a, b: (op(a, b), a)[1]).lower(x, y)
+    self.assertEmpty(seen_return_residuals)
+
+    abstract_eval_calls.clear()
+    vmapped = jax.vmap(
+        lambda a, b: op(a, b, return_residuals=True)[0], in_axes=(0, None)
+    )
+    out = jax.jit(vmapped)(x, y[0])
+    self.assertTrue(jnp.array_equal(out, x + y))
+    self.assertEqual(seen_return_residuals, [False])
+    self.assertEqual(abstract_eval_calls, [True])
+
+  def test_op_dce_non_none_residuals_when_false(self):
+    class _AlwaysResidualsOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+      ):
+        del return_residuals, config
+        return x + y, (x, y)
+
+    op = _AlwaysResidualsOp()
+    x = jnp.ones((4, 2))
+    y = jnp.full((4, 2), 2.0)
+
+    self.assertTrue(jnp.array_equal(jax.jit(op)(x, y), x + y))
+    self.assertTrue(
+        jnp.array_equal(
+            jax.jit(jax.vmap(op, in_axes=(0, None)))(x, y[0]),
+            x + y,
+        )
+    )
+    out_res, res = jax.jit(
+        lambda a, b: op(a, b, return_residuals=True)
+    )(x, y)
+    self.assertTrue(jnp.array_equal(out_res, x + y))
+    self.assertTrue(jnp.array_equal(res[0], x))
+    self.assertTrue(jnp.array_equal(res[1], y))
+    dx, dy = jax.jit(
+        jax.grad(lambda a, b: jnp.sum(op(a, b)), argnums=(0, 1))
+    )(x, y)
+    self.assertTrue(jnp.array_equal(dx, jnp.ones_like(x)))
+    self.assertTrue(jnp.array_equal(dy, jnp.ones_like(y)))
+
+  def test_vjp_fallback_without_custom_vjp(self):
+    seen_custom_vjp = []
+
+    class _InnerVjpOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self,
+          res: jax.Array,
+          out: jax.Array,
+          dout: jax.Array,
+          x: jax.Array,
+          *,
+          return_residuals: bool = False,
+          config=None,
+      ):
+        del res, out, x, return_residuals, config
+        seen_custom_vjp.append(True)
+        return (dout * 3.0,), None
+
+    class _InnerOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self, x: jax.Array, *, return_residuals: bool, config
+      ):
+        del config
+        return x * 2.0, (x if return_residuals else None)
+
+    class _CompositeNoVjpOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+      ):
+        del return_residuals, config
+        return _InnerOp(vjp=_InnerVjpOp())(x) + y, None
+
+    op = _CompositeNoVjpOp(vjp=None)
+    x = jnp.ones((4, 2))
+    y = jnp.full((4, 2), 5.0)
+    gx, gy = jax.grad(lambda a, b: op(a, b).sum(), argnums=(0, 1))(x, y)
+    self.assertTrue(jnp.array_equal(gx, jnp.full_like(x, 3.0)))
+    self.assertTrue(jnp.array_equal(gy, jnp.ones_like(y)))
+    self.assertNotEmpty(seen_custom_vjp)
+
+    seen_custom_vjp.clear()
+    gx_vmap = jax.vmap(
+        jax.grad(lambda a, b: op(a, b).sum()), in_axes=(0, None)
+    )(x, y[0])
+    self.assertTrue(jnp.array_equal(gx_vmap, jnp.full_like(x, 3.0)))
+    self.assertNotEmpty(seen_custom_vjp)
 
   def test_fuser_unsupported_op_raises(self):
     x = jnp.ones((2, 2))
@@ -1672,6 +2298,16 @@ class BoundArgumentsTest(parameterized.TestCase):
     )(q, k, v)
     chex.assert_trees_all_close(grads, ref_grads, atol=1e-5)
 
+    vmap_grads = jax.vmap(
+        jax.grad(
+            lambda q, k, v: jnp.sum(remat_saved(q, k, v)), argnums=(0, 1, 2)
+        )
+    )(q, k, v)
+    vmap_ref_grads = jax.vmap(
+        jax.grad(lambda q, k, v: jnp.sum(base_op(q, k, v)), argnums=(0, 1, 2))
+    )(q, k, v)
+    chex.assert_trees_all_close(vmap_grads, vmap_ref_grads, atol=1e-5)
+
     with self.assertRaisesRegex(
         NotImplementedError, "`residual_checkpoint_name` requires `vjp`"
     ):
@@ -1779,6 +2415,221 @@ class BoundArgumentsTest(parameterized.TestCase):
     self.assertIsInstance(abstract_batched, batching.BatchedShapeDtype)
     self.assertEqual(abstract_batched, x_batched)
     self.assertEqual(abstract_batched.vmap_axes, ((0, 2),))
+
+  def test_abstract_eval_preserves_shard_map_vma_and_explicit_sharding(self):
+    pspec = jax.sharding.PartitionSpec
+    mat = jax.sharding.ManualAxisType
+    named_sharding = jax.sharding.NamedSharding
+
+    class _AddOp(_FakeOp):
+
+      def _fwd(  # pyrefly: ignore[bad-override]
+          self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+      ):
+        del config
+        return x + y, (x if return_residuals else None)
+
+    add_op = _AddOp()
+
+    with self.subTest("shard_map_vma"):
+      mesh = jax.sharding.AbstractMesh(
+          (2, 2),
+          ("x", "y"),
+          axis_types=(jax.sharding.AxisType.Auto, jax.sharding.AxisType.Auto),
+      )
+
+      @functools.partial(
+          jax.shard_map,
+          mesh=mesh,
+          in_specs=(pspec("x", None), pspec(None, "y"), pspec()),
+          out_specs=(pspec("x", "y"), pspec("x", None), pspec("x", "y")),
+          check_vma=True,
+      )
+      def fn(x, y, pred):
+        add_out, add_res = add_op(x, y, return_residuals=True)
+        self.assertEqual(
+            jax.typeof(add_out).manual_axis_type, mat(varying={"x", "y"})
+        )
+        self.assertEqual(
+            jax.typeof(add_res).manual_axis_type, mat(varying={"x"})
+        )
+        add_cond = jax.lax.cond(pred, lambda: add_op(x, y), lambda: x + y)
+        return add_out, add_res, add_cond
+
+      jax.jit(fn).trace(
+          jax.ShapeDtypeStruct((8, 4), jnp.float32),
+          jax.ShapeDtypeStruct((4, 8), jnp.float32),
+          jax.ShapeDtypeStruct((), jnp.bool_),
+      )
+
+    with self.subTest("unreduced_vma"):
+      exp_mesh = jax.sharding.AbstractMesh(
+          (2, 2),
+          ("x", "y"),
+          axis_types=(
+              jax.sharding.AxisType.Explicit,
+              jax.sharding.AxisType.Explicit,
+          ),
+      )
+
+      class _UnreducedOp(_FakeOp):
+
+        def _fwd(  # pyrefly: ignore[bad-override]
+            self, x: jax.Array, *, return_residuals: bool, config
+        ):
+          del return_residuals, config
+          return jax.lax.pcast(x, "y", to="unreduced"), None
+
+      unreduced_op = _UnreducedOp()
+
+      @functools.partial(
+          jax.shard_map,
+          mesh=exp_mesh,
+          in_specs=pspec("x", "y"),
+          out_specs=pspec("x", None, unreduced={"y"}),
+          check_vma=True,
+      )
+      def unreduced_fn(x):
+        out = unreduced_op(x)
+        self.assertEqual(
+            jax.typeof(out).manual_axis_type,
+            mat(varying={"x"}, unreduced={"y"}),
+        )
+        return out
+
+      with jax.sharding.use_abstract_mesh(exp_mesh):
+        jax.jit(unreduced_fn).trace(
+            jax.ShapeDtypeStruct(
+                (4, 4),
+                jnp.float32,
+                sharding=named_sharding(exp_mesh, pspec("x", "y")),
+            )
+        )
+
+    with self.subTest("mixed_auto_manual"):
+      mixed_mesh = jax.sharding.AbstractMesh(
+          (2, 2),
+          ("a", "m"),
+          axis_types=(jax.sharding.AxisType.Auto, jax.sharding.AxisType.Auto),
+      )
+
+      @functools.partial(
+          jax.shard_map,
+          mesh=mixed_mesh,
+          axis_names={"m"},
+          in_specs=(pspec("m", None), pspec(None, None)),
+          out_specs=pspec("m", None),
+          check_vma=True,
+      )
+      def mixed_manual_fn(x, y):
+        out = add_op(x, y)
+        self.assertEqual(
+            jax.typeof(out).sharding.mesh.axis_types,
+            (jax.sharding.AxisType.Auto, jax.sharding.AxisType.Manual),
+        )
+        self.assertEqual(
+            jax.typeof(out).manual_axis_type, mat(varying={"m"})
+        )
+        return out
+
+      jax.jit(mixed_manual_fn).trace(
+          jax.ShapeDtypeStruct((4, 4), jnp.float32),
+          jax.ShapeDtypeStruct((2, 4), jnp.float32),
+      )
+
+    with self.subTest("explicit_sharding"):
+      mesh = jax.sharding.AbstractMesh(
+          (2, 2),
+          ("b", "h"),
+          axis_types=(
+              jax.sharding.AxisType.Explicit,
+              jax.sharding.AxisType.Explicit,
+          ),
+      )
+      with jax.sharding.use_abstract_mesh(mesh):
+
+        def exp_fn(x, y, pred):
+          out, res = add_op(x, y, return_residuals=True)
+          self.assertEqual(
+              jax.typeof(out).sharding, named_sharding(mesh, pspec("b", "h"))
+          )
+          self.assertEqual(
+              jax.typeof(res).sharding, named_sharding(mesh, pspec("b", None))
+          )
+          cond_out = jax.lax.cond(pred, lambda: add_op(x, y), lambda: x + y)
+          return out, cond_out
+
+        jax.jit(exp_fn).trace(
+            jax.ShapeDtypeStruct(
+                (4, 8),
+                jnp.float32,
+                sharding=named_sharding(mesh, pspec("b", None)),
+            ),
+            jax.ShapeDtypeStruct(
+                (4, 8),
+                jnp.float32,
+                sharding=named_sharding(mesh, pspec(None, "h")),
+            ),
+            jax.ShapeDtypeStruct(
+                (), jnp.bool_, sharding=named_sharding(mesh, pspec())
+            ),
+        )
+
+    with self.subTest("mixed_auto_explicit"):
+      mixed_mesh = jax.sharding.AbstractMesh(
+          (2, 2),
+          ("a", "e"),
+          axis_types=(
+              jax.sharding.AxisType.Auto,
+              jax.sharding.AxisType.Explicit,
+          ),
+      )
+      with jax.sharding.use_abstract_mesh(mixed_mesh):
+
+        def mixed_explicit_fn(x):
+          out = add_op(x, x)
+          self.assertEqual(
+              jax.typeof(out).sharding,
+              named_sharding(mixed_mesh, pspec("e", None)),
+          )
+          return out
+
+        jax.jit(mixed_explicit_fn).trace(
+            jax.ShapeDtypeStruct(
+                (4, 8),
+                jnp.float32,
+                sharding=named_sharding(mixed_mesh, pspec("e", None)),
+            )
+        )
+
+  def test_deferred_lowering_preserves_abstract_device(self):
+    seen_abstract_devices = []
+
+    class _AbstractDeviceOp(_FakeOp):
+
+      def _fwd(
+          self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+      ):
+        seen_abstract_devices.append(
+            jax.sharding.get_abstract_mesh().abstract_device
+        )
+        return super()._fwd(
+            x, y, return_residuals=return_residuals, config=config
+        )
+
+    tpu_dev = jax.sharding.AbstractDevice(
+        device_kind="TPU v6 lite", num_cores=1, platform="tpu"
+    )
+    x_spec = jax.ShapeDtypeStruct((2, 2), jnp.float32)
+    op = _AbstractDeviceOp(bypass_device_check=True)
+    with jax.sharding.use_abstract_mesh(
+        jax.sharding.AbstractMesh((), (), abstract_device=tpu_dev)
+    ):
+      jaxpr = jax.make_jaxpr(op)(x_spec, x_spec)
+
+    seen_abstract_devices.clear()
+    jax.interpreters.partial_eval.lower_jaxpr2(jaxpr.jaxpr)
+    self.assertEqual(seen_abstract_devices, [tpu_dev])
 
 
 if __name__ == "__main__":

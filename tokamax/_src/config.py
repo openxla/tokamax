@@ -93,6 +93,10 @@ class _ConfigOption[T]:
       flags.FLAGS(_tokamax_argv(), known_only=True)
     return self.flag.value if (v := self.config.value) is _DEFAULT else v
 
+  @property
+  def context_value(self) -> T | None:
+    return None if (v := self.config.value) is _DEFAULT else v
+
 
 autotuning_cache_miss_fallback = _ConfigOption(
     flags.DEFINE_enum(

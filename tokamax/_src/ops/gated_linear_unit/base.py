@@ -15,7 +15,7 @@
 """Gated linear unit op."""
 
 from collections.abc import Callable, Hashable
-from typing import Any, ClassVar, override
+from typing import Any, override
 
 import jax
 import jax.numpy as jnp
@@ -157,8 +157,6 @@ type Grads = tuple[Float[Array, '*B M K'], FusedWeights | UnfusedWeights]
 class GatedLinearUnitVjp[C, K](op.Op[Any, Grads, Any, C, K]):
   """Gated linear unit VJP."""
 
-  supports_batched_args_capture: ClassVar[bool] = False
-
   @override
   def _fwd(
       self,
@@ -178,61 +176,15 @@ class GatedLinearUnitVjp[C, K](op.Op[Any, Grads, Any, C, K]):
     if return_residuals:
       raise NotImplementedError('`return_residuals=True` is not supported.')
 
-    def vjp_core(residuals, dout, x, weights):
-      def fn(x_in, w_in):
-        out_in, res_in = GatedLinearUnit()(
-            x_in,
-            w_in,
-            activation=activation,
-            precision=precision,
-            return_residuals=True,
-        )
-        return out_in, (x_in, w_in, res_in)
-
-      assert (
-          vjp_fn := ad.get_vjp_taking_residuals(fn, x, weights)
-      ) is not None
-      return vjp_fn((x, weights, residuals), dout)
-
-    vjp_vmap = jax.custom_batching.custom_vmap(vjp_core)
-
-    def _sum_unmapped(leaf: jax.Array) -> jax.Array:
-      acc_dtype = jnp.promote_types(leaf.dtype, jnp.float32)
-      return jnp.sum(leaf.astype(acc_dtype), axis=0).astype(leaf.dtype)
-
-    @vjp_vmap.def_vmap
-    def _vmap_rule(axis_size, in_batched, residuals, dout, x, weights):
-      res_b, dout_b, x_b, w_b = in_batched
-      if not any(jax.tree.leaves(w_b)):
-        bcast = lambda t, b: (
-            t
-            if b
-            else jnp.broadcast_to(jnp.expand_dims(t, 0), (axis_size, *t.shape))
-        )
-        dx, dw = vjp_vmap(
-            bcast(residuals, res_b),
-            bcast(dout, dout_b),
-            bcast(x, x_b),
-            weights,
-        )
-        if not x_b:
-          dx = _sum_unmapped(dx)
-        return (dx, dw), (x_b, jax.tree.map(lambda _: False, dw))
-
-      in_axes = (
-          0 if res_b else None,
-          0 if dout_b else None,
-          0 if x_b else None,
-          jax.tree.map(lambda b: 0 if b else None, w_b),
+    def fn(x, weights):
+      out, residuals = GatedLinearUnit()(
+          x,
+          weights,
+          activation=activation,
+          precision=precision,
+          return_residuals=True,
       )
-      dx, dw = jax.vmap(vjp_core, in_axes=in_axes, axis_size=axis_size)(
-          residuals, dout, x, weights
-      )
-      if not x_b:
-        dx = _sum_unmapped(dx)
-      dw = jax.tree.map(
-          lambda g, b: g if b else _sum_unmapped(g), dw, w_b
-      )
-      return (dx, dw), (x_b, w_b)
+      return out, (x, weights, residuals)
 
-    return vjp_vmap(residuals, dout, x, weights), None
+    assert (vjp_fn := ad.get_vjp_taking_residuals(fn, x, weights)) is not None
+    return vjp_fn((x, weights, residuals), dout), None

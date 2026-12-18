@@ -15,7 +15,7 @@
 """Base class and interface for Batched Ragged Paged Attention (bRPA)."""
 
 import dataclasses
-from typing import Any, ClassVar, TypeVar
+from typing import Any, TypeVar
 import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float, Int, Shaped, UInt  # pylint: disable=g-multiple-import,g-importing-member
@@ -61,8 +61,6 @@ class BatchedRpa(op.Op[Any, Any, None, _Config, Any]):
   Supports batched multi-head and grouped-query attention for mixed prefill and
   decode workloads with ragged sequence lengths and paged KV cache.
   """
-
-  supports_batched_args_capture: ClassVar[bool] = False
 
   @jaxtyping.jaxtyped
   def bind(

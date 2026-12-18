@@ -47,13 +47,12 @@ Output: TypeAlias = tuple[jax.Array, jax.Array | None]
 Residuals: TypeAlias = Any
 
 
-def _validate_beta(beta: jax.Array) -> None:
+def _validate_beta(beta: jax.Array | AbstractArray) -> None:
   """Checks that the post-activation delta-rule rate is in [0, 1]."""
+  if not isinstance(beta, jax.Array):
+    return
   valid = jnp.all((beta >= 0) & (beta <= 1))
-  message = "`beta` must contain finite values in [0, 1]."
-  checkify.debug_check(valid, message)
-  if not isinstance(beta, jax.core.Tracer):
-    checkify.check(valid, message)
+  checkify.debug_check(valid, "`beta` must contain finite values in [0, 1].")
 
 
 def _validate_gate_args(
@@ -183,6 +182,7 @@ class KimiDeltaAttention(op.Op[Any, Output, Residuals, _Config, _Key]):
         gate_dim=gate_width,
         lower_bound=lower_bound,
     )
+    _validate_beta(beta)
 
     if scale is None:
       scale = key_dim**-0.5
@@ -254,7 +254,6 @@ class KimiDeltaAttention(op.Op[Any, Output, Residuals, _Config, _Key]):
     """Dispatches to the pure JAX KDA reference implementation."""
     del config, return_residuals, per_channel_gate, chunk_size
     del residual_checkpoint_name
-    _validate_beta(beta)
     output = reference.kimi_delta_attention(
         query,
         key,
@@ -492,6 +491,8 @@ class GatedDeltaNet(op.Op[Any, Output, Residuals, _Config, _Key]):
         gate_dim=1,
         lower_bound=None,
     )
+    if not use_beta_sigmoid_in_kernel:
+      _validate_beta(beta)
 
     if scale is None:
       scale = head_k_dim**-0.5
@@ -559,8 +560,6 @@ class GatedDeltaNet(op.Op[Any, Output, Residuals, _Config, _Key]):
     """Dispatches to the pure JAX GDN reference implementation."""
     del config, return_residuals, chunk_size
     del residual_checkpoint_name
-    if not use_beta_sigmoid_in_kernel:
-      _validate_beta(beta)
     output = reference.gated_delta_net(
         query,
         key,

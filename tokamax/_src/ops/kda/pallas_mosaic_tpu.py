@@ -300,11 +300,11 @@ def _call_with_selective_checkpoint_vjp(
     meta_ctx = op._tokamax_metadata(_metadata_json(call_args, call_kwargs))
     with meta_ctx, bypass_ctx():
       out, res = op_self._fwd(*call_args, config=config, **call_kwargs)  # pylint: disable=protected-access
-    return out, op.Residuals(call_args, call_kwargs, out, res)
+    return out, (arrs, out, res)
 
-  def bwd(full_res: op.Residuals, dout: base.Output):
-    call_args = full_res.args
-    call_kwargs = dict(full_res.kwargs)
+  def bwd(full_res: tuple[Any, ...], dout: base.Output):
+    arrs, out, res = full_res
+    call_args, call_kwargs = unflatten_inputs(arrs)
     call_kwargs.pop("return_residuals", None)
     if op_self.autotuning_cache_miss_fallback is not None:
       fallback_ctx = op.config_lib.autotuning_cache_miss_fallback(
@@ -313,9 +313,7 @@ def _call_with_selective_checkpoint_vjp(
     else:
       fallback_ctx = contextlib.nullcontext()
     with fallback_ctx, bypass_ctx():
-      grads = op_self.vjp(
-          full_res.residuals, full_res.out, dout, *call_args, **call_kwargs
-      )
+      grads = op_self.vjp(res, out, dout, *call_args, **call_kwargs)
     grads_ba = ba.signature.bind_partial(**grads)
     in_args = ba.signature.bind_partial(*call_args, **call_kwargs).arguments
     for k_name, v_val in in_args.items():
@@ -669,8 +667,8 @@ class PallasMosaicTpuKimiDeltaAttention(base.KimiDeltaAttention[Config, Any]):
     stateless = args.get("initial_state") is None and not args.get(
         "output_final_state", False
     )
-    if req_cs is not None:
-      chunk_sizes = (int(req_cs),)
+    if req_cs is not None or args.get("return_residuals"):
+      chunk_sizes = (_requested_chunk_size(ba),)
     elif segment_ids is not None:
       if not stateless:
         chunk_sizes = (64,)
@@ -737,8 +735,13 @@ class PallasMosaicTpuKimiDeltaAttention(base.KimiDeltaAttention[Config, Any]):
         and cp_meta.is_cp_enabled
         and cp_meta.cp_residual_checkpoint_name is not None
     )
+    use_canonical_packing = (
+        self.config is not None
+        and self.config.canonicalize_packed_inputs
+        and kwargs.get("segment_ids") is not None
+    )
     if (
-        (ckpt_name is None and not has_cp_ckpt)
+        (ckpt_name is None and not has_cp_ckpt and not use_canonical_packing)
         or return_residuals
         or self.vjp is None
     ):
@@ -1606,8 +1609,8 @@ class PallasMosaicTpuGatedDeltaNet(base.GatedDeltaNet[Config, Any]):
         cp_meta, "is_cp_enabled", False
     )
     req_cs = args.get("chunk_size")
-    if req_cs is not None:
-      chunk_sizes = (int(req_cs),)
+    if req_cs is not None or args.get("return_residuals"):
+      chunk_sizes = (_requested_gdn_chunk_size(ba),)
     elif segment_ids is not None:
       if isinstance(seq_len, int):
         if cp_enabled:

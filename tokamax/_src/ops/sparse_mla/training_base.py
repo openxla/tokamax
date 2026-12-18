@@ -16,7 +16,7 @@
 
 import contextlib
 import dataclasses
-from typing import Any, ClassVar, Literal, NotRequired, TypedDict, overload, override
+from typing import Any, Literal, NotRequired, TypedDict, overload, override
 
 import jax
 from jax.extend import backend
@@ -98,8 +98,6 @@ def _validate_bind_args(
 @dataclasses.dataclass(frozen=True)
 class SparseMlaTraining[C](op.Op[Any, jax.Array, TrainingResiduals, C, Any]):
   """Unpaged training SparseMLA op, differentiable in Q, KV, and sinks."""
-
-  supports_batched_args_capture: ClassVar[bool] = False
 
   @override
   @jaxtyping.jaxtyped
@@ -302,8 +300,6 @@ class SparseMlaTrainingVjp[C](
     op.Op[Any, SparseMlaTrainingGrads, None, C, Any]
 ):
   """Reference XLA VJP for unpaged training SparseMLA."""
-
-  supports_batched_args_capture: ClassVar[bool] = False
 
   @override
   @jaxtyping.jaxtyped

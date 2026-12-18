@@ -97,7 +97,7 @@ class GroupSizes:
         )
       repr_value_or_total_size = tuple(repr_value_or_total_size)
 
-    if not isinstance(value, (jax.Array, np.ndarray)):
+    if not isinstance(value, (jax.Array, np.ndarray, jax.core.ShapedArray)):
       if isinstance(repr_value_or_total_size, int):
         m = repr_value_or_total_size
         representative_value = generate_group_sizes(m=m, num_groups=num_groups)

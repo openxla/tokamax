@@ -16,18 +16,21 @@
 
 import abc
 import collections
-from collections.abc import Callable, Collection, Hashable, Iterator, Mapping
+from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
 import contextlib
 import contextvars
+import copy
 import dataclasses
 import functools
 import inspect
 import re
-from typing import Any, ClassVar, Concatenate, Final, Literal, Self, cast, final, overload
+import types
+from typing import Any, ClassVar, Concatenate, Final, Literal, Self, cast, final, overload, override
 
 from absl import logging
 import immutabledict
 import jax
+from jax.experimental import hijax
 from jax.experimental import xla_metadata
 from jax.extend import backend
 import jax.numpy as jnp
@@ -40,7 +43,6 @@ from tokamax._src import config as config_lib
 from tokamax._src import device_context
 from tokamax._src import pydantic as pydantic_lib
 from tokamax._src import shape
-from tokamax._src import utils
 from tokamax._src.autotuning import autotuner as autotuner_lib
 from tokamax._src.autotuning import cache as autotuning_cache
 from tokamax._src.ops import fuser_adapter
@@ -57,50 +59,6 @@ class NullConfig:
 
 _NULL_CONFIG: Final[NullConfig] = NullConfig()
 _CAMEL_TO_SNAKE_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?!^)([A-Z])")
-
-
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True, slots=True)
-class _FlatTree:
-  values: list[jax.Array]
-  tree: jax.tree_util.PyTreeDef = dataclasses.field(metadata=dict(static=True))
-
-
-@jax.tree_util.register_pytree_node_class
-@dataclasses.dataclass(frozen=True, slots=True)
-class Residuals[T, R]:
-  """Complete arguments and residual values passed to VJP."""
-
-  args: tuple[Any, ...]
-  kwargs: dict[str, Any]
-  out: T
-  residuals: R
-
-  def tree_flatten(self) -> tuple[Any, Any]:  # pylint: disable=missing-function-docstring
-    args_flat, args_tree = jax.tree.flatten((self.args, self.kwargs))
-    arrays = []
-    array_idxs = []
-    other = []
-    for i, arg in enumerate(args_flat):
-      if isinstance(arg, jax.Array):
-        array_idxs.append(i)
-        arrays.append(arg)
-      else:
-        other.append(arg)
-    aux = (args_tree, tuple(array_idxs), tuple(other))
-    return (arrays, self.out, self.residuals), aux
-
-  @classmethod
-  def tree_unflatten(cls, aux_data, children) -> Self:
-    args_tree, array_idxs, other = aux_data
-    arrays, out, residuals = children
-    arrays, other = map(lambda x: list(reversed(x)), (arrays, other))
-    args, kwargs = args_tree.unflatten(
-        arrays.pop() if i in array_idxs else other.pop()
-        for i in range(len(array_idxs) + len(other))
-    )
-    return cls(args, kwargs, out, residuals)
-
 
 _ACTIVE_TOKAMAX_PAYLOAD: contextvars.ContextVar[str] = contextvars.ContextVar(
     "tokamax_payload", default=""
@@ -150,6 +108,22 @@ def _maybe_bypass_context(
   return bypass_device_check_context() if enabled else contextlib.nullcontext()
 
 
+@contextlib.contextmanager
+def _maybe_abstract_mesh_context(
+    abstract_mesh: jax.sharding.AbstractMesh | None,
+) -> Iterator[None]:
+  """Enters `abstract_mesh` if it sets a different non-empty mesh or device."""
+  if (
+      abstract_mesh is None
+      or (abstract_mesh.empty and abstract_mesh.abstract_device is None)
+      or jax.sharding.get_abstract_mesh() == abstract_mesh
+  ):
+    yield
+    return
+  with jax.sharding.use_abstract_mesh(abstract_mesh):
+    yield
+
+
 @dataclasses.dataclass(frozen=True)
 class Op[**P, T, R, C, K: Hashable](abc.ABC):
   """Base class for operations.
@@ -197,7 +171,6 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
   # Whether an op allows abstract inputs with `jax.export.symbolic_shape`
   # instances in array shapes.
   supports_symbolic_shapes: ClassVar[bool] = True
-  supports_batched_args_capture: ClassVar[bool] = True
   fusible_argnames: ClassVar[tuple[str, ...] | None] = None
 
   config: C | None = None
@@ -208,8 +181,7 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
   # config (which defaults to 'heuristics').
   autotuning_cache_miss_fallback: AutotuningCacheMissFallback | None = None
   # Optional `jax.ad_checkpoint.checkpoint_name` tag applied to array leaves of
-  # the forward output and VJP residuals. When `None`, no checkpoint name is
-  # applied and `optimize_remat=True` is used on `custom_vjp`.
+  # the forward output and VJP residuals.
   residual_checkpoint_name: str | None = None
   # VJP function for the op. `vjp` will be passed the residuals and the output
   # of the op, the output gradients, then all arguments passed to the op.
@@ -249,18 +221,16 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
   ) -> T | tuple[T, R]:
     """Applies the operation with the given arguments."""
 
-    if not self.supports_symbolic_shapes and shape.contains_symbolic_shape(
-        (args, kwargs)
-    ):
-      raise NotImplementedError("This op does not support symbolic shapes.")
+    if not self.supports_symbolic_shapes:
+      if shape.contains_symbolic_shape((args, kwargs)):
+        raise NotImplementedError("This op does not support symbolic shapes.")
 
-    bind = cast(Callable[P, Any], self.bind)  # Work around pytype bug.
-    ba = bind(*args, **kwargs)
+    ba = self.bind(*args, return_residuals=return_residuals, **kwargs)  # pyrefly: ignore[unexpected-keyword]
 
-    target_devices = _resolve_target_devices(ba)
+    devices = frozenset(infer_devices(ba))
+    target_devices = frozenset(_resolve_target_devices(ba))
     propagate_bypass = self.bypass_device_check or _BYPASS_DEVICE_CHECK.get()
-    bypass = propagate_bypass or config_lib.cross_compile.value
-    if not bypass:
+    if not (propagate_bypass or config_lib.cross_compile.value):
       with device_context.abstract_device_context(
           target_devices, allow_explicit_mesh_override=True
       ):
@@ -291,154 +261,33 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
           ),
       )
 
-    args_flat, args_tree = jax.tree.flatten((ba.args, ba.kwargs))
-    is_array = lambda x: isinstance(x, (jax.Array, np.ndarray))
-    arrays, other, merge = utils.split_merge(is_array, args_flat)
-
-    @self._capture_batched_args
-    def fwd(*arrays, batched_args, fwd_res=True):
-      with device_context.abstract_device_context(target_devices):
-        args, kwargs = args_tree.unflatten(merge(arrays, other))
-        kwargs["return_residuals"] = fwd_res or return_residuals
-        ba = self.bind(*args, **kwargs)
-        if batched_args is not None:
-          bargs, bkwargs = args_tree.unflatten(merge(batched_args.args, other))
-          bkwargs["return_residuals"] = fwd_res or return_residuals
-          arguments = self._fwd_signature.bind(*bargs, **bkwargs).arguments
-          ba = BoundArguments(self, arguments)
-
-        config = ba.default_config
-
-        # Serialize args into the HLO to allow for, e.g., offline autotuning.
-        with (
-            ba._tokamax_metadata(config),  # pylint: disable=protected-access
-            _maybe_bypass_context(propagate_bypass),
-        ):
-          if fwd_res and self.vjp is None and batched_args is not None:
-
-            def fwd_flat(*arrays):
-              args, kwargs = args_tree.unflatten(merge(arrays, other))
-              kwargs["return_residuals"] = return_residuals
-              return self._fwd(*args, config=config, **kwargs)
-
-            try:
-              out, f_vjp, residuals = jax.vjp(fwd_flat, *arrays, has_aux=True)
-              f_vjp.fun = _AlwaysEqual(f_vjp.fun)  # type: ignore
-            except Exception as e:  # pylint: disable=broad-except
-              out, residuals = fwd_flat(*arrays)
-
-              def f_vjp(_, e=e):
-                raise NotImplementedError("vjp not implemented") from e
-
-              f_vjp = jax.tree_util.Partial(_AlwaysEqual(f_vjp))
-
-            ret = (out, residuals) if return_residuals else out
-            return ret, f_vjp
-
-          out, residuals = self._fwd(*args, config=config, **kwargs)
-
-        ret = (out, residuals) if return_residuals else out
-        if self.vjp is None:
-          full_residuals = Residuals(args, kwargs, out, residuals)
-          return ret, _FlatTree(*jax.tree.flatten(full_residuals))
-        return ret, (out, residuals)
-
-    def f(*arrays):
-      return fwd(*arrays, fwd_res=False)[0]
-
-    checkpoint_name = self.residual_checkpoint_name
-    if self.vjp is None:
-      if checkpoint_name is not None:
-        raise NotImplementedError(
-            "`residual_checkpoint_name` requires `vjp` to be set."
-        )
-      if not self.supports_batched_args_capture:
-        return f(*arrays)
-
-      # We must wrap the op in a `custom_vjp`, even if no `vjp` function is
-      # provided, as we use `custom_batching` to capture the batched arguments,
-      # and `custom_batching` doesn't support `jax.vjp`.
-      fwd_vjp = fwd
-
-      @self._capture_batched_args
-      def bwd(f_vjp, dout, batched_args):
-        del batched_args  # Unused.
-        with (
-            device_context.abstract_device_context(target_devices),
-            _maybe_bypass_context(propagate_bypass),
-        ):
-          return f_vjp(dout[0] if return_residuals else dout)
-    else:
-
-      def fwd_vjp(*arrays):
-        ret, (out, residuals) = fwd(*arrays, fwd_res=True)
-        if checkpoint_name is not None:
-
-          def tag(x):
-            if is_array(x):
-              return jax.ad_checkpoint.checkpoint_name(x, name=checkpoint_name)
-            return x
-
-          out = jax.tree.map(tag, out)
-          residuals = jax.tree.map(tag, residuals)
-          ret = (out, residuals) if return_residuals else out
-        args, kwargs = args_tree.unflatten(merge(arrays, other))
-        kwargs["return_residuals"] = True
-        full_residuals = Residuals(args, kwargs, out, residuals)
-        return ret, _FlatTree(*jax.tree.flatten(full_residuals))
-
-      def bwd(residuals, dout):  # pylint: disable=function-redefined
-        with device_context.abstract_device_context(target_devices):
-          residuals = residuals.tree.unflatten(residuals.values)
-          args = residuals.args
-          kwargs = residuals.kwargs
-          kwargs.pop("return_residuals")
-          out = residuals.out
-          residuals = residuals.residuals
-          dout = dout[0] if return_residuals else dout
-          assert self.vjp is not None
-          if self.autotuning_cache_miss_fallback is not None:
-            fallback_ctx = config_lib.autotuning_cache_miss_fallback(
-                self.autotuning_cache_miss_fallback
-            )
-          else:
-            fallback_ctx = contextlib.nullcontext()
-          with fallback_ctx, _maybe_bypass_context(propagate_bypass):
-            grads = self.vjp(residuals, out, dout, *args, **kwargs)
-
-          if isinstance(grads, dict):
-            grads_ba = ba.signature.bind_partial(**grads)
-            in_args = ba.signature.bind_partial(*args, **kwargs).arguments
-          else:
-            grads_ba = ba.signature.bind_partial(*grads)
-            in_args = kwargs
-
-          for k, v in in_args.items():
-            if (dv := grads_ba.arguments.get(k)) is None:
-              # Set any missing grads to zeros.
-              zeros_like = lambda x: jnp.zeros_like(x) if is_array(x) else x
-              grads_ba.arguments[k] = jax.tree.map(zeros_like, v)
-            else:
-              # Check that grads is tree with same structure as arg/kwarg value.
-              grads_ba.arguments[k] = jax.tree.map(lambda _, g: g, v, dv)
-
-          # Check that grads is tree with same structure as args.
-          dargs = jax.tree.map(lambda _, g: g, args, grads_ba.args)
-
-          return list(
-              filter(is_array, jax.tree.leaves((dargs, grads_ba.kwargs)))
-          )
-
-    f = jax.custom_vjp(f)
-    f.defvjp(fwd_vjp, bwd, optimize_remat=checkpoint_name is None)
-    return f(*arrays)
+    if self.residual_checkpoint_name is not None and self.vjp is None:
+      raise NotImplementedError(
+          "`residual_checkpoint_name` requires `vjp` to be set."
+      )
+    restorer, arrays = _BoundArgumentsRestorer.from_bound_args(
+        ba, exclude_kwargs=("return_residuals",)
+    )
+    prim = _OpPrimitive(
+        self,
+        tuple(map(jax.typeof, arrays)),
+        restorer,
+        return_residuals=bool(ba.kwargs["return_residuals"]),
+        cache_miss_fallback=config_lib.autotuning_cache_miss_fallback.context_value,
+        devices=devices,
+        target_devices=target_devices,
+        abstract_mesh=jax.sharding.get_abstract_mesh(),
+        bypass_device_check=propagate_bypass,
+    )
+    out, residuals = prim(*arrays)
+    return (out, residuals) if return_residuals else out
 
   def bind(
       self, *args: P.args, return_residuals: bool = False, **kwargs: P.kwargs  # pyrefly: ignore[bad-function-definition]
   ) -> "BoundArguments":
     """Binds the op to the given arguments."""
     sig = self._fwd_signature
-    ba = sig.bind(*args, return_residuals=return_residuals, **kwargs)
+    ba = sig.bind(*args, return_residuals=return_residuals, **kwargs)  # pyrefly: ignore[unexpected-keyword]
     ba.apply_defaults()
     return BoundArguments(self, ba.arguments)
 
@@ -528,13 +377,6 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
     del ba  # Unused.
     return set()
 
-  def _capture_batched_args[_T2](
-      self, fn: Callable[..., _T2]
-  ) -> Callable[..., _T2]:
-    if self.supports_batched_args_capture:
-      return batching.capture_batched_args(fn)
-    return lambda *args, **kwargs: fn(*args, batched_args=None, **kwargs)
-
   @property
   def signature(self) -> inspect.Signature:
     """Infers signature of the op."""
@@ -551,9 +393,19 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
     del params["config"]
     return sig.replace(parameters=tuple(params.values()))
 
-  __pydantic_config__ = pydantic.ConfigDict(
-      arbitrary_types_allowed=True, extra="forbid"
-  )
+  def _abstract_eval(self, ba: "BoundArguments") -> Any:
+    """Returns output shapes of the op."""
+    restorer, array_avals = _BoundArgumentsRestorer.from_bound_args(
+        ba, is_array=_is_abstract_array
+    )
+    arrays = tuple(map(_to_shape_dtype_struct, array_avals))
+
+    def fwd_flat(arrays):
+      ba_ = restorer(self, arrays)
+      config = ba_.get_config(check_autotuning_cache=False)
+      return self._fwd(*ba_.args, config=config, **ba_.kwargs)
+
+    return jax.jit(fwd_flat).trace(arrays).out_avals
 
   def supported_on(self, device: jax.Device) -> bool:
     """Returns whether this op runs on the given device.
@@ -565,6 +417,10 @@ class Op[**P, T, R, C, K: Hashable](abc.ABC):
     """
     del device  # Unused.
     return True
+
+  __pydantic_config__ = pydantic.ConfigDict(
+      arbitrary_types_allowed=True, extra="forbid"
+  )
 
 
 def snake_case_name(op: type[Op] | Op) -> str:  # pylint: disable=g-bare-generic
@@ -623,9 +479,7 @@ class BoundArguments[C, K: Hashable]:
   def _tokamax_metadata(
       self, config: C
   ) -> contextlib.AbstractContextManager[None]:
-    json_op = self.op.replace(
-        config=config, vjp=None, residual_checkpoint_name=None
-    )
+    json_op = _strip_vjps(self.op.replace(config=config))
     json_ba = BoundArguments(json_op, _abstractify(dict(self.arguments)))
     return _tokamax_metadata(
         str(BOUND_ARGS_ADAPTER.dump_json(json_ba), "utf-8")
@@ -901,16 +755,533 @@ class BoundArguments[C, K: Hashable]:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class _AlwaysEqual:
-  """A class that is always equal to another instance of itself."""
+class _BoundArgumentsRestorer:
+  """Restores arguments from a flattened list."""
 
-  value: Any
+  args_tree: jax.tree_util.PyTreeDef
+  other_args: tuple[Any, ...]
+  is_array_mask: tuple[bool, ...]
 
-  def __call__(self, *args, **kwargs) -> Any:
-    return self.value(*args, **kwargs)
+  @classmethod
+  def from_bound_args(
+      cls,
+      ba: BoundArguments[Any, Any],
+      is_array: Callable[[Any], bool] | None = None,
+      *,
+      exclude_kwargs: Sequence[str] = (),
+  ) -> tuple["_BoundArgumentsRestorer", tuple[Any, ...]]:
+    """Splits bound arguments into a restorer and a tuple of array leaves."""
+    is_array = _is_array if is_array is None else is_array
+    kwargs = ba.kwargs
+    if exclude_kwargs:
+      kwargs = {k: v for k, v in kwargs.items() if k not in exclude_kwargs}
+    args_flat, args_tree = jax.tree.flatten((ba.args, kwargs))
+    mask = tuple(map(is_array, args_flat))
+    arrays = tuple(x for x, m in zip(args_flat, mask) if m)
+    other = tuple(x for x, m in zip(args_flat, mask) if not m)
+    return cls(args_tree, other, mask), arrays
 
-  def __eq__(self, other):
-    return isinstance(other, _AlwaysEqual)
+  def __call__[C, K](
+      self,
+      op: Op[..., Any, Any, C, K],
+      arrays: Sequence[Any],
+      **extra_kwargs: Any,
+  ) -> BoundArguments[C, K]:
+    arrays_iter = iter(arrays)
+    other_iter = iter(self.other_args)
+    flat = [
+        next(arrays_iter) if is_arr else next(other_iter)
+        for is_arr in self.is_array_mask
+    ]
+    args, kwargs = self.args_tree.unflatten(flat)
+    ba = op._fwd_signature.bind(*args, **(kwargs | extra_kwargs))
+    return BoundArguments(op, ba.arguments)
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ConvertedClosure[**P, T]:
+  """A closure converted to a pure function and closed arguments."""
+
+  f: Callable[..., T] = dataclasses.field(metadata=dict(static=True))
+  closure_args: tuple[Any, ...] | None
+  default_args: tuple[Any, ...] | None
+  default_kwarg_names: tuple[str, ...] | None = dataclasses.field(
+      metadata=dict(static=True)
+  )
+  default_kwarg_values: tuple[Any, ...] | None
+
+  @property
+  def __wrapped__(self) -> Callable[..., T]:
+    return self.f
+
+  def __call__(self, *args: P.args, **kwargs: P.kwargs) -> T:
+    assert inspect.isfunction(self.f)
+
+    if (closure := self.closure_args) is not None:
+      closure = tuple(types.CellType(v) for v in self.closure_args)
+
+    f_closure = types.FunctionType(
+        self.f.__code__,
+        self.f.__globals__,
+        self.f.__name__,
+        self.default_args,
+        closure=closure,
+    )
+    if self.default_kwarg_names is not None:
+      assert self.default_kwarg_values is not None
+      f_closure.__kwdefaults__ = dict(
+          zip(self.default_kwarg_names, self.default_kwarg_values, strict=True)
+      )
+    return f_closure(*args, **kwargs)
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ConvertedPartial[**P, T]:
+  """A `functools.partial` converted to a PyTree including `func`."""
+
+  func: Callable[..., T]
+  args: tuple[Any, ...]
+  keyword_names: tuple[str, ...] = dataclasses.field(metadata=dict(static=True))
+  keyword_values: tuple[Any, ...]
+
+  @property
+  def __wrapped__(self) -> Callable[..., T]:
+    return self.func
+
+  def __call__(self, *args: P.args, **kwargs: P.kwargs) -> T:
+    keywords = dict(zip(self.keyword_names, self.keyword_values, strict=True))
+    return self.func(*self.args, *args, **(keywords | kwargs))
+
+
+def _convert_nested(x: Any, seen: frozenset[int]) -> Any:
+  def convert_leaf(leaf: Any) -> Any:
+    if isinstance(leaf, functools.partial) or inspect.isfunction(leaf):
+      return _convert_closure(leaf, seen)
+    return leaf
+
+  return jax.tree.map(
+      convert_leaf, x, is_leaf=lambda v: isinstance(v, functools.partial)
+  )
+
+
+def _convert_closure(f: Any, seen: frozenset[int]) -> Any:
+  """Recursively converts `f` and any nested closures/partials."""
+  if id(f) in seen:
+    return f
+  seen = seen | {id(f)}
+  if isinstance(f, functools.partial):
+    keywords = _convert_nested(f.keywords or {}, seen)
+    return _ConvertedPartial(
+        _convert_closure(f.func, seen),
+        _convert_nested(f.args, seen),
+        tuple(keywords.keys()),
+        tuple(keywords.values()),
+    )
+  if not inspect.isfunction(f):
+    return f
+
+  if f.__closure__ is None:
+    if f.__defaults__ is None and f.__kwdefaults__ is None:
+      return f
+    closure_args = ()
+  else:
+    closure_args = _convert_nested(
+        tuple(cell.cell_contents for cell in f.__closure__), seen
+    )
+
+  default_args = _convert_nested(f.__defaults__, seen)
+  if f.__kwdefaults__ is None:
+    default_kwarg_names = None
+    default_kwarg_values = None
+  else:
+    default_kwarg_names = tuple(f.__kwdefaults__.keys())
+    default_kwarg_values = _convert_nested(
+        tuple(f.__kwdefaults__.values()), seen
+    )
+
+  return _ConvertedClosure(
+      f, closure_args, default_args, default_kwarg_names, default_kwarg_values
+  )
+
+
+def convert_closure[**P, T](f: Callable[P, T]) -> Callable[P, T]:
+  """Converts a closure to a `_ConvertedClosure` with explicit arguments."""
+  return _convert_closure(f, frozenset())
+
+
+def _strip_vjps(x: Any) -> Any:
+  if isinstance(x, Op):
+    kwargs = {}
+    if x.vjp is not None:
+      kwargs["vjp"] = None
+    if x.residual_checkpoint_name is not None:
+      kwargs["residual_checkpoint_name"] = None
+    if hasattr(x, "impl") and x.impl is not None:
+      kwargs["impl"] = _strip_vjps(x.impl)
+    return x.replace(**kwargs) if kwargs else x
+  return x
+
+
+def _fallback_context(
+    op: Op[..., Any, Any, Any, Any], cache_miss_fallback: str | None
+) -> contextlib.AbstractContextManager[None]:
+  fallback = op.autotuning_cache_miss_fallback or cache_miss_fallback
+  if fallback is None:
+    return contextlib.nullcontext()
+  return config_lib.autotuning_cache_miss_fallback(fallback)
+
+
+@contextlib.contextmanager
+def _op_context(
+    op: Op[..., Any, Any, Any, Any],
+    cache_miss_fallback: str | None,
+    devices: frozenset[jax.Device],
+    target_devices: frozenset[jax.Device | jax.sharding.AbstractDevice],
+    abstract_mesh: jax.sharding.AbstractMesh | None,
+    bypass_device_check: bool,
+) -> Iterator[None]:
+  """Enters fallback, device, abstract-mesh, and bypass contexts."""
+  with (
+      _fallback_context(op, cache_miss_fallback),
+      _with_inferred_devices(devices),
+      _with_target_devices(target_devices),
+      _maybe_abstract_mesh_context(abstract_mesh),
+      device_context.abstract_device_context(target_devices),
+      _maybe_bypass_context(bypass_device_check),
+  ):
+    yield
+
+
+def _canonicalize_grad_leaf(arg: Any, grad: Any) -> Any:
+  if (
+      _is_array(arg)
+      and jax.typeof(arg).to_ct_aval().dtype == jax.dtypes.float0
+  ):
+    return hijax.Zero(jax.typeof(arg).to_ct_aval())
+  return grad
+
+
+def _arg_grads_leaves(arg: Any, grad: Any) -> list[Any]:
+  """Extracts flat cotangent leaves for `arg`, validating `grad`'s structure."""
+  arg_leaves, arg_tree = jax.tree.flatten(arg)
+  if grad is None:
+    return [
+        hijax.Zero(jax.typeof(x).to_ct_aval())
+        for x in arg_leaves
+        if _is_array(x)
+    ]
+  grad_leaves, grad_tree = jax.tree.flatten(grad, is_leaf=batching.is_zero)
+  if grad_tree != arg_tree:
+    raise ValueError(
+        f"VJP gradient pytree structure {grad_tree} does not match argument"
+        f" pytree structure {arg_tree}."
+    )
+  return [
+      _canonicalize_grad_leaf(a, g)
+      for a, g in zip(arg_leaves, grad_leaves, strict=True)
+      if _is_array(a)
+  ]
+
+
+class _OpPrimitive[T, R](batching.ExpandWithVmapData):
+  """`Op` primitive to capture the batch environment and handle VJPs."""
+
+  skip_linearization_on_zero_tangents = True
+  op: Op[..., T, R, Any, Any]
+  restorer: _BoundArgumentsRestorer
+  return_residuals: bool
+  cache_miss_fallback: str | None
+  devices: frozenset[jax.Device]
+  target_devices: frozenset[jax.Device | jax.sharding.AbstractDevice]
+  abstract_mesh: jax.sharding.AbstractMesh | None
+  bypass_device_check: bool
+
+  def __init__(
+      self,
+      op: Op[..., T, R, Any, Any],
+      in_avals: tuple[Any, ...],
+      restorer: _BoundArgumentsRestorer,
+      *,
+      return_residuals: bool = False,
+      cache_miss_fallback: str | None = None,
+      devices: frozenset[jax.Device] = frozenset(),
+      target_devices: frozenset[
+          jax.Device | jax.sharding.AbstractDevice
+      ] = frozenset(),
+      abstract_mesh: jax.sharding.AbstractMesh | None = None,
+      bypass_device_check: bool = False,
+  ):
+    self.in_avals = in_avals
+    self.params = dict(
+        op=op,
+        restorer=restorer,
+        return_residuals=return_residuals,
+        cache_miss_fallback=cache_miss_fallback,
+        devices=devices,
+        target_devices=target_devices,
+        abstract_mesh=abstract_mesh,
+        bypass_device_check=bypass_device_check,
+    )
+    with _op_context(
+        op,
+        cache_miss_fallback,
+        devices,
+        target_devices,
+        abstract_mesh,
+        bypass_device_check,
+    ):
+      ba = restorer(op, in_avals, return_residuals=return_residuals)
+      self.out_aval = op._abstract_eval(ba)  # pylint: disable=protected-access
+    super().__init__()
+
+  def _bind_args(self, arrays: Sequence[Any]) -> BoundArguments[Any, Any]:
+    return self.restorer(
+        self.op, arrays, return_residuals=self.return_residuals
+    )
+
+  def _context(self) -> contextlib.AbstractContextManager[None]:
+    return _op_context(
+        self.op,
+        self.cache_miss_fallback,
+        self.devices,
+        self.target_devices,
+        self.abstract_mesh,
+        self.bypass_device_check,
+    )
+
+  @override
+  def expand_with_vmap_data(self, vmap_data, *args) -> tuple[T, R | None]:
+    batched_args = tuple(
+        batching.BatchedShapeDtype(x.shape, x.dtype, ()) for x in args
+    )
+
+    for axis_data, dims in vmap_data:
+      size = axis_data.size
+      batched_args = tuple(
+          batching.BatchedShapeDtype(
+              x.shape, x.dtype, (*x.vmap_axes, None if d is None else (d, size))
+          )
+          for x, d in zip(batched_args, dims, strict=True)
+      )
+
+    # We first bind the batched args to get the config (as we need vmap axes).
+    ba_batched = self._bind_args(batched_args)
+    ba = self._bind_args(args)
+    with self._context():
+      config = ba_batched.default_config
+      with ba_batched._tokamax_metadata(config):  # pylint: disable=protected-access
+        out, residuals = self.op._fwd(*ba.args, config=config, **ba.kwargs)  # pylint: disable=protected-access
+    return out, (None if self.out_aval[1] is None else residuals)
+
+  @override
+  def vjp_fwd(self, nzs_in, *args) -> tuple[tuple[T, R], Any]:
+    if self.op.vjp is None:
+      return batching.vjp_from_expand[0](self, nzs_in, *args)
+
+    out, residuals = self._as_fwd_prim()(*args)
+    if self.return_residuals:
+      ret = (out, residuals)
+    else:
+      ret = (out, jax.tree.map(jnp.zeros_like, self.out_aval[1]))
+    if (name := self.op.residual_checkpoint_name) is not None:
+
+      def tag(x):
+        if _is_array(x):
+          return jax.ad_checkpoint.checkpoint_name(x, name=name)
+        return x
+
+      out = jax.tree.map(tag, out)
+      residuals = jax.tree.map(tag, residuals)
+      if self.return_residuals:
+        ret = (out, residuals)
+      else:
+        ret = (out, ret[1])
+    return ret, (args, out, residuals)
+
+  @override
+  def remat(self, trace, *args):
+    if (
+        not trace.custom_vjp_rules
+        or self.op.vjp is None
+        or self.op.residual_checkpoint_name is None
+    ):
+      return super().remat(trace, *args)
+    nzs_in = jax.tree.unflatten(self.in_tree, [True] * self.in_tree.num_leaves)
+    fwd = functools.partial(self.vjp_fwd, nzs_in)
+    (out, _), rem_ = jax._src.interpreters.remat.remat_transform(  # pylint: disable=protected-access
+        trace.policy, fwd, *args, custom_vjp_rules=False
+    )
+    res, rem_fn = tuple(rem_.args[0]), rem_.func
+
+    @jax.custom_vjp
+    def rem(r, *a):
+      del r
+      return self(*a)
+
+    def rem_fwd(r, *a):
+      rem_out, vjp_res = rem_fn(r, *a)
+      return rem_out, (r, vjp_res)
+
+    def rem_bwd(res_pair, outgrad):
+      r, vjp_res = res_pair
+
+      def zero_like(x):
+        if jnp.issubdtype(x.dtype, jnp.inexact):
+          return jnp.zeros_like(x)
+        return np.zeros(x.shape, jax.dtypes.float0)
+
+      res_zeros = jax.tree.map(zero_like, r)
+      in_cts = batching.to_array(self.vjp_bwd_retval(vjp_res, outgrad))
+      return (res_zeros, *in_cts)
+
+    rem.defvjp(rem_fwd, rem_bwd)
+    return out, res, rem
+
+  @override
+  def vjp_bwd_retval(self, res, outgrad) -> tuple[Any, ...]:
+    if self.op.vjp is None:
+      with self._context():
+        return batching.vjp_from_expand[1](self, res, outgrad)
+    return super().vjp_bwd_retval(res, outgrad)
+
+  @override
+  def vjp_bwd_retval_with_vmap_data(
+      self, vmap_data, res, outgrad
+  ) -> tuple[Any, ...]:
+    del vmap_data
+    assert self.op.vjp is not None
+    args, out, residuals = res
+    dout = batching.to_array(outgrad[0])
+    ba = self._bind_args(args)
+    kwargs = ba.kwargs
+    kwargs.pop("return_residuals")
+    with self._context():
+      grads = self.op.vjp(residuals, out, dout, *ba.args, **kwargs)
+
+    # We allow the VJP function to return either a tuple of gradients for
+    # the positional args, or a dict mapping arg names to gradients.
+    sig = self.op._fwd_signature  # pylint: disable=protected-access
+    if isinstance(grads, dict):
+      grads_ba = sig.bind_partial(**grads)
+      in_ba = sig.bind_partial(*ba.args, **kwargs)
+      for k, param in sig.parameters.items():
+        if k in in_ba.arguments and k not in grads_ba.arguments:
+          if param.kind == inspect.Parameter.VAR_KEYWORD:
+            grads_ba.arguments[k] = {}
+          elif param.kind == inspect.Parameter.VAR_POSITIONAL:
+            grads_ba.arguments[k] = (None,) * len(in_ba.arguments[k])
+          else:
+            grads_ba.arguments[k] = None
+    else:
+      grads_ba = sig.bind_partial(*grads)
+
+    dargs = [
+        _arg_grads_leaves(a, g)
+        for a, g in zip(ba.args, grads_ba.args, strict=True)
+    ]
+    dkwargs = {
+        k: _arg_grads_leaves(v, grads_ba.kwargs.get(k))
+        for k, v in kwargs.items()
+    }
+    return tuple(jax.tree.leaves((dargs, dkwargs), is_leaf=batching.is_zero))
+
+  @override
+  def batch_dim_rule(self, axis_data, in_dims):
+    out_dim = None if all(d is None for d in jax.tree.leaves(in_dims)) else 0
+    return jax.tree.map(lambda _: out_dim, self.out_aval)
+
+  @override
+  def res_batch_dim_rule(self, axis_data, in_dims):
+    out_dim = None if all(d is None for d in jax.tree.leaves(in_dims)) else 0
+    return (in_dims, out_dim, out_dim)
+
+  @override
+  def jvp(self, primals, tangents) -> tuple[tuple[T, R], tuple[T, R]]:
+    primals = tuple(map(jnp.asarray, primals))
+    if self.op.vjp is None:
+      return jax.jvp(self.expand, primals, batching.to_array(tangents))
+
+    def to_tangent(aval, tangent):
+      if (
+          batching.is_zero(tangent)
+          or getattr(tangent, "dtype", None) == jax.dtypes.float0
+      ):
+        return hijax.Zero(aval.to_tangent_aval())
+      return tangent
+
+    tangents_flat = [
+        to_tangent(a, t)
+        for a, t in zip(
+            self.in_avals_flat,
+            self.in_tree.flatten_up_to(tangents),
+            strict=True,
+        )
+    ]
+    nzs_in_flat = [not batching.is_zero(t) for t in tangents_flat]
+    if not any(nzs_in_flat):
+      primals_out = self(*primals)
+      tangents_out_flat = [
+          hijax.Zero(a.to_tangent_aval()) for a in self.out_avals_flat
+      ]
+      return primals_out, jax.tree.unflatten(self.out_tree, tangents_out_flat)
+    nzs_in = jax.tree.unflatten(self.in_tree, nzs_in_flat)
+    primals_out, residuals = self.vjp_fwd(nzs_in, *primals)
+    nzs_out_flat = [
+        a.to_tangent_aval().dtype != jax.dtypes.float0
+        for a in self.out_avals_flat
+    ]
+    tangents_out_flat = jax._src.hijax.fake_linear_op(  # pylint: disable=protected-access
+        self, nzs_in_flat, nzs_out_flat, residuals, None, *tangents_flat
+    )
+    return primals_out, jax.tree.unflatten(self.out_tree, tangents_out_flat)
+
+  @override
+  def dce(self, used_outs, live_ins):
+    del live_ins
+    used_primals, used_res = used_outs
+    if any(jax.tree.leaves(used_res)):
+      return True, (True, True), self
+    elif any(jax.tree.leaves(used_primals)):
+      if self.out_aval[1] is None:
+        return True, (True, False), self
+      prim = copy.copy(self)
+      prim.params = dict(self.params, return_residuals=False)
+      prim.out_aval = (self.out_aval[0], None)
+      hijax.HiPrim.__init__(prim)
+      return True, (True, False), prim
+    else:
+      return False, (False, False), None
+
+  def _as_fwd_prim(self) -> "_OpPrimitive[T, R]":
+    fwd_op = self.op.replace(vjp=None, residual_checkpoint_name=None)
+    if self.return_residuals:
+      prim = copy.copy(self)
+      prim.params = dict(self.params, op=fwd_op)
+      hijax.HiPrim.__init__(prim)
+      return prim
+    in_avals = self.in_avals
+    for axis_data, dims in self.vmap_data:
+      map_aval = functools.partial(jax._src.core.mapped_aval, axis_data.size)  # pylint: disable=protected-access
+      in_avals = tuple(
+          a if d is None else map_aval(d, a)
+          for a, d in zip(in_avals, dims, strict=True)
+      )
+    prim = _OpPrimitive(
+        fwd_op,
+        in_avals,
+        self.restorer,
+        return_residuals=True,
+        cache_miss_fallback=self.cache_miss_fallback,
+        devices=self.devices,
+        target_devices=self.target_devices,
+        abstract_mesh=self.abstract_mesh,
+        bypass_device_check=self.bypass_device_check,
+    )
+    for axis_data, dims in reversed(self.vmap_data):
+      prim, _ = prim.batch_prim(axis_data, dims)
+    return prim
 
 
 @functools.lru_cache
@@ -920,6 +1291,40 @@ def _get_arg_spec_adapter(op: Op) -> pydantic_lib.TypeAdapter[dict[str, Any]]:
 
 
 BOUND_ARGS_ADAPTER = pydantic.TypeAdapter(BoundArguments)
+
+
+_INFERRED_DEVICES: contextvars.ContextVar[frozenset[jax.Device] | None] = (
+    contextvars.ContextVar("_INFERRED_DEVICES", default=None)
+)
+_TARGET_DEVICES: contextvars.ContextVar[
+    frozenset[jax.Device | jax.sharding.AbstractDevice] | None
+] = contextvars.ContextVar("_TARGET_DEVICES", default=None)
+
+
+@contextlib.contextmanager
+def _with_inferred_devices(devices: frozenset[jax.Device]):
+  if not devices:
+    yield
+    return
+  token = _INFERRED_DEVICES.set(devices)
+  try:
+    yield
+  finally:
+    _INFERRED_DEVICES.reset(token)
+
+
+@contextlib.contextmanager
+def _with_target_devices(
+    devices: frozenset[jax.Device | jax.sharding.AbstractDevice],
+):
+  if not devices:
+    yield
+    return
+  token = _TARGET_DEVICES.set(devices)
+  try:
+    yield
+  finally:
+    _TARGET_DEVICES.reset(token)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1075,7 +1480,11 @@ def _resolve_devices_from_pytree(
       return mesh_or_abstract_targets
     return set(signals.concrete_devices)
 
-  return mesh_or_abstract_targets
+  if mesh_or_abstract_targets:
+    return mesh_or_abstract_targets
+  if ctx_devices := _TARGET_DEVICES.get():
+    return set(ctx_devices)
+  return set()
 
 
 def _resolve_target_devices(
@@ -1108,9 +1517,12 @@ def _resolve_target_devices(
 
 def infer_devices(ba: BoundArguments[Any, Any]) -> set[jax.Device]:
   """Infers the devices from bound arguments."""
-  return _infer_pytree_device_signals(
+  devices = _infer_pytree_device_signals(
       dict(ba.arguments), concrete_only=True
   ).concrete_devices
+  if not devices and (ctx_devices := _INFERRED_DEVICES.get()):
+    devices = set(ctx_devices)
+  return devices
 
 
 def infer_device_kind_from_args(pytree: Any) -> DeviceKind | None:
@@ -1129,10 +1541,50 @@ def infer_device_kind(ba: BoundArguments) -> DeviceKind | None:
   return infer_device_kind_from_args(dict(ba.arguments))
 
 
+def _to_shape_dtype_struct(x: Any) -> jax.ShapeDtypeStruct:
+  """Converts a `ShapedArray` or array-like to `ShapeDtypeStruct`."""
+  if type(x) is jax.ShapeDtypeStruct:  # pylint: disable=unidiomatic-typecheck
+    return x
+  if isinstance(x, jax.ShapeDtypeStruct):
+    return jax.ShapeDtypeStruct(
+        x.shape,
+        x.dtype,
+        sharding=x.sharding,
+        weak_type=x.weak_type,
+        manual_axis_type=x.manual_axis_type,
+    )
+  if isinstance(x, jax.Array):
+    x = jax.typeof(x)
+  if isinstance(x, jax.core.ShapedArray):
+    sharding = None if x.sharding.mesh.empty else x.sharding
+    manual_axis_type = None if x.mat.empty else x.mat
+    return jax.ShapeDtypeStruct(
+        x.shape,
+        x.dtype,
+        sharding=sharding,
+        weak_type=x.weak_type,
+        manual_axis_type=manual_axis_type,
+        _memory_space=x.memory_space,
+    )
+  return jax.ShapeDtypeStruct(x.shape, x.dtype)
+
+
+def _is_abstract_array(x: Any) -> bool:
+  return isinstance(
+      x, (jax.core.ShapedArray, jax.ShapeDtypeStruct, jax.Array, np.ndarray)
+  )
+
+
+def _is_array(x: Any) -> bool:
+  return isinstance(x, (jax.Array, np.ndarray))
+
+
 def _abstractify_leaf(x):
   if isinstance(x, batching.BatchedShapeDtype):
     return batching.BatchedShapeDtype(x.shape, x.dtype, vmap_axes=x.vmap_axes)
-  if isinstance(x, (jax.Array, np.ndarray, jax.ShapeDtypeStruct)):
+  if isinstance(
+      x, (jax.Array, np.ndarray, jax.ShapeDtypeStruct, jax.core.ShapedArray)
+  ):
     return jax.ShapeDtypeStruct(x.shape, x.dtype)
   if isinstance(x, (jax.sharding.Mesh, jax.sharding.AbstractMesh)):
     return jax.sharding.AbstractMesh(

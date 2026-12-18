@@ -444,23 +444,6 @@ def _extract_problem_spec(
   )
 
 
-def _sum_unmapped(leaf: jax.Array) -> jax.Array:
-  acc_dtype = jnp.promote_types(leaf.dtype, jnp.float32)
-  return jnp.sum(leaf.astype(acc_dtype), axis=0).astype(leaf.dtype)
-
-
-def _broadcast_unbatched(
-    t: jax.Array, is_batched: bool, axis_size: int
-) -> jax.Array:
-  if is_batched:
-    return t
-  return jnp.broadcast_to(jnp.expand_dims(t, 0), (axis_size, *t.shape))
-
-
-def _vmap_axis(is_batched: bool) -> int | None:
-  return 0 if is_batched else None
-
-
 def _use_f32_dx_accumulation(precision: base.CanonicalPrecision) -> bool:
   """Whether to accumulate unpacked `dx` halves in f32 before casting."""
   if isinstance(precision, tuple):
@@ -523,46 +506,6 @@ def _glu_vjp_tpu_fused(
   return dx, jnp.stack((dw_gate, dw_up), axis=1).astype(weights.dtype)
 
 
-def _make_tpu_fused_vjp(
-    activation: Callable[[jax.Array], jax.Array] | None,
-    precision: base.CanonicalPrecision,
-):
-  """Returns a `custom_vmap`-wrapped fused-weight TPU GLU VJP."""
-  vjp_core = functools.partial(
-      _glu_vjp_tpu_fused, activation=activation, precision=precision
-  )
-  vjp_vmap = jax.custom_batching.custom_vmap(vjp_core)
-
-  @vjp_vmap.def_vmap
-  def _vmap_rule(axis_size, in_batched, residuals, dout, x, weights):
-    res_b, dout_b, x_b, w_b = in_batched
-    if not w_b:
-      dx, dw = vjp_vmap(
-          _broadcast_unbatched(residuals, res_b, axis_size),
-          _broadcast_unbatched(dout, dout_b, axis_size),
-          _broadcast_unbatched(x, x_b, axis_size),
-          weights,
-      )
-      if not x_b:
-        dx = _sum_unmapped(dx)
-      return (dx, dw), (x_b, False)
-
-    in_axes = (
-        _vmap_axis(res_b),
-        _vmap_axis(dout_b),
-        _vmap_axis(x_b),
-        0,
-    )
-    dx, dw = jax.vmap(vjp_core, in_axes=in_axes, axis_size=axis_size)(
-        residuals, dout, x, weights
-    )
-    if not x_b:
-      dx = _sum_unmapped(dx)
-    return (dx, dw), (x_b, True)
-
-  return vjp_vmap
-
-
 @dataclasses.dataclass(frozen=True)
 class PallasMosaicTpuGatedLinearUnitVjp(
     base.GatedLinearUnitVjp[op.NullConfig, None]
@@ -599,7 +542,14 @@ class PallasMosaicTpuGatedLinearUnitVjp(
     if return_residuals:
       raise NotImplementedError("`return_residuals=True` is not supported.")
     return (
-        _make_tpu_fused_vjp(activation, precision)(residuals, dout, x, weights),
+        _glu_vjp_tpu_fused(
+            residuals,
+            dout,
+            x,
+            weights,
+            activation=activation,
+            precision=precision,
+        ),
         None,
     )
 

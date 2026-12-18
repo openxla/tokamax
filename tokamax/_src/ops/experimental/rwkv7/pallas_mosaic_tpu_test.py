@@ -67,6 +67,8 @@ def _make_inputs(
 
 def _collect_pallas_eqns(jaxpr_or_closed):
   jaxpr = getattr(jaxpr_or_closed, "jaxpr", jaxpr_or_closed)
+  if getattr(jaxpr, "is_high", False):
+    jaxpr = jax.interpreters.partial_eval.lower_jaxpr2(jaxpr)
   eqns = []
   for eqn in jaxpr.eqns:
     if eqn.primitive.name == "pallas_call":
@@ -511,6 +513,8 @@ class PallasMosaicTpuRwkv7Test(parameterized.TestCase):
 
     def _collect_pallas_conds(jaxpr_or_closed):
       jaxpr = getattr(jaxpr_or_closed, "jaxpr", jaxpr_or_closed)
+      if getattr(jaxpr, "is_high", False):
+        jaxpr = jax.interpreters.partial_eval.lower_jaxpr2(jaxpr)
       found = []
       for eqn in jaxpr.eqns:
         if eqn.primitive.name == "cond":

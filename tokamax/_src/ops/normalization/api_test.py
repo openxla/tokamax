@@ -24,6 +24,7 @@ import jax.numpy as jnp
 from tokamax._src import gpu_utils
 from tokamax._src import hlo_utils
 from tokamax._src.ops.normalization import api
+from tokamax._src.ops.normalization import base
 from tokamax._src.ops.normalization import test_base
 
 _IMPLEMENTATIONS: Final[tuple[str | None, ...]] = typing.get_args(
@@ -117,6 +118,75 @@ class LayerNormTest(parameterized.TestCase):
             # Ensure the Triton implementation is used.
             self.assertIsInstance(opspecs[0].op, triton_impl)
             self.assertIsInstance(opspecs[1].op, triton_vjp_impl)
+
+  def test_callable_x_closure(self):
+    norm = api.IMPLEMENTATIONS["xla"]
+    x, scale, offset = _get_input_data(shape=(4, 16, 32), dtype=jnp.float32)
+    bias = jax.random.normal(jax.random.PRNGKey(1), x.shape, dtype=x.dtype)
+
+    def fn(x_in, b_in, s, o):
+      return norm(lambda: x_in * 2.0 + b_in, s, o)
+
+    def ref(x_in, b_in, s, o):
+      return norm(x_in * 2.0 + b_in, s, o)
+
+    with self.subTest("jit"):
+      actual = jax.jit(fn)(x, bias, scale, offset)
+      expected = jax.jit(ref)(x, bias, scale, offset)
+      chex.assert_trees_all_close(actual, expected)
+
+    with self.subTest("vmap_batched_closure"):
+      actual = jax.jit(jax.vmap(fn, in_axes=(0, 0, None, None)))(
+          x, bias, scale, offset
+      )
+      expected = jax.jit(jax.vmap(ref, in_axes=(0, 0, None, None)))(
+          x, bias, scale, offset
+      )
+      chex.assert_trees_all_close(actual, expected)
+
+    with self.subTest("vmap_mixed_closure"):
+      actual = jax.vmap(fn, in_axes=(0, None, None, None))(
+          x, bias[0], scale, offset
+      )
+      expected = jax.vmap(ref, in_axes=(0, None, None, None))(
+          x, bias[0], scale, offset
+      )
+      chex.assert_trees_all_close(actual, expected)
+
+    with self.subTest("value_and_grad"):
+      loss = lambda x_in, b_in, s, o: jnp.sum(fn(x_in, b_in, s, o))
+      ref_loss = lambda x_in, b_in, s, o: jnp.sum(ref(x_in, b_in, s, o))
+      actual = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2, 3)))(
+          x, bias, scale, offset
+      )
+      expected = jax.jit(jax.value_and_grad(ref_loss, argnums=(0, 1, 2, 3)))(
+          x, bias, scale, offset
+      )
+      chex.assert_trees_all_close(actual, expected)
+
+    with self.subTest("zero_capture"):
+      actual = jax.jit(
+          lambda s, o: norm(lambda: jnp.ones((8, 32), jnp.float32), s, o)
+      )(scale, offset)
+      expected = norm(jnp.ones((8, 32), jnp.float32), scale, offset)
+      chex.assert_trees_all_close(actual, expected)
+
+    if gpu_utils.has_triton_support():
+      with self.subTest("triton_rejects_callable"):
+        with self.assertRaises(NotImplementedError):
+          jax.jit(
+              lambda x_in, s, o: api.IMPLEMENTATIONS["triton"](
+                  lambda: x_in * 2.0, s, o
+              )
+          )(x, scale, offset)
+
+    with self.subTest("vjp_rejects_callable"):
+      with self.assertRaises(NotImplementedError):
+        jax.jit(
+            lambda x_in, s, o: base.Normalization(
+                vjp=base.NormalizationVjp()
+            )(lambda: x_in * 2.0, s, o)
+        )(x, scale, offset)
 
 
 class LayerNormTritonTest(test_base.NormalizationTestBase):

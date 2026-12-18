@@ -15,7 +15,7 @@
 """MultiHeadLatentAttention operator definition."""
 
 import dataclasses
-from typing import Annotated, Any, ClassVar, override
+from typing import Annotated, Any, override
 
 import jax
 import jax.numpy as jnp
@@ -44,10 +44,6 @@ class MultiHeadLatentAttention[C](op.Op[Any, Any, None, C, Any]):
   `kv_dim = align_to(lkv_dim, 128) + align_to(r_dim, 128)`. `q_pe`, `new_kv_c`
   and `new_k_pe` are token-major.
   """
-
-  # Inference only and never vmapped, so skip the `custom_vjp` / custom batching
-  # wrappers `Op.__call__` would otherwise put around every call.
-  supports_batched_args_capture: ClassVar[bool] = False
 
   @jaxtyping.jaxtyped
   def bind(
