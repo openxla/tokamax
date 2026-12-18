@@ -175,7 +175,13 @@ class MoEPlanTest(parameterized.TestCase):
   @parameterized.named_parameters(
       dict(
           testcase_name="tpu_8i_boundary_tokens",
-          local_num_tokens=256,
+          local_num_tokens=128,
+          expected_fp8=True,
+      ),
+      dict(
+          testcase_name="large_ep_low_local_tokens",
+          local_num_tokens=32,
+          num_gather_shards=32,
           expected_fp8=True,
       ),
       dict(
@@ -208,14 +214,14 @@ class MoEPlanTest(parameterized.TestCase):
       ),
       dict(
           testcase_name="custom_min_tokens_enables_fp8",
-          local_num_tokens=128,
-          quant_gather_min_local_tokens=128,
+          local_num_tokens=64,
+          quant_gather_min_global_tokens=512,
           expected_fp8=True,
       ),
       dict(
           testcase_name="custom_min_tokens_disables_fp8",
           local_num_tokens=512,
-          quant_gather_min_local_tokens=1024,
+          quant_gather_min_global_tokens=8192,
           expected_fp8=False,
       ),
       dict(
@@ -235,7 +241,7 @@ class MoEPlanTest(parameterized.TestCase):
       ),
       dict(
           testcase_name="below_token_threshold",
-          local_num_tokens=255,
+          local_num_tokens=127,
           expected_fp8=False,
       ),
       dict(
@@ -245,6 +251,7 @@ class MoEPlanTest(parameterized.TestCase):
       ),
       dict(
           testcase_name="single_gather_shard",
+          local_num_tokens=1024,
           num_gather_shards=1,
           expected_fp8=False,
       ),
@@ -351,7 +358,7 @@ class MoEPlanTest(parameterized.TestCase):
       x_quant_block_size: int | None = None,
       chip: pltpu.ChipVersion | None = pltpu.ChipVersion.TPU_8I,
       gather_format: out_format_lib.ActivationFormat | None = None,
-      quant_gather_min_local_tokens: int | None = None,
+      quant_gather_min_global_tokens: int | None = None,
       expected_fp8: bool,
       expected_dtype: jax.typing.DTypeLike | None = None,
   ):
@@ -364,7 +371,7 @@ class MoEPlanTest(parameterized.TestCase):
       )
     if (
         gather_format is None
-        and quant_gather_min_local_tokens is None
+        and quant_gather_min_global_tokens is None
         and user_gmm_plan is None
     ):
       plan = None
@@ -372,7 +379,7 @@ class MoEPlanTest(parameterized.TestCase):
       plan = moe_plan.RoutingMoEPlan(
           gather_format=gather_format,
           gmm_plan=user_gmm_plan,
-          quant_gather_min_local_tokens=quant_gather_min_local_tokens,
+          quant_gather_min_global_tokens=quant_gather_min_global_tokens,
       )
     spec = _make_spec(
         x_dtype=x_dtype,
@@ -396,11 +403,11 @@ class MoEPlanTest(parameterized.TestCase):
       )
     self.assertEqual(resolved.gather_format, expected)
 
-  def test_invalid_quant_gather_min_local_tokens_raises(self):
+  def test_invalid_quant_gather_min_global_tokens_raises(self):
     with self.assertRaisesRegex(
-        ValueError, "quant_gather_min_local_tokens must be non-negative"
+        ValueError, "quant_gather_min_global_tokens must be non-negative"
     ):
-      moe_plan.RoutingMoEPlan(quant_gather_min_local_tokens=-1)
+      moe_plan.RoutingMoEPlan(quant_gather_min_global_tokens=-1)
 
   @parameterized.named_parameters(
       dict(

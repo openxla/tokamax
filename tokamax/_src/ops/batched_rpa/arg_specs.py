@@ -21,6 +21,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src.autotuning import arg_spec
+from tokamax._src.ops.batched_rpa import base
 from tokamax._src.ops.batched_rpa.kernel import configs
 
 
@@ -162,6 +163,7 @@ def _make_rpa_spec(
           cu_q_lens=cu_q_lens,
           distribution=distribution,
           kv_layout=kv_layout,
+          sm_scale=base.SM_SCALE,
       ),
       project=project,
       name=name,

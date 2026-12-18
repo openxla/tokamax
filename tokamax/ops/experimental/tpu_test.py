@@ -15,7 +15,10 @@
 """Tests for tokamax.ops.experimental.tpu exports."""
 
 from absl.testing import absltest
+from tokamax._src.ops.experimental.jagged_hstu import api as jagged_hstu_api
+from tokamax._src.ops.experimental.jagged_hstu import pallas_mosaic_tpu as jagged_hstu_tpu
 from tokamax._src.ops.experimental.routing_moe.adaptor import pallas_mosaic_tpu as routing_moe_tpu
+from tokamax.ops import experimental
 from tokamax.ops.experimental import tpu as experimental_tpu
 
 
@@ -33,6 +36,20 @@ class ExperimentalTpuExportsTest(absltest.TestCase):
     self.assertIs(
         experimental_tpu.RoutingMoeConfig,
         routing_moe_tpu.Config,
+    )
+
+  def test_jagged_hstu_exports(self):
+    self.assertIs(
+        experimental.jagged_hstu_attention,
+        jagged_hstu_api.jagged_hstu_attention,
+    )
+    self.assertIs(
+        experimental_tpu.JaggedHstuAttention,
+        jagged_hstu_tpu.PallasMosaicTpuJaggedHstuAttention,
+    )
+    self.assertIs(
+        experimental_tpu.JaggedHstuAttentionConfig,
+        jagged_hstu_tpu.Config,
     )
 
 

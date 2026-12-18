@@ -20,7 +20,15 @@ import pathlib
 
 from absl.testing import absltest
 
-PACKAGES = ("collective", "combine", "common", "gmm", "layer", "pack")
+PACKAGES = (
+    "collective",
+    "combine",
+    "common",
+    "gmm",
+    "gmm/memory",
+    "layer",
+    "pack",
+)
 
 
 def load_routing_moe_sources(
@@ -33,10 +41,12 @@ def load_routing_moe_sources(
   # `adaptor/` follows Tokamax op-framework conventions (e.g. IMPLEMENTATIONS,
   # ARG_SPECS, conditional backend imports).
   unexpected_dirs = sorted(
-      p.name
-      for p in routing_moe_dir.iterdir()
+      str(p.relative_to(routing_moe_dir))
+      for p in routing_moe_dir.rglob("*")
       if p.is_dir()
-      and p.name not in (*PACKAGES, "adaptor", "test", "__pycache__")
+      and p.name != "__pycache__"
+      and p.relative_to(routing_moe_dir).parts[0] not in ("adaptor", "test")
+      and str(p.relative_to(routing_moe_dir)) not in PACKAGES
       and any(p.glob("*.py"))
   )
   test_case.assertEmpty(

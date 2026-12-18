@@ -40,6 +40,17 @@ class SubchannelQuantSpec:
 
 @dataclass_util.require_no_default
 @dataclasses.dataclass(frozen=True)
+class E4m3SubchannelQuantSpec(SubchannelQuantSpec):
+  """Subchannel weight scales in `float8_e4m3fn` with a float32 global scale.
+
+  Scales are packed `[group, num_blocks // packing, packing, out]`, where
+  `packing` (`WeightSpec.scale_packing`) scales share one 32-bit word. A
+  `[group, 1, out]` float32 global scale multiplies each output channel.
+  """
+
+
+@dataclass_util.require_no_default
+@dataclasses.dataclass(frozen=True)
 class LaneStridedQuantSpec:
   """Elements strided by 128 lanes in `block_col_size` columns share a scale."""
 
@@ -238,6 +249,12 @@ class WeightSpec:
               f"quant block_size ({block_size}) must divide in_size"
               f" ({self.in_size})."
           )
+        num_blocks = self.in_size // block_size
+        if num_blocks % self.scale_packing != 0:
+          raise ValueError(
+              f"Scale num_blocks ({num_blocks}) must be a multiple of the"
+              f" scale packing ({self.scale_packing})."
+          )
       case BlockScaledQuantSpec():
         fp8_dtypes = (jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e5m2))
         if self.dtype not in fp8_dtypes:
@@ -262,10 +279,17 @@ class WeightSpec:
   def scale_dtype(self) -> jnp.dtype:
     assert self.quant is not None
     match self.quant:
+      case E4m3SubchannelQuantSpec():
+        return jnp.dtype(jnp.float8_e4m3fn)
       case SubchannelQuantSpec():
         return jnp.dtype(jnp.float32)
       case BlockScaledQuantSpec():
         return jnp.dtype(jnp.float8_e8m0fnu)
+
+  @property
+  def scale_packing(self) -> int:
+    """Number of block scales in one 32-bit word."""
+    return layout_util.get_packing(self.scale_dtype)
 
   @property
   def scale_shape(self) -> tuple[int, int, int] | tuple[int, int, int, int]:
@@ -273,9 +297,28 @@ class WeightSpec:
     match self.quant:
       case SubchannelQuantSpec(block_size=block_size):
         num_blocks = self.in_size // block_size
-        return (self.group_size, num_blocks, 1, self.out_size)
+        return (
+            self.group_size,
+            num_blocks // self.scale_packing,
+            self.scale_packing,
+            self.out_size,
+        )
       case BlockScaledQuantSpec(scale_rows=scale_rows):
         return (self.group_size, scale_rows, self.out_size)
+
+  @property
+  def has_global_scale(self) -> bool:
+    return isinstance(self.quant, E4m3SubchannelQuantSpec)
+
+  @property
+  def global_scale_dtype(self) -> jnp.dtype:
+    assert self.has_global_scale
+    return jnp.dtype(jnp.float32)
+
+  @property
+  def global_scale_shape(self) -> tuple[int, int, int]:
+    assert self.has_global_scale
+    return (self.group_size, 1, self.out_size)
 
   @property
   def bias_shape(self) -> tuple[int, int, int]:

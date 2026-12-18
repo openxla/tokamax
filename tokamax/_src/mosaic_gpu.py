@@ -197,7 +197,10 @@ def _bar_operation(
     args = [a.registers[()] for a in args]
     pred = None if predicate is None else args.pop()
     mgpu.utils.inline_ptx(
-        f"bar.{operation} {bar_id}, {num_threads};", *args, predicate=pred
+        f"bar.{operation} {bar_id}, {num_threads};",
+        *args,
+        predicate=pred,
+        convergent=True,
     )
 
   bar_op(*args)

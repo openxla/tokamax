@@ -156,10 +156,14 @@ def _validate_sharding_divisibility(
     )
   match w2.quant:
     case tensor_spec.SubchannelQuantSpec(block_size=block_size):
+      # Each TP shard needs whole [packing, out] scale rows. A single block
+      # (per-channel scale) is replicated instead.
       num_blocks = w2.in_size // block_size
-      if num_blocks > 1 and num_blocks % tp_size != 0:
+      num_rows = num_blocks // w2.scale_packing
+      if num_blocks > 1 and num_rows % tp_size != 0:
         raise ValueError(
-            f"w2 scale num_blocks ({num_blocks}) must divide evenly across"
+            f"w2 scale num_blocks ({num_blocks}) in rows of"
+            f" {w2.scale_packing} ({num_rows}) must divide evenly across"
             f" tp_size ({tp_size})."
         )
     case tensor_spec.BlockScaledQuantSpec(scale_rows=scale_rows):
@@ -306,6 +310,16 @@ class RoutingMoESpec:
   def w2_bias_pspec(self) -> sharding.PartitionSpec:
     """The PartitionSpec of `w2_bias`."""
     return sharding.PartitionSpec(self.ep_axis, None, None)
+
+  @property
+  def w1_global_scale_pspec(self) -> sharding.PartitionSpec:
+    """The PartitionSpec of `w1_global_scale`."""
+    return self.w1_bias_pspec
+
+  @property
+  def w2_global_scale_pspec(self) -> sharding.PartitionSpec:
+    """The PartitionSpec of `w2_global_scale`."""
+    return self.w2_bias_pspec
 
   @property
   def ep_shard_idx_pspec(self) -> sharding.PartitionSpec:

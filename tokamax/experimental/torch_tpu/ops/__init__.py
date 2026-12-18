@@ -35,6 +35,7 @@ from tokamax.experimental.torch_tpu.ops.nsa.torch_pallas_mosaic_tpu import Palla
 from tokamax.experimental.torch_tpu.ops.ple.torch_pallas_mosaic_tpu import PallasMosaicTpuPleContext as ple_context
 from tokamax.experimental.torch_tpu.ops.ple.torch_pallas_mosaic_tpu import PallasMosaicTpuPleGateConv as ple_gate_conv
 from tokamax.experimental.torch_tpu.ops.proj_and_save_state.torch_pallas_mosaic_tpu import PallasMosaicTpuProjAndSaveState as proj_and_save_state
+from tokamax.experimental.torch_tpu.ops.qsa.torch_pallas_mosaic_tpu import PallasMosaicTpuQsaAttention as qsa_attention
 from tokamax.experimental.torch_tpu.ops.ragged_dot.torch_pallas_mosaic_tpu import PallasMosaicTpuRaggedDot as ragged_dot
 from tokamax.experimental.torch_tpu.ops.ragged_gather.torch_pallas_mosaic_tpu import PallasMosaicTpuRaggedGather as ragged_gather
 from tokamax.experimental.torch_tpu.ops.ragged_gather_reduce.torch_pallas_mosaic_tpu import PallasMosaicTpuRaggedGatherReduce as ragged_gather_reduce

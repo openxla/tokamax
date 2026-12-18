@@ -158,6 +158,13 @@ table.ops-table code {
       <td>Computes scaled dot-product attention with user-defined score modification and masking functions (<a href="https://pytorch.org/blog/flexattention/">FlexAttention</a>).</td>
     </tr>
     <tr>
+      <td colspan="2"><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/jagged_hstu"><code>jagged_hstu</code></a> (experimental)</td>
+      <td>TPU</td>
+      <td align="center" style="text-align: center;"></td>
+      <td align="center" style="text-align: center;">✅</td>
+      <td>Computes packed variable-length Hierarchical Sequential Transduction Unit (<a href="https://arxiv.org/abs/2402.17152">HSTU</a>) SiLU attention (<code>jagged_hstu_attention</code>) with causal and target masking for recommendation models.</td>
+    </tr>
+    <tr>
       <td colspan="2"><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/mla"><code>mla</code></a> (experimental)</td>
       <td>TPU</td>
       <td align="center" style="text-align: center;"></td>

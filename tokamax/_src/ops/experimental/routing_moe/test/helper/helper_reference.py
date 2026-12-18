@@ -499,16 +499,25 @@ def _dequantize_block_scaled(
 
 
 def _dequantize(
-    w: jax.Array, scale: jax.Array | None, dtype: jax.typing.DTypeLike
+    w: jax.Array,
+    scale: jax.Array | None,
+    dtype: jax.typing.DTypeLike,
+    global_scale: jax.Array | None = None,
 ) -> jax.Array:
   """Dequantizes `w` with subchannel or block-scaled `scale` to `dtype`."""
   if scale is None:
     return w.astype(dtype)
   if scale.dtype == jnp.float8_e8m0fnu:
     return _dequantize_block_scaled(w, scale, dtype)
+  if scale.dtype == jnp.float8_e4m3fn:
+    # Packed [g, num_blocks // 4, 4, n] block scales for nvfp4 weights.
+    scale = scale.reshape(scale.shape[0], -1, 1, scale.shape[-1])
   g, num_blocks, _, n = scale.shape
   w_f32 = w.astype(jnp.float32).reshape(g, num_blocks, -1, n)
-  return (w_f32 * scale.astype(jnp.float32)).reshape(g, -1, n).astype(dtype)
+  w_f32 = (w_f32 * scale.astype(jnp.float32)).reshape(g, -1, n)
+  if global_scale is not None:
+    w_f32 *= global_scale
+  return w_f32.astype(dtype)
 
 
 def _ragged_matmul(
@@ -519,7 +528,7 @@ def _ragged_matmul(
   """Computes grouped x @ w + bias in float32."""
   acc = jax.lax.ragged_dot(
       x,
-      _dequantize(w.weight, w.scale, x.dtype),
+      _dequantize(w.weight, w.scale, x.dtype, w.global_scale),
       group_sizes,
       preferred_element_type=jnp.float32,
   )

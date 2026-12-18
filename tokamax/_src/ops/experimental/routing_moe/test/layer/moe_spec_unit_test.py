@@ -305,6 +305,34 @@ class RoutingMoESpecTest(parameterized.TestCase):
     self.assertEqual(spec.w1_scale_pspec, expected_w1)
     self.assertEqual(spec.w2_scale_pspec, expected_w2)
 
+  def test_e4m3_subchannel_scale_and_global_scale_pspecs(self):
+    quant = tensor_spec.E4m3SubchannelQuantSpec(
+        block_size=16, is_replicated_scale=False
+    )
+    spec = _make_spec(
+        w1_quant=quant, w2_quant=quant, w_dtype=jnp.dtype(jnp.float4_e2m1fn)
+    )
+    # Packed [G, nb // 4, 4, N] block scales: shard like the weight they scale.
+    self.assertEqual(spec.w1_scale_pspec, P("ep", None, None, "tp"))
+    self.assertEqual(spec.w2_scale_pspec, P("ep", "tp", None, None))
+    # [G, 1, N] global scales: shard like the bias.
+    self.assertEqual(spec.w1_global_scale_pspec, spec.w1_bias_pspec)
+    self.assertEqual(spec.w2_global_scale_pspec, spec.w2_bias_pspec)
+
+  def test_rejects_packed_e4m3_w2_scale_not_divisible_across_tp(self):
+    # 128 / 32 = 4 blocks = 1 packed word, which can't be split across tp=2.
+    with self.assertRaisesRegex(ValueError, r"\(1\).*tp_size \(2\)"):
+      _make_spec(
+          intermediate_size=128,
+          w1_quant=tensor_spec.E4m3SubchannelQuantSpec(
+              block_size=16, is_replicated_scale=False
+          ),
+          w2_quant=tensor_spec.E4m3SubchannelQuantSpec(
+              block_size=32, is_replicated_scale=False
+          ),
+          w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+      )
+
   @parameterized.named_parameters(
       dict(
           testcase_name="bad_w1_scale_rank",

@@ -16,6 +16,7 @@ from unittest import mock
 
 from absl.testing import absltest
 import jax
+from jax.extend import backend
 from tokamax._src import gpu_utils
 
 
@@ -91,6 +92,59 @@ class GpuUtilsTest(absltest.TestCase):
     self.assertTrue(gpu_utils.has_tcgen05_int8_support(sm100_dev))
     self.assertFalse(gpu_utils.has_tcgen05_int8_support(sm103_dev))
     self.assertFalse(gpu_utils.has_tcgen05_int8_support(sm107_dev))
+
+  def test_virtual_and_abstract_gpu_devices(self):
+    h100_abs = jax.sharding.AbstractDevice(
+        device_kind="NVIDIA H100 80GB HBM3", num_cores=None, platform="gpu"
+    )
+    tpu_abs = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=1, platform="tpu"
+    )
+    none_cc_gpu = mock.Mock(
+        platform="gpu", compute_capability=None, device_kind="NVIDIA B200"
+    )
+    none_kind_gpu = mock.Mock(
+        platform="gpu", compute_capability=None, device_kind=None
+    )
+    sm75_gpu = mock.Mock(
+        platform="gpu", compute_capability="7.5", device_kind="Tesla T4"
+    )
+    unrecognized_fp4_gpu = jax.sharding.AbstractDevice(
+        device_kind="NVIDIA NextGen FP4", num_cores=None, platform="gpu"
+    )
+
+    self.assertTrue(gpu_utils.has_mosaic_gpu_support(h100_abs))
+    self.assertTrue(gpu_utils.has_triton_support(h100_abs))
+    self.assertTrue(gpu_utils.has_mosaic_gpu_support(none_cc_gpu))
+    self.assertTrue(gpu_utils.has_triton_support(none_cc_gpu))
+    self.assertTrue(gpu_utils.has_mosaic_gpu_support(none_kind_gpu))
+    self.assertTrue(gpu_utils.has_triton_support(none_kind_gpu))
+    self.assertFalse(gpu_utils.is_sm100(none_kind_gpu))
+    self.assertTrue(gpu_utils.has_mosaic_gpu_support(unrecognized_fp4_gpu))
+    self.assertTrue(gpu_utils.has_triton_support(unrecognized_fp4_gpu))
+    self.assertFalse(gpu_utils.has_mosaic_gpu_support(sm75_gpu))
+    self.assertFalse(gpu_utils.has_triton_support(sm75_gpu))
+    self.assertFalse(gpu_utils.has_mosaic_gpu_support(tpu_abs))
+    self.assertFalse(gpu_utils.has_triton_support(tpu_abs))
+
+  def test_abstract_device_inherits_matching_default_device_cc(self):
+    abs_dev = jax.sharding.AbstractDevice(
+        device_kind="NVIDIA CustomGPU", num_cores=None, platform="gpu"
+    )
+    default_dev = mock.Mock(
+        platform="gpu",
+        device_kind="NVIDIA CustomGPU",
+        compute_capability="10.0",
+    )
+    with mock.patch.object(
+        backend, "get_default_device", return_value=default_dev
+    ):
+      self.assertTrue(gpu_utils.is_sm100(abs_dev))
+      self.assertTrue(gpu_utils.has_tcgen05_int8_support(abs_dev))
+      none_kind_gpu = mock.Mock(
+          platform="gpu", compute_capability=None, device_kind=None
+      )
+      self.assertFalse(gpu_utils.is_sm100(none_kind_gpu))
 
 
 if __name__ == "__main__":

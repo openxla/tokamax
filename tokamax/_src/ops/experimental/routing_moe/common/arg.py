@@ -61,6 +61,7 @@ class SingleWeightWrapper[T]:
   scale: T | None
   bias: T | None
   spec: spec_lib.WeightSpec = dataclasses.field(metadata=dict(static=True))
+  global_scale: T | None = None
 
   def __post_init__(self) -> None:
     if not isinstance(self.weight, jax.Array):
@@ -79,20 +80,15 @@ class SingleWeightWrapper[T]:
           f" scale={self.scale is not None}, quant={self.spec.quant}."
       )
     if self.scale is not None:
-      assert isinstance(self.scale, jax.Array)
-      if self.scale.shape != self.spec.scale_shape:
-        raise ValueError(
-            f"Weight scale must have shape {self.spec.scale_shape}. Got"
-            f" {self.scale.shape}."
-        )
-      if (
-          isinstance(self.spec.quant, spec_lib.BlockScaledQuantSpec)
-          and self.scale.dtype != jnp.float8_e8m0fnu
-      ):
-        raise ValueError(
-            "Block-scaled weight scale must have dtype float8_e8m0fnu. Got"
-            f" {self.scale.dtype}."
-        )
+      self._validate_scale()
+    if (self.global_scale is not None) != self.spec.has_global_scale:
+      raise ValueError(
+          "Weight global scale must be present iff spec.quant has one. Got"
+          f" global_scale={self.global_scale is not None},"
+          f" quant={self.spec.quant}."
+      )
+    if self.global_scale is not None:
+      self._validate_global_scale()
     if (self.bias is not None) != self.spec.has_bias:
       raise ValueError(
           "Weight bias must be present iff spec.has_bias is set. Got"
@@ -106,14 +102,56 @@ class SingleWeightWrapper[T]:
             f" {self.bias.shape}."
         )
 
+  def _validate_scale(self) -> None:
+    """Validates the scale's shape and dtype against the spec."""
+    assert isinstance(self.scale, jax.Array)
+    if self.scale.shape != self.spec.scale_shape:
+      raise ValueError(
+          f"Weight scale must have shape {self.spec.scale_shape}. Got"
+          f" {self.scale.shape}."
+      )
+    if (
+        isinstance(self.spec.quant, spec_lib.BlockScaledQuantSpec)
+        and self.scale.dtype != jnp.float8_e8m0fnu
+    ):
+      raise ValueError(
+          "Block-scaled weight scale must have dtype float8_e8m0fnu. Got"
+          f" {self.scale.dtype}."
+      )
+    # spec_lib.E4m3SubchannelQuantSpec indicates NVFP4 weights.
+    if (
+        isinstance(self.spec.quant, spec_lib.E4m3SubchannelQuantSpec)
+        and self.scale.dtype != jnp.float8_e4m3fn
+    ):
+      raise ValueError(
+          "E4m3 subchannel weight scale must have dtype float8_e4m3fn. Got"
+          f" {self.scale.dtype}."
+      )
+
+  def _validate_global_scale(self) -> None:
+    """Validates the global scale's shape and dtype against the spec."""
+    assert isinstance(self.global_scale, jax.Array)
+    if self.global_scale.shape != self.spec.global_scale_shape:
+      raise ValueError(
+          "Weight global scale must have shape"
+          f" {self.spec.global_scale_shape}. Got {self.global_scale.shape}."
+      )
+    if self.global_scale.dtype != self.spec.global_scale_dtype:
+      raise ValueError(
+          "Weight global scale must have dtype"
+          f" {self.spec.global_scale_dtype}. Got {self.global_scale.dtype}."
+      )
+
   @classmethod
   def create(
       cls,
       weight: jax.Array,  # [group, in, out]
-      # [group, num_blocks, 1, out] or [group, scale_rows, out]
+      # [group, num_blocks // packing, packing, out] in f32/float8_e4m3fn or
+      # [group, scale_rows, out] in float8_e8m0fnu.
       scale: jax.Array | None = None,
       bias: jax.Array | None = None,  # [group, 1, out]
       *,
+      global_scale: jax.Array | None = None,  # [group, 1, out]
       quant: spec_lib.WeightQuantSpec | None = None,
       fused_gate_up: bool = False,
   ) -> Self:
@@ -124,11 +162,16 @@ class SingleWeightWrapper[T]:
         case 3:
           quant = spec_lib.BlockScaledQuantSpec(scale_rows=scale.shape[1])
         case 4:
-          num_blocks = scale.shape[1]
+          _, num_words, packing, _ = scale.shape
+          num_blocks = num_words * packing
           block_size = 0 if num_blocks == 0 else in_size // num_blocks
-          quant = spec_lib.SubchannelQuantSpec(
-              block_size=block_size, is_replicated_scale=False
+          # More than one block per row means packed (e4m3) scales.
+          quant_cls = (
+              spec_lib.E4m3SubchannelQuantSpec
+              if packing > 1
+              else spec_lib.SubchannelQuantSpec
           )
+          quant = quant_cls(block_size=block_size, is_replicated_scale=False)
         case _:
           raise ValueError(
               "Weight scale must be 3D (block-scaled) or 4D (subchannel) when"
@@ -143,7 +186,13 @@ class SingleWeightWrapper[T]:
         has_bias=bias is not None,
         fused_gate_up=fused_gate_up,
     )
-    return cls(weight=weight, scale=scale, bias=bias, spec=weight_spec)
+    return cls(
+        weight=weight,
+        scale=scale,
+        bias=bias,
+        spec=weight_spec,
+        global_scale=global_scale,
+    )
 
 
 @jax.tree_util.register_dataclass

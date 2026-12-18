@@ -455,6 +455,22 @@ OPS: tuple[Op, ...] = (
         ),
     ),
     Op(
+        name="jagged_hstu",
+        apis=("tokamax.ops.experimental.jagged_hstu_attention",),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module="_src/ops/experimental/jagged_hstu/base.py",
+            ),
+            Impl(
+                name="mosaic_tpu",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/jagged_hstu/pallas_mosaic_tpu.py",
+            ),
+        ),
+    ),
+    Op(
         name="mla",
         apis=(),
         impls=(

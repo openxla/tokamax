@@ -14,6 +14,8 @@
 # ==============================================================================
 """Production-shape numerics and XProf traces for the MoE layer."""
 
+import itertools
+
 from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -35,6 +37,31 @@ _NON_SHARED_EXPERT_CASES = tuple(
 )
 _SHARED_EXPERT_CASES = tuple(
     c for c in helper_cases.PROD_CASES if c.shape.has_shared_expert
+)
+_AUTO_QUANT_GATHER_CONFIGS = (
+    (helper_shapes.QWEN_35_397B, helper_cases.MoESharding(ep=8), True),
+    (helper_shapes.QWEN_35_397B, helper_cases.MoESharding(ep=8), False),
+    (helper_shapes.QWEN_35_397B, helper_cases.MoESharding(ep=4, tp=2), False),
+    (helper_shapes.QWEN_35_397B, helper_cases.MoESharding(tp=8), False),
+    (helper_shapes.QWEN_35_397B, helper_cases.MoESharding(ep=4), True),
+    (helper_shapes.QWEN_35_397B, helper_cases.MoESharding(ep=2), True),
+    (helper_shapes.GLM_5_3, helper_cases.MoESharding(ep=8), True),
+    (helper_shapes.GLM_5_3, helper_cases.MoESharding(ep=8), False),
+)
+_AUTO_QUANT_GATHER_CASES = tuple(
+    dict(
+        testcase_name=(
+            f"_{shape.name}_{num_tokens}_ep{sharding.ep}_tp{sharding.tp}"
+            f"_{'remote' if remote_scatter else 'local'}"
+        ),
+        shape=shape,
+        num_tokens=num_tokens,
+        sharding=sharding,
+        remote_scatter=remote_scatter,
+    )
+    for (shape, sharding, remote_scatter), num_tokens in itertools.product(
+        _AUTO_QUANT_GATHER_CONFIGS, (512, 1024, 2048)
+    )
 )
 
 
@@ -179,6 +206,40 @@ class MoEProdTest(moe_test_base.MoETestCase):
         "PADDED_MOE %s (pad=%.0f%%): %.1f us",
         case.name,
         padded_ratio * 100.0,
+        latency_us,
+    )
+
+  @parameterized.named_parameters(*_AUTO_QUANT_GATHER_CASES)
+  def test_auto_quant_gather(
+      self,
+      *,
+      shape: helper_shapes.MoEShape,
+      num_tokens: int,
+      sharding: helper_cases.MoESharding,
+      remote_scatter: bool,
+  ):
+    """Checks SP=on numerics and latency across the auto FP8 gather cutoff."""
+    case = helper_cases.Case(
+        f"{shape.name}_{num_tokens}_ep{sharding.ep}_tp{sharding.tp}",
+        shape,
+        num_tokens,
+        sharding,
+    )
+    helper_util.skip_unless_supported(self, min_devices=case.sharding.num_cores)
+    layout = moe_test_lib.WeightLayout(case.sharding, use_sp=True)
+    plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter)
+    moe_case = moe_test_lib.MoECase.make_case(case, layout, plan=plan)
+    actual, latency_us = moe_case.profile(
+        self.mode,
+        reduce_output=True,
+        plan=plan,
+        trace=True,
+    )
+    moe_case.assert_close(actual, plan=plan)
+    logging.info(
+        "AUTO_QUANT_GATHER %s (out=%s): %.2f us",
+        case.name,
+        "remote" if remote_scatter else "local",
         latency_us,
     )
 

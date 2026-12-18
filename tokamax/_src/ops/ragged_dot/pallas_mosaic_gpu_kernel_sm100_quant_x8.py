@@ -100,6 +100,38 @@ DECODE_CONFIG = KernelConfig(
     store_wg_regs=152,
 )
 
+# `DECODE_CONFIG` for `cluster_block_m >= 64`. A store warpgroup thread holds
+# 2 * `cluster_block_m` float32 accumulator values, which spill at
+# `cluster_block_m = 64` with 160 registers; the TMA/MMA warpgroup spills with
+# 80.
+DECODE_WIDE_ACC_CONFIG = KernelConfig(
+    deq_wg=2,
+    total_wg=4,
+    main_wg_regs=88,
+    deq_wg_regs=128,
+    store_wg_regs=168,
+)
+
+
+def _select_kernel_config(
+    m: int, cluster_block_m: int, dequant_warpgroups: int | None
+) -> KernelConfig:
+  """Returns the warpgroup layout and register budgets for a launch.
+
+  Args:
+    m: Rows of `lhs`, padding included.
+    cluster_block_m: Rows of a (cluster) tile.
+    dequant_warpgroups: `Config.dequant_warpgroups`.
+  """
+  if dequant_warpgroups is None:
+    # `m` counts padding rows, so a padded decode buffer can reach 8192 rows.
+    dequant_warpgroups = 1 if m >= 8192 else 2
+  if dequant_warpgroups == 1:
+    return PREFILL_CONFIG
+  if dequant_warpgroups == 2:
+    return DECODE_WIDE_ACC_CONFIG if cluster_block_m >= 64 else DECODE_CONFIG
+  raise ValueError(f"Unsupported {dequant_warpgroups=}.")
+
 
 def _compute_stages(
     block_m: int,
@@ -273,13 +305,15 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
   m, k_x = lhs.shape
   tile_k = k_w // w_scales.shape[1]
 
-  use_prefill_config = m >= 8192
-  if use_prefill_config:
-    logging.info("Using prefill config for m = %d", m)
-    kernel_config = PREFILL_CONFIG
-  else:
-    logging.info("Using decode config for m = %d", m)
-    kernel_config = DECODE_CONFIG
+  kernel_config = _select_kernel_config(
+      m, cluster_block_m, config.dequant_warpgroups
+  )
+  logging.info(
+      "Using %d dequant warpgroup(s) for m = %d, cluster_block_m = %d",
+      kernel_config.deq_wg,
+      m,
+      cluster_block_m,
+  )
   # Dequant WarpGroup
   _DEQ_WG = kernel_config.deq_wg
   # MMA + TMA

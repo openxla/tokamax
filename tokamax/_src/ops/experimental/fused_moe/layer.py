@@ -18,12 +18,14 @@ fused_ep_moe_v2 wraps the kernel builder in a shard_map over the
 expert-parallel mesh axis: quantize, dispatch, kernel, combine.
 """
 
+import os
 import threading
 
 import jax
 import jax.numpy as jnp
 from jax import lax
 
+from . import sc_combine
 from . import sc_routing
 from .host import (
     HIDDEN_LANE_BLOCK,
@@ -90,6 +92,7 @@ def _combine_arrivals(
     topk_weights,
     out_dtype,
     use_sc=False,
+    use_sc_row_gather=False,
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
 
@@ -105,8 +108,9 @@ def _combine_arrivals(
     and the weighted sum are one Mosaic call: XLA answers `arrivals[rows]`
     with a SparseCore gather whose output is in HBM at any size, so the rows
     are written out and read straight back before the sum sees them.
-    Everywhere else the gather is not offloaded and there is no round trip to
-    remove, so the fused XLA epilogue below stays.
+    Everywhere else the fused XLA epilogue below stays; when
+    `use_sc_row_gather` is set, its 8-bit/16-bit row gather runs on SparseCore
+    (`sc_combine.sc_gather_rows`) instead of a TensorCore gather fusion.
 
     Both paths fold the arrival row's scale and the router weight into one
     coefficient over K * t_local values, so each of the K * t_local * hidden
@@ -144,7 +148,11 @@ def _combine_arrivals(
             out_dtype=out_dtype,
         )
         return combine(arrivals, coef, rows)
-    rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
+    if use_sc_row_gather:
+        # SparseCore row gather (XLA keeps 8-bit/16-bit gathers on TensorCore).
+        rows_fp8 = sc_combine.sc_gather_rows(arrivals, rows.T.reshape(-1))
+    else:
+        rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]
     terms = []
     for k in range(topk):
@@ -252,6 +260,33 @@ _LAYER_SM_CACHE = {}
 _LAYER_SM_CACHE_LOCK = threading.Lock()
 
 
+SC_COMBINE_GATHER_ENV_VAR = "FUSED_EP_MOE_V2_SC_COMBINE_GATHER"
+
+
+def sc_combine_gather_enabled(sc_combine_gather: bool | None = None) -> bool:
+    """Resolve whether the small-t_local XLA combine gathers rows on SparseCore.
+
+    Args:
+      sc_combine_gather: Explicit override, or None to read
+        FUSED_EP_MOE_V2_SC_COMBINE_GATHER ("0" or "1", default "0").
+
+    Returns:
+      True if SparseCore row gather should be used when supported.
+
+    Raises:
+      ValueError: If FUSED_EP_MOE_V2_SC_COMBINE_GATHER is set to a value other
+        than "0" or "1".
+    """
+    if sc_combine_gather is not None:
+        return bool(sc_combine_gather)
+    raw = os.environ.get(SC_COMBINE_GATHER_ENV_VAR, "0")
+    if raw not in ("0", "1"):
+        raise ValueError(
+            f"{SC_COMBINE_GATHER_ENV_VAR}={raw!r}; expected '0' or '1'"
+        )
+    return raw == "1"
+
+
 def fused_ep_moe_v2(
     x,
     w1,
@@ -279,6 +314,7 @@ def fused_ep_moe_v2(
     routed_scaling_factor=1.0,
     token_replica_groups=None,
     slab_scatter=None,
+    sc_combine_gather=None,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -335,6 +371,12 @@ def fused_ep_moe_v2(
     no-op on chips without HBM4B SparseCore streams (sc_routing.supports_hbm4b_sc)
     and the output is bit-identical either way. None reads
     FUSED_EP_MOE_V2_SLAB_SCATTER, default "scatter".
+
+    sc_combine_gather moves the 8-bit/16-bit arrival-row gather in the small-
+    t_local XLA combine path (`not combine_step_tokens(t_local)`) onto
+    SparseCore (`sc_combine.sc_gather_rows`) when `sc_combine.can_sc_gather_rows`
+    holds; falls back to TensorCore gather otherwise. None reads
+    FUSED_EP_MOE_V2_SC_COMBINE_GATHER ("0" or "1"), default False.
     """
     form = weight_form(weight_format)
     slab_mode = slab_scatter_mode(slab_scatter)
@@ -370,6 +412,13 @@ def fused_ep_moe_v2(
     T, hidden = x.shape
     e_total = w1.shape[0]
     inter = w1.shape[2] // 2
+    use_sc_row_gather = (
+        sc_combine_gather_enabled(sc_combine_gather)
+        and hidden % HIDDEN_LANE_BLOCK == 0
+        and sc_combine.can_sc_gather_rows(
+            hidden // HIDDEN_LANE_BLOCK, form.wire_dtype
+        )
+    )
     # Where the weight scales' layout is fixed: [E, N] per output channel,
     # [E, blocks, N] per contraction block, which is what the kernel's own
     # operands are. The scales are constants of the weights, so whatever
@@ -744,6 +793,7 @@ def fused_ep_moe_v2(
             topk_weights,
             x_l.dtype,
             use_sc=use_sc,
+            use_sc_row_gather=use_sc_row_gather,
         )
         return token_layout.restore(combined, ax)
 
@@ -816,6 +866,7 @@ def fused_ep_moe_v2(
         has_score_bias and score_bias.dtype,
         float(routed_scaling_factor),
         use_sc,
+        use_sc_row_gather,
     )
     sm = _LAYER_SM_CACHE.get(key)
     if sm is None:

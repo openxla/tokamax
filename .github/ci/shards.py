@@ -619,6 +619,21 @@ SHARDS: ShardMap = {
         minutes=4,
         compat_minutes=1,
     ),
+    'experimental-jagged-hstu': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/jagged_hstu/jagged_hstu_attention_cpu_test.py',
+            'tokamax/_src/ops/experimental/jagged_hstu/jagged_hstu_attention_tpu_test.py::JaggedHstuAttentionTpuTest',
+        ),
+        minutes=14,
+        compat_minutes=4,
+    ),
+    'experimental-jagged-hstu-bwd': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/jagged_hstu/jagged_hstu_attention_tpu_test.py::JaggedHstuAttentionFusedBwdTpuTest',
+        ),
+        minutes=13,
+        compat_minutes=3,
+    ),
     'experimental-mla-swa': Spec(
         paths=(
             'tokamax/_src/ops/experimental/mla_swa/api_test.py',
@@ -714,6 +729,7 @@ SHARDS: ShardMap = {
             'tokamax/_src/ops/experimental/fused_moe/api_test.py',
             'tokamax/_src/ops/experimental/fused_moe/base_test.py',
             'tokamax/_src/ops/experimental/fused_moe/pallas_mosaic_tpu_test.py',
+            'tokamax/_src/ops/experimental/fused_moe/sc_combine_test.py',
             'tokamax/_src/ops/experimental/fused_moe/sc_routing_test.py',
             'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2.py',
             'tokamax/_src/ops/experimental/fused_moe/test_fused_ep_moe_v2_router.py',

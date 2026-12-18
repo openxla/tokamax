@@ -31,6 +31,7 @@ from typing import Any, Final, Literal, cast, overload
 import jax
 from jax.experimental import layout as jax_layout
 from jax.experimental.mosaic.gpu import profiler
+import jax.numpy as jnp
 import numpy as np
 from tokamax._src import batching
 from tokamax._src import numerics
@@ -43,13 +44,17 @@ try:
 except ImportError:
   get_kernel_stats_tool = None
 
-type BenchmarkMode = Literal['forward', 'forward_res', 'vjp', 'forward_and_vjp']
+type BenchmarkMode = Literal[
+    'forward', 'forward_res', 'vjp', 'forward_and_vjp', 'jvp'
+]
 # Timer functions return the time delta in ms and a dictionary of metadata.
 type Timer = Callable[[bool], tuple[float, dict[str, Any]]]
 type TimingMethod = Literal['wallclock', 'cupti', 'xprof', 'hermetic_xprof']
 
 type PyTree = Any
-type Ret[T] = T | tuple[jax.Array, ...] | tuple[T, tuple[jax.Array, ...]]
+type Ret[T] = (
+    T | tuple[jax.Array, ...] | tuple[T, tuple[jax.Array, ...]] | tuple[T, T]
+)
 
 logger = logging.getLogger(__name__)
 
@@ -424,8 +429,9 @@ def standardize_function[T](
 ]:
   """Creates a standardized function for testing and benchmarking.
 
-  Any jax.ShapeDtypeStruct in kwargs is initialized randomly. In addition,
-  output gradients are randomly initialized.
+  Any `jax.ShapeDtypeStruct` in `args` or `kwargs` is initialized randomly. The
+  VJP modes use the output as the cotangent. The JVP mode uses the inputs as the
+  tangents.
 
   Arguments:
     f: a JAX function.
@@ -433,17 +439,18 @@ def standardize_function[T](
       be replaced with randomly initialized arrays.
     kwargs: Keyword arguments to `f`. Any `jax.ShapeDtypeStruct` objects will be
       replaced with randomly initialized arrays.
-    mode: One of 'forward' (default), 'forward_res', 'vjp' or 'forward_and_vjp'.
-      'forward' is the standard function evaluation. 'forward_res' is a forward
-      pass that computes residuals. 'vjp' computes the VJP-function.
-      'forward_and_vjp' computes a full forward and VJP pass. Note that 'vjp'
-      will bake in all intermediates into the HLO, which can cause OOM errors.
+    mode: One of 'forward' (default), 'forward_res', 'vjp', 'forward_and_vjp',
+      or 'jvp'. 'forward' is the standard function evaluation. 'forward_res' is
+      a forward pass that computes residuals. 'vjp' computes the VJP-function.
+      'forward_and_vjp' computes a full forward and VJP pass. 'jvp' computes a
+      full forward and JVP pass via `jax.jvp`. Mode 'vjp' bakes all
+      intermediates into the HLO, which can cause OOM errors.
     seed: The seed used for initializing arrays. If `None`, the arguments are
       not initialized, but any `batching.BatchedShapeDtype` objects are
       conformed to `jax.ShapeDtypeStruct`s.
 
   Returns:
-    A tuple `(new_function, array_args)`, where `array_args` is a list of all
+    A tuple `(new_function, array_args)`, where `array_args` is a tuple of all
     arrays in `args`. `new_function(array_args)` will evaluate.
   """
   ba = inspect.signature(f).bind(*args, **({} if kwargs is None else kwargs))
@@ -499,6 +506,19 @@ def standardize_function[T](
     out, f_vjp = jax.vjp(forward, arrays)
     arrays, dout_tree = jax.tree.flatten(out)
     func = lambda arrays: f_vjp(dout_tree.unflatten(arrays))
+  elif mode == 'jvp':
+
+    def jvp_full(xs):
+      # The barrier stops XLA sharing work between primals and tangents.
+      tangents = tuple(
+          jax.lax.optimization_barrier(x)
+          if jnp.issubdtype(x.dtype, jnp.inexact)
+          else np.zeros(x.shape, jax.dtypes.float0)
+          for x in xs
+      )
+      return jax.jvp(forward, (tuple(xs),), (tangents,))
+
+    func = jvp_full
   else:
     raise ValueError(f'Unsupported mode: {mode}')
 
@@ -724,9 +744,7 @@ def register_benchmark(
     impl: Callable[..., Any],
     kwargs: Mapping[str, Any] | Callable[[], Mapping[str, Any]] | None = None,
     *,
-    mode: Literal[
-        'forward', 'forward_res', 'vjp', 'forward_and_vjp'
-    ] = 'forward',
+    mode: BenchmarkMode = 'forward',
     items_processed_fn: Callable[..., int] | None = None,
     raise_on_error: bool = True,
     metadata: dict[str, Any] | None = None,

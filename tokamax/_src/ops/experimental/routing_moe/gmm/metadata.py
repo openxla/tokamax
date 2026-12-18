@@ -14,10 +14,10 @@
 # ==============================================================================
 """Module that encapsulates metadata used for DMA and scheduling."""
 
-import abc
+from __future__ import annotations
+
 import dataclasses
 import functools
-from typing import Any, Self
 
 import jax
 from jax import lax
@@ -59,18 +59,20 @@ class MetadataInputs[T]:
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
-class AbstractMetadataRef(abc.ABC):
-  """Stores scalar data used for routing and pipeline scheduling."""
+class MetadataRef[T]:
+  """Stores per-tile SMEM metadata used for routing and pipeline scheduling."""
 
-  gm_id_to_group_id: hijax.TransformedRef
-  gm_id_to_m_offset: hijax.TransformedRef
-  gm_id_to_num_rows: hijax.TransformedRef
-  num_gm: hijax.TransformedRef
+  gm_id_to_group_id: T
+  gm_id_to_m_offset: T
+  gm_id_to_num_rows: T
+  num_gm: T
   cfg: config.RoutingGmmConfig = dataclasses.field(metadata=dict(static=True))
 
   @classmethod
-  def create_scratch_types(cls, cfg: config.RoutingGmmConfig) -> Self:
-    """Creates SMEM scratch specs for the metadata tables."""
+  def create_smem_types(
+      cls, cfg: config.RoutingGmmConfig
+  ) -> MetadataRef[pl.MemoryRef]:
+    """Creates SMEM output specs for the tile metadata tables."""
     return cls(
         gm_id_to_group_id=pltpu.SMEM((cfg.max_num_gm,), jnp.int32),
         gm_id_to_m_offset=pltpu.SMEM((cfg.max_num_gm,), jnp.int32),
@@ -81,14 +83,14 @@ class AbstractMetadataRef(abc.ABC):
 
   @property
   def sink_gm_id(self) -> int:
-    return self.cfg.max_num_gm - 1
+    return self.cfg.sink_gm_id
 
   @property
-  def num_steps(self) -> jax.Array:
+  def num_steps(self: MetadataRef[hijax.TransformedRef]) -> jax.Array:
     return self.cfg.num_n * self.num_gm[0]
 
   def step(
-      self,
+      self: MetadataRef[hijax.TransformedRef],
       n_id: jax.Array | int,
       gm_id: jax.Array | int,
       k2_id: jax.Array | int,
@@ -100,7 +102,7 @@ class AbstractMetadataRef(abc.ABC):
     return n_id * self.num_gm[0] + gm_id
 
   def slot(
-      self,
+      self: MetadataRef[hijax.TransformedRef],
       n_id: jax.Array | int,
       gm_id: jax.Array | int,
       k2_id: jax.Array | int,
@@ -115,7 +117,7 @@ class AbstractMetadataRef(abc.ABC):
     return lax.rem(step.astype(jnp.uint32), jnp.uint32(buffer_count))
 
   def resolve(
-      self,
+      self: MetadataRef[hijax.TransformedRef],
       n_id: jax.Array | int,
       gm_id: jax.Array | int,
       k2_id: jax.Array | int,
@@ -147,173 +149,216 @@ class AbstractMetadataRef(abc.ABC):
     )
 
 
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
-class SortedMetadataRef(AbstractMetadataRef):
-  """Metadata from routing sorted outside the kernel.
+@jax.named_scope("write_tile")
+def _write_tile(
+    gm_id: jax.Array,
+    offset: jax.Array,
+    *,
+    metadata_ref: MetadataRef[hijax.TransformedRef],
+    local_group_id: jax.Array,
+    end: jax.Array,
+) -> jax.Array:
+  """Writes metadata for one tile and returns the next row offset."""
+  num_rows = jnp.minimum(end - offset, metadata_ref.cfg.plan.tile_m)
+  metadata_ref.gm_id_to_group_id[gm_id] = local_group_id
+  metadata_ref.gm_id_to_m_offset[gm_id] = offset
+  metadata_ref.gm_id_to_num_rows[gm_id] = num_rows
+  return offset + num_rows
 
-  XLA sorts the routed rows by group and counts the rows of each group
-  (`group_sizes`); the kernel walks this shard's groups to lay out the tiles.
-  """
 
-  @jax.named_scope("write_tile")
-  def _write_tile(
-      self,
-      gm_id: jax.Array,
-      offset: jax.Array,
-      *,
-      local_group_id: jax.Array,
-      end: jax.Array,
-  ) -> jax.Array:
-    """Writes metadata for one tile and returns the next row offset."""
-    num_rows = jnp.minimum(end - offset, self.cfg.plan.tile_m)
-    self.gm_id_to_group_id[gm_id] = local_group_id
-    self.gm_id_to_m_offset[gm_id] = offset
-    self.gm_id_to_num_rows[gm_id] = num_rows
-    return offset + num_rows
+@jax.named_scope("write_group")
+def _write_group(
+    group_id: jax.Array,
+    start: jax.Array,
+    count: jax.Array,
+    num_gm: jax.Array,
+    *,
+    metadata_ref: MetadataRef[hijax.TransformedRef],
+    group_start: jax.Array,
+) -> jax.Array:
+  """Writes all tiles of one group and returns the next tile index."""
+  end = start + count
+  next_num_gm = num_gm + pl.cdiv(count, metadata_ref.cfg.plan.tile_m)
+  local_group_id = group_id - group_start
+  lax.fori_loop(
+      num_gm,
+      next_num_gm,
+      functools.partial(
+          _write_tile,
+          metadata_ref=metadata_ref,
+          local_group_id=local_group_id,
+          end=end,
+      ),
+      start,
+  )
+  return next_num_gm
 
-  @jax.named_scope("write_group")
-  def _write_group(
-      self,
-      group_id: jax.Array,
-      start: jax.Array,
-      count: jax.Array,
-      num_gm: jax.Array,
-      *,
-      group_start: jax.Array,
-  ) -> jax.Array:
-    """Writes all tiles of one group and returns the next tile index."""
-    end = start + count
-    next_num_gm = num_gm + pl.cdiv(count, self.cfg.plan.tile_m)
-    local_group_id = group_id - group_start
-    jax.lax.fori_loop(
+
+def _walk_all_groups(
+    metadata_in: MetadataInputs[hijax.TransformedRef],
+    metadata_ref: MetadataRef[hijax.TransformedRef],
+    group_start: jax.Array,
+    group_end: jax.Array,
+) -> jax.Array:
+  """Walks every local group in order; empty groups write no tiles."""
+  cfg = metadata_ref.cfg
+  init_row = jnp.int32(0)
+  if cfg.spec.size_local_groups < cfg.spec.num_global_groups:
+    init_row = lax.fori_loop(
+        0,
+        group_start,
+        lambda g, acc: acc + metadata_in.group_sizes[g],
+        init_row,
+    )
+
+  def step_fn(
+      group_id: jax.Array, state: tuple[jax.Array, jax.Array]
+  ) -> tuple[jax.Array, jax.Array]:
+    row, num_gm = state
+    count = metadata_in.group_sizes[group_id]
+    next_num_gm = _write_group(
+        group_id,
+        row,
+        count,
         num_gm,
-        next_num_gm,
-        functools.partial(
-            self._write_tile, local_group_id=local_group_id, end=end
-        ),
-        start,
+        metadata_ref=metadata_ref,
+        group_start=group_start,
     )
-    return next_num_gm
+    return row + count, next_num_gm
 
-  def fill_metadata_and_return_num_gm(
-      self, metadata_in: MetadataInputs[hijax.TransformedRef]
-  ) -> jax.Array:
-    """Iterate group sizes to compute metadata about DMA & pipelining logic."""
+  _, num_gm = lax.fori_loop(
+      group_start, group_end, step_fn, (init_row, jnp.int32(0))
+  )
+  return num_gm
 
-    # NOTE: Unlike GMM v2, there is no need for complex sublane alignment logic
-    # as issuing one dma per row avoids any shared chunk or non-zero starting
-    # offset issue that was found in GMM v2.
 
-    group_start = metadata_in.group_offset[0]
-    group_end = group_start + self.cfg.spec.size_local_groups
-    self.gm_id_to_group_id[self.sink_gm_id] = 0
-    self.gm_id_to_m_offset[self.sink_gm_id] = 0
-    self.gm_id_to_num_rows[self.sink_gm_id] = 0
+def _walk_live_groups(
+    metadata_in: MetadataInputs[hijax.TransformedRef],
+    metadata_ref: MetadataRef[hijax.TransformedRef],
+    group_start: jax.Array,
+    group_end: jax.Array,
+) -> jax.Array:
+  """Walks only the local groups that have at least one routed row."""
+  cfg = metadata_ref.cfg
+  row_group = metadata_in.row_group
+  size_out_m = cfg.spec.size_out_m
+  assert row_group is not None and size_out_m > 0
 
-    num_gm = self._walk_groups(metadata_in, group_start, group_end)
-    self.num_gm[0] = num_gm
-    return num_gm
+  def group_at(row_idx: jax.Array) -> jax.Array:
+    return row_group[jnp.minimum(row_idx, size_out_m - 1)]
 
-  def _walk_groups(
-      self,
-      metadata_in: MetadataInputs[hijax.TransformedRef],
-      group_start: jax.Array,
-      group_end: jax.Array,
-  ) -> jax.Array:
-    """Walks every local group in order; empty groups write no tiles."""
-    # Used when most groups have rows or `row_group` is not given.
-    init_row = jnp.int32(0)
-    if self.cfg.spec.size_local_groups < self.cfg.spec.num_global_groups:
-      init_row = jax.lax.fori_loop(
-          0,
-          group_start,
-          lambda g, acc: acc + metadata_in.group_sizes[g],
-          init_row,
-      )
+  row = jnp.int32(0)
+  if cfg.spec.size_local_groups < cfg.spec.num_global_groups:
+    row = _searchsorted_left(row_group, size_out_m, group_start)
 
-    def step_fn(
-        group_id: jax.Array, state: tuple[jax.Array, jax.Array]
-    ) -> tuple[jax.Array, jax.Array]:
-      row, num_gm = state
-      count = metadata_in.group_sizes[group_id]
-      next_num_gm = self._write_group(
-          group_id, row, count, num_gm, group_start=group_start
-      )
-      return row + count, next_num_gm
+  def cond_fn(state: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
+    row_idx, group_id, _ = state
+    return jnp.logical_and(row_idx < size_out_m, group_id < group_end)
 
-    _, num_gm = jax.lax.fori_loop(
-        group_start, group_end, step_fn, (init_row, jnp.int32(0))
+  def body_fn(
+      state: tuple[jax.Array, jax.Array, jax.Array],
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    row_idx, group_id, num_gm = state
+    count = metadata_in.group_sizes[group_id]
+    next_num_gm = _write_group(
+        group_id,
+        row_idx,
+        count,
+        num_gm,
+        metadata_ref=metadata_ref,
+        group_start=group_start,
     )
-    return num_gm
+    next_row = row_idx + count
+    return (next_row, group_at(next_row), next_num_gm)
+
+  _, _, num_gm = lax.while_loop(
+      cond_fn, body_fn, (row, group_at(row), jnp.int32(0))
+  )
+  return num_gm
 
 
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
-class LiveGroupMetadataRef(SortedMetadataRef):
-  """Metadata from routing sorted outside the kernel, walking only live groups.
+def _fill_metadata_kernel(
+    metadata_in_ref: MetadataInputs[hijax.TransformedRef],
+    metadata_ref: MetadataRef[hijax.TransformedRef],
+) -> None:
+  """Fills per-tile SMEM metadata tables from sorted group counts."""
+  # Unlike GMM v2, issuing one DMA per row avoids sublane alignment issues from
+  # shared chunks or non-zero starting offsets.
+  group_start = metadata_in_ref.group_offset[0]
+  group_end = group_start + metadata_ref.cfg.spec.size_local_groups
+  sink_gm_id = metadata_ref.sink_gm_id
+  metadata_ref.gm_id_to_group_id[sink_gm_id] = 0
+  metadata_ref.gm_id_to_m_offset[sink_gm_id] = 0
+  metadata_ref.gm_id_to_num_rows[sink_gm_id] = 0
 
-  Iterates only the local groups that have at least one routed row.
-  """
-
-  def _walk_groups(
-      self,
-      metadata_in: MetadataInputs[hijax.TransformedRef],
-      group_start: jax.Array,
-      group_end: jax.Array,
-  ) -> jax.Array:
-    """Walks only the local groups that have at least one routed row."""
-    row_group = metadata_in.row_group
-    size_out_m = self.cfg.spec.size_out_m
-    assert row_group is not None and size_out_m > 0
-
-    def group_at(row_idx: jax.Array) -> jax.Array:
-      return row_group[jnp.minimum(row_idx, size_out_m - 1)]
-
-    row = jnp.int32(0)
-    if self.cfg.spec.size_local_groups < self.cfg.spec.num_global_groups:
-      row = _searchsorted_left(row_group, size_out_m, group_start)
-
-    def cond_fn(state: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
-      row_idx, group_id, _ = state
-      return jnp.logical_and(row_idx < size_out_m, group_id < group_end)
-
-    def body_fn(
-        state: tuple[jax.Array, jax.Array, jax.Array],
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-      row_idx, group_id, num_gm = state
-      count = metadata_in.group_sizes[group_id]
-      next_num_gm = self._write_group(
-          group_id, row_idx, count, num_gm, group_start=group_start
-      )
-      next_row = row_idx + count
-      return (next_row, group_at(next_row), next_num_gm)
-
-    _, _, num_gm = jax.lax.while_loop(
-        cond_fn, body_fn, (row, group_at(row), jnp.int32(0))
-    )
-    return num_gm
+  walk_fn = (
+      _walk_live_groups
+      if metadata_ref.cfg.plan.live_group_walk
+      else _walk_all_groups
+  )
+  metadata_ref.num_gm[0] = walk_fn(
+      metadata_in_ref, metadata_ref, group_start, group_end
+  )
 
 
-# Not a fan of return type Any but despite metadataref being flattened using
-# register_dataclass, linter complains mismatch with scratch_types :(
-def create_metadata(
+def _prepare_metadata_inputs(
     group_sizes: jax.Array,
-    group_offset: jax.Array,
+    group_offset: jax.Array | None,
     cfg: config.RoutingGmmConfig,
     *,
     row_group: jax.Array | None = None,
-) -> tuple[MetadataInputs[jax.Array], Any]:
-  """Returns the SMEM metadata inputs and scratch specs for this config."""
-  use_live_walk = (
-      row_group is not None
-      and cfg.plan.live_group_walk
-      and cfg.spec.size_out_m > 0
-  )
+) -> MetadataInputs[jax.Array]:
+  """Normalizes metadata inputs and binds SMEM memory space constraints."""
+  if group_offset is None:
+    group_offset = jnp.array([0], dtype=jnp.int32)
+  else:
+    group_offset = jnp.atleast_1d(group_offset).astype(jnp.int32)
+  row_group_i32 = None
+  if cfg.plan.live_group_walk:
+    if row_group is None:
+      raise ValueError("live_group_walk=True requires row_group.")
+    row_group_i32 = row_group.astype(jnp.int32)
   metadata_in = MetadataInputs(
-      group_sizes=group_sizes,
+      group_sizes=group_sizes.astype(jnp.int32),
       group_offset=group_offset,
-      row_group=row_group if use_live_walk else None,
+      row_group=row_group_i32,
   )
-  metadata_cls = LiveGroupMetadataRef if use_live_walk else SortedMetadataRef
-  return metadata_in, metadata_cls.create_scratch_types(cfg)
+  return jax.tree.map(
+      lambda x: pltpu.with_memory_space_constraint(x, pltpu.SMEM), metadata_in
+  )
+
+
+@jax.named_scope("compute_metadata")
+def compute_metadata(
+    group_sizes: jax.Array,
+    group_offset: jax.Array | None,
+    cfg: config.RoutingGmmConfig,
+    *,
+    row_group: jax.Array | None = None,
+) -> MetadataRef[jax.Array]:
+  """Computes per-tile SMEM metadata in a standalone helper kernel."""
+  metadata_in = _prepare_metadata_inputs(
+      group_sizes, group_offset, cfg, row_group=row_group
+  )
+  # XLA can stage 1-element SMEM inputs through one VMEM register tile on the
+  # stack (e.g. num_experts=1 on TPU v6e). Cap scoped VMEM to one int32 VREG
+  # tile per input instead of Mosaic's default so live VMEM buffers (such as
+  # prefetched_x) stay resident across this helper.
+  vreg_bytes = (
+      cfg.tpu_info.num_sublanes
+      * cfg.tpu_info.num_lanes
+      * jnp.dtype(jnp.int32).itemsize
+  )
+  vmem_limit_bytes = len(jax.tree.leaves(metadata_in)) * vreg_bytes
+  return pl.kernel(
+      _fill_metadata_kernel,
+      mesh=pltpu.TensorCoreMesh(
+          axis_name="core", num_cores=cfg.tpu_info.num_cores
+      ),
+      out_type=MetadataRef.create_smem_types(cfg),
+      compiler_params=pltpu.CompilerParams(
+          vmem_limit_bytes=vmem_limit_bytes,
+          disable_bounds_checks=True,
+      ),
+      name=cfg.metadata_kernel_name,
+  )(metadata_in)

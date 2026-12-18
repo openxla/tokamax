@@ -13,7 +13,10 @@
 # limitations under the License.
 # ==============================================================================
 
+import contextlib
 import functools
+import io
+import re
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -206,6 +209,40 @@ class PallasMosaicGpuUtilsTest(parameterized.TestCase):
     actual = jax.vmap(fn)(x)
     expected = x + jnp.array([[[10], [100]]], dtype=jnp.int32)
     np.testing.assert_array_equal(actual, expected)
+
+  def test_bar_operation_emits_convergent_inline_ptx(self):
+    @functools.partial(
+        plgpu.kernel,
+        out_type=jax.ShapeDtypeStruct((1,), jnp.int32),
+        num_threads=2,
+        thread_name="wg",
+        debug=True,
+    )
+    def kernel(out_ref):
+      wg = lax.axis_index("wg")
+
+      @pl.when(wg == 0)
+      def _():
+        common.bar_arrive(4, num_threads=256)
+        out_ref[0] = jnp.int32(1)
+
+      @pl.when(wg == 1)
+      def _():
+        common.bar_sync(4, num_threads=256)
+
+    debug_out = io.StringIO()
+    with contextlib.redirect_stdout(debug_out):
+      lowered = jax.jit(kernel).lower()
+    mlir_lines = debug_out.getvalue().splitlines()
+    for ptx in ("bar.arrive 4, 256;", "bar.sync 4, 256;"):
+      matching = [line for line in mlir_lines if f'"{ptx}"' in line]
+      self.assertNotEmpty(matching, msg=f"Missing {ptx!r} in lowered MLIR.")
+      for line in matching:
+        self.assertRegex(
+            line,
+            rf'llvm\.inline_asm\b[^"\n]*\bconvergent\b[^"\n]*"{re.escape(ptx)}"',
+        )
+    self.assertEqual(int(lowered.compile()()[0]), 1)
 
 
 class UnsignedDivRemTest(parameterized.TestCase):

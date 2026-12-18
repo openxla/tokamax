@@ -366,6 +366,12 @@ class RoutingGmmConfig:
     self._validate_out()
     self._validate_tiling()
     self._validate_buffers()
+    # Metadata helper and main kernel have separate SMEM lifetimes and budgets.
+    plan_lib.check_smem(
+        plan_lib.metadata_smem_estimate(self.spec, self.plan),
+        self.tpu_info,
+        kernel_name="Routing gmm metadata",
+    )
     plan_lib.check_smem(
         plan_lib.smem_estimate(self.spec, self.plan), self.tpu_info
     )
@@ -641,28 +647,44 @@ class RoutingGmmConfig:
           f"tile_k2 ({self.plan.tile_k2}) must be a multiple of"
           f" {self.tpu_info.num_lanes}."
       )
-    w2_quant = self.spec.w2.quant
-    if w2_quant is not None:
-      if isinstance(w2_quant, tensor_spec.BlockScaledQuantSpec):
-        if self.num_k2 > 1:
-          raise NotImplementedError(
-              "k2 tiling is not supported with BlockScaledQuantSpec."
-          )
-      elif isinstance(w2_quant, tensor_spec.SubchannelQuantSpec):
-        sizes = (self.plan.tile_k2, w2_quant.block_size)
-        if max(sizes) % min(sizes) != 0:
-          raise ValueError(
-              f"tile_k2 ({self.plan.tile_k2}) and the w2 quantization block"
-              f" size ({w2_quant.block_size}) must divide one"
-              " another."
-          )
-      else:
-        raise NotImplementedError(
-            f"Fused w2 does not support {type(w2_quant).__name__}."
-        )
+    self._validate_w2_quant_tiling(size_k2)
     if self.plan.tile_n != self.spec.size_out_n:
       raise NotImplementedError(
           "N dim tiling is not supported when w2 is fused."
+      )
+
+  def _validate_w2_quant_tiling(self, size_k2: int) -> None:
+    """Validates the k2 tiling of the fused w2 against its quantization."""
+    assert self.spec.w2 is not None and self.plan.tile_k2 is not None
+    w2_quant = self.spec.w2.quant
+    if w2_quant is None:
+      return
+    if isinstance(w2_quant, tensor_spec.BlockScaledQuantSpec):
+      if self.num_k2 > 1:
+        raise NotImplementedError(
+            "k2 tiling is not supported with BlockScaledQuantSpec."
+        )
+    elif isinstance(w2_quant, tensor_spec.SubchannelQuantSpec):
+      sizes = (self.plan.tile_k2, w2_quant.block_size)
+      if max(sizes) % min(sizes) != 0:
+        raise ValueError(
+            f"tile_k2 ({self.plan.tile_k2}) and the w2 quantization block"
+            f" size ({w2_quant.block_size}) must divide one"
+            " another."
+        )
+      if not plan_lib.k2_slice_holds_whole_scale_words(
+          self.plan.tile_k2, size_k2, self.spec.w2
+      ):
+        num_blocks = max(1, self.plan.tile_k2 // w2_quant.block_size)
+        raise ValueError(
+            f"tile_k2 ({self.plan.tile_k2}) holds {num_blocks} scale"
+            " blocks per slice, which must be a multiple of"
+            f" {self.spec.w2.scale_packing} unless tile_k2 equals"
+            f" size_k2 ({size_k2})."
+        )
+    else:
+      raise NotImplementedError(
+          f"Fused w2 does not support {type(w2_quant).__name__}."
       )
 
   def _validate_n_tiling(self) -> None:
@@ -758,6 +780,11 @@ class RoutingGmmConfig:
     return self.spec.size_local_groups + max_num_single_group
 
   @property
+  def sink_gm_id(self) -> int:
+    """Sentinel tile index storing zeroed metadata for out-of-range steps."""
+    return self.max_num_gm - 1
+
+  @property
   def num_n(self) -> int:
     return pl.cdiv(self.spec.size_out_n, self.plan.tile_n)
 
@@ -786,6 +813,16 @@ class RoutingGmmConfig:
   def defer_out_to_stash(self) -> bool:
     """Whether output VMEM writes are deferred to `out_stash` until copy-out."""
     return self.out.spec.quant is not None
+
+  @property
+  def metadata_kernel_name(self) -> str:
+    """Kernel name for the standalone tile-metadata helper kernel."""
+    walk = "live" if self.plan.live_group_walk else "sorted"
+    return (
+        f"routing_gmm_metadata-{walk}"
+        f"-g{self.spec.size_local_groups}-m{self.spec.size_out_m}"
+        f"-tm{self.plan.tile_m}"
+    )
 
   @property
   def kernel_name(self) -> str:

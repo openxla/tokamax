@@ -287,6 +287,8 @@ def matmul(
     w_scale: jax.Array | None,
     w_bias: jax.Array | None,
     x_scale: list[jax.Array] | None = None,
+    *,
+    w_global_scale: jax.Array | None = None,
 ) -> jax.Array:
   """Performs stateless matrix multiplication for a single tile.
 
@@ -294,12 +296,15 @@ def matmul(
     cfg: Execution dtype, accumulator dtype, and dynamic quantization settings.
     x: LHS activation tile, pre-quantized when `x_scale` is provided.
     w: RHS expert weight tile.
-    w_scale: Optional per-channel or sub-channel RHS scales; None when `w` is
+    w_scale: Optional per-channel or sub-channel RHS scales,
+      `(num_blocks // packing, packing, tile_n)`; None when `w` is
       unquantized.
     w_bias: Optional bias added after accumulation; None when unbiased.
     x_scale: Optional pre-computed LHS dynamic quantization scales. When None,
       dynamic quantization scales are computed on-the-fly from `x` if
       `cfg.dynamic_quant` is set.
+    w_global_scale: Optional `(1, tile_n)` per-output-channel factor applied
+      after accumulation and before the bias.
 
   Returns:
     Accumulated output tile of shape `[rows, tile_n]`.
@@ -309,6 +314,9 @@ def matmul(
     raise ValueError("x_scale must be provided when static_quant is set.")
   if cfg.static_quant is None and x_scale is not None:
     raise ValueError("x_scale cannot be provided when static_quant is None.")
+  if w_scale is not None and cfg.matmul_mode != config.MatmulMode.BLOCK_SCALED:
+    # (num_blocks // packing, packing, tile_n) -> (num_blocks, 1, tile_n).
+    w_scale = w_scale.reshape(-1, 1, w_scale.shape[-1])
   match cfg.matmul_mode:
     case config.MatmulMode.UNQUANTIZED:
       acc = jnp.matmul(x, w, preferred_element_type=jnp.float32).astype(
@@ -335,6 +343,8 @@ def matmul(
     case _:
       raise NotImplementedError(f"Unsupported matmul mode: {cfg.matmul_mode}")
 
+  if w_global_scale is not None:
+    acc = (acc.astype(jnp.float32) * w_global_scale).astype(acc.dtype)
   if w_bias is not None:
     acc += w_bias.astype(acc.dtype)
 

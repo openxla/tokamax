@@ -14,7 +14,9 @@
 # ==============================================================================
 """CPU-only AOT compilation tests for routing MoE layer helpers."""
 
+from collections.abc import Sequence
 import dataclasses
+import itertools
 import re
 
 from absl.testing import absltest
@@ -41,6 +43,19 @@ from tokamax._src.ops.experimental.routing_moe.test.layer import moe_test_lib
 jax.config.parse_flags_with_absl()
 
 _BASIC_SHARED = dataclasses.replace(helper_shapes.BASIC, has_shared_expert=True)
+_BASIC_FP8 = dataclasses.replace(
+    helper_shapes.BASIC,
+    name="basic_fp8",
+    w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+)
+
+_HLO_AG_START = r"%all-gather(?:\S*call-update|-start\b)"
+_HLO_AG_DONE = r"%all-gather(?:\S*call-done|-done\b)"
+_HLO_TOPK_SEND = r"%topk_all_gather_\S+_send\b"
+_HLO_TOPK_RECV = r"%topk_all_gather_\S+_recv\b"
+_HLO_SHARED_EXPERT = r"=\s*\S+\s+(fusion|dot|convolution)\(.*shared_expert/"
+_HLO_GMM_METADATA = r"%routing_gmm_metadata-"
+_HLO_ROUTING_GMM = r"%routing_gmm-"
 
 
 def _compile_moe_entry_lines(
@@ -63,6 +78,26 @@ def _compile_moe_entry_lines(
   )
   assert hlo_text is not None
   return hlo_text[hlo_text.rfind("ENTRY ") :].splitlines()
+
+
+def _compile_ep8_sp_entry_lines(
+    shape: helper_shapes.MoEShape,
+    num_tokens: int,
+    *,
+    remote_scatter: bool,
+) -> list[str]:
+  """AOT-compiles an EP=8 SP modular MoE case and returns ENTRY HLO lines."""
+  ep_sharding = helper_cases.MoESharding(ep=8)
+  case = helper_cases.Case(
+      f"{shape.name}_{num_tokens}_ep8", shape, num_tokens, ep_sharding
+  )
+  layout = moe_test_lib.WeightLayout(ep_sharding, use_sp=True)
+  return _compile_moe_entry_lines(
+      case,
+      layout,
+      reduce_output=remote_scatter,
+      plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter),
+  )
 
 
 class MoEAotUnitTest(parameterized.TestCase):
@@ -146,12 +181,21 @@ class MoEAotUnitTest(parameterized.TestCase):
   @parameterized.named_parameters(
       dict(
           testcase_name="prefill_auto_fp8_gather",
+          topology_name="tpu7x=2x2x1",
           local_num_tokens=256,
           hidden=1024,
           expected_hlo_dtype="f8e4m3fn",
       ),
       dict(
+          testcase_name="large_ep_auto_fp8_gather",
+          topology_name="tpu7x=2x2x4",
+          local_num_tokens=32,
+          hidden=1024,
+          expected_hlo_dtype="f8e4m3fn",
+      ),
+      dict(
           testcase_name="decode_stays_bf16_gather",
+          topology_name="tpu7x=2x2x1",
           local_num_tokens=64,
           hidden=1024,
           expected_hlo_dtype="bf16",
@@ -160,6 +204,7 @@ class MoEAotUnitTest(parameterized.TestCase):
   def test_routing_moe_auto_fp8_gather_aot(
       self,
       *,
+      topology_name: str,
       local_num_tokens: int,
       hidden: int,
       expected_hlo_dtype: str,
@@ -175,7 +220,7 @@ class MoEAotUnitTest(parameterized.TestCase):
         w1_scale,
         w2_scale,
     ) = self._make_ep_aot_inputs(
-        topology_name="tpu7x=2x2x1",
+        topology_name=topology_name,
         local_num_tokens=local_num_tokens,
         hidden=hidden,
     )
@@ -256,6 +301,15 @@ class MoEAotUnitTest(parameterized.TestCase):
     )
     return matches[0]
 
+  def _assert_hlo_order(
+      self, entry_lines: list[str], patterns: Sequence[str]
+  ) -> None:
+    """Asserts ENTRY HLO matches `patterns` in strictly increasing order."""
+    indices = [self._find_hlo_line(entry_lines, p) for p in patterns]
+    summary = "\n".join(f"{i}: {l[:160]}" for i, l in enumerate(entry_lines))
+    for prev, curr in itertools.pairwise(indices):
+      self.assertLess(prev, curr, msg=summary)
+
   @parameterized.named_parameters(
       dict(
           testcase_name="bf16_decode_remote_scatter",
@@ -289,37 +343,69 @@ class MoEAotUnitTest(parameterized.TestCase):
       num_tokens: int,
       remote_scatter: bool,
   ):
-    ep_sharding = helper_cases.MoESharding(ep=8)
-    case = helper_cases.Case(
-        f"{shape.name}_{num_tokens}_ep8", shape, num_tokens, ep_sharding
+    entry_lines = _compile_ep8_sp_entry_lines(
+        shape, num_tokens, remote_scatter=remote_scatter
     )
-    layout = moe_test_lib.WeightLayout(ep_sharding, use_sp=True)
-    entry_lines = _compile_moe_entry_lines(
-        case,
-        layout,
-        reduce_output=remote_scatter,
-        plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter),
+    self._assert_hlo_order(
+        entry_lines,
+        (
+            _HLO_AG_START,
+            _HLO_TOPK_SEND,
+            _HLO_SHARED_EXPERT,
+            _HLO_TOPK_RECV,
+            _HLO_GMM_METADATA,
+            _HLO_AG_DONE,
+            _HLO_ROUTING_GMM,
+        ),
     )
 
-    ag_start = self._find_hlo_line(
-        entry_lines, r"%all-gather\S*(call-update|all-gather-start)"
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="bf16_decode_remote_scatter",
+          shape=helper_shapes.BASIC,
+          num_tokens=8,
+          remote_scatter=True,
+      ),
+      dict(
+          testcase_name="bf16_decode_local_scatter",
+          shape=helper_shapes.BASIC,
+          num_tokens=8,
+          remote_scatter=False,
+      ),
+      dict(
+          testcase_name="bf16_prefill_remote_scatter",
+          shape=helper_shapes.BASIC,
+          num_tokens=8192,
+          remote_scatter=True,
+      ),
+      dict(
+          testcase_name="fp8_prefill_remote_scatter",
+          shape=_BASIC_FP8,
+          num_tokens=2048,
+          remote_scatter=True,
+      ),
+  )
+  def test_routing_moe_overlaps_gmm_metadata_with_activation_all_gather_aot(
+      self,
+      *,
+      shape: helper_shapes.MoEShape,
+      num_tokens: int,
+      remote_scatter: bool,
+  ):
+    """Verifies GMM metadata runs before activation all-gather completes."""
+    entry_lines = _compile_ep8_sp_entry_lines(
+        shape, num_tokens, remote_scatter=remote_scatter
     )
-    topk_send = self._find_hlo_line(entry_lines, r"%topk_all_gather_\S+_send\b")
-    shared_expert = self._find_hlo_line(
-        entry_lines, r"=\s*\S+\s+(fusion|dot|convolution)\(.*shared_expert/"
+    self._assert_hlo_order(
+        entry_lines,
+        (
+            _HLO_AG_START,
+            _HLO_TOPK_RECV,
+            _HLO_GMM_METADATA,
+            _HLO_AG_DONE,
+            _HLO_ROUTING_GMM,
+        ),
     )
-    topk_recv = self._find_hlo_line(entry_lines, r"%topk_all_gather_\S+_recv\b")
-    ag_done = self._find_hlo_line(
-        entry_lines, r"%all-gather\S*(call-done|all-gather-done)"
-    )
-    routing_gmm = self._find_hlo_line(entry_lines, r"%routing_gmm-")
-
-    summary = "\n".join(f"{i}: {l[:160]}" for i, l in enumerate(entry_lines))
-    self.assertLess(ag_start, topk_send, msg=summary)
-    self.assertLess(topk_send, shared_expert, msg=summary)
-    self.assertLess(shared_expert, topk_recv, msg=summary)
-    self.assertLess(topk_recv, ag_done, msg=summary)
-    self.assertLess(ag_done, routing_gmm, msg=summary)
 
   @parameterized.named_parameters(
       dict(

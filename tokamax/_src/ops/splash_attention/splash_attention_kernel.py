@@ -2385,8 +2385,11 @@ def _splash_attention_forward_single(
       log = jnp.log2 if config.use_base2_exp else jnp.log
 
       l = init_if_empty(residual_rows(l_linear), 1.0)
-      logsumexp = max_logits + log(l)
-      out = (out / l[..., None]).astype(out.dtype)
+      l_safe = jnp.where(l == 0.0, 1.0, l)
+      logsumexp = jnp.where(l == 0.0, -jnp.inf, max_logits + log(l_safe))
+      out = jnp.where(l[..., None] == 0.0, 0.0, out / l_safe[..., None]).astype(
+          out.dtype
+      )
   else:
     # If we're not saving residuals, then we can't fuse the reciprocal
     # out of the kernel.
@@ -4498,6 +4501,7 @@ def _splash_attention_bwd(
         k_dq,
         k_dq_scales,
     ) = res
+  logsumexp = jnp.where(jnp.isneginf(logsumexp), 1e30, logsumexp)
 
   do_dp, do_dp_scales = base.apply_quantization(
       do,
