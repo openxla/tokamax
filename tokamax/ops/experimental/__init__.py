@@ -19,6 +19,7 @@ from typing import Any
 
 # pylint: disable=g-importing-member,useless-import-alias
 from tokamax._src.ops.experimental.indexer_kd.api import indexer_kd_dense as indexer_kd_dense
+from tokamax._src.ops.experimental.jagged_hstu.api import jagged_hstu_attention as jagged_hstu_attention
 from tokamax._src.ops.experimental.lightning_indexer_training.api import lightning_indexer_scores as lightning_indexer_scores
 from tokamax._src.ops.experimental.lightning_indexer_training.api import lightning_indexer_topk as lightning_indexer_topk
 from tokamax._src.ops.experimental.mla_swa.api import mla_swa as mla_swa
@@ -29,6 +30,7 @@ from tokamax._src.ops.experimental.muir.api import muir_attention as muir_attent
 # pylint: disable=undefined-all-variable
 __all__ = (
     "indexer_kd_dense",
+    "jagged_hstu_attention",
     "lightning_indexer_scores",
     "lightning_indexer_topk",
     "mla_swa",
