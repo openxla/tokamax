@@ -651,8 +651,9 @@ def smem_prefetch_start(
       ),
       out_shape=(schedule_smem_shape, pltpu.SemaphoreType.DMA),
       # The in-flight DMAs that `rpa_kernel` waits on look like a side effect
-      # (XLA must not dedupe or drop the call). PURE is still safe: each call
-      # has distinct inputs and its outputs are always consumed. Side-effecting
+      # (XLA must not dedupe or drop the call). PURE is still safe: inputs are
+      # distinct per call because `run_rpa_kernel` ties `schedule_hbm` to the
+      # call's queries, and its outputs are always consumed. Side-effecting
       # calls also fail SPMD partitioning (e.g. torch_tpu) without a sharding.
       compiler_params=pltpu.CompilerParams(
           has_side_effects=pltpu.SideEffectType.PURE,

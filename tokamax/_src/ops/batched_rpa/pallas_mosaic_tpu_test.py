@@ -579,6 +579,135 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
           equal_nan=False,
       )
 
+  @parameterized.product(num_layers=(2, 12), decode_only=(False, True))
+  def test_layers_sharing_metadata_keep_one_prefetch_per_layer(
+      self, num_layers, decode_only
+  ):
+    # Dense layers share all RPA metadata, so XLA CSE merges their identical
+    # scheduler calls. It must not merge their SMEM prefetches: each RPA kernel
+    # waits once on its own prefetch semaphore (a merged prefetch hangs the
+    # second layer) and aliases its SMEM schedule in place (a shared one makes
+    # XLA copy it per layer, which runs out of SMEM at 12 layers).
+    q_lens = [1, 1] if decode_only else [1, 1, 128]
+    page_size = 128
+    num_seqs = len(q_lens)
+    num_q_heads = 4
+    num_kv_heads = 2
+    head_dim = 128
+    total_q_tokens = sum(q_lens)
+    total_pages = num_seqs
+    cu_q_lens = jnp.array(np.cumsum([0, *q_lens]), dtype=jnp.int32)
+    kv_lens = jnp.full((num_seqs,), page_size, dtype=jnp.int32)
+    page_indices = jnp.arange(total_pages, dtype=jnp.int32)
+    distribution = jnp.array([2, num_seqs, num_seqs], dtype=jnp.int32)
+
+    k1, k2, k3, k4 = jax.random.split(jax.random.key(7), 4)
+    # Scaled by 1/sqrt(head_dim), as a model's softmax scale does, so 12 layers
+    # of bf16 rounding stay within the tolerance.
+    queries = jax.random.normal(
+        k1, (num_layers, total_q_tokens, num_q_heads, head_dim), jnp.bfloat16
+    ) * (head_dim**-0.5)
+    keys = jax.random.normal(
+        k2, (num_layers, total_q_tokens, num_kv_heads, head_dim), jnp.bfloat16
+    )
+    values = jax.random.normal(
+        k3, (num_layers, total_q_tokens, num_kv_heads, head_dim), jnp.bfloat16
+    )
+    kv_caches = jax.random.normal(
+        k4,
+        (num_layers, total_pages, page_size, num_kv_heads, 2, head_dim),
+        jnp.bfloat16,
+    )
+
+    def run_layer(rpa_op, layer, layer_queries, keys, values, kv_caches):
+      out, _ = rpa_op(
+          queries=layer_queries,
+          keys=keys[layer],
+          values=values[layer],
+          kv_cache=kv_caches[layer],
+          kv_lens=kv_lens,
+          page_indices=page_indices,
+          cu_q_lens=cu_q_lens,
+          distribution=distribution,
+          decode_only=decode_only,
+      )
+      return out
+
+    op_pallas = pallas_mosaic_tpu.PallasTpuBatchedRpa()
+
+    def compile_layers(layers):
+      # Each layer's queries depend on the previous layer's output, as in a
+      # model, so no layer's RPA inputs exist before the previous layer ran.
+      # The small scale keeps the queries, and so the softmax sharpness, close
+      # to those of the other tests.
+      def run_layers(queries, keys, values, kv_caches):
+        outs = []
+        prev_out = jnp.zeros_like(queries[0])
+        for layer in range(layers):
+          out = run_layer(
+              op_pallas,
+              layer,
+              queries[layer] + 0.01 * prev_out,
+              keys,
+              values,
+              kv_caches,
+          )
+          prev_out = out.astype(queries.dtype)
+          outs.append(out)
+        return jnp.stack(outs)
+
+      return (
+          jax.jit(run_layers).lower(queries, keys, values, kv_caches).compile()
+      )
+
+    def count_calls(compiled):
+      hlo = compiled.as_text()
+      assert hlo is not None
+      return {
+          name: sum(
+              1
+              for line in hlo.splitlines()
+              if "custom-call(" in line and name in line
+          )
+          for name in ("rpa_metadata_schedule", "rpa_smem_prefetch_start")
+      }
+
+    # Check the compiled HLO before running, so a merged prefetch fails here
+    # instead of hanging the TPU.
+    one_layer = count_calls(compile_layers(1))
+    self.assertGreater(one_layer["rpa_metadata_schedule"], 0)
+    self.assertGreater(one_layer["rpa_smem_prefetch_start"], 0)
+    compiled = compile_layers(num_layers)
+    all_layers = count_calls(compiled)
+    self.assertEqual(
+        all_layers["rpa_metadata_schedule"],
+        one_layer["rpa_metadata_schedule"],
+        "The layers do not share a schedule, so this test does not cover them.",
+    )
+    self.assertEqual(
+        all_layers["rpa_smem_prefetch_start"],
+        num_layers * one_layer["rpa_smem_prefetch_start"],
+    )
+
+    pallas_out = compiled(queries, keys, values, kv_caches)
+    # Compare each layer with the reference on that layer's own inputs, so
+    # rounding differences do not compound across layers.
+    op_base = base.BatchedRpa()
+    prev_out = jnp.zeros_like(queries[0])
+    for layer in range(num_layers):
+      ref_out = run_layer(
+          op_base,
+          layer,
+          queries[layer] + 0.01 * prev_out,
+          keys,
+          values,
+          kv_caches,
+      )
+      chex.assert_trees_all_close(
+          pallas_out[layer], ref_out, atol=0.15, rtol=0.15
+      )
+      prev_out = pallas_out[layer].astype(queries.dtype)
+
 
 class PallasMosaicTpuSchedulerContractTest(parameterized.TestCase):
 
