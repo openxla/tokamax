@@ -16,6 +16,7 @@
 
 import dataclasses
 import functools
+import os
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -55,6 +56,7 @@ class RingAttentionTest(test_utils.SplashAttentionTestCase):
       is_mqa=[False, True],
       is_segmented=[False, True],
       mask_type=["FULL", "CAUSAL"],
+      use_base2_exp=[False, True],
   )
   def test_ring_attention(
       self,
@@ -65,6 +67,7 @@ class RingAttentionTest(test_utils.SplashAttentionTestCase):
       is_mqa,
       is_segmented,
       mask_type,
+      use_base2_exp,
   ):
     if len(jax.devices()) < ring_size:
       self.skipTest(
@@ -80,14 +83,21 @@ class RingAttentionTest(test_utils.SplashAttentionTestCase):
 
     k1, k2, k3, k4 = random.split(random.key(0), 4)
     scale = head_dim**-0.5
-    q = random.normal(k1, (num_heads, seq_len, head_dim), dtype=dtype) * scale
+    # Scores of about 3 std: each shard's softmax statistics then differ enough
+    # for a wrong merge of the shards to show in the output, while symmetric
+    # q/k scaling keeps dq and dk at comparable magnitudes.
+    qk_scale = (3.0 * scale) ** 0.5
+    q = (
+        random.normal(k1, (num_heads, seq_len, head_dim), dtype=dtype)
+        * qk_scale
+    )
     if is_mqa:
-      k = random.normal(k2, (seq_len, head_dim), dtype=dtype) * scale
+      k = random.normal(k2, (seq_len, head_dim), dtype=dtype) * qk_scale
       v = random.normal(k3, (seq_len, head_dim), dtype=dtype) * scale
     else:
       k = (
           random.normal(k2, (num_heads, seq_len, head_dim), dtype=dtype)
-          * scale
+          * qk_scale
       )
       v = (
           random.normal(k3, (num_heads, seq_len, head_dim), dtype=dtype)
@@ -116,7 +126,8 @@ class RingAttentionTest(test_utils.SplashAttentionTestCase):
     splash_config = splash.SplashConfig.get_default()
     splash_config = dataclasses.replace(
         splash_config,
-        use_base2_exp=False,
+        use_base2_exp=use_base2_exp,
+        interpret=self.INTERPRET,
         fuse_reciprocal=True,
         # TODO: Change fuse_reciprocal behavior for ring attention
         # so we do the reciprocal after ring
@@ -210,5 +221,25 @@ class RingAttentionTest(test_utils.SplashAttentionTestCase):
         self._assert_allclose(dv_1, dv_ref, rtol=1e-2, atol=1e-2)
 
 
+class RingAttentionInterpretTest(RingAttentionTest):
+  """The ring attention tests in interpret mode, on host CPU devices."""
+
+  INTERPRET = True
+
+  def setUp(self):
+    # Skips RingAttentionTest.setUp; SplashAttentionTestCase.setUp checks that
+    # interpret mode runs on CPU.
+    super(RingAttentionTest, self).setUp()
+    if len(jax.devices()) < 2:
+      self.skipTest("Needs 2 CPU devices (jax_num_cpu_devices=2).")
+
+
 if __name__ == "__main__":
+  # Two host CPU devices for RingAttentionInterpretTest, unless the count is
+  # already set through JAX_NUM_CPU_DEVICES or XLA_FLAGS.
+  if jax.config.jax_num_cpu_devices < 0 and (
+      "xla_force_host_platform_device_count"
+      not in os.environ.get("XLA_FLAGS", "")
+  ):
+    jax.config.update("jax_num_cpu_devices", 2)
   absltest.main()

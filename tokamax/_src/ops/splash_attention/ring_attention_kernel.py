@@ -73,7 +73,7 @@ def _ring_attention_forward(
     segment_ids: SegmentIds | None,
     mask_value: float,
     is_mqa: bool,
-    config: SplashConfig | None,
+    config: SplashConfig,
     mask_function: MaskFunctionType | None,
     fwd_mask_sparsity: float,
     *,
@@ -112,11 +112,16 @@ def _ring_attention_forward(
       save_residuals=True,
       mask_value=mask_value,
       is_mqa=is_mqa,
-      config=config,  # pyrefly: ignore[bad-argument-type]
+      config=config,
       mask_function=mask_function,
       fwd_mask_sparsity=fwd_mask_sparsity,
       max_logit_value=None,
   )
+  # With `use_base2_exp`, `_splash_attention_forward` returns `logsumexp` and
+  # `max_logits` in base 2. Merge the shards in the same base, so the final
+  # `logsumexp` is in the base `_splash_attention_bwd` reads it in.
+  exp = jnp.exp2 if config.use_base2_exp else jnp.exp
+  log = jnp.log2 if config.use_base2_exp else jnp.log
   # Initial accumulator values
   o_shape = (*q.shape[:-1], v.shape[-1])
   o_init = jnp.zeros(o_shape, dtype=jnp.float32)
@@ -149,11 +154,11 @@ def _ring_attention_forward(
     )
     lse_curr = stats["logsumexp"]
     m_curr = stats["max_logits"]
-    l_curr = jnp.exp(lse_curr - m_curr)
+    l_curr = exp(lse_curr - m_curr)
     o_curr = out_curr.astype(jnp.float32) * l_curr[..., None]
     m_next = jnp.maximum(m_prev, m_curr)
-    alpha = jnp.exp(m_prev - m_next)
-    beta = jnp.exp(m_curr - m_next)
+    alpha = exp(m_prev - m_next)
+    beta = exp(m_curr - m_next)
     l_next = alpha * l_prev + beta * l_curr
     o_next = alpha[..., None] * o_prev + beta[..., None] * o_curr
     return (m_next, l_next, o_next, k_next, v_next, segment_ids_next), None
@@ -173,7 +178,7 @@ def _ring_attention_forward(
   l_inv = jnp.where(l_final == 0.0, 0.0, 1.0 / l_final)
   out = (o_final * l_inv[..., None]).astype(q.dtype)
   # Final logsumexp for residuals
-  lse = jnp.log(l_final) + m_final
+  lse = log(l_final) + m_final
   lse = jnp.where(l_final == 0.0, mask_value, lse)
 
   return out, (lse, m_final)
@@ -182,7 +187,7 @@ def _ring_attention_forward(
 def _ring_attention_bwd(
     mask_value: float,
     is_mqa: bool,
-    config: SplashConfig | None,
+    config: SplashConfig,
     mask_function: MaskFunctionType | None,
     fwd_mask_sparsity: float,
     dkv_mask_sparsity: float,
@@ -249,7 +254,7 @@ def _ring_attention_bwd(
         save_residuals=False,
         mask_value=mask_value,
         is_mqa=is_mqa,
-        config=config,  # pyrefly: ignore[bad-argument-type]
+        config=config,
         mask_function=mask_function,
         fwd_mask_sparsity=fwd_mask_sparsity,
         dkv_mask_sparsity=dkv_mask_sparsity,
@@ -305,7 +310,7 @@ def _ring_attention_fwd(
     # nondiff_args
     mask_value: float,  # 1
     is_mqa: bool,  # 2
-    config: SplashConfig | None,  # 3
+    config: SplashConfig,  # 3
     mask_function: MaskFunctionType | None,  # 4
     fwd_mask_sparsity: float,  # 5
     dkv_mask_sparsity: float,  # 6
@@ -384,7 +389,7 @@ def _ring_attention_custom(
     sinks: jax.Array | None,
     mask_value: float,
     is_mqa: bool,
-    config: SplashConfig | None,
+    config: SplashConfig,
     mask_function: MaskFunctionType | None,
     fwd_mask_sparsity: float,
     dkv_mask_sparsity: float,
@@ -508,6 +513,9 @@ def _ring_attention(
   """
   if not _has_axis(ring_axis):
     raise ValueError(f"Ring axis {ring_axis} does not exist")
+
+  if config is None:
+    config = SplashConfig.get_default()
 
   return _ring_attention_custom(
       fwd_mask_info,
