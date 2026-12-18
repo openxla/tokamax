@@ -461,6 +461,9 @@ SHARDS: ShardMap = {
         paths=(
             'tokamax/_src/ops/experimental/routing_moe/test/collective/packed_gather_aot_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/collective/packed_gather_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/collective/small_collectives_aot_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/collective/small_collectives_prod_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/collective/small_collectives_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/modular_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/moe_aot_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/moe_block_scaled_test.py',
