@@ -370,6 +370,13 @@ SHARDS: ShardMap = {
         compat_minutes=1,
     ),
     # -- experimental ------------------------------------------------------
+    'experimental-kda-megakernel-inference': Spec(
+        paths=(
+            'tokamax/_src/ops/kda/inference_test.py',
+            'tokamax/_src/ops/kda/inference_lowering_test.py',
+        ),
+        minutes=5,
+    ),
     # TPU-only kernel test; separated from experimental-kda to isolate runtimes.
     'experimental-kda-kernel': Spec(
         paths=('tokamax/_src/ops/kda/pallas_mosaic_tpu_kernel_test.py',),
