@@ -23,6 +23,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.routing_moe.common import arg
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
@@ -398,6 +399,86 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     mean_rel = float(err.mean() / np.abs(want).mean())
     logging.info("fp8 topk sum: max rel %.4f, mean rel %.4f", max_rel, mean_rel)
     _assert_close_to_max(got, want, 2**-4)
+
+  @parameterized.named_parameters(
+      ("tail_only", 1, 1),
+      ("mixed_tile3_bucket1", 3, 1),
+      ("mixed_tile3_bucket3", 3, 3),
+  )
+  def test_gmm_scatter_fp8_odd_sublane_tiles(
+      self, tile_m_sublanes: int, bucket_base_sublanes: int
+  ):
+    tpu_info = extended_tpu_info.get_extended_tpu_info()
+    tile_m = tile_m_sublanes * tpu_info.num_sublanes
+    bucket_base = bucket_base_sublanes * tpu_info.num_sublanes
+    case = gmm_test_lib.GmmCase.make_case(helper_cases.TOP1_200)
+    routing = case.routing
+    kwargs = dict(scatter=routing.scatter, **routing.kernel_kwargs)
+    actual = kernel.routing_gmm(
+        case.x_sorted_compact,
+        case.w1,
+        out_format=_FP8_OUT_FORMAT,
+        custom_plan=gmm_plan.RoutingGmmPlan(
+            tile_m=tile_m, bucket_base=bucket_base
+        ),
+        **kwargs,
+    ).data
+    expected = helper_reference.reference_routing_gmm(
+        case.x_sorted_compact, case.w1, **kwargs
+    )
+    rows = np.asarray(routing.scattered_rows)
+    expected = np.asarray(
+        gmm_test_lib.to_large_layout(expected)[rows], np.float32
+    )
+    deq = np.asarray(gmm_test_lib.dequantize_rows(actual))[rows]
+    _assert_close_to_max(deq, expected, 2**-4)
+    payload, _ = gmm_test_lib.split_scaled_rows(actual)
+    payload = np.asarray(payload, np.float32)[rows]
+    lane_max = np.abs(
+        payload.reshape(len(rows), -1, tpu_info.num_lanes)
+    ).max(axis=1)
+    np.testing.assert_array_equal(
+        lane_max, float(jnp.finfo(jnp.float8_e4m3fn).max)
+    )
+
+  @parameterized.product(
+      out_size=[128, 256, 384, 640],
+      tile_m_sublanes=[1, 2, 3],
+  )
+  def test_gmm_scatter_fp8_non_512_aligned_out_size(
+      self, out_size: int, tile_m_sublanes: int
+  ):
+    tpu_info = extended_tpu_info.get_extended_tpu_info()
+    tile_m = tile_m_sublanes * tpu_info.num_sublanes
+    case = gmm_test_lib.GmmCase.make_case(helper_cases.TOP1_200)
+    w1 = arg.SingleWeightWrapper.create(case.w1.weight[..., :out_size])
+    routing = case.routing
+    kwargs = dict(scatter=routing.scatter, **routing.kernel_kwargs)
+    actual = kernel.routing_gmm(
+        case.x_sorted_compact,
+        w1,
+        out_format=_FP8_OUT_FORMAT,
+        custom_plan=gmm_plan.RoutingGmmPlan(tile_m=tile_m, bucket_base=tile_m),
+        **kwargs,
+    ).data
+    expected = helper_reference.reference_routing_gmm(
+        case.x_sorted_compact, w1, **kwargs
+    )
+    rows = np.asarray(routing.scattered_rows)
+    expected = np.asarray(
+        gmm_test_lib.to_large_layout(expected)[rows, :out_size], np.float32
+    )
+    deq = np.asarray(gmm_test_lib.dequantize_rows(actual))[rows]
+    _assert_close_to_max(deq[:, :out_size], expected, 2**-4)
+    np.testing.assert_array_equal(deq[:, out_size:], 0.0)
+    payload, _ = gmm_test_lib.split_scaled_rows(actual)
+    payload = np.asarray(payload, np.float32)[rows, :out_size]
+    lane_max = np.abs(
+        payload.reshape(len(rows), -1, tpu_info.num_lanes)
+    ).max(axis=1)
+    np.testing.assert_array_equal(
+        lane_max, float(jnp.finfo(jnp.float8_e4m3fn).max)
+    )
 
   @parameterized.product(
       case_spec=helper_cases.PREFILL_CASES,

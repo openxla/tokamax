@@ -45,7 +45,9 @@ from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 jax.config.parse_flags_with_absl()
 
 _WeightTuple = tuple[jax.Array, jax.Array | None, jax.Array | None]
-_CORE_KERNEL_SCOPE_RE = re.compile(r"bm\d+_(?:first_last|first|mid|last)")
+_CORE_KERNEL_SCOPE_RE = re.compile(
+    r"bm\d+_(?:first_last|first|second|mid|last)"
+)
 _DYNAMIC_CONTROL_FLOW_PRIMITIVES = frozenset({"cond", "while", "scan"})
 
 
@@ -116,8 +118,6 @@ def _vmem_estimate_for_config(cfg: gmm_config.RoutingGmmConfig) -> int:
       tile_n=plan.tile_n,
       num_xo_buffers=plan.num_xo_buffers,
       num_w_buffers=plan.num_w_buffers,
-      num_stash_buffers=plan.num_stash_buffers,
-      stash_dtype=plan.stash_dtype,
       tpu_info=cfg.tpu_info,
   )
 
@@ -1264,11 +1264,18 @@ class CoreKernelBranchlessTest(parameterized.TestCase):
           x, w1, w2 if fused else None, routing
       )
 
-    suffixes = (
-        ("first_last",)
-        if cfg.num_k2 == 1
-        else ("first", "last") if cfg.num_k2 == 2 else ("first", "mid", "last")
-    )
+    delay_copy_out = cfg.plan.tile_m >= 64
+    match cfg.num_k2:
+      case 1:
+        suffixes = ("first_last",)
+      case 2:
+        suffixes = ("first", "last")
+      case 3 if delay_copy_out:
+        suffixes = ("first", "second", "last")
+      case _ if delay_copy_out:
+        suffixes = ("first", "second", "mid", "last")
+      case _:
+        suffixes = ("first", "mid", "last")
     expected_scopes = {
         f"bm{bm}_{s}"
         for bm, s in itertools.product(cfg.plan.bucket_rows, suffixes)

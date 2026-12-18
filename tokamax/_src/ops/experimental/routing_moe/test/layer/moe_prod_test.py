@@ -146,6 +146,44 @@ class MoEProdTest(moe_test_base.MoETestCase):
     )
 
   @parameterized.named_parameters(
+      ("_qwen235_10240_k2x3_bf16", helper_shapes.QWEN_235, 10240, 512, False),
+      ("_qwen235_10240_k2x3_fp8", helper_shapes.QWEN_235, 10240, 512, True),
+      ("_glm53_8192_k2x4_fp8", helper_shapes.GLM_5_3, 8192, 512, True),
+      ("_glm53_64_k2x2_fp8", helper_shapes.GLM_5_3, 64, None, True),
+      ("_glm53_decode4_k2x2_fp8", helper_shapes.GLM_5_3, 4, None, True),
+      ("_qwen235_decode16_k2x3_fp8", helper_shapes.QWEN_235, 16, 512, True),
+  )
+  def test_remote_scatter_k2_tiled(
+      self,
+      shape: helper_shapes.MoEShape,
+      num_tokens: int,
+      tile_k2: int | None,
+      fp8_scatter: bool,
+  ):
+    """Covers k2-tiled remote scatter across 2-4 slices, FP8, and decode."""
+    case = helper_cases.Case(
+        f"{shape.name}_{num_tokens}_ep4",
+        shape,
+        num_tokens,
+        helper_cases.MoESharding(ep=4),
+    )
+    scatter_format = None
+    if fp8_scatter:
+      scatter_format = out_format.ActivationFormat(
+          dtype=jnp.float8_e4m3fn, quant=out_format.auto_quant
+      )
+    self.check_case(
+        case,
+        moe_test_lib.WeightLayout(case.sharding, use_sp=True),
+        capture_xprof=True,
+        plan=moe_plan_lib.RoutingMoEPlan(
+            remote_scatter=True,
+            scatter_format=scatter_format,
+            gmm_plan=gmm_plan_lib.RoutingGmmPlan(tile_k2=tile_k2),
+        ),
+    )
+
+  @parameterized.named_parameters(
       dict(
           testcase_name="_unfused",
           # Unfused GMM requires local_intermediate_size % 256 == 0
