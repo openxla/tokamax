@@ -154,9 +154,10 @@ def ragged_paged_attention(
     softmax_acc_dtype: Dtype of online softmax accumulators (m, l, acc) and
       returned lse (when return_lse is True). Defaults to out_dtype.
     use_causal_mask: If False, every query attends to all of its sequence's KV,
-      including later tokens of the same step. Not supported with
-      sliding_window, or with a scheduler that uses Context Parallel or a
-      non-FULL attention scope (e.g. the `scheduler_cp` schedulers).
+      including later tokens of the same step; a sliding window then is
+      symmetric (|q - k| < sliding_window). Not supported with a scheduler that
+      uses Context Parallel or a non-FULL attention scope (e.g. the
+      `scheduler_cp` schedulers).
     skip_kv_update: If True, don't write keys/values back to kv_cache
       (KV-share). All kv, including this step's tokens, is read from kv_cache.
     update_kv_cache: If set, overrides skip_kv_update (update_kv_cache=False is
