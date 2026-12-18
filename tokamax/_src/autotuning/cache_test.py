@@ -23,6 +23,7 @@ import immutabledict
 import jax
 import jax.numpy as jnp
 from tokamax._src import config as config_lib
+from tokamax._src.autotuning import arg_spec
 from tokamax._src.autotuning import cache
 from tokamax._src.ops import op as op_lib
 from tokamax._src.ops.attention import base as attention_base
