@@ -17,7 +17,7 @@
 
 import dataclasses
 import enum
-from typing import Annotated, Any, TYPE_CHECKING
+from typing import Annotated, Any, Literal, TYPE_CHECKING
 
 import jax
 from jax import lax
@@ -69,6 +69,9 @@ class Config:
   # the config stays JSON-serializable for the autotuning cache.
   epilogue_quant_qtype: Any | None = None
   epilogue_quant_subchannel_size: int | None = None
+  # Number of weight-dequantization warpgroups (SM100 fp8/int8 x int4 only).
+  # `None` uses the kernel default (`1` if `lhs.shape[0] >= 8192`, else `2`).
+  dequant_warpgroups: Literal[1, 2] | None = None
 
   @pydantic.field_validator("epilogue_quant_qtype")
   @classmethod
