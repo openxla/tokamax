@@ -27,6 +27,7 @@ import jax.numpy as jnp
 from tokamax._src.ops.batched_rpa.kernel import configs
 from tokamax._src.ops.batched_rpa.kernel import paging
 from tokamax._src.ops.batched_rpa.kernel import schedule
+from tokamax._src.ops.batched_rpa.kernel import scheduler_sc
 from tokamax._src.ops.batched_rpa.kernel import utils
 
 
@@ -44,6 +45,10 @@ class BaseScheduler:
   """
 
   scope: ClassVar[configs.AttentionScope] = configs.AttentionScope.FULL
+
+  def supports_sparsecore(self) -> bool:
+    """Whether `scheduler_sc` can generate a bit-exact schedule for this class."""
+    return type(self) is BaseScheduler
 
   def get_cp_group_size(self) -> int | None:
     return None
@@ -98,8 +103,54 @@ def generate_rpa_metadata(
     scheduler: BaseScheduler,
     extra_scalars: Sequence[jax.Array] = (),
     interpret: bool = False,
+    use_sparsecore: bool | None = None,
 ) -> schedule.RpaSchedule:
-  """Runs the scalar planner kernel and returns the `RpaSchedule` tape in HBM."""
+  """Runs the metadata planner kernel and returns the `RpaSchedule` tape in HBM.
+
+  Args:
+    cu_q_lens: Cumulative query lengths `[num_seqs + 1]`.
+    q_offsets: Starting logical KV positions per sequence `[num_seqs]`.
+    kv_cache_lens: Cached KV lengths per sequence `[num_seqs]`.
+    kv_new_lens: New KV token counts per sequence `[num_seqs]`.
+    distribution: Cumulative counts `[decode_end, prefill_end, mixed_end]`.
+    page_indices: Flattened physical page table `[num_seqs * pages_per_seq]`.
+    cfgs: Complete per-pass RPA configuration.
+    scheduler: Schedule strategy (`BaseScheduler` or subclass).
+    extra_scalars: Optional dynamic scalar inputs forwarded to `scheduler`.
+    interpret: Whether to run the scalar planner in Pallas interpret mode.
+    use_sparsecore: `None` (default) uses the SparseCore planner when supported
+      on the active TPU and falls back to the scalar SMEM planner otherwise;
+      `True` forces SparseCore (raising `NotImplementedError` if unsupported);
+      `False` forces the scalar SMEM planner.
+
+  Returns:
+    The generated `RpaSchedule` tape in HBM.
+  """
+  if use_sparsecore is True or (
+      use_sparsecore is None and scheduler_sc.should_use_sparsecore(cfgs)
+  ):
+    reason = scheduler_sc.get_unsupported_reason(
+        cfgs,
+        supports_sparsecore_scheduler=scheduler.supports_sparsecore(),
+        extra_scalars=extra_scalars,
+        interpret=interpret,
+    )
+    if reason is None:
+      return scheduler_sc.generate_rpa_metadata_sc(
+          cu_q_lens,
+          q_offsets,
+          kv_cache_lens,
+          kv_new_lens,
+          distribution,
+          page_indices,
+          cfgs,
+          extra_scalars=extra_scalars,
+      )
+    if use_sparsecore is True:
+      raise NotImplementedError(
+          f"SparseCore RPA scheduler unsupported: {reason}"
+      )
+
   if pad := cfgs.page_window_slot_len - cfgs.page_window_entries:
     page_indices = jnp.pad(page_indices, (0, pad))
 

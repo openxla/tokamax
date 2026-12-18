@@ -58,6 +58,9 @@ class StripedCacheScheduler(CPScheduler):
 
   scope: ClassVar[configs.AttentionScope] = configs.AttentionScope.CACHE_ONLY
 
+  def supports_sparsecore(self) -> bool:
+    return type(self) is StripedCacheScheduler
+
   def get_kv_lens(
       self,
       kv_lens: jax.Array,
@@ -80,6 +83,9 @@ class StripedNewTokensScheduler(CPScheduler):
   scope: ClassVar[configs.AttentionScope] = (
       configs.AttentionScope.NEW_TOKENS_ONLY
   )
+
+  def supports_sparsecore(self) -> bool:
+    return type(self) is StripedNewTokensScheduler
 
   def page_ownership(
       self, extra_refs: Sequence[jax.Ref] = ()
