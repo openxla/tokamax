@@ -215,6 +215,116 @@ class SubchannelWeightWrapperTest(absltest.TestCase):
         spec.SubchannelQuantSpec(block_size=16, is_replicated_scale=False),
     )
 
+  def test_carrier_weight_logical_weight_dtype_overrides_spec_dtype(self):
+    weight = jnp.zeros((4, 512, 64), dtype=jnp.float4_e2m1fn)
+    native_int4 = jnp.zeros((4, 512, 64), dtype=jnp.int4)
+    scale = jnp.ones((4, 1, 1, 64), dtype=jnp.float32)
+    wrapped = arg.SingleWeightWrapper.create(
+        weight, scale, logical_weight_dtype=jnp.int4
+    )
+    native = arg.SingleWeightWrapper.create(native_int4, scale)
+    self.assertEqual(wrapped.weight.dtype, jnp.dtype(jnp.float4_e2m1fn))
+    self.assertEqual(wrapped.spec, native.spec)
+
+    packed_int8 = jnp.zeros((4, 256, 64), dtype=jnp.int8)
+    packed_wrapped = arg.SingleWeightWrapper.create(
+        packed_int8, scale, logical_weight_dtype=jnp.int4
+    )
+    self.assertEqual(packed_wrapped.weight.dtype, jnp.dtype(jnp.int8))
+    self.assertEqual(packed_wrapped.weight.shape, (4, 256, 64))
+    self.assertEqual(packed_wrapped.spec, native.spec)
+
+    packed_int32 = jnp.zeros((4, 64, 64), dtype=jnp.int32)
+    packed32_wrapped = arg.SingleWeightWrapper.create(
+        packed_int32, scale, logical_weight_dtype=jnp.int4
+    )
+    self.assertEqual(packed32_wrapped.spec, native.spec)
+
+    default_wrapped = arg.SingleWeightWrapper.create(
+        weight, scale, logical_weight_dtype=None
+    )
+    self.assertEqual(default_wrapped.spec.dtype, jnp.dtype(jnp.float4_e2m1fn))
+
+    uint8_weight = jnp.zeros((4, 256, 64), dtype=jnp.uint8)
+    fp4_wrapped = arg.SingleWeightWrapper.create(
+        uint8_weight, scale, logical_weight_dtype=jnp.float4_e2m1fn
+    )
+    self.assertEqual(fp4_wrapped.weight.dtype, jnp.dtype(jnp.uint8))
+    self.assertEqual(fp4_wrapped.spec.dtype, jnp.dtype(jnp.float4_e2m1fn))
+    self.assertEqual(fp4_wrapped.spec.in_size, 512)
+
+    bf16_weight = jnp.zeros((4, 512, 64), dtype=jnp.bfloat16)
+    bf16_same = arg.SingleWeightWrapper.create(
+        bf16_weight, logical_weight_dtype=jnp.bfloat16
+    )
+    self.assertEqual(bf16_same.spec.dtype, jnp.dtype(jnp.bfloat16))
+    self.assertEqual(
+        arg.carrier_packing_factor(jnp.dtype(jnp.bfloat16), None), 1
+    )
+    self.assertEqual(
+        arg.carrier_packing_factor(jnp.dtype(jnp.int8), jnp.dtype(jnp.int2)), 4
+    )
+    self.assertEqual(
+        arg.carrier_packing_factor(jnp.dtype(jnp.int32), jnp.dtype(jnp.uint2)),
+        16,
+    )
+    self.assertEqual(
+        arg.carrier_packing_factor(jnp.dtype(jnp.int8), jnp.dtype(jnp.int1)), 8
+    )
+
+    replaced = dataclasses.replace(
+        wrapped,
+        spec=dataclasses.replace(wrapped.spec, dtype=jnp.dtype(jnp.uint4)),
+    )
+    self.assertEqual(replaced.spec.dtype, jnp.dtype(jnp.uint4))
+
+  def test_carrier_weight_rejects_invalid_dtypes_packing_or_shape(self):
+    scale = jnp.ones((4, 1, 1, 64), dtype=jnp.float32)
+
+    # Non-sub-byte logical dtypes do not need a carrier.
+    for storage_dtype, logical_weight_dtype in (
+        (jnp.bfloat16, jnp.float32),
+        (jnp.float32, jnp.float16),
+        (jnp.int8, jnp.float8_e4m3fn),
+        (jnp.float8_e4m3fn, jnp.int8),
+        (jnp.int4, jnp.int8),
+    ):
+      w = jnp.zeros((4, 512, 64), dtype=storage_dtype)
+      with self.assertRaisesRegex(ValueError, "unsupported or not recommended"):
+        arg.SingleWeightWrapper.create(
+            w, scale, logical_weight_dtype=logical_weight_dtype
+        )
+
+    # Non-power-of-2 sub-byte logical dtypes (6-bit) are rejected.
+    for bad_fp6 in (jnp.float6_e2m3fn, jnp.float6_e3m2fn):
+      with self.assertRaisesRegex(ValueError, "unsupported or not recommended"):
+        arg.carrier_packing_factor(jnp.dtype(jnp.int8), jnp.dtype(bad_fp6))
+
+    # Carriers wider than TPU's 32-bit packing word are rejected.
+    with self.assertRaisesRegex(ValueError, "unsupported or not recommended"):
+      arg.carrier_packing_factor(jnp.dtype("int64"), jnp.dtype(jnp.int4))
+
+    # Narrower integer carrier than logical dtype.
+    with self.assertRaisesRegex(ValueError, "unsupported or not recommended"):
+      arg.carrier_packing_factor(jnp.dtype(jnp.int2), jnp.dtype(jnp.int4))
+
+    int4_weight = jnp.zeros((4, 512, 64), dtype=jnp.int4)
+    int4_spec = arg.SingleWeightWrapper.create(int4_weight, scale).spec
+    wrong_shape_int8 = jnp.zeros((4, 512, 64), dtype=jnp.int8)
+    with self.assertRaisesRegex(ValueError, r"\(4, 256, 64\)"):
+      arg.SingleWeightWrapper(
+          weight=wrong_shape_int8, scale=scale, bias=None, spec=int4_spec
+      )
+
+    odd_int4_spec = dataclasses.replace(int4_spec, in_size=513, quant=None)
+    with self.assertRaisesRegex(ValueError, "divisible by packing factor"):
+      arg.SingleWeightWrapper(
+          weight=jnp.zeros((4, 256, 64), dtype=jnp.int8),
+          scale=None,
+          bias=None,
+          spec=odd_int4_spec,
+      )
+
 
 def _e4m3_weight_spec() -> spec.WeightSpec:
   return spec.WeightSpec(
@@ -315,7 +425,6 @@ class E4m3SubchannelWeightWrapperTest(absltest.TestCase):
           global_scale=_global_scale(),
           quant=quant,
       )
-
 
 if __name__ == "__main__":
   absltest.main()

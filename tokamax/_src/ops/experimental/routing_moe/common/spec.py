@@ -231,8 +231,10 @@ class WeightSpec:
   """Static description of a grouped expert weight tensor."""
 
   group_size: int
+  # Logical size after unpacking any carrier bitcast (e.g. int8 -> 2x int4).
   in_size: int
   out_size: int
+  # Logical dtype after any carrier bitcast (e.g. float4_e2m1fn -> int4).
   dtype: jnp.dtype
   quant: WeightQuantSpec | None
   has_bias: bool

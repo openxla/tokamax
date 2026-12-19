@@ -31,6 +31,7 @@ from tokamax._src.ops.experimental.routing_moe.gmm import config as gmm_config
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
+from tokamax._src.ops.experimental.routing_moe.gmm.memory import data_ref
 from tokamax._src.ops.experimental.routing_moe.gmm.memory import sram_io
 
 
@@ -48,6 +49,7 @@ def _make_config(
     size_k: int = 2560,
     size_n: int = 1280,
     quantize_w: bool = True,
+    w_dtype: jax.typing.DTypeLike | None = None,
     w_q_block_size: int | None = None,
     fuse_act: str | None = None,
     with_w2: bool = False,
@@ -66,19 +68,24 @@ def _make_config(
       quant=None,
   )
   w_quant = None
-  w_dtype = jnp.dtype(jnp.float8_e4m3fn) if quantize_w else resolved_x_dtype
   if quantize_w:
     quant_cls = (
         spec.E4m3SubchannelQuantSpec if e4m3_scale else spec.SubchannelQuantSpec
     )
     w_quant = quant_cls(block_size=w_q_block_size, is_replicated_scale=False)
-    if e4m3_scale:
-      w_dtype = jnp.dtype(jnp.float4_e2m1fn)
+  default_w_dtype = (
+      jnp.dtype(jnp.float4_e2m1fn)
+      if quantize_w and e4m3_scale
+      else (jnp.dtype(jnp.float8_e4m3fn) if quantize_w else resolved_x_dtype)
+  )
+  resolved_w_dtype = (
+      jnp.dtype(w_dtype) if w_dtype is not None else default_w_dtype
+  )
   w = spec.WeightSpec(
       group_size=num_experts // ep_size,
       in_size=size_k,
       out_size=size_n,
-      dtype=w_dtype,
+      dtype=resolved_w_dtype,
       quant=w_quant,
       has_bias=False,
       fused_gate_up=fuse_act is not None,
@@ -90,7 +97,7 @@ def _make_config(
         group_size=num_experts // ep_size,
         in_size=size_n // 2,
         out_size=size_k,
-        dtype=w_dtype,
+        dtype=resolved_w_dtype,
         quant=w_quant,
         has_bias=False,
         fused_gate_up=False,
@@ -1384,6 +1391,188 @@ class PrequantizedXConfigTest(parameterized.TestCase):
       _make_config(8, gmm_plan.RoutingGmmPlan(tile_n=128), size_n=384)
     with self.assertRaisesRegex(ValueError, "multiple of 128"):
       _make_config(8, size_n=192)
+
+
+class CarrierWeightMemoryRefTest(parameterized.TestCase):
+
+  def _make_fake_ref(self, dtype: jax.typing.DTypeLike) -> Any:
+    class _FakeAt:
+
+      def __init__(self, ref: Any):
+        self._ref = ref
+
+      def __getitem__(self, key: Any) -> Any:
+        return _FakeRef(self._ref.dtype, slice_key=key)
+
+    class _FakeRef:
+
+      def __init__(
+          self, ref_dtype: jax.typing.DTypeLike, slice_key: Any = None
+      ):
+        self.dtype = jnp.dtype(ref_dtype)
+        self.slice_key = slice_key
+
+      def bitcast(self, target_dtype: jax.typing.DTypeLike) -> "_FakeRef":
+        return _FakeRef(target_dtype, slice_key=self.slice_key)
+
+      @property
+      def at(self) -> _FakeAt:
+        return _FakeAt(self)
+
+    return _FakeRef(dtype)
+
+  def _make_weight_inputs(
+      self,
+      storage_dtype: jax.typing.DTypeLike,
+      *,
+      quantize_w: bool,
+      with_w2: bool,
+  ) -> sram_io.PipelineInputs[Any]:
+    def _weight_ref() -> data_ref.SingleWeightRef[Any]:
+      return data_ref.SingleWeightRef(
+          weight=self._make_fake_ref(storage_dtype),
+          scale=self._make_fake_ref(jnp.float32) if quantize_w else None,
+          bias=None,
+      )
+
+    return sram_io.PipelineInputs(
+        x=self._make_fake_ref(jnp.bfloat16),
+        w=_weight_ref(),
+        w2=_weight_ref() if with_w2 else None,
+        gather_idx=self._make_fake_ref(jnp.int32),
+        scatter_idx=self._make_fake_ref(jnp.int32),
+    )
+
+  @parameterized.product(
+      weight_case=[
+          # Native JAX cases (storage_dtype == logical_dtype).
+          ("jax_bf16", jnp.bfloat16, jnp.bfloat16, False),
+          ("jax_fp8", jnp.float8_e4m3fn, jnp.float8_e4m3fn, True),
+          ("jax_int8", jnp.int8, jnp.int8, True),
+          ("jax_fp4", jnp.float4_e2m1fn, jnp.float4_e2m1fn, True),
+          ("jax_int4", jnp.int4, jnp.int4, True),
+          # Torch carrier cases (storage_dtype != logical_dtype).
+          ("torch_fp4_to_int4", jnp.float4_e2m1fn, jnp.int4, True),
+          ("torch_int8_to_int4", jnp.int8, jnp.int4, True),
+      ],
+      mode=["unfused", "contiguous_fused", "split_fused"],
+  )
+  def test_transform_for_pipeline_bitcasts_weights(
+      self,
+      weight_case: tuple[str, jax.typing.DTypeLike, jax.typing.DTypeLike, bool],
+      mode: str,
+  ):
+    _, storage_dtype, logical_dtype, quantize_w = weight_case
+    expected_dtype = jnp.dtype(logical_dtype)
+    with_w2 = mode != "unfused"
+    custom_plan = (
+        gmm_plan.RoutingGmmPlan(tile_k2=512) if mode == "split_fused" else None
+    )
+    cfg = _make_config(
+        8,
+        custom_plan=custom_plan,
+        size_n=2048,
+        quantize_w=quantize_w,
+        w_dtype=logical_dtype,
+        w_q_block_size=128 if quantize_w else None,
+        fuse_act="silu" if with_w2 else None,
+        with_w2=with_w2,
+    )
+    inputs = self._make_weight_inputs(
+        storage_dtype, quantize_w=quantize_w, with_w2=with_w2
+    )
+    transformed = inputs.transform_for_pipeline(cfg)
+    self.assertIs(transformed.x, inputs.x)
+    self.assertIs(transformed.gather_idx, inputs.gather_idx)
+    self.assertIs(transformed.scatter_idx, inputs.scatter_idx)
+    assert isinstance(inputs.w, data_ref.SingleWeightRef)
+
+    if mode == "unfused":
+      self.assertIsInstance(transformed.w, data_ref.SingleWeightRef)
+      assert isinstance(transformed.w, data_ref.SingleWeightRef)
+      self.assertEqual(transformed.w.weight.dtype, expected_dtype)
+      self.assertIs(transformed.w.scale, inputs.w.scale)
+      self.assertIsNone(transformed.w2)
+    elif mode == "contiguous_fused":
+      self.assertTrue(cfg.contiguous_fused_w)
+      self.assertIsInstance(transformed.w, data_ref.ContiguousFusedWeightRef)
+      assert isinstance(transformed.w, data_ref.ContiguousFusedWeightRef)
+      self.assertEqual(transformed.w.weight.dtype, expected_dtype)
+      self.assertIs(transformed.w.scale, inputs.w.scale)
+      assert isinstance(transformed.w2, data_ref.SingleWeightRef)
+      assert isinstance(inputs.w2, data_ref.SingleWeightRef)
+      self.assertEqual(transformed.w2.weight.dtype, expected_dtype)
+      self.assertIs(transformed.w2.scale, inputs.w2.scale)
+    else:
+      self.assertFalse(cfg.contiguous_fused_w)
+      self.assertIsInstance(transformed.w, data_ref.FusedWeightRef)
+      assert isinstance(transformed.w, data_ref.FusedWeightRef)
+      expected_slice = (Ellipsis, slice(cfg.spec.w.out_size // 2, None))
+      self.assertEqual(transformed.w.gate.weight.dtype, expected_dtype)
+      self.assertEqual(transformed.w.up.weight.dtype, expected_dtype)
+      self.assertEqual(transformed.w.up.weight.slice_key, expected_slice)
+      self.assertIs(transformed.w.gate.scale, inputs.w.scale)
+      if quantize_w:
+        self.assertIsNotNone(transformed.w.up.scale)
+        self.assertEqual(transformed.w.up.scale.dtype, jnp.dtype(jnp.float32))
+        self.assertEqual(transformed.w.up.scale.slice_key, expected_slice)
+      else:
+        self.assertIsNone(transformed.w.up.scale)
+      assert isinstance(transformed.w2, data_ref.SingleWeightRef)
+      assert isinstance(inputs.w2, data_ref.SingleWeightRef)
+      self.assertEqual(transformed.w2.weight.dtype, expected_dtype)
+      self.assertIs(transformed.w2.scale, inputs.w2.scale)
+
+  @parameterized.product(
+      weight_case=[
+          ("jax_bf16", jnp.bfloat16, jnp.bfloat16, False),
+          ("jax_fp8", jnp.float8_e4m3fn, jnp.float8_e4m3fn, True),
+          ("jax_int8", jnp.int8, jnp.int8, True),
+          ("jax_fp4", jnp.float4_e2m1fn, jnp.float4_e2m1fn, True),
+          ("jax_int4", jnp.int4, jnp.int4, True),
+          ("torch_fp4_to_int4", jnp.float4_e2m1fn, jnp.int4, True),
+          ("torch_int8_to_int4", jnp.int8, jnp.int4, True),
+      ],
+      with_w2=[False, True],
+  )
+  def test_pipeline_allocs_use_logical_weight_dtype(
+      self,
+      weight_case: tuple[str, jax.typing.DTypeLike, jax.typing.DTypeLike, bool],
+      with_w2: bool,
+  ):
+    _, storage_dtype, logical_dtype, quantize_w = weight_case
+    expected_dtype = jnp.dtype(logical_dtype)
+    cfg = _make_config(
+        8,
+        quantize_w=quantize_w,
+        w_dtype=logical_dtype,
+        w_q_block_size=128 if quantize_w else None,
+        fuse_act="silu" if with_w2 else None,
+        with_w2=with_w2,
+    )
+    inputs = self._make_weight_inputs(
+        storage_dtype, quantize_w=quantize_w, with_w2=with_w2
+    )
+    allocs = sram_io.PipelineAllocs.create(inputs, cast(Any, None), cfg)
+    assert isinstance(
+        allocs.inputs.w,
+        (data_ref.SingleWeightRef, data_ref.ContiguousFusedWeightRef),
+    )
+    assert allocs.inputs.w.weight.window_ref is not None
+    self.assertEqual(allocs.inputs.w.weight.window_ref.dtype, expected_dtype)
+    if quantize_w:
+      self.assertIsNotNone(allocs.inputs.w.scale)
+      assert allocs.inputs.w.scale is not None
+      assert allocs.inputs.w.scale.window_ref is not None
+      self.assertEqual(
+          allocs.inputs.w.scale.window_ref.dtype, jnp.dtype(jnp.float32)
+      )
+    else:
+      self.assertIsNone(allocs.inputs.w.scale)
+    if with_w2:
+      assert isinstance(allocs.inputs.w2, data_ref.SingleWeightRef)
+      assert allocs.inputs.w2.weight.window_ref is not None
+      self.assertEqual(allocs.inputs.w2.weight.window_ref.dtype, expected_dtype)
 
 
 if __name__ == "__main__":

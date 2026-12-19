@@ -804,6 +804,91 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         atol=1.5e-1,
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="fp4_fused",
+          carrier_dtype=jnp.float4_e2m1fn,
+          fuse_up_and_down=None,
+      ),
+      dict(
+          testcase_name="fp4_unfused",
+          carrier_dtype=jnp.float4_e2m1fn,
+          fuse_up_and_down=False,
+      ),
+      dict(
+          testcase_name="int8_fused",
+          carrier_dtype=jnp.int8,
+          fuse_up_and_down=None,
+      ),
+  )
+  def test_carrier_weight_bitcast(
+      self,
+      carrier_dtype: jax.typing.DTypeLike,
+      fuse_up_and_down: bool | None,
+  ):
+    def _pack_carrier(w: jax.Array) -> jax.Array:
+      packing = jax.dtypes.itemsize_bits(carrier_dtype) // (
+          jax.dtypes.itemsize_bits(w.dtype)
+      )
+      if packing > 1:
+        w = w.reshape(w.shape[0], w.shape[1] // packing, packing, w.shape[2])
+        w = w.swapaxes(-1, -2)
+      return jax.lax.bitcast_convert_type(w, carrier_dtype)
+
+    shape = helper_shapes.MoEShape(
+        "bitcast_int4",
+        num_experts=8,
+        top_k=2,
+        hidden_size=2560,
+        intermediate_size=1024,
+        w_dtype=jnp.dtype(jnp.int4),
+        w_quant_block_size=512,
+    )
+    case = gmm_test_lib.GmmCase.make_case(
+        helper_cases.Case("bitcast_int4_64", shape, 64)
+    )
+    assert case.w2 is not None
+    w1_carrier = arg.SingleWeightWrapper.create(
+        _pack_carrier(case.w1.weight),
+        case.w1.scale,
+        case.w1.bias,
+        fused_gate_up=True,
+        logical_weight_dtype=jnp.int4,
+    )
+    w2_carrier = arg.SingleWeightWrapper.create(
+        _pack_carrier(case.w2.weight),
+        case.w2.scale,
+        case.w2.bias,
+        logical_weight_dtype=jnp.int4,
+    )
+    routing = case.routing
+    plan = gmm_plan.RoutingGmmPlan(fuse_up_and_down=fuse_up_and_down)
+    actual = kernel.routing_gmm(
+        case.x_compact,
+        w1_carrier,
+        w2=w2_carrier,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        custom_plan=plan,
+        **routing.kernel_kwargs,
+    )
+    expected = kernel.routing_gmm(
+        case.x_compact,
+        case.w1,
+        w2=case.w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        custom_plan=plan,
+        **routing.kernel_kwargs,
+    )
+    rows = routing.scattered_rows
+    np.testing.assert_array_equal(
+        gmm_test_lib.to_large_layout(actual)[rows],
+        gmm_test_lib.to_large_layout(expected)[rows],
+    )
+
   @parameterized.product(fuse_up_and_down=[None, False])
   def test_w8a8_int8(self, fuse_up_and_down: bool | None):
     # Setting matmul_dtype=int8 explicitly tests dynamic int8 activation

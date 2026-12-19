@@ -52,6 +52,30 @@ class ActivationWrapper[T]:
       )
 
 
+def carrier_packing_factor(
+    storage_dtype: jnp.dtype,
+    logical_weight_dtype: jnp.dtype | None = None,
+) -> int:
+  """Returns logical elements per carrier element (storage >= logical bits)."""
+  if logical_weight_dtype is None or storage_dtype == logical_weight_dtype:
+    return 1
+  s_bits, l_bits = map(
+      jax.dtypes.itemsize_bits, (storage_dtype, logical_weight_dtype)
+  )
+  # Byte-or-wider dtypes are native in JAX/PyTorch; restrict to power-of-2
+  # sub-byte logical widths (blocks casts like int8 -> fp8, matches TPU tiling).
+  is_carrier_target_width = 0 < l_bits < 8 and l_bits.bit_count() == 1
+  is_valid_ratio = l_bits <= s_bits <= 32 and s_bits % l_bits == 0
+  if not (is_carrier_target_width and is_valid_ratio):
+    raise ValueError(
+        f"Carrier bitcast {storage_dtype} -> {logical_weight_dtype} is"
+        " unsupported or not recommended; expected a <=32-bit carrier for a"
+        " power-of-2 sub-byte dtype, with storage bitwidth a multiple of"
+        " logical bitwidth."
+    )
+  return s_bits // l_bits
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class SingleWeightWrapper[T]:
@@ -66,13 +90,20 @@ class SingleWeightWrapper[T]:
   def __post_init__(self) -> None:
     if not isinstance(self.weight, jax.Array):
       return
-    if self.weight.shape != self.spec.shape:
+    packing = carrier_packing_factor(self.weight.dtype, self.spec.dtype)
+    if self.spec.in_size % packing != 0:
       raise ValueError(
-          f"Weight must have shape {self.spec.shape}. Got {self.weight.shape}."
+          f"Spec in_size ({self.spec.in_size}) must be divisible by packing"
+          f" factor {packing} ({self.weight.dtype} -> {self.spec.dtype})."
       )
-    if self.weight.dtype != self.spec.dtype:
+    expected_shape = (
+        self.spec.group_size,
+        self.spec.in_size // packing,
+        self.spec.out_size,
+    )
+    if self.weight.shape != expected_shape:
       raise ValueError(
-          f"Weight must have dtype {self.spec.dtype}. Got {self.weight.dtype}."
+          f"Weight must have shape {expected_shape}. Got {self.weight.shape}."
       )
     if (self.scale is None) != (self.spec.quant is None):
       raise ValueError(
@@ -145,7 +176,7 @@ class SingleWeightWrapper[T]:
   @classmethod
   def create(
       cls,
-      weight: jax.Array,  # [group, in, out]
+      weight: jax.Array,  # [group, in // weight_packing, out]
       # [group, num_blocks // packing, packing, out] in f32/float8_e4m3fn or
       # [group, scale_rows, out] in float8_e8m0fnu.
       scale: jax.Array | None = None,
@@ -154,9 +185,21 @@ class SingleWeightWrapper[T]:
       global_scale: jax.Array | None = None,  # [group, 1, out]
       quant: spec_lib.WeightQuantSpec | None = None,
       fused_gate_up: bool = False,
+      logical_weight_dtype: jax.typing.DTypeLike | None = None,
   ) -> Self:
-    """Builds a weight wrapper whose spec is derived from the given arrays."""
-    group_size, in_size, out_size = weight.shape
+    """Builds a weight wrapper whose spec is derived from the given arrays.
+
+    When `logical_weight_dtype` differs from `weight.dtype`, the kernel
+    bitcasts the HBM weight ref to `logical_weight_dtype` without copying it.
+    """
+    group_size, storage_in_size, out_size = weight.shape
+    resolved_dtype = (
+        weight.dtype
+        if logical_weight_dtype is None
+        else jnp.dtype(logical_weight_dtype)
+    )
+    weight_packing = carrier_packing_factor(weight.dtype, resolved_dtype)
+    in_size = storage_in_size * weight_packing
     if quant is None and scale is not None:
       match scale.ndim:
         case 3:
@@ -181,7 +224,7 @@ class SingleWeightWrapper[T]:
         group_size=group_size,
         in_size=in_size,
         out_size=out_size,
-        dtype=weight.dtype,
+        dtype=resolved_dtype,
         quant=quant,
         has_bias=bias is not None,
         fused_gate_up=fused_gate_up,
