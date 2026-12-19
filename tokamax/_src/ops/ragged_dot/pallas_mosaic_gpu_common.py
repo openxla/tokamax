@@ -72,6 +72,9 @@ class Config:
   # Number of weight-dequantization warpgroups (SM100 fp8/int8 x int4 only).
   # `None` uses the kernel default (`1` if `lhs.shape[0] >= 8192`, else `2`).
   dequant_warpgroups: Literal[1, 2] | None = None
+  # Number of epilogue/store warpgroups (SM100 fp8/int8 x int4 only).
+  # `None` uses 1 store warpgroup.
+  store_warpgroups: Literal[1, 2] | None = None
 
   @pydantic.field_validator("epilogue_quant_qtype")
   @classmethod
@@ -229,6 +232,7 @@ def copy_ragged_smem_to_gmem(
     ns: pl.Slice,
     max_rows: int,
     col_stride: int | None = None,
+    wait: bool = True,
 ) -> None:
   """Copies `actual_size` rows from `out_smem` to `out_gmem` in power-of-2 steps."""
   offset = start_within_block
@@ -258,7 +262,8 @@ def copy_ragged_smem_to_gmem(
     offset += actual_size & size
     size //= 2
   plgpu.commit_smem_to_gmem_group()
-  plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+  if wait:
+    plgpu.wait_smem_to_gmem(0, wait_read_only=True)
 
 
 def check_bf16xbf16_or_f16xf16(lhs: jax.Array, rhs: jax.Array):
