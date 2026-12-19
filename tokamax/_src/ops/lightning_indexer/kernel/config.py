@@ -96,6 +96,32 @@ class KVLayout(enum.StrEnum):
 # Determined from microbenchmarks for 8k/1k and 256k/1k.
 DEFAULT_BUFFER_COUNT: tuple[int, int, int] = (4, 3, 3)
 
+
+def visible_positions(
+    pos: Any, compression_ratio: int, complete_blocks_only: bool
+) -> Any:
+  """Compressed positions visible to the query token at position `pos`.
+
+  By default the block holding `pos` is visible (`pos // ratio + 1`). With
+  `complete_blocks_only`, only blocks whose last token is `<= pos` are
+  (`(pos + 1) // ratio`), so a token never sees its own open block.
+
+  Only plain arithmetic operators are used, so `pos` may be a Python int or
+  an array.
+
+  Args:
+    pos: Absolute (uncompressed) query token position(s).
+    compression_ratio: KV cache compression ratio.
+    complete_blocks_only: Whether to hide the open block holding `pos`.
+
+  Returns:
+    The number of visible compressed positions (before clipping to the KV
+    length).
+  """
+  if complete_blocks_only:
+    return (pos + 1) // compression_ratio
+  return pos // compression_ratio + 1
+
 # Source of `_scheduling_group_id`s for the chunked TensorCore/SparseCore
 # pipeline. One counter for the process, because the ids are global to a
 # compiled program and a model traces this kernel once per layer: two layers

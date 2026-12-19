@@ -83,6 +83,7 @@ def _dequantize_cache_kv(
         "interleave_size",
         "return_scores",
         "uniform_q_len",
+        "complete_blocks_only",
     ),
 )
 def lightning_indexer(
@@ -102,6 +103,7 @@ def lightning_indexer(
     interleave_size: int = 1,
     return_scores: bool = False,
     uniform_q_len: int | None = None,
+    complete_blocks_only: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
   """Pure JAX reference implementation for Lightning Indexer retrieval.
 
@@ -130,6 +132,8 @@ def lightning_indexer(
     return_scores: If True, also return the winner scores as int32 holding raw
       float32 bits
     uniform_q_len: Optional static query length for the uniform-q segment
+    complete_blocks_only: Whether a token at `pos` only sees the completed
+      blocks `[0, (pos + 1) // compression_ratio)`
 
   Returns
     top_indices of shape [max_num_tokens, k]
@@ -204,10 +208,13 @@ def lightning_indexer(
     q_start = cu_q_lens[s]
     q_len = cu_q_lens[s + 1] - q_start
     seq_len = seq_lens[s]
-    q_pos_compressed = (seq_len - q_len + (t - q_start)) // compression_ratio
+    q_pos = seq_len - q_len + (t - q_start)
+    visible_end = kernel_config.visible_positions(
+        q_pos, compression_ratio, complete_blocks_only
+    )
     kv_len = seq_len // compression_ratio
 
-    mask = valid_token[t] & (k_global < kv_len) & (k_global <= q_pos_compressed)
+    mask = valid_token[t] & (k_global < kv_len) & (k_global < visible_end)
     return jnp.where(mask, raw_scores, -jnp.inf)
 
   scores = jax.vmap(_score_token)(token_ids)

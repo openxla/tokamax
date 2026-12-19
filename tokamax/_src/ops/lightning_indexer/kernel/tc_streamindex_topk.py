@@ -42,6 +42,7 @@ is_scaled_kv_cache = config.is_scaled_kv_cache
 get_kv_cache_shape = config.get_kv_cache_shape
 validate_cache_kv = config.validate_cache_kv
 _kv_page_size = config.kv_page_size
+visible_positions = config.visible_positions
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 
 cp_local_length = metadata.cp_local_length
@@ -281,6 +282,7 @@ def build_schedule(
     chunk_tokens: int | None,
     cp_size: int,
     interleave_c: int,
+    complete_blocks_only: bool = False,
 ) -> None:
   """Fills `sched` with the query-block schedule of one fused pass.
 
@@ -305,6 +307,8 @@ def build_schedule(
     chunk_tokens: Chunk length when the token axis is chunked, else None.
     cp_size: Number of context-parallel ranks.
     interleave_c: Context-parallel interleave in compressed positions.
+    complete_blocks_only: Whether a token only sees completed blocks (see
+      `visible_positions`).
   """
   num_seqs = seq_lens_ref.shape[0]
   num_tiles = cdiv(num_seqs, seq_batch_size)
@@ -380,7 +384,13 @@ def build_schedule(
         max_q_abs_pos = seq_len - (seq_q_end - (blk_end - 1))
         vis = jnp.where(
             blk_end > blk_start,
-            jnp.clip(max_q_abs_pos // compression_ratio + 1, 0, kv_len),
+            jnp.clip(
+                visible_positions(
+                    max_q_abs_pos, compression_ratio, complete_blocks_only
+                ),
+                0,
+                kv_len,
+            ),
             0,
         )
         nbkv = _num_bkv(vis)
@@ -784,6 +794,7 @@ class _PassConfig:
   start_bound: SeqBound
   end_bound: SeqBound
   chunk_start: int | None
+  complete_blocks_only: bool = False
 
 
 def _is_blocked_prefill_enabled(
@@ -951,6 +962,7 @@ def _tc_kernel_body(
   buffer_count = cfg.buffer_count
   cp_size = cfg.cp_size
   interleave_c = cfg.interleave_c
+  complete_blocks_only = cfg.complete_blocks_only
   seq_along_lane = cfg.kv_layout == KVLayout.SEQ_ALONG_LANE
   chunk_tokens = out_hbm_ref.shape[0]
   # Without `indexer_weights`, every head has weight 1.
@@ -1445,7 +1457,13 @@ def _tc_kernel_body(
           s = seq_idx + b
           q_len = q_hi - q_lo
           kv_len = seq_len // compression_ratio
-          vis = jnp.clip((seq_len - q_len) // compression_ratio + 1, 0, kv_len)
+          vis = jnp.clip(
+              visible_positions(
+                  seq_len - q_len, compression_ratio, complete_blocks_only
+              ),
+              0,
+              kv_len,
+          )
           if cp_size > 1:
             vis = cp_local_length(vis, cp_rank_val, cp_size, interleave_c)
           valid = (
@@ -1483,7 +1501,11 @@ def _tc_kernel_body(
           tok_id = tok_start + r_off
           row_valid = (r_off < bq_sz) & (tok_id < hi)
           vis = jnp.clip(
-              (pos_offset + tok_id) // compression_ratio + 1, 0, kv_len
+              visible_positions(
+                  pos_offset + tok_id, compression_ratio, complete_blocks_only
+              ),
+              0,
+              kv_len,
           )
           if cp_size > 1:
             vis = cp_local_length(vis, cp_rank_val, cp_size, interleave_c)
@@ -2206,6 +2228,7 @@ def tc_kernel(
         chunk_tokens=chunk_tokens,
         cp_size=cfg.cp_size,
         interleave_c=cfg.interleave_c,
+        complete_blocks_only=cfg.complete_blocks_only,
     )
     _tc_kernel_body(
         seq_lens_ref,
@@ -2255,6 +2278,7 @@ def tc_kernel(
         "return_scores",
         "uniform_q_len",
         "topk_impl",
+        "complete_blocks_only",
     ),
 )
 def tc_streamindex_topk(
@@ -2282,6 +2306,7 @@ def tc_streamindex_topk(
     return_scores: bool = False,
     uniform_q_len: int | None = None,
     topk_impl: str = TOPK_IMPL_AUTO,
+    complete_blocks_only: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
   """Fused TensorCore StreamIndex Top-K retrieval (no SparseCore needed).
 
@@ -2334,6 +2359,9 @@ def tc_streamindex_topk(
     topk_impl: Top-K implementation: `"stream"`, `"select"` (VMEM-resident
       keys + threshold selection), or `"auto"` to pick per pass. All give
       identical results.
+    complete_blocks_only: Whether a query token at position `pos` only sees
+      completed blocks, `[0, (pos + 1) // compression_ratio)`, instead of
+      `[0, pos // compression_ratio]` (see `visible_positions`).
 
   Returns:
     `int32[num_tokens, k]` top-k indices in this rank's local compressed
@@ -2521,6 +2549,7 @@ def tc_streamindex_topk(
         start_bound=start_bound,
         end_bound=end_bound,
         chunk_start=chunk_token_start,
+        complete_blocks_only=complete_blocks_only,
     )
 
   def run_fused_passes(
@@ -2746,7 +2775,8 @@ def tc_streamindex_topk(
     q_abs_pos = (seq_len - q_len) + (token_idx - q_start)
     max_valid_idx = jnp.minimum(
         seq_len // compression_ratio - 1,
-        q_abs_pos // compression_ratio,
+        visible_positions(q_abs_pos, compression_ratio, complete_blocks_only)
+        - 1,
     )
     max_valid_idx = jnp.where(token_idx < cu_q_lens[-1], max_valid_idx, -1)
     s_idx = jnp.arange(k, dtype=jnp.int32)[None, :]

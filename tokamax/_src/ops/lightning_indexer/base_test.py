@@ -66,6 +66,41 @@ class LightningIndexerBaseTest(test_base.LightningIndexerTestBase):
     with self.assertRaisesRegex(ValueError, "page_indices length"):
       op.bind(**bad_pages, k=16)
 
+  def test_complete_blocks_only_hides_open_block(self):
+    # Block `g` scores `g + 1`, so a token's own open block `pos // 4` would
+    # always be its best block.
+    cr, num_tokens, k = 4, 32, 4
+    q = jnp.ones((num_tokens, 4, 128), jnp.bfloat16)
+    groups = jnp.arange(1, num_tokens // cr + 1, dtype=jnp.float32)
+    keys = jnp.broadcast_to(groups[:, None] / 512, (num_tokens // cr, 128))
+    cache_kv = test_base.pack_bf16_cache(keys[None])
+    args = dict(
+        q=q,
+        indexer_weights=None,
+        cache_kv=cache_kv,
+        seq_lens=jnp.asarray([num_tokens], jnp.int32),
+        page_indices=jnp.asarray([0], jnp.int32),
+        cu_q_lens=jnp.asarray([0, num_tokens], jnp.int32),
+        distribution=jnp.asarray([0, 0, 1], jnp.int32),
+        k=k,
+        compression_ratio=cr,
+    )
+    op = base.LightningIndexer()
+    inclusive = np.asarray(op(**args))
+    complete = np.asarray(op(**args, complete_blocks_only=True))
+    for pos in range(num_tokens):
+      last_incl, last_comp = pos // cr, (pos + 1) // cr - 1
+      want_incl = list(range(last_incl, max(-1, last_incl - k), -1))
+      want_comp = list(range(last_comp, max(-1, last_comp - k), -1))
+      np.testing.assert_array_equal(
+          inclusive[pos], want_incl + [-1] * (k - len(want_incl))
+      )
+      np.testing.assert_array_equal(
+          complete[pos], want_comp + [-1] * (k - len(want_comp))
+      )
+      if pos % cr != cr - 1:
+        self.assertNotIn(pos // cr, complete[pos].tolist())
+
   @parameterized.parameters(
       KVLayout.HEAD_ALONG_SUBLANE, KVLayout.SEQ_ALONG_LANE
   )

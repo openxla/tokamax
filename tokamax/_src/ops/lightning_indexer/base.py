@@ -46,6 +46,10 @@ class LightningIndexer[C](
   `s_j * sum_h w[t, h] * relu(q[t, h] . key_j)`, where `s_j` is the per-token
   UE8M0 scale of `uint8` caches (1 for `bfloat16` caches) and `w` is
   `indexer_weights` (1 for every head when None).
+
+  A query token at position `pos` sees compressed positions
+  `[0, pos // compression_ratio]`, or only the completed blocks
+  `[0, (pos + 1) // compression_ratio)` with `complete_blocks_only=True`.
   """
 
   @override
@@ -68,6 +72,7 @@ class LightningIndexer[C](
       interleave_size: int = 1,
       return_scores: bool = False,
       uniform_q_len: int | None = None,
+      complete_blocks_only: bool = False,
       return_residuals: bool = False,
   ) -> op.BoundArguments:
     """Validates input shapes and binds arguments for Lightning Indexer."""
@@ -113,6 +118,7 @@ class LightningIndexer[C](
         interleave_size=interleave_size,
         return_scores=return_scores,
         uniform_q_len=uniform_q_len,
+        complete_blocks_only=complete_blocks_only,
         return_residuals=return_residuals,
     )
 
@@ -136,6 +142,7 @@ class LightningIndexer[C](
       interleave_size: int = 1,
       return_scores: bool = False,
       uniform_q_len: int | None = None,
+      complete_blocks_only: bool = False,
       return_residuals: bool = False,
       config: C,
   ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], None]:
@@ -156,5 +163,6 @@ class LightningIndexer[C](
         interleave_size=interleave_size,
         return_scores=return_scores,
         uniform_q_len=uniform_q_len,
+        complete_blocks_only=complete_blocks_only,
     )
     return out, None

@@ -28,6 +28,8 @@ from tokamax._src.ops.lightning_indexer.kernel import config as kernel_config
 from tokamax._src.ops.lightning_indexer.kernel import streamindex_topk as kernel_lib
 
 KVLayout = kernel_config.KVLayout
+# Raw float32 bits of `-inf`, the score of empty top-k slots.
+BITS_NEG_INF = -0x00800000
 
 
 def skip_if_unsupported(test_case: absltest.TestCase) -> None:
@@ -372,3 +374,128 @@ class LightningIndexerTestBase(parameterized.TestCase):
     if relu_ties:
       # Zero-score ties fill the tail of every full row.
       self.assertTrue(np.any(np.sum(expected >= 0, axis=-1) == 512))
+
+  @parameterized.parameters(
+      KVLayout.HEAD_ALONG_SUBLANE, KVLayout.SEQ_ALONG_LANE
+  )
+  def test_complete_blocks_only_matches_reference(self, kv_layout):
+    # Positions 0..63 of the first sequence: tokens at `pos < 3` see nothing.
+    q_lens, seq_lens = [64, 48], [64, 3000]
+    inputs = make_test_inputs(
+        q_lens,
+        seq_lens,
+        page_size=256,
+        pages_per_seq=4,
+        kv_layout=kv_layout,
+        seed=21,
+        cache_dtype=jnp.bfloat16,
+        q_dtype=jnp.bfloat16,
+        uniform_weights=True,
+    )
+    kwargs = dict(
+        **inputs,
+        k=64,
+        compression_ratio=4,
+        kv_layout=kv_layout,
+        complete_blocks_only=True,
+        return_scores=True,
+    )
+    actual_idx, actual_bits = map(np.asarray, self._topk_fn(**kwargs))
+    expected_idx, _ = map(np.asarray, self._ref_fn(**kwargs))
+    np.testing.assert_array_equal(
+        np.sort(actual_idx, axis=-1), np.sort(expected_idx, axis=-1)
+    )
+    # `pos < 3`: no completed block yet.
+    np.testing.assert_array_equal(actual_idx[:3], -1)
+    np.testing.assert_array_equal(actual_bits[:3], BITS_NEG_INF)
+    # Every token sees exactly its completed blocks.
+    for t in range(q_lens[0]):
+      self.assertEqual(np.sum(actual_idx[t] >= 0), min(64, (t + 1) // 4))
+      self.assertTrue(np.all(actual_idx[t][actual_idx[t] >= 0] < (t + 1) // 4))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="decode",
+          q_lens=[1] * 16,
+          seq_lens=[4096, 100, 2047, 2048, 3000, 4093, 7, 900] * 2,
+      ),
+      dict(
+          testcase_name="verify",
+          q_lens=[4] * 8,
+          seq_lens=[4096, 1000, 2048, 3000, 4096, 6, 2047, 3500],
+          uniform_q_len=4,
+      ),
+      dict(
+          testcase_name="prefill",
+          q_lens=[64, 32],
+          seq_lens=[64, 4096],
+      ),
+  )
+  def test_complete_blocks_only_bf16_matches_reference(
+      self, q_lens, seq_lens, uniform_q_len=None
+  ):
+    inputs = make_test_inputs(
+        q_lens,
+        seq_lens,
+        page_size=256,
+        pages_per_seq=4,
+        seed=13,
+        cache_dtype=jnp.bfloat16,
+        q_dtype=jnp.bfloat16,
+        uniform_weights=True,
+        uniform_q_len=uniform_q_len,
+    )
+    kwargs = dict(
+        **inputs,
+        k=512,
+        compression_ratio=4,
+        uniform_q_len=uniform_q_len,
+        complete_blocks_only=True,
+        return_scores=True,
+    )
+    actual_idx, actual_bits = map(np.asarray, self._topk_fn(**kwargs))
+    expected_idx, expected_bits = map(np.asarray, self._ref_fn(**kwargs))
+    np.testing.assert_array_equal(
+        np.sort(actual_idx, axis=-1), np.sort(expected_idx, axis=-1)
+    )
+    actual = np.sort(actual_bits.view(np.float32), axis=-1)
+    expected = np.sort(expected_bits.view(np.float32), axis=-1)
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+  # Two context-parallel ranks, each holding every other group of two
+  # compressed positions, with FP8 + scale keys.
+  @parameterized.parameters(0, 1)
+  def test_complete_blocks_only_uint8_cp_matches_reference(self, cp_rank):
+    # The fourth sequence starts at position 0, so its first three tokens
+    # have no completed block.
+    q_lens, seq_lens = [1, 1, 1, 8, 16], [2048, 37, 515, 8, 900]
+    inputs = make_test_inputs(
+        q_lens, seq_lens, page_size=128, pages_per_seq=2, seed=17
+    )
+    kwargs = dict(
+        **inputs,
+        k=32,
+        compression_ratio=4,
+        cp_size=2,
+        cp_rank=cp_rank,
+        interleave_size=8,
+        complete_blocks_only=True,
+        return_scores=True,
+    )
+    actual_idx, actual_bits = map(np.asarray, self._topk_fn(**kwargs))
+    expected_idx, expected_bits = map(np.asarray, self._ref_fn(**kwargs))
+    self.assertEqual(actual_idx.shape, expected_idx.shape)
+    np.testing.assert_array_equal(
+        np.sort(actual_idx, axis=-1), np.sort(expected_idx, axis=-1)
+    )
+    np.testing.assert_allclose(
+        np.sort(actual_bits.view(np.float32), axis=-1),
+        np.sort(expected_bits.view(np.float32), axis=-1),
+        rtol=1e-2,
+        atol=1e-2,
+    )
+    first = sum(q_lens[:3])
+    np.testing.assert_array_equal(actual_idx[first : first + 3], -1)
+    np.testing.assert_array_equal(
+        actual_bits[first : first + 3], BITS_NEG_INF
+    )

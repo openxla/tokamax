@@ -61,6 +61,7 @@ def lightning_indexer(
     interleave_size: int = 1,
     return_scores: bool = False,
     uniform_q_len: int | None = None,
+    complete_blocks_only: bool = False,
     implementation: Implementation | Sequence[Implementation] | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
   """Computes Lightning Indexer retrieval using the selected implementation.
@@ -93,6 +94,9 @@ def lightning_indexer(
     return_scores: If True, also returns the selected scores as int32 holding
       raw float32` its (-inf bits in padded slots).
     uniform_q_len: Optional static query length for the uniform-q segment.
+    complete_blocks_only: If True, a query token at position `pos` only sees
+      the completed blocks `[0, (pos + 1) // compression_ratio)` rather than
+      `[0, pos // compression_ratio]`.
     implementation: Implementation(s) to try ("mosaic" or "xla"). If None, tries
       the default implementation order.
 
@@ -117,6 +121,7 @@ def lightning_indexer(
       interleave_size=interleave_size,
       return_scores=return_scores,
       uniform_q_len=uniform_q_len,
+      complete_blocks_only=complete_blocks_only,
   )
   if implementation is None:
     implementations = _DEFAULT_IMPLEMENTATION

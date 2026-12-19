@@ -64,23 +64,31 @@ def _tc_kv_pages(max_pages: int, pages_per_seq: int, page_size: int) -> int:
   return max(1, -(-pages // pages_per_lane_tile)) * pages_per_lane_tile
 
 
-def _use_tc_topk(cache_kv: jax.Array | base.AbstractArray) -> bool:
+def _use_tc_topk(
+    cache_kv: jax.Array | base.AbstractArray, complete_blocks_only: bool
+) -> bool:
   """Returns whether to score and select top-k on the TensorCore.
 
   TPUs without a full SparseCore always use the TensorCore kernel, as do
-  unscaled (`bfloat16`) caches, which only the TensorCore kernel supports.
+  unscaled (`bfloat16`) caches and `complete_blocks_only`, which only the
+  TensorCore kernel supports.
 
   Args:
     cache_kv: The KV cache (or its abstract value).
+    complete_blocks_only: Whether tokens only see completed blocks.
   """
   return (
       not tc_topk.has_full_sparsecore_topk()
       or not kernel_lib.is_scaled_kv_cache(cache_kv.dtype)
+      or complete_blocks_only
   )
 
 
 def _ba_use_tc_topk(ba: op.BoundArguments) -> bool:
-  return _use_tc_topk(ba.arguments["cache_kv"])
+  return _use_tc_topk(
+      ba.arguments["cache_kv"],
+      ba.arguments.get("complete_blocks_only", False),
+  )
 
 
 @pydantic.dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
@@ -303,6 +311,7 @@ class PallasTpuLightningIndexer(base.LightningIndexer[Config]):
       interleave_size: int = 1,
       return_scores: bool = False,
       uniform_q_len: int | None = None,
+      complete_blocks_only: bool = False,
       return_residuals: bool = False,
       config: Config,
   ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], None]:
@@ -335,7 +344,8 @@ class PallasTpuLightningIndexer(base.LightningIndexer[Config]):
         interleave_size=interleave_size,
         return_scores=return_scores,
         uniform_q_len=uniform_q_len,
-        tc_topk=_use_tc_topk(cache_kv),
+        complete_blocks_only=complete_blocks_only,
+        tc_topk=_use_tc_topk(cache_kv, complete_blocks_only),
     )
     return out, None
 

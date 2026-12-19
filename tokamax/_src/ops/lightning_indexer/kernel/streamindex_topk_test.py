@@ -1149,6 +1149,14 @@ class StreamIndexTopKTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, regex):
       streamindex_topk(cache_kv=jnp.zeros(shape, jnp.uint8), **kwargs)
 
+  def test_sparsecore_rejects_complete_blocks_only(self):
+    num_pages, kwargs = self._sparsecore_guard_kwargs()
+    cache_kv = jnp.zeros((num_pages, 16, 4, 256), dtype=jnp.uint8)
+    with self.assertRaisesRegex(
+        NotImplementedError, "complete_blocks_only is only supported"
+    ):
+      streamindex_topk(cache_kv=cache_kv, complete_blocks_only=True, **kwargs)
+
   def test_sparsecore_uniform_weights_match_unit_weights(self):
     """`indexer_weights=None` equals explicit unit weights on SparseCore."""
     self._require_topk_backend(False)

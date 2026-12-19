@@ -359,6 +359,44 @@ class ApiTest(parameterized.TestCase):
           np.asarray(out_tpu), np.asarray(out_ref), call_kwargs, max_kv_len
       )
 
+  @parameterized.parameters(
+      KVLayout.HEAD_ALONG_SUBLANE, KVLayout.SEQ_ALONG_LANE
+  )
+  def test_complete_blocks_only_mosaic_matches_xla(self, kv_layout):
+    q_lens = [1] * 8 + [64, 4]
+    seq_lens = [4096, 100, 2047, 2048, 3000, 4093, 7, 900, 4096, 1000]
+    inputs = test_base.make_test_inputs(
+        q_lens,
+        seq_lens,
+        page_size=256,
+        pages_per_seq=4,
+        kv_layout=kv_layout,
+        seed=31,
+        cache_dtype=jnp.bfloat16,
+        q_dtype=jnp.bfloat16,
+        uniform_weights=True,
+    )
+    kwargs: dict[str, Any] = dict(
+        **inputs,
+        k=512,
+        compression_ratio=4,
+        kv_layout=kv_layout,
+        complete_blocks_only=True,
+        return_scores=True,
+    )
+    tpu_idx, tpu_bits = api.lightning_indexer(**kwargs, implementation="mosaic")
+    ref_idx, ref_bits = api.lightning_indexer(**kwargs, implementation="xla")
+    np.testing.assert_array_equal(
+        np.sort(np.asarray(tpu_idx), axis=-1),
+        np.sort(np.asarray(ref_idx), axis=-1),
+    )
+    np.testing.assert_allclose(
+        np.sort(np.asarray(tpu_bits).view(np.float32), axis=-1),
+        np.sort(np.asarray(ref_bits).view(np.float32), axis=-1),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
   def _assert_topk_matches_reference(
       self,
       tpu_idxs: np.ndarray,

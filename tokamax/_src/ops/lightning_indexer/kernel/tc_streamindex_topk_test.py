@@ -177,7 +177,7 @@ def _make_bf16(
   return args, keys
 
 
-def _bf16_reference(args, keys, k):
+def _bf16_reference(args, keys, k, complete_blocks_only=False):
   """Naive NumPy top-k: score desc, then index asc; `-1` past the visible."""
   q, _, _, seq_lens, page_indices, cu_q_lens, _ = args
   q = np.asarray(q, np.float32)
@@ -193,7 +193,12 @@ def _bf16_reference(args, keys, k):
     seq_len = int(seq_lens[s])
     for t in range(lo, hi):
       pos = seq_len - (hi - lo) + (t - lo)
-      vis = min(seq_len // _BF16_CR, pos // _BF16_CR + 1)
+      vis = min(
+          seq_len // _BF16_CR,
+          (pos + 1) // _BF16_CR
+          if complete_blocks_only
+          else pos // _BF16_CR + 1,
+      )
       sc = np.maximum(q[t] @ seq_keys[:vis].T, 0).sum(0)
       order = np.lexsort((np.arange(vis), -sc))[:k]
       out[t, : len(order)] = order
@@ -311,6 +316,133 @@ class Bf16KvUniformWeightsTest(parameterized.TestCase):
           num_kv_pages_per_block=1,
           num_queries_per_block=1,
       )
+
+
+class CompleteBlocksOnlyTest(parameterized.TestCase):
+  """`complete_blocks_only` visibility."""
+
+  def setUp(self):
+    super().setUp()
+    if jax.default_backend() != "tpu":
+      self.skipTest("Only supported on TPUs.")
+    if pltpu.get_tpu_info().generation < 7:
+      self.skipTest("Requires TPU v7 or newer.")
+
+  @parameterized.product(
+      kv_layout=tuple(tck.KVLayout),
+      case=("decode", "verify", "prefill"),
+  )
+  def test_matches_reference(self, kv_layout, case):
+    q_len, seq_lens, bq, dec_bs = {
+        "decode": (1, [8192, 100, 2047, 2048, 4000, 6000, 8191, 7] * 2, 1, 16),
+        "verify": (4, [8192, 1000, 4096, 3000, 8192, 6, 2048, 7000], 4, 8),
+        "prefill": (64, [8192, 64], 64, 1),
+    }[case]
+    args, keys = _make_bf16(
+        "random",
+        kv_layout,
+        seq_lens,
+        q_len,
+        pages_per_seq=8,
+        seed=3,
+    )
+    k = 512
+    idx, sc = tck.tc_streamindex_topk(
+        *args,
+        k=k,
+        compression_ratio=_BF16_CR,
+        kv_layout=kv_layout,
+        num_kv_pages_per_block=2048 // _BF16_PAGE,
+        num_queries_per_block=bq,
+        decode_req_batch_size=dec_bs,
+        uniform_q_len=None if q_len == 1 else q_len,
+        return_scores=True,
+        complete_blocks_only=True,
+    )
+    idx, sc = np.asarray(idx), np.asarray(sc).view(np.float32)
+    want = _bf16_reference(args, keys, k, complete_blocks_only=True)
+    np.testing.assert_array_equal(np.sort(idx, -1), np.sort(want, -1))
+    self.assertTrue(np.all(np.isneginf(sc[idx < 0])))
+
+  @parameterized.product(
+      kv_layout=tuple(tck.KVLayout),
+      case=("decode", "verify"),
+  )
+  def test_early_exit_fast_path(self, kv_layout, case):
+    # `max(seq_lens) // cr <= k`, so the early exit returns every visible
+    # position in index order without running the kernel. Tokens at
+    # `pos < cr - 1` have no completed block and get all `-1`.
+    q_len, seq_lens, bq, dec_bs = {
+        "decode": (1, [256, 1, 2, 3, 4, 7, 100, 255], 1, 8),
+        "verify": (4, [4, 6, 256, 100, 7, 255, 8, 5], 4, 8),
+    }[case]
+    k = 64
+    self.assertLessEqual(max(seq_lens) // _BF16_CR, k)
+    args, keys = _make_bf16(
+        "random",
+        kv_layout,
+        seq_lens,
+        q_len,
+        pages_per_seq=1,
+        seed=5,
+    )
+    idx = tck.tc_streamindex_topk(
+        *args,
+        k=k,
+        compression_ratio=_BF16_CR,
+        kv_layout=kv_layout,
+        num_kv_pages_per_block=1,
+        num_queries_per_block=bq,
+        decode_req_batch_size=dec_bs,
+        uniform_q_len=None if q_len == 1 else q_len,
+        enable_early_exit=True,
+        complete_blocks_only=True,
+    )
+    idx = np.asarray(idx)
+    want = _bf16_reference(args, keys, k, complete_blocks_only=True)
+    np.testing.assert_array_equal(np.sort(idx, -1), np.sort(want, -1))
+    # The fast path lists the visible positions in ascending order.
+    for row in idx:
+      valid = row >= 0
+      np.testing.assert_array_equal(row[valid], np.arange(valid.sum()))
+    pos = np.repeat(seq_lens, q_len) - q_len + np.tile(
+        np.arange(q_len), len(seq_lens)
+    )
+    early = pos < _BF16_CR - 1
+    self.assertTrue(early.any())
+    np.testing.assert_array_equal(idx[early], -1)
+
+  def test_complete_blocks_only_hides_best_open_block(self):
+    # Block `g` scores `g + 1`, so a token's open block is always its best.
+    num_tokens, k = 64, 8
+    q = jnp.ones((num_tokens, _BF16_H, _D), jnp.bfloat16)
+    groups = jnp.arange(1, _BF16_PAGE + 1, dtype=jnp.float32)
+    keys = jnp.broadcast_to(groups[:, None] / 4096, (_BF16_PAGE, _D))
+    cache_kv = keys.astype(jnp.bfloat16).reshape(1, _BF16_PAGE // 2, 2, _D)
+    args = (
+        q,
+        None,
+        cache_kv,
+        jnp.asarray([num_tokens], jnp.int32),
+        jnp.asarray([0], jnp.int32),
+        jnp.asarray([0, num_tokens], jnp.int32),
+        jnp.asarray([0, 0, 1], jnp.int32),
+    )
+    idx, sc = tck.tc_streamindex_topk(
+        *args,
+        k=k,
+        compression_ratio=_BF16_CR,
+        num_kv_pages_per_block=1,
+        num_queries_per_block=64,
+        return_scores=True,
+        complete_blocks_only=True,
+    )
+    idx, sc = np.asarray(idx), np.asarray(sc)
+    for pos in range(num_tokens):
+      last = (pos + 1) // _BF16_CR - 1
+      want = list(range(last, max(-1, last - k), -1))
+      np.testing.assert_array_equal(idx[pos], want + [-1] * (k - len(want)))
+      np.testing.assert_array_equal(sc[pos][len(want) :], tck.BITS_NEG_INF)
 
 
 if __name__ == "__main__":
