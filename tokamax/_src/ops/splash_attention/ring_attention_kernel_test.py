@@ -42,8 +42,8 @@ class RingAttentionTest(test_utils.SplashAttentionTestCase):
     if jax.default_backend() != "tpu":
       self.skipTest("Only supported on TPUs.")
 
-    if len(jax.devices()) < 4:
-      self.skipTest("This test requires at least 4 devices.")
+    if len(jax.devices()) < 2:
+      self.skipTest("This test requires at least 2 devices.")
 
     super().setUp()
 
