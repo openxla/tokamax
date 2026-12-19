@@ -41,7 +41,9 @@ def _compute_config(
   quant = None
   if mode == config.MatmulMode.QUANTIZED:
     quant = spec.SubchannelQuantSpec(
-        block_size=_X_Q_BLOCK_SIZE, is_replicated_scale=False
+        block_size=_X_Q_BLOCK_SIZE,
+        is_replicated_scale=False,
+        scale_dtype=jnp.dtype(jnp.float32),
     )
   return config.ComputeConfig(
       matmul_mode=mode,
@@ -182,7 +184,9 @@ class MatmulTest(parameterized.TestCase):
     x, w, bias = _inputs(has_bias)
     w_q, w_scale = _quantize_w(w, w_dtype, w_q_block_size)
     q_spec = spec.SubchannelQuantSpec(
-        block_size=_TILE_K, is_replicated_scale=is_replicated_scale
+        block_size=_TILE_K,
+        is_replicated_scale=is_replicated_scale,
+        scale_dtype=jnp.dtype(jnp.float32),
     )
     scales, inv_scales = quant_util.compute_scale(x, w_dtype, q_spec)
     x_q = quant_util.quantize(x, inv_scales, w_dtype)
@@ -202,7 +206,9 @@ class MatmulTest(parameterized.TestCase):
         dynamic_quant=None,
         static_quant=q_spec,
         w_quant=spec.SubchannelQuantSpec(
-            block_size=w_q_block_size, is_replicated_scale=False
+            block_size=w_q_block_size,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
     )
 
@@ -235,7 +241,9 @@ class MatmulTest(parameterized.TestCase):
     ).reshape(_TILE_M, _TILE_K)
     w_q, w_scale = _quantize_w(w, w_dtype, w_q_block_size)
     q_spec = spec.SubchannelQuantSpec(
-        block_size=_X_Q_BLOCK_SIZE, is_replicated_scale=False
+        block_size=_X_Q_BLOCK_SIZE,
+        is_replicated_scale=False,
+        scale_dtype=jnp.dtype(jnp.float32),
     )
     x_blocks, x_scales = [], []
     for start in range(0, _TILE_K, _X_Q_BLOCK_SIZE):
@@ -255,7 +263,9 @@ class MatmulTest(parameterized.TestCase):
         dynamic_quant=None,
         static_quant=q_spec,
         w_quant=spec.SubchannelQuantSpec(
-            block_size=w_q_block_size, is_replicated_scale=False
+            block_size=w_q_block_size,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
     )
 
@@ -279,7 +289,9 @@ class MatmulTest(parameterized.TestCase):
     w = jax.random.normal(kw, (tile_k, _TILE_N), jnp.float32) / tile_k**0.5
     w_q, w_scale = _quantize_w(w, jnp.float8_e4m3fn, w_q_block_size)
     q_spec = spec.SubchannelQuantSpec(
-        block_size=tile_k, is_replicated_scale=True
+        block_size=tile_k,
+        is_replicated_scale=True,
+        scale_dtype=jnp.dtype(jnp.float32),
     )
     scales, inv_scales = quant_util.compute_scale(x, jnp.float8_e4m3fn, q_spec)
     x_q = quant_util.quantize(x, inv_scales, jnp.float8_e4m3fn)
@@ -297,7 +309,9 @@ class MatmulTest(parameterized.TestCase):
         dynamic_quant=None,
         static_quant=q_spec,
         w_quant=spec.SubchannelQuantSpec(
-            block_size=w_q_block_size, is_replicated_scale=False
+            block_size=w_q_block_size,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
     )
 
@@ -314,7 +328,9 @@ class MatmulTest(parameterized.TestCase):
     x, w, bias = _inputs(False)
     w_q, w_scale = _quantize_w(w, jnp.float8_e4m3fn, 512)
     q_spec = spec.SubchannelQuantSpec(
-        block_size=_TILE_K, is_replicated_scale=True
+        block_size=_TILE_K,
+        is_replicated_scale=True,
+        scale_dtype=jnp.dtype(jnp.float32),
     )
     prequant_cfg = config.ComputeConfig(
         matmul_mode=config.MatmulMode.QUANTIZED,
@@ -327,7 +343,9 @@ class MatmulTest(parameterized.TestCase):
         dynamic_quant=None,
         static_quant=q_spec,
         w_quant=spec.SubchannelQuantSpec(
-            block_size=512, is_replicated_scale=False
+            block_size=512,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
     )
     with self.assertRaisesRegex(ValueError, "x_scale must be provided"):
@@ -386,8 +404,10 @@ class E4m3ScaleTest(parameterized.TestCase):
             jnp.bfloat16,
             jnp.float4_e2m1fn,
         ),
-        w_quant=spec.E4m3SubchannelQuantSpec(
-            block_size=block_size, is_replicated_scale=False
+        w_quant=spec.SubchannelQuantSpec(
+            block_size=block_size,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float8_e4m3fn),
         ),
     )
 

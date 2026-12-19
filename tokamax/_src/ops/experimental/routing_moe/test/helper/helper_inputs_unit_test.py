@@ -754,7 +754,9 @@ class ReferenceInputPackTest(parameterized.TestCase):
     )
     packed = helper_reference.reference_input_pack(x, fmt)
     expected_quant = spec.SubchannelQuantSpec(
-        block_size=block_size, is_replicated_scale=block_size == cols
+        block_size=block_size,
+        is_replicated_scale=block_size == cols,
+        scale_dtype=jnp.dtype(jnp.float32),
     )
     self.assertEqual(packed.spec.quant, expected_quant)
     data, scales = _unpack_scales(packed)

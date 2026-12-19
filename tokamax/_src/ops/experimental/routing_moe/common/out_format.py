@@ -208,7 +208,9 @@ def to_quant_spec(
       num_blocks, rem = divmod(tile_col_size, block_size)
       is_replicated_scale = num_blocks == 1 and rem == 0
       return spec.SubchannelQuantSpec(
-          block_size=block_size, is_replicated_scale=is_replicated_scale
+          block_size=block_size,
+          is_replicated_scale=is_replicated_scale,
+          scale_dtype=jnp.dtype(jnp.float32),
       )
     case ResolvedLaneStrided(block_col_size=block_col_size):
       return spec.LaneStridedQuantSpec(

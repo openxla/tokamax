@@ -902,6 +902,66 @@ class RoutingGmmUnitTest(parameterized.TestCase):
         atol=5e-2,
     )
 
+  @parameterized.named_parameters(
+      dict(testcase_name="fused", fuse_up_and_down=True),
+      dict(testcase_name="unfused", fuse_up_and_down=False),
+  )
+  def test_bf16_scale(self, fuse_up_and_down: bool):
+    shape = helper_shapes.MoEShape(
+        "bf16_scale",
+        num_experts=8,
+        top_k=2,
+        hidden_size=2048,
+        intermediate_size=1024,
+        w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        w_quant_block_size=128,
+    )
+    case = gmm_test_lib.GmmCase.make_case(
+        helper_cases.Case("bf16_scale_256", shape, num_tokens=256),
+        weight_only=True,
+    )
+
+    def bf16_scale(
+        w: arg.SingleWeightWrapper[jax.Array], fused_gate_up: bool
+    ) -> arg.SingleWeightWrapper[jax.Array]:
+      # [g, num_blocks, 1, n] f32 -> [g, num_blocks // 2, 2, n] bf16.
+      assert w.scale is not None
+      g, num_blocks, _, n = w.scale.shape
+      scale = w.scale.astype(jnp.bfloat16).reshape(g, num_blocks // 2, 2, n)
+      return arg.SingleWeightWrapper.create(
+          w.weight, scale, fused_gate_up=fused_gate_up
+      )
+
+    case = dataclasses.replace(
+        case, w1=bf16_scale(case.w1, True), w2=bf16_scale(case.w2, False)
+    )
+    routing = case.routing
+    kwargs = dict(
+        w2=case.w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        **routing.kernel_kwargs,
+    )
+    actual = kernel.routing_gmm(
+        case.x_compact,
+        case.w1,
+        custom_plan=gmm_plan.RoutingGmmPlan(
+            matmul_dtype=case.x.dtype, fuse_up_and_down=fuse_up_and_down
+        ),
+        **kwargs,
+    )
+    expected = helper_reference.reference_routing_gmm(
+        case.x_compact, case.w1, **kwargs
+    )
+    rows = routing.scattered_rows
+    helper_assert.assert_close(
+        gmm_test_lib.to_large_layout(actual)[rows],
+        gmm_test_lib.to_large_layout(expected)[rows],
+        rtol=5e-2,
+        atol=5e-2,
+    )
+
   def _nvfp4_case(self) -> gmm_test_lib.GmmCase:
     """Returns a case with NVFP4 w1 and w2 and per-channel global scales."""
     shape = helper_shapes.MoEShape(

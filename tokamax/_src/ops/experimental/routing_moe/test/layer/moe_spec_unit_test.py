@@ -36,7 +36,9 @@ def _quant_from_scale_shape(
     return tensor_spec.BlockScaledQuantSpec(scale_rows=scale_shape[1])
   if len(scale_shape) == 4:
     return tensor_spec.SubchannelQuantSpec(
-        block_size=in_size // scale_shape[1], is_replicated_scale=False
+        block_size=in_size // scale_shape[1],
+        is_replicated_scale=False,
+        scale_dtype=jnp.dtype(jnp.float32),
     )
   raise ValueError(f"Unexpected scale_shape {scale_shape}.")
 
@@ -72,6 +74,7 @@ def _make_spec(
       dtype=w_dtype,
       quant=w1_quant,
       has_bias=False,
+      has_global_scale=False,
       fused_gate_up=True,
   )
   w2 = tensor_spec.WeightSpec(
@@ -81,6 +84,7 @@ def _make_spec(
       dtype=w_dtype,
       quant=w2_quant,
       has_bias=False,
+      has_global_scale=False,
       fused_gate_up=False,
   )
   return moe_spec_lib.RoutingMoESpec.create(
@@ -306,8 +310,10 @@ class RoutingMoESpecTest(parameterized.TestCase):
     self.assertEqual(spec.w2_scale_pspec, expected_w2)
 
   def test_e4m3_subchannel_scale_and_global_scale_pspecs(self):
-    quant = tensor_spec.E4m3SubchannelQuantSpec(
-        block_size=16, is_replicated_scale=False
+    quant = tensor_spec.SubchannelQuantSpec(
+        block_size=16,
+        is_replicated_scale=False,
+        scale_dtype=jnp.dtype(jnp.float8_e4m3fn),
     )
     spec = _make_spec(
         w1_quant=quant, w2_quant=quant, w_dtype=jnp.dtype(jnp.float4_e2m1fn)
@@ -324,11 +330,15 @@ class RoutingMoESpecTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, r"\(1\).*tp_size \(2\)"):
       _make_spec(
           intermediate_size=128,
-          w1_quant=tensor_spec.E4m3SubchannelQuantSpec(
-              block_size=16, is_replicated_scale=False
+          w1_quant=tensor_spec.SubchannelQuantSpec(
+              block_size=16,
+              is_replicated_scale=False,
+              scale_dtype=jnp.dtype(jnp.float8_e4m3fn),
           ),
-          w2_quant=tensor_spec.E4m3SubchannelQuantSpec(
-              block_size=32, is_replicated_scale=False
+          w2_quant=tensor_spec.SubchannelQuantSpec(
+              block_size=32,
+              is_replicated_scale=False,
+              scale_dtype=jnp.dtype(jnp.float8_e4m3fn),
           ),
           w_dtype=jnp.dtype(jnp.float4_e2m1fn),
       )
@@ -432,7 +442,9 @@ class RoutingMoESpecTest(parameterized.TestCase):
               mesh_shape=(2, 2),
               axis_names=("tp0", "tp1"),
               w2_quant=tensor_spec.SubchannelQuantSpec(
-                  block_size=64, is_replicated_scale=False
+                  block_size=64,
+                  is_replicated_scale=False,
+                  scale_dtype=jnp.dtype(jnp.float32),
               ),
           ),
           exc=ValueError,
@@ -481,7 +493,9 @@ class RoutingMoESpecTest(parameterized.TestCase):
           x=dataclasses.replace(
               spec.x,
               quant=tensor_spec.SubchannelQuantSpec(
-                  block_size=128, is_replicated_scale=False
+                  block_size=128,
+                  is_replicated_scale=False,
+                  scale_dtype=jnp.dtype(jnp.float32),
               ),
           ),
       )

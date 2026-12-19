@@ -83,9 +83,9 @@ class SingleWeightWrapper[T]:
       self._validate_scale()
     if (self.global_scale is not None) != self.spec.has_global_scale:
       raise ValueError(
-          "Weight global scale must be present iff spec.quant has one. Got"
-          f" global_scale={self.global_scale is not None},"
-          f" quant={self.spec.quant}."
+          "Weight global scale must be present iff spec.has_global_scale is"
+          f" set. Got global_scale={self.global_scale is not None},"
+          f" has_global_scale={self.spec.has_global_scale}."
       )
     if self.global_scale is not None:
       self._validate_global_scale()
@@ -110,21 +110,9 @@ class SingleWeightWrapper[T]:
           f"Weight scale must have shape {self.spec.scale_shape}. Got"
           f" {self.scale.shape}."
       )
-    if (
-        isinstance(self.spec.quant, spec_lib.BlockScaledQuantSpec)
-        and self.scale.dtype != jnp.float8_e8m0fnu
-    ):
+    if self.scale.dtype != self.spec.scale_dtype:
       raise ValueError(
-          "Block-scaled weight scale must have dtype float8_e8m0fnu. Got"
-          f" {self.scale.dtype}."
-      )
-    # spec_lib.E4m3SubchannelQuantSpec indicates NVFP4 weights.
-    if (
-        isinstance(self.spec.quant, spec_lib.E4m3SubchannelQuantSpec)
-        and self.scale.dtype != jnp.float8_e4m3fn
-    ):
-      raise ValueError(
-          "E4m3 subchannel weight scale must have dtype float8_e4m3fn. Got"
+          f"Weight scale must have dtype {self.spec.scale_dtype}. Got"
           f" {self.scale.dtype}."
       )
 
@@ -165,13 +153,11 @@ class SingleWeightWrapper[T]:
           _, num_words, packing, _ = scale.shape
           num_blocks = num_words * packing
           block_size = 0 if num_blocks == 0 else in_size // num_blocks
-          # More than one block per row means packed (e4m3) scales.
-          quant_cls = (
-              spec_lib.E4m3SubchannelQuantSpec
-              if packing > 1
-              else spec_lib.SubchannelQuantSpec
+          quant = spec_lib.SubchannelQuantSpec(
+              block_size=block_size,
+              is_replicated_scale=False,
+              scale_dtype=scale.dtype,
           )
-          quant = quant_cls(block_size=block_size, is_replicated_scale=False)
         case _:
           raise ValueError(
               "Weight scale must be 3D (block-scaled) or 4D (subchannel) when"
@@ -184,6 +170,7 @@ class SingleWeightWrapper[T]:
         dtype=weight.dtype,
         quant=quant,
         has_bias=bias is not None,
+        has_global_scale=global_scale is not None,
         fused_gate_up=fused_gate_up,
     )
     return cls(

@@ -48,9 +48,12 @@ def _make_spec(
         out_size=out_size,
         dtype=jnp.dtype(jnp.float8_e4m3fn),
         quant=spec.SubchannelQuantSpec(
-            block_size=in_size, is_replicated_scale=False
+            block_size=in_size,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
         has_bias=False,
+        has_global_scale=False,
         fused_gate_up=fused_gate_up,
     )
 
@@ -119,6 +122,42 @@ class RoutingGmmSpecTest(absltest.TestCase):
     self.assertEqual(subchannel.scale_dtype, jnp.dtype(jnp.float32))
 
 
+class SubchannelQuantSpecTest(absltest.TestCase):
+
+  def test_rejects_unvalidated_scale_dtype(self):
+    with self.assertRaisesRegex(ValueError, "scale_dtype"):
+      spec.SubchannelQuantSpec(
+          block_size=16,
+          is_replicated_scale=False,
+          scale_dtype=jnp.dtype(jnp.float16),
+      )
+
+  def test_activation_rejects_non_f32_scale_dtype(self):
+    quant = spec.SubchannelQuantSpec(
+        block_size=128,
+        is_replicated_scale=False,
+        scale_dtype=jnp.dtype(jnp.float8_e4m3fn),
+    )
+    with self.assertRaisesRegex(ValueError, "scale_dtype"):
+      spec.ActivationSpec(
+          row_size=8, col_size=256, dtype=jnp.dtype(jnp.bfloat16), quant=quant
+      )
+
+  def test_weight_rejects_global_scale_without_subchannel_quant(self):
+    for quant in (None, spec.BlockScaledQuantSpec(scale_rows=32)):
+      with self.assertRaisesRegex(ValueError, "has_global_scale"):
+        spec.WeightSpec(
+            group_size=4,
+            in_size=512,
+            out_size=64,
+            dtype=jnp.dtype(jnp.float8_e4m3fn),
+            quant=quant,
+            has_bias=False,
+            has_global_scale=True,
+            fused_gate_up=False,
+        )
+
+
 def _block_scaled_weight_spec(
     *,
     in_size: int = 512,
@@ -132,6 +171,7 @@ def _block_scaled_weight_spec(
       dtype=jnp.dtype(dtype),
       quant=spec.BlockScaledQuantSpec(scale_rows=scale_rows),
       has_bias=False,
+      has_global_scale=False,
       fused_gate_up=False,
   )
 
@@ -193,27 +233,12 @@ class BlockScaledWeightSpecTest(absltest.TestCase):
       arg.SingleWeightWrapper.create(weight, _e8m0((4, 64)))
 
 
-class SubchannelWeightWrapperTest(absltest.TestCase):
-
-  def test_allows_4d_e8m0_scale(self):
-    weight = jnp.zeros((4, 512, 64), dtype=jnp.float8_e4m3fn)
-    wrapped = arg.SingleWeightWrapper.create(weight, _e8m0((4, 16, 1, 64)))
-    self.assertEqual(
-        wrapped.spec.quant,
-        spec.SubchannelQuantSpec(block_size=32, is_replicated_scale=False),
-    )
-    self.assertEqual(wrapped.spec.scale_shape, (4, 16, 1, 64))
-
-  def test_infers_unpacked_4d_e4m3_scale_as_subchannel(self):
-    # A [group, num_blocks, 1, out] scale holds one block per row whatever its
-    # dtype, so it is a plain subchannel scale, not a packed one.
-    weight = jnp.zeros((4, 512, 64), dtype=jnp.float8_e4m3fn)
-    scale = jnp.ones((4, 32, 1, 64), dtype=jnp.float8_e4m3fn)
-    wrapped = arg.SingleWeightWrapper.create(weight, scale)
-    self.assertEqual(
-        wrapped.spec.quant,
-        spec.SubchannelQuantSpec(block_size=16, is_replicated_scale=False),
-    )
+def _e4m3_quant() -> spec.SubchannelQuantSpec:
+  return spec.SubchannelQuantSpec(
+      block_size=16,
+      is_replicated_scale=False,
+      scale_dtype=jnp.dtype(jnp.float8_e4m3fn),
+  )
 
 
 def _e4m3_weight_spec() -> spec.WeightSpec:
@@ -222,10 +247,9 @@ def _e4m3_weight_spec() -> spec.WeightSpec:
       in_size=512,
       out_size=64,
       dtype=jnp.dtype(jnp.float4_e2m1fn),
-      quant=spec.E4m3SubchannelQuantSpec(
-          block_size=16, is_replicated_scale=False
-      ),
+      quant=_e4m3_quant(),
       has_bias=False,
+      has_global_scale=True,
       fused_gate_up=False,
   )
 
@@ -269,24 +293,26 @@ class E4m3SubchannelWeightWrapperTest(absltest.TestCase):
     wrapped = arg.SingleWeightWrapper.create(
         _e2m1_weight(), _e4m3_scale(), global_scale=_global_scale()
     )
-    self.assertEqual(
-        wrapped.spec.quant,
-        spec.E4m3SubchannelQuantSpec(block_size=16, is_replicated_scale=False),
-    )
-    self.assertIsNotNone(wrapped.global_scale)
+    self.assertEqual(wrapped.spec.quant, _e4m3_quant())
+    self.assertTrue(wrapped.spec.has_global_scale)
 
-  def test_rejects_e4m3_scale_without_global_scale(self):
+  def test_rejects_missing_global_scale(self):
     with self.assertRaisesRegex(ValueError, "global scale"):
-      arg.SingleWeightWrapper.create(_e2m1_weight(), _e4m3_scale())
-
-  def test_rejects_global_scale_with_f32_subchannel_scale(self):
-    weight = jnp.zeros((4, 512, 64), dtype=jnp.float8_e4m3fn)
-    with self.assertRaisesRegex(ValueError, "global scale"):
-      arg.SingleWeightWrapper.create(
-          weight,
-          jnp.ones((4, 4, 1, 64), dtype=jnp.float32),
-          global_scale=_global_scale(),
+      arg.SingleWeightWrapper(
+          weight=_e2m1_weight(),
+          scale=_e4m3_scale(),
+          bias=None,
+          spec=_e4m3_weight_spec(),
       )
+
+  def test_allows_global_scale_with_f32_subchannel_scale(self):
+    weight = jnp.zeros((4, 512, 64), dtype=jnp.float8_e4m3fn)
+    wrapped = arg.SingleWeightWrapper.create(
+        weight,
+        jnp.ones((4, 4, 1, 64), dtype=jnp.float32),
+        global_scale=_global_scale(),
+    )
+    self.assertTrue(wrapped.spec.has_global_scale)
 
   def test_rejects_global_scale_with_wrong_shape(self):
     with self.assertRaisesRegex(ValueError, r"\(4, 1, 64\).*\(4, 64\)"):
@@ -303,11 +329,8 @@ class E4m3SubchannelWeightWrapperTest(absltest.TestCase):
       )
 
   def test_rejects_non_e4m3_scale_with_explicit_quant(self):
-    # If the caller says "these are NVFP4 weights"
-    # (quant=E4m3SubchannelQuantSpec(...)), the scale has to be e4m3.
-    quant = spec.E4m3SubchannelQuantSpec(
-        block_size=16, is_replicated_scale=False
-    )
+    # If the caller says the scales are e4m3, they have to be e4m3.
+    quant = _e4m3_quant()
     with self.assertRaisesRegex(ValueError, "float8_e4m3fn.*float32"):
       arg.SingleWeightWrapper.create(
           _e2m1_weight(),

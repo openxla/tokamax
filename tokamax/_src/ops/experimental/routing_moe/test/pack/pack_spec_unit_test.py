@@ -75,7 +75,9 @@ class InputPackSpecTest(absltest.TestCase):
     self.assertEqual(
         pack_spec.out_quant,
         tensor_spec.SubchannelQuantSpec(
-            block_size=256, is_replicated_scale=False
+            block_size=256,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
     )
 
@@ -87,7 +89,9 @@ class InputPackSpecTest(absltest.TestCase):
     self.assertEqual(
         pack_spec.out_quant,
         tensor_spec.SubchannelQuantSpec(
-            block_size=2048, is_replicated_scale=True
+            block_size=2048,
+            is_replicated_scale=True,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
     )
 

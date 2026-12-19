@@ -265,7 +265,9 @@ def _make_compute_config(
           )
         matmul_mode = MatmulMode.QUANTIZED
         dynamic_quant = tensor_spec.SubchannelQuantSpec(
-            block_size=block_size, is_replicated_scale=False
+            block_size=block_size,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         )
 
   return ComputeConfig(

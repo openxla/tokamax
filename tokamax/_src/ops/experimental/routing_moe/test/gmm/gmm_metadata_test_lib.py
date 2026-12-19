@@ -87,6 +87,7 @@ def make_gmm_config(
       dtype=jnp.dtype(jnp.bfloat16),
       quant=None,
       has_bias=False,
+      has_global_scale=False,
       fused_gate_up=False,
   )
   tpu_info = extended_tpu_info.get_extended_tpu_info()

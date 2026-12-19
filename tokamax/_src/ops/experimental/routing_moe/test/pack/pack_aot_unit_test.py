@@ -224,7 +224,9 @@ class InputPackAotTest(parameterized.TestCase):
         col_size=2048,
         dtype=jnp.dtype(jnp.float8_e4m3fn),
         quant=spec_lib.SubchannelQuantSpec(
-            block_size=300, is_replicated_scale=False
+            block_size=300,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
     )
     self.assertEqual(single_chunk.quant_col_size, 128 * packing)
@@ -234,7 +236,9 @@ class InputPackAotTest(parameterized.TestCase):
         col_size=2048,
         dtype=jnp.dtype(jnp.float8_e4m3fn),
         quant=spec_lib.SubchannelQuantSpec(
-            block_size=12, is_replicated_scale=False
+            block_size=12,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
     )
     self.assertEqual(two_chunks.quant_col_size, 2 * 128 * packing)

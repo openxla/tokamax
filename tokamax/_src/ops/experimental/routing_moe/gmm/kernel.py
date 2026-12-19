@@ -52,19 +52,9 @@ def _weight_ref(
     wrapper: arg.SingleWeightWrapper[jax.Array],
 ) -> data_ref.SingleWeightRef[jax.Array]:
   """Unwraps a `SingleWeightWrapper` into a `SingleWeightRef`."""
-  w_scale = wrapper.scale
-  quant = wrapper.spec.quant
-  if isinstance(quant, tensor_spec.SubchannelQuantSpec) and not isinstance(
-      quant, tensor_spec.E4m3SubchannelQuantSpec
-  ):
-    assert w_scale is not None
-    w_scale = w_scale.astype(jnp.float32)
-  # Keep nvfp4's e4m3 block scales narrow: casting to f32 here would materialize
-  # a 4x larger copy in HBM and 4x the scale DMA traffic. The kernel upcasts
-  # them in registers instead.
   return data_ref.SingleWeightRef(
       weight=wrapper.weight,
-      scale=w_scale,
+      scale=wrapper.scale,
       bias=wrapper.bias,
       global_scale=wrapper.global_scale,
   )

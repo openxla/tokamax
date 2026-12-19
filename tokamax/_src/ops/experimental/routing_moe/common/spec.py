@@ -32,21 +32,21 @@ class SubchannelQuantSpec:
   block_size: int
   # Set to True when scale value is replicated along lane dimension.
   is_replicated_scale: bool
+  scale_dtype: jnp.dtype
 
   def __post_init__(self) -> None:
     if self.block_size <= 0:
       raise ValueError(f"block_size must be positive. Got {self.block_size}.")
-
-
-@dataclass_util.require_no_default
-@dataclasses.dataclass(frozen=True)
-class E4m3SubchannelQuantSpec(SubchannelQuantSpec):
-  """Subchannel weight scales in `float8_e4m3fn` with a float32 global scale.
-
-  Scales are packed `[group, num_blocks // packing, packing, out]`, where
-  `packing` (`WeightSpec.scale_packing`) scales share one 32-bit word. A
-  `[group, 1, out]` float32 global scale multiplies each output channel.
-  """
+    supported = (
+        jnp.dtype(jnp.float32),
+        jnp.dtype(jnp.bfloat16),
+        jnp.dtype(jnp.float8_e4m3fn),
+    )
+    if self.scale_dtype not in supported:
+      raise ValueError(
+          f"scale_dtype {self.scale_dtype} is not validated. Validated dtypes:"
+          f" {supported}."
+      )
 
 
 @dataclass_util.require_no_default
@@ -154,8 +154,13 @@ class ActivationSpec:
 
   def __post_init__(self) -> None:
     match self.quant:
-      case None | SubchannelQuantSpec():
+      case None:
         return
+      case SubchannelQuantSpec(scale_dtype=scale_dtype):
+        if scale_dtype != jnp.float32:
+          raise ValueError(
+              f"Activation scale_dtype must be float32. Got {scale_dtype}."
+          )
       case LaneStridedQuantSpec(block_col_size=block_col_size):
         if self.col_size % block_col_size != 0:
           raise ValueError(
@@ -236,10 +241,18 @@ class WeightSpec:
   dtype: jnp.dtype
   quant: WeightQuantSpec | None
   has_bias: bool
+  # A `[group, 1, out]` float32 scale that multiplies each output channel.
+  has_global_scale: bool
   # Columns hold the gate and up weights concatenated, each out_size // 2 wide.
   fused_gate_up: bool
 
   def __post_init__(self) -> None:
+    if self.has_global_scale and not isinstance(
+        self.quant, SubchannelQuantSpec
+    ):
+      raise ValueError(
+          f"has_global_scale requires a SubchannelQuantSpec. Got {self.quant}."
+      )
     match self.quant:
       case None:
         pass
@@ -279,10 +292,8 @@ class WeightSpec:
   def scale_dtype(self) -> jnp.dtype:
     assert self.quant is not None
     match self.quant:
-      case E4m3SubchannelQuantSpec():
-        return jnp.dtype(jnp.float8_e4m3fn)
-      case SubchannelQuantSpec():
-        return jnp.dtype(jnp.float32)
+      case SubchannelQuantSpec(scale_dtype=scale_dtype):
+        return scale_dtype
       case BlockScaledQuantSpec():
         return jnp.dtype(jnp.float8_e8m0fnu)
 
@@ -305,10 +316,6 @@ class WeightSpec:
         )
       case BlockScaledQuantSpec(scale_rows=scale_rows):
         return (self.group_size, scale_rows, self.out_size)
-
-  @property
-  def has_global_scale(self) -> bool:
-    return isinstance(self.quant, E4m3SubchannelQuantSpec)
 
   @property
   def global_scale_dtype(self) -> jnp.dtype:

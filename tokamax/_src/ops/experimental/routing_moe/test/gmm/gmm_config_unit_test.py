@@ -68,10 +68,11 @@ def _make_config(
   w_quant = None
   w_dtype = jnp.dtype(jnp.float8_e4m3fn) if quantize_w else resolved_x_dtype
   if quantize_w:
-    quant_cls = (
-        spec.E4m3SubchannelQuantSpec if e4m3_scale else spec.SubchannelQuantSpec
+    w_quant = spec.SubchannelQuantSpec(
+        block_size=w_q_block_size,
+        is_replicated_scale=False,
+        scale_dtype=jnp.dtype(jnp.float8_e4m3fn if e4m3_scale else jnp.float32),
     )
-    w_quant = quant_cls(block_size=w_q_block_size, is_replicated_scale=False)
     if e4m3_scale:
       w_dtype = jnp.dtype(jnp.float4_e2m1fn)
   w = spec.WeightSpec(
@@ -81,6 +82,7 @@ def _make_config(
       dtype=w_dtype,
       quant=w_quant,
       has_bias=False,
+      has_global_scale=False,
       fused_gate_up=fuse_act is not None,
   )
   w2 = None
@@ -93,6 +95,7 @@ def _make_config(
         dtype=w_dtype,
         quant=w_quant,
         has_bias=False,
+        has_global_scale=False,
         fused_gate_up=False,
     )
   routed_rows = num_tokens * top_k
@@ -436,6 +439,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         dtype=jnp.dtype(jnp.float8_e5m2),
         quant=spec.BlockScaledQuantSpec(scale_rows=64),
         has_bias=False,
+        has_global_scale=False,
         fused_gate_up=False,
     )
     gmm_spec = gmm_spec_lib.RoutingGmmSpec(
@@ -488,6 +492,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         dtype=jnp.dtype(jnp.float8_e5m2),
         quant=spec.BlockScaledQuantSpec(scale_rows=32),
         has_bias=False,
+        has_global_scale=False,
         fused_gate_up=False,
     )
     up_down_spec = dataclasses.replace(gmm_spec, w=w1, w2=w2, fuse_act="silu")
@@ -581,7 +586,9 @@ class OutSpecAndValidationTest(parameterized.TestCase):
       dict(
           testcase_name="w2_subchannel",
           w2_quant=spec.SubchannelQuantSpec(
-              block_size=512, is_replicated_scale=False
+              block_size=512,
+              is_replicated_scale=False,
+              scale_dtype=jnp.dtype(jnp.float32),
           ),
       ),
   )
@@ -597,6 +604,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         dtype=jnp.dtype(jnp.float8_e5m2),
         quant=w2_quant,
         has_bias=False,
+        has_global_scale=False,
         fused_gate_up=False,
     )
     mismatch_spec = dataclasses.replace(gmm_spec, w=w1, w2=w2, fuse_act="silu")
@@ -644,6 +652,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         dtype=jnp.dtype(jnp.float8_e5m2),
         quant=spec.BlockScaledQuantSpec(scale_rows=64),
         has_bias=False,
+        has_global_scale=False,
         fused_gate_up=False,
     )
     unaligned_k2_spec = dataclasses.replace(
@@ -690,6 +699,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         dtype=jnp.dtype(jnp.float8_e5m2),
         quant=spec.BlockScaledQuantSpec(scale_rows=64),
         has_bias=False,
+        has_global_scale=False,
         fused_gate_up=False,
     )
     bad_w2_spec = dataclasses.replace(gmm_spec, w=w1, w2=w2, fuse_act="silu")
@@ -905,7 +915,9 @@ class PostInitValidationTest(parameterized.TestCase):
     quant_x = dataclasses.replace(
         cfg.spec.x,
         quant=spec.SubchannelQuantSpec(
-            block_size=256, is_replicated_scale=False
+            block_size=256,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
     )
     bad_spec = dataclasses.replace(cfg.spec, x=quant_x)
@@ -923,7 +935,9 @@ class PostInitValidationTest(parameterized.TestCase):
           testcase_name="both_dynamic_and_static_quant",
           updates=dict(
               dynamic_quant=spec.SubchannelQuantSpec(
-                  block_size=512, is_replicated_scale=False
+                  block_size=512,
+                  is_replicated_scale=False,
+                  scale_dtype=jnp.dtype(jnp.float32),
               ),
           ),
           exc=ValueError,
@@ -945,7 +959,9 @@ class PostInitValidationTest(parameterized.TestCase):
           testcase_name="static_quant_unaligned_block_size",
           updates=dict(
               static_quant=spec.SubchannelQuantSpec(
-                  block_size=64, is_replicated_scale=False
+                  block_size=64,
+                  is_replicated_scale=False,
+                  scale_dtype=jnp.dtype(jnp.float32),
               ),
           ),
           exc=ValueError,
@@ -976,10 +992,14 @@ class PostInitValidationTest(parameterized.TestCase):
         tpu_info=_tpu_info(),
         dynamic_quant=None,
         static_quant=spec.SubchannelQuantSpec(
-            block_size=512, is_replicated_scale=False
+            block_size=512,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
         w_quant=spec.SubchannelQuantSpec(
-            block_size=512, is_replicated_scale=False
+            block_size=512,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
     )
     with self.assertRaisesRegex(exc, expected_regex):
@@ -988,7 +1008,9 @@ class PostInitValidationTest(parameterized.TestCase):
 
 # One scale per row of the 2560-wide pre-quantized x.
 _PER_ROW_X_QUANT = spec.SubchannelQuantSpec(
-    block_size=2560, is_replicated_scale=True
+    block_size=2560,
+    is_replicated_scale=True,
+    scale_dtype=jnp.dtype(jnp.float32),
 )
 
 
@@ -1009,11 +1031,13 @@ class PrequantizedXConfigTest(parameterized.TestCase):
         quant=x_quant,
     )
     w_dtype = jnp.dtype(jnp.float8_e4m3fn if w_quantized else jnp.bfloat16)
-    w_quant = (
-        spec.SubchannelQuantSpec(block_size=2560, is_replicated_scale=False)
-        if w_quantized
-        else None
-    )
+    w_quant = None
+    if w_quantized:
+      w_quant = spec.SubchannelQuantSpec(
+          block_size=2560,
+          is_replicated_scale=False,
+          scale_dtype=jnp.dtype(jnp.float32),
+      )
     w = spec.WeightSpec(
         group_size=128,
         in_size=2560,
@@ -1021,15 +1045,18 @@ class PrequantizedXConfigTest(parameterized.TestCase):
         dtype=w_dtype,
         quant=w_quant,
         has_bias=False,
+        has_global_scale=False,
         fused_gate_up=with_w2,
     )
     w2 = None
     if with_w2:
-      w2_quant = (
-          spec.SubchannelQuantSpec(block_size=1024, is_replicated_scale=False)
-          if w_quantized
-          else None
-      )
+      w2_quant = None
+      if w_quantized:
+        w2_quant = spec.SubchannelQuantSpec(
+            block_size=1024,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
+        )
       w2 = spec.WeightSpec(
           group_size=128,
           in_size=1024,
@@ -1037,6 +1064,7 @@ class PrequantizedXConfigTest(parameterized.TestCase):
           dtype=w_dtype,
           quant=w2_quant,
           has_bias=False,
+          has_global_scale=False,
           fused_gate_up=False,
       )
     routed = num_tokens * 10
@@ -1109,11 +1137,17 @@ class PrequantizedXConfigTest(parameterized.TestCase):
     )
     self.assertEqual(
         prefill_cfg.compute2.dynamic_quant,
-        spec.SubchannelQuantSpec(block_size=512, is_replicated_scale=False),
+        spec.SubchannelQuantSpec(
+            block_size=512,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
+        ),
     )
 
     sub_row_quant = spec.SubchannelQuantSpec(
-        block_size=512, is_replicated_scale=False
+        block_size=512,
+        is_replicated_scale=False,
+        scale_dtype=jnp.dtype(jnp.float32),
     )
     sub_row_spec = self._make_prequant_spec(
         64, with_w2=True, x_quant=sub_row_quant
@@ -1166,7 +1200,9 @@ class PrequantizedXConfigTest(parameterized.TestCase):
       bad_spec = self._make_prequant_spec(
           16,
           x_quant=spec.SubchannelQuantSpec(
-              block_size=64, is_replicated_scale=False
+              block_size=64,
+              is_replicated_scale=False,
+              scale_dtype=jnp.dtype(jnp.float32),
           ),
       )
       bad_plan = gmm_plan.ResolvedGmmPlan.create(
@@ -1179,7 +1215,9 @@ class PrequantizedXConfigTest(parameterized.TestCase):
       bad_spec = self._make_prequant_spec(
           16,
           x_quant=spec.SubchannelQuantSpec(
-              block_size=512, is_replicated_scale=True
+              block_size=512,
+              is_replicated_scale=True,
+              scale_dtype=jnp.dtype(jnp.float32),
           ),
       )
       bad_plan = gmm_plan.ResolvedGmmPlan.create(
@@ -1192,7 +1230,9 @@ class PrequantizedXConfigTest(parameterized.TestCase):
       bad_spec = self._make_prequant_spec(
           16,
           x_quant=spec.SubchannelQuantSpec(
-              block_size=512, is_replicated_scale=False
+              block_size=512,
+              is_replicated_scale=False,
+              scale_dtype=jnp.dtype(jnp.float32),
           ),
       )
       bad_spec = dataclasses.replace(
@@ -1200,7 +1240,9 @@ class PrequantizedXConfigTest(parameterized.TestCase):
           w=dataclasses.replace(
               bad_spec.w,
               quant=spec.SubchannelQuantSpec(
-                  block_size=640, is_replicated_scale=False
+                  block_size=640,
+                  is_replicated_scale=False,
+                  scale_dtype=jnp.dtype(jnp.float32),
               ),
           ),
       )
@@ -1371,7 +1413,9 @@ class PrequantizedXConfigTest(parameterized.TestCase):
         col_size=128,
         dtype=jnp.dtype(jnp.float8_e4m3fn),
         quant=spec.SubchannelQuantSpec(
-            block_size=128, is_replicated_scale=False
+            block_size=128,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
     )
     self.assertEqual(quant_spec.padded_col_size, 512)

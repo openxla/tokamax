@@ -509,9 +509,8 @@ def _dequantize(
     return w.astype(dtype)
   if scale.dtype == jnp.float8_e8m0fnu:
     return _dequantize_block_scaled(w, scale, dtype)
-  if scale.dtype == jnp.float8_e4m3fn:
-    # Packed [g, num_blocks // 4, 4, n] block scales for nvfp4 weights.
-    scale = scale.reshape(scale.shape[0], -1, 1, scale.shape[-1])
+  # [g, num_blocks // packing, packing, n] -> [g, num_blocks, 1, n].
+  scale = scale.reshape(scale.shape[0], -1, 1, scale.shape[-1])
   g, num_blocks, _, n = scale.shape
   w_f32 = w.astype(jnp.float32).reshape(g, num_blocks, -1, n)
   w_f32 = (w_f32 * scale.astype(jnp.float32)).reshape(g, -1, n)

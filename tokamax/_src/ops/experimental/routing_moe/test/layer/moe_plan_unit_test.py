@@ -30,7 +30,9 @@ from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
 
 _DEFAULT_SUBCHANNEL = tensor_spec.SubchannelQuantSpec(
-    block_size=512, is_replicated_scale=False
+    block_size=512,
+    is_replicated_scale=False,
+    scale_dtype=jnp.dtype(jnp.float32),
 )
 
 
@@ -68,6 +70,7 @@ def _make_spec(
           dtype=jnp.dtype(w1_dtype),
           quant=w1_quant,
           has_bias=False,
+          has_global_scale=False,
           fused_gate_up=True,
       ),
       w2=tensor_spec.WeightSpec(
@@ -77,6 +80,7 @@ def _make_spec(
           dtype=jnp.dtype(w2_dtype),
           quant=w2_quant,
           has_bias=False,
+          has_global_scale=False,
           fused_gate_up=False,
       ),
       activation="silu",
@@ -188,7 +192,9 @@ class MoEPlanTest(parameterized.TestCase):
           testcase_name="tpu_7x_subchannel_w",
           chip=pltpu.ChipVersion.TPU_7X,
           w1_quant=tensor_spec.SubchannelQuantSpec(
-              block_size=512, is_replicated_scale=False
+              block_size=512,
+              is_replicated_scale=False,
+              scale_dtype=jnp.dtype(jnp.float32),
           ),
           expected_fp8=True,
       ),
@@ -274,14 +280,18 @@ class MoEPlanTest(parameterized.TestCase):
       dict(
           testcase_name="small_weight_quant_block",
           w1_quant=tensor_spec.SubchannelQuantSpec(
-              block_size=64, is_replicated_scale=False
+              block_size=64,
+              is_replicated_scale=False,
+              scale_dtype=jnp.dtype(jnp.float32),
           ),
           expected_fp8=False,
       ),
       dict(
           testcase_name="small_weight_quant_block_fp8_override",
           w1_quant=tensor_spec.SubchannelQuantSpec(
-              block_size=64, is_replicated_scale=False
+              block_size=64,
+              is_replicated_scale=False,
+              scale_dtype=jnp.dtype(jnp.float32),
           ),
           matmul_dtype=jnp.float8_e4m3fn,
           expected_fp8=True,
@@ -290,7 +300,9 @@ class MoEPlanTest(parameterized.TestCase):
           testcase_name="unaligned_hidden_size",
           hidden_size=768,
           w1_quant=tensor_spec.SubchannelQuantSpec(
-              block_size=256, is_replicated_scale=False
+              block_size=256,
+              is_replicated_scale=False,
+              scale_dtype=jnp.dtype(jnp.float32),
           ),
           expected_fp8=False,
       ),
@@ -298,7 +310,9 @@ class MoEPlanTest(parameterized.TestCase):
           testcase_name="non_dividing_weight_quant_block",
           hidden_size=3072,
           w1_quant=tensor_spec.SubchannelQuantSpec(
-              block_size=384, is_replicated_scale=False
+              block_size=384,
+              is_replicated_scale=False,
+              scale_dtype=jnp.dtype(jnp.float32),
           ),
           expected_fp8=False,
       ),
@@ -306,7 +320,9 @@ class MoEPlanTest(parameterized.TestCase):
           testcase_name="per_channel_non_dividing_weight_block",
           hidden_size=3072,
           w1_quant=tensor_spec.SubchannelQuantSpec(
-              block_size=3072, is_replicated_scale=False
+              block_size=3072,
+              is_replicated_scale=False,
+              scale_dtype=jnp.dtype(jnp.float32),
           ),
           expected_fp8=True,
       ),

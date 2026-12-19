@@ -56,6 +56,7 @@ def _make_config(
           dtype=jnp.dtype(jnp.bfloat16),
           quant=None,
           has_bias=False,
+          has_global_scale=False,
           fused_gate_up=True,
       ),
       w2=tensor_spec.WeightSpec(
@@ -65,6 +66,7 @@ def _make_config(
           dtype=jnp.dtype(jnp.bfloat16),
           quant=None,
           has_bias=False,
+          has_global_scale=False,
           fused_gate_up=False,
       ),
       activation="silu",

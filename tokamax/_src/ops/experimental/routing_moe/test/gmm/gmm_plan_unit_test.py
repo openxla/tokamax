@@ -59,7 +59,9 @@ def _make_x_spec(
         col_size=cols,
         dtype=jnp.dtype(jnp.float8_e4m3fn),
         quant=spec.SubchannelQuantSpec(
-            block_size=cols, is_replicated_scale=True
+            block_size=cols,
+            is_replicated_scale=True,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
     )
   return spec.ActivationSpec(
@@ -111,6 +113,7 @@ def _make_spec(
     prequantized_x: bool = False,
     size_out_m_override: int | None = None,
     e4m3_scale: bool = False,
+    has_global_scale: bool = False,
 ) -> gmm_spec_lib.RoutingGmmSpec:
   """Builds a RoutingGmmSpec, by default for a 512-expert, top-10 MoE layer."""
   if with_down:
@@ -137,14 +140,12 @@ def _make_spec(
   ) -> spec.WeightSpec:
     quant = None
     if quantized:
-      quant_cls = (
-          spec.E4m3SubchannelQuantSpec
-          if e4m3_scale
-          else spec.SubchannelQuantSpec
-      )
-      quant = quant_cls(
+      quant = spec.SubchannelQuantSpec(
           block_size=w_q_block_size or in_size // num_w_q_blocks,
           is_replicated_scale=False,
+          scale_dtype=jnp.dtype(
+              jnp.float8_e4m3fn if e4m3_scale else jnp.float32
+          ),
       )
     return spec.WeightSpec(
         group_size=num_experts // ep_size,
@@ -153,6 +154,7 @@ def _make_spec(
         dtype=w_dtype,
         quant=quant,
         has_bias=has_bias,
+        has_global_scale=has_global_scale,
         fused_gate_up=fused_gate_up,
     )
 
@@ -875,7 +877,9 @@ class W2MatmulDtypeTest(parameterized.TestCase):
     small_block_w2 = dataclasses.replace(
         gmm_spec.w2,
         quant=spec.SubchannelQuantSpec(
-            block_size=128, is_replicated_scale=False
+            block_size=128,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
     )
     gmm_spec = dataclasses.replace(gmm_spec, w2=small_block_w2)
@@ -1821,17 +1825,15 @@ class E4m3SubchannelPlanTest(parameterized.TestCase):
   def test_vmem_estimate_charges_e4m3_scales_and_global_scale(self):
     num_w_buffers = 3
 
-    def make_spec(e4m3_scale: bool) -> gmm_spec_lib.RoutingGmmSpec:
-      return _make_spec(
+    def estimate(e4m3_scale: bool, has_global_scale: bool) -> int:
+      gmm_spec = _make_spec(
           8,
           with_down=True,
           w_dtype=jnp.dtype(jnp.float4_e2m1fn),
           w_q_block_size=16,
           e4m3_scale=e4m3_scale,
+          has_global_scale=has_global_scale,
       )
-
-    def estimate(e4m3_scale: bool) -> int:
-      gmm_spec = make_spec(e4m3_scale)
       return gmm_plan._vmem_estimate(
           x=gmm_spec.x,
           w=gmm_spec.w,
@@ -1850,14 +1852,20 @@ class E4m3SubchannelPlanTest(parameterized.TestCase):
       )
 
     # Per weight buffer, each block scale drops from 4 bytes (f32) to 1 byte
-    # (e4m3), and each output column adds a 4-byte global scale.
-    gmm_spec = make_spec(e4m3_scale=True)
-    expected = 0
+    # (e4m3), and a global scale adds 4 bytes per output column.
+    gmm_spec = _make_spec(8, with_down=True)
+    scale_delta = global_scale_delta = 0
     for w in (gmm_spec.w, gmm_spec.w2):
       assert w is not None
       num_blocks = w.in_size // 16
-      expected += num_w_buffers * w.out_size * (num_blocks * (1 - 4) + 4)
-    self.assertEqual(estimate(True) - estimate(False), expected)
+      scale_delta += num_w_buffers * w.out_size * num_blocks * (1 - 4)
+      global_scale_delta += num_w_buffers * w.out_size * 4
+    self.assertEqual(
+        estimate(True, False) - estimate(False, False), scale_delta
+    )
+    self.assertEqual(
+        estimate(False, True) - estimate(False, False), global_scale_delta
+    )
 
 
 class BufferingAndLookaheadTest(parameterized.TestCase):
@@ -2330,10 +2338,12 @@ class PrefetchedXTest(parameterized.TestCase):
 
 
 _SUBCHANNEL_512 = spec.SubchannelQuantSpec(
-    block_size=512, is_replicated_scale=False
+    block_size=512,
+    is_replicated_scale=False,
+    scale_dtype=jnp.dtype(jnp.float32),
 )
 _SUBCHANNEL_64 = spec.SubchannelQuantSpec(
-    block_size=64, is_replicated_scale=False
+    block_size=64, is_replicated_scale=False, scale_dtype=jnp.dtype(jnp.float32)
 )
 _BLOCK_SCALED = spec.BlockScaledQuantSpec(scale_rows=32)
 
@@ -2353,6 +2363,7 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
         dtype=jnp.dtype(dtype),
         quant=quant,
         has_bias=False,
+        has_global_scale=False,
         fused_gate_up=True,
     )
 

@@ -352,7 +352,9 @@ class PackedGatherAotUnitTest(parameterized.TestCase):
         512,
         jnp.float8_e4m3fn.dtype,
         quant=spec.SubchannelQuantSpec(
-            block_size=512, is_replicated_scale=False
+            block_size=512,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float32),
         ),
     )
     x_data = jax.ShapeDtypeStruct(
