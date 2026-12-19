@@ -15,12 +15,16 @@
 
 import dataclasses
 import functools
+import os
+import re
 from typing import cast, override
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
 import jax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import mosaic_gpu as plgpu
 import jax.numpy as jnp
 import pydantic
 import qwix
@@ -37,6 +41,43 @@ from tokamax._src.ops.ragged_dot import test_base
 
 def silu(x):
   return x * jax.nn.sigmoid(x)
+
+
+def _pdl_direct_consumer(
+    inp: jax.Array, *, wait_pdl: bool, block_m: int = 32, block_n: int = 128
+) -> jax.Array:
+  """Reads bf16 outputs coherently with an optional PDL wait at entry."""
+  rows, cols = inp.shape
+  iter_m = pl.cdiv(rows, block_m)
+  iter_n = pl.cdiv(cols, block_n)
+  layout = plgpu.Layout.TILED(
+      plgpu.Tiling(((4, block_n), (block_n // 32,))),
+      warp_dims=(-3,),
+      lane_dims=(-2,),
+      vector_dim=-1,
+  )
+
+  def kernel(inp_ref, out_ref):
+    if wait_pdl:
+      plgpu.griddepcontrol_wait()
+
+    @plgpu.nd_loop((iter_m, iter_n), collective_axes=("cta",))
+    def _(loop_info: plgpu.NDLoopInfo):
+      mi, ni = loop_info.index
+      tile_slice = (pl.ds(mi * block_m, block_m), pl.ds(ni * block_n, block_n))
+      loaded = plgpu.load(
+          inp_ref.at[tile_slice], layout=layout, optimized=False
+      )
+      scaled = (loaded.astype(jnp.float32) * 1.5 + 0.125).astype(inp.dtype)
+      plgpu.store(out_ref.at[tile_slice], scaled, optimized=False)
+
+  return plgpu.kernel(
+      kernel,
+      out_type=jax.ShapeDtypeStruct(inp.shape, inp.dtype),
+      grid=(max(1, min(64, iter_m * iter_n)),),
+      grid_names=("cta",),
+      kernel_name="pdl_test_consumer",
+  )(inp)
 
 
 _CONFIG = pallas_mosaic_gpu.Config(
@@ -420,6 +461,253 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
     chex.assert_trees_all_close(
         actual[:count], reference[:count], atol=0.01, rtol=0.005
     )
+
+  @parameterized.product(
+      block_m_and_coll=((32, False), (32, True), (48, True)),
+      store_warpgroups=(1, 2),
+  )
+  def test_store_warpgroups(self, block_m_and_coll, store_warpgroups):
+    block_m, collective = block_m_and_coll
+    block_k, block_n = 512, 128
+    # Size `n` and `k` so every CTA/cluster runs >= 2 tiles (`local_index > 0`,
+    # exercising `wait_smem_to_gmem(0, wait_read_only=True)`) and > 4 K-iters
+    # (`global_ki >= max(scale_stages, acc_stages)`, exercising multi-arrival
+    # `xws_consumed_barrier` and `acc_consumed_barrier` waits).
+    num_groups, m, k = 8, 1024, 5 * block_k
+    num_sms = jax.devices()[0].core_count
+    cluster_size = 2 if collective else 1
+    num_clusters = num_sms // cluster_size
+    cluster_block_n = block_n * cluster_size
+    n_tiles = max(4, (2 * num_clusters + num_groups - 1) // num_groups)
+    n = cluster_block_n * n_tiles
+    a, b, _ = self._create_inputs(
+        num_groups,
+        m,
+        k,
+        n,
+        jnp.bfloat16,
+        use_as_qarray=False,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, block_k),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, block_k, 1),
+    )
+    group_sizes = jnp.array((34, 26, 27, 72, 31, 32, 33, 41), jnp.int32)
+    count = int(group_sizes.sum())
+    base_cfg = dataclasses.replace(
+        _CONFIG,
+        block_m=block_m,
+        block_k=block_k,
+        collective=collective,
+        dequant_warpgroups=1,
+    )
+    kernel = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel
+    expected = kernel(
+        a,
+        b,
+        group_sizes,
+        jnp.bfloat16,
+        base_cfg,
+        silu,
+    )
+    actual = kernel(
+        a,
+        b,
+        group_sizes,
+        jnp.bfloat16,
+        dataclasses.replace(base_cfg, store_warpgroups=store_warpgroups),
+        silu,
+    )
+    chex.assert_trees_all_equal(actual[:count], expected[:count])
+    reference = test_base.ref(a, b, group_sizes, silu)
+    chex.assert_trees_all_close(
+        actual[:count], reference[:count], atol=0.01, rtol=0.005
+    )
+
+  @parameterized.parameters(jnp.int8, jnp.float8_e4m3fn)
+  def test_sm100_quant_autotuning_configs_tcgen05_alignment(self, lhs_qtype):
+    a, b, group_sizes = self._create_inputs(
+        num_groups=8,
+        m=1024,
+        k=1024,
+        n=512,
+        dtype=jnp.bfloat16,
+        use_as_qarray=False,
+        quant_a_dtype=lhs_qtype,
+        a_tile_shape=(1, 512),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, 512, 1),
+    )
+    op = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot()
+    ba = op.bind(a, b, group_sizes=group_sizes)
+    configs = op._get_sm100_autotuning_configs(ba)
+    self.assertNotEmpty(configs)
+    align_scale = 2 if lhs_qtype == jnp.int8 else 1
+    for c in configs:
+      self.assertEqual(
+          c.block_m % ((16 if c.collective else 8) * align_scale), 0
+      )
+    pairs = {(c.block_m, c.collective) for c in configs}
+    if lhs_qtype == jnp.int8:
+      self.assertNotIn((48, True), pairs)
+      self.assertNotIn((8, False), pairs)
+    else:
+      self.assertIn((48, True), pairs)
+      self.assertNotIn((8, True), pairs)
+
+  def test_pdl_cache_key_isolation_and_disk_cache_reuse(self):
+    base_op = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot()
+    device_kind = jax.devices()[0].device_kind
+    base_cache = base_op.get_autotuning_cache(device_kind)
+    for flagged_op in (
+        pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(
+            int4_to_fp8_offline_permute=True
+        ),
+        pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(pdl_weight_prefetch=True),
+        pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(pdl_launch_dependents=True),
+        pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(
+            int4_to_fp8_offline_permute=True,
+            pdl_weight_prefetch=True,
+            pdl_launch_dependents=True,
+        ),
+    ):
+      self.assertNotEqual(flagged_op._cache_key_op(), base_op._cache_key_op())
+      flagged_cache = flagged_op.get_autotuning_cache(device_kind)
+      self.assertIsNot(flagged_cache, base_cache)
+      self.assertEqual(set(flagged_cache.keys()), set(base_cache.keys()))
+
+  @parameterized.parameters(False, True)
+  def test_pdl_warpgroup_barrier_and_wait_precede_launch_dependents_in_ptx(
+      self, collective: bool
+  ):
+    num_groups, m, k, n = 8, 512, 384, 512
+    a, b, _ = self._create_inputs(
+        num_groups,
+        m,
+        k,
+        n,
+        jnp.bfloat16,
+        use_as_qarray=False,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, 128),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, 128, 1),
+    )
+    gs = jnp.array((34, 26, 27, 72, 31, 32, 33, 41), jnp.int32)
+    count = int(gs.sum())
+    config = dataclasses.replace(
+        _CONFIG,
+        block_m=32 if collective else 16,
+        block_n=128,
+        block_k=128,
+        collective=collective,
+    )
+    jit_pdl = jax.jit(
+        functools.partial(
+            sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel,
+            out_dtype=jnp.bfloat16,
+            config=config,
+            activation=None,
+            pdl_weight_prefetch=True,
+            pdl_launch_dependents=True,
+        )
+    )
+    expected = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel(
+        a, b, gs, jnp.bfloat16, config, None
+    )
+    dump_dir = self.create_tempdir().full_path
+    with (
+        self._precomputed_group_info(),
+        mock.patch.dict(os.environ, {"MOSAIC_GPU_DUMP_TO": dump_dir}),
+    ):
+      compiled = jit_pdl.lower(a, b, gs).compile()
+      actual = jax.block_until_ready(compiled(a, b, gs))
+    chex.assert_trees_all_equal(actual[:count], expected[:count])
+
+    ptx_files = sorted(
+        f
+        for f in os.listdir(dump_dir)
+        if "ragged_dot_fp8_quant_sm100" in f and f.endswith(".ptx")
+    )
+    self.assertNotEmpty(ptx_files)
+    with open(os.path.join(dump_dir, ptx_files[-1]), encoding="utf-8") as f:
+      ptx = f.read()
+    stripped = re.sub(r"//[^\n]*", "", ptx)
+    stripped = re.sub(r"^\s*\.loc\b[^\n]*$", "", stripped, flags=re.MULTILINE)
+    self.assertRegex(
+        stripped,
+        r"bar\.sync\s+[^;]+,\s*128;\s*"
+        r"griddepcontrol\.wait;\s*griddepcontrol\.launch_dependents;",
+    )
+
+  @parameterized.product(
+      collective=(False, True),
+      pdl_weight_prefetch=(False, True),
+  )
+  def test_pdl_launch_dependents_producer_consumer_chain(
+      self, collective: bool, pdl_weight_prefetch: bool
+  ):
+    num_groups, m, k, n = 8, 1024, 512, 1024
+    sub = 256
+    a, w, group_sizes = self._create_inputs(
+        num_groups,
+        m,
+        k,
+        n,
+        jnp.bfloat16,
+        random_groups=True,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, sub),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, sub, 1),
+    )
+    config = dataclasses.replace(
+        _CONFIG,
+        block_m=32 if collective else 16,
+        block_k=sub,
+        collective=collective,
+    )
+    kernel = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel
+
+    def run_chain(a_in, w_in, enable_pdl: bool):
+      dot_out = kernel(
+          a_in,
+          w_in,
+          group_sizes,
+          jnp.bfloat16,
+          config,
+          silu,
+          pdl_weight_prefetch=pdl_weight_prefetch and enable_pdl,
+          pdl_launch_dependents=enable_pdl,
+      )
+      return _pdl_direct_consumer(cast(jax.Array, dot_out), wait_pdl=enable_pdl)
+
+    count = int(group_sizes.sum())
+    with self._precomputed_group_info():
+      chain_pdl = jax.jit(functools.partial(run_chain, enable_pdl=True))
+      chain_ref = jax.jit(functools.partial(run_chain, enable_pdl=False))
+      for shift in range(4):
+        a_i = dataclasses.replace(a, qvalue=jnp.roll(a.qvalue, shift, axis=0))
+        chex.assert_trees_all_equal(
+            chain_pdl(a_i, w)[:count], chain_ref(a_i, w)[:count]
+        )
+
+  def test_pdl_launch_dependents_unfused_activation_raises(self):
+    a, b, group_sizes = self._create_inputs(
+        8,
+        512,
+        256,
+        512,
+        jnp.bfloat16,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, 256),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, 256, 1),
+    )
+    with self.assertRaisesRegex(NotImplementedError, "return_residuals"):
+      pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(pdl_launch_dependents=True)(
+          a, b, group_sizes=group_sizes, activation=silu, return_residuals=True
+      )
 
   def _precomputed_group_info(self):
     """Makes group info a constant, as if an earlier kernel had computed it."""
@@ -1172,6 +1460,21 @@ class SelectKernelConfigTest(parameterized.TestCase):
   def test_invalid_dequant_warpgroups(self):
     with self.assertRaises(pydantic.ValidationError):
       dataclasses.replace(_CONFIG, dequant_warpgroups=3)
+
+  def test_select_two_store_warpgroups(self):
+    self.assertIs(
+        sm100_quant_x8._select_kernel_config(8192, 64, 1, 2),  # pylint: disable=protected-access
+        sm100_quant_x8.TWO_STORE_CONFIG,
+    )
+    self.assertIs(
+        sm100_quant_x8._select_kernel_config(8192, 64, None, 2),  # pylint: disable=protected-access
+        sm100_quant_x8.TWO_STORE_CONFIG,
+    )
+    with self.assertRaises(NotImplementedError):
+      sm100_quant_x8._select_kernel_config(8192, 64, 2, 2)  # pylint: disable=protected-access
+    for invalid in (0, 3, -1):
+      with self.assertRaises(ValueError):
+        sm100_quant_x8._select_kernel_config(8192, 64, invalid, 2)  # pylint: disable=protected-access
 
 
 if __name__ == "__main__":
