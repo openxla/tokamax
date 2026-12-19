@@ -550,19 +550,34 @@ class RpaSchedule:
       schedule_hbm_ref: "RpaSchedule",
       hbm_offset: Any,
       dma_sem: jax.Ref,
+      *,
+      interpret: bool = False,
   ) -> None:
-    """Masks trailing slots and flushes the final chunk to HBM."""
-    cfgs = self.cfgs
-    max_steps = self.max_steps_ub(cfgs)
-    last_step = utils.align_to(count, cfgs.batch_size)
+    """Masks trailing slots and flushes the final chunk's used steps to HBM.
 
-    @pl.loop(count, last_step)
+    Args:
+      count: Number of slots filled in this chunk.
+      schedule_hbm_ref: Destination schedule in HBM.
+      hbm_offset: Step offset of this chunk in the HBM schedule.
+      dma_sem: DMA semaphore for the writes.
+      interpret: Whether running in Pallas interpret mode (which requires
+        concrete DMA slice sizes, so the full chunk is written).
+    """
+    cfgs = self.cfgs
+    aligned_slots = utils.align_to(count, cfgs.batch_size)
+
+    @pl.loop(count, aligned_slots)
     @jax.named_scope("mask_out_steps")
     def _mask_trailing(idx):
       step, b_idx = divmod(idx, cfgs.batch_size)
       self.clear_slot(step, b_idx)
 
-    self.write_chunk_to_hbm(schedule_hbm_ref, hbm_offset, max_steps, dma_sem)
+    num_steps = (
+        self.max_steps_ub(cfgs)
+        if interpret
+        else aligned_slots // cfgs.batch_size
+    )
+    self.write_chunk_to_hbm(schedule_hbm_ref, hbm_offset, num_steps, dma_sem)
 
 
 class SmemPrefetch(NamedTuple):

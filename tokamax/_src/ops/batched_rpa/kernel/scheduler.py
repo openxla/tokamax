@@ -114,6 +114,7 @@ def generate_rpa_metadata(
           rpa_metadata_schedule_kernel,
           cfgs=cfgs,
           scheduler=scheduler,
+          interpret=interpret,
       ),
       out_shape=schedule_hbm,
       grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -156,6 +157,7 @@ def rpa_metadata_schedule_kernel(
     *,
     cfgs: configs.RpaConfigs,
     scheduler: BaseScheduler,
+    interpret: bool = False,
 ) -> None:
   """Builds `RpaSchedule` chunks in SMEM and flushes them to HBM."""
   page_buf = paging.PageWindowBuffer(
@@ -192,7 +194,11 @@ def rpa_metadata_schedule_kernel(
       pl.cdiv(count, cfgs.batch_size) + carry.hbm_offset
   )
   schedule_ref.flush_final_chunk_to_hbm(
-      count, schedule_hbm_ref, carry.hbm_offset, dma_sem
+      count,
+      schedule_hbm_ref,
+      carry.hbm_offset,
+      dma_sem,
+      interpret=interpret,
   )
 
 
