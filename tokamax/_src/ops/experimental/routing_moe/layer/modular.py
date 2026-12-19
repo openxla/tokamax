@@ -14,6 +14,7 @@
 # ==============================================================================
 """Modular MoE entry point accepting pre-computed top-k weights and indices."""
 
+import dataclasses
 import functools
 
 import jax
@@ -25,10 +26,46 @@ from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel as gmm
+from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import config
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack
+from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan_lib
+
+
+def _pack_plan_for_layer(
+    cfg: config.RoutingMoEConfig,
+) -> pack_plan_lib.InputPackPlan | None:
+  """Caps `input_pack` scoped VMEM when weight prefetch may run concurrently."""
+  pack_plan = cfg.plan.pack_plan
+  if pack_plan is not None and pack_plan.vmem_limit_bytes is not None:
+    return pack_plan
+  gmm_prefetched_w = (
+      None if cfg.plan.gmm_plan is None else cfg.plan.gmm_plan.prefetched_w
+  )
+  may_prefetch_w = (
+      cfg.allow_gmm_weight_prefetch
+      if gmm_prefetched_w is None
+      else gmm_prefetched_w
+  )
+  if not may_prefetch_w:
+    return pack_plan
+  # XLA may schedule `input_pack` while prefetched weight buffers are live; cap
+  # its scoped VMEM to XLA's default scoped VMEM budget instead of full chip
+  # VMEM.
+  min_pack_vmem_bytes = 4 * 1024 * 1024
+  tpu_info = extended_tpu_info.get_extended_tpu_info()
+  vmem_limit = min(
+      tpu_info.vmem_budget_bytes,
+      max(
+          gmm_plan_lib.default_scoped_vmem_bytes(tpu_info), min_pack_vmem_bytes
+      ),
+  )
+  return dataclasses.replace(
+      pack_plan or pack_plan_lib.InputPackPlan(),
+      vmem_limit_bytes=vmem_limit,
+  )
 
 
 def _prepare_inputs(
@@ -102,7 +139,9 @@ def _routing_moe_local(
 
   # Step 2: Preprocess inputs for routing gmm.
   # If SP is used, this must be done before all-gather to reduce cost.
-  x_compact = pack.input_pack(x, cfg.gmm_in_format, plan=cfg.plan.pack_plan)
+  x_compact = pack.input_pack(
+      x, cfg.gmm_in_format, plan=_pack_plan_for_layer(cfg)
+  )
 
   if cfg.spec.use_sp and cfg.spec.reduction_axis:
     # Step 3: If input is not replicated (SP), perform all-gather.
@@ -152,6 +191,7 @@ def _routing_moe_local(
       group_offset=group_offset,
       row_group=row_group,
       custom_plan=cfg.plan.gmm_plan,
+      allow_auto_prefetch_w=cfg.allow_gmm_weight_prefetch,
   )
 
   # Step 6: Postprocess outputs from routing gmm. With remote_scatter or

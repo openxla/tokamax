@@ -834,7 +834,7 @@ class PipelineIndexMaps:
     cfg: Static configuration for the routing GMM kernel.
   """
 
-  metadata_ref: metadata.MetadataRef[hijax.TransformedRef]
+  metadata_ref: metadata.MetadataRef[Any]
   cfg: config.RoutingGmmConfig
 
   def _rows(self, gm_id: jax.Array) -> pl.Slice:
@@ -1104,6 +1104,27 @@ class PipelineBlockSpecs:
     )
 
 
+def transform_w_for_pipeline[T](
+    w: data_ref.WeightRef[T], cfg: config.RoutingGmmConfig
+) -> data_ref.WeightRef[T]:
+  """Returns `w` sliced for fused gate/up activation."""
+  if not cfg.spec.is_fused_act:
+    return w
+  assert isinstance(w, data_ref.SingleWeightRef)
+  if cfg.contiguous_fused_w:
+    return data_ref.ContiguousFusedWeightRef(
+        weight=w.weight,
+        scale=w.scale,
+        bias=w.bias,
+        global_scale=w.global_scale,
+    )
+  n = cfg.spec.w.out_size // 2
+  return data_ref.FusedWeightRef(
+      gate=w,
+      up=jax.tree.map(lambda ref: ref.at[..., n:], w),
+  )
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class PipelineInputs[T]:
@@ -1145,27 +1166,12 @@ class PipelineInputs[T]:
 
   def transform_for_pipeline(self, cfg: config.RoutingGmmConfig) -> Self:
     """Returns inputs with weights sliced for fused gate/up activation."""
-    if not cfg.spec.is_fused_act:
-      return self
-    assert isinstance(self.w, data_ref.SingleWeightRef)
-    if cfg.contiguous_fused_w:
-      w_fused = data_ref.ContiguousFusedWeightRef(
-          weight=self.w.weight,
-          scale=self.w.scale,
-          bias=self.w.bias,
-          global_scale=self.w.global_scale,
-      )
-      return dataclasses.replace(self, w=w_fused)
-    n = cfg.spec.w.out_size // 2
-    w_fused = data_ref.FusedWeightRef(
-        gate=self.w,
-        up=jax.tree.map(lambda ref: ref.at[..., n:], self.w),
-    )
-    return dataclasses.replace(self, w=w_fused)
+    w = transform_w_for_pipeline(self.w, cfg)
+    return self if w is self.w else dataclasses.replace(self, w=w)
 
 
 def _make_weight_bref(
-    w_hbm_ref: data_ref.WeightRef[hijax.TransformedRef],
+    w_hbm_ref: data_ref.WeightRef[Any],
     w_spec: spec_lib.WeightSpec,
     tile_k: int,
     tile_n: int,
@@ -1175,48 +1181,50 @@ def _make_weight_bref(
     fuse_act: bool = False,
     contiguous_fused: bool = False,
     is_w2: bool = False,
+    prefetched_count: int = 0,
 ) -> data_ref.WeightRef[pltpu.BufferedRef]:
   """Allocates `BufferedRef`s for one expert weight projection."""
   assert isinstance(w_hbm_ref, data_ref.SingleWeightRef)
   dma_tile_n = tile_n * 2 if contiguous_fused else tile_n
-  scale_bref = None
-  if w_spec.has_scale:
-    assert w_hbm_ref.scale is not None
-    scale_bref = pltpu.BufferedRef.input(
-        spec=block_specs.get_scale_spec(
-            w_spec, tile_k, dma_tile_n, is_w2=is_w2
-        ),
-        dtype_or_type=w_hbm_ref.scale.dtype,
+
+  def _bref(spec: pl.BlockSpec, dtype: Any) -> pltpu.BufferedRef:
+    bref = pltpu.BufferedRef.input(
+        spec=spec,
+        dtype_or_type=dtype,
         buffer_count=cfg.plan.num_w_buffers,
         use_lookahead=cfg.plan.weight_lookahead,
         grid_rank=4,
+        prefetched_count=prefetched_count,
     )
-  weight_bref = pltpu.BufferedRef.input(
-      spec=block_specs.get_weight_spec(tile_k, dma_tile_n, is_w2=is_w2),
-      dtype_or_type=w_hbm_ref.weight.dtype,
-      buffer_count=cfg.plan.num_w_buffers,
-      use_lookahead=cfg.plan.weight_lookahead,
-      grid_rank=4,
+    if prefetched_count > 0:
+      # External prefetch owns both the VMEM ring buffer and DMA semaphores.
+      bref = dataclasses.replace(bref, sem_recvs=None)
+    return bref
+
+  scale_bref = None
+  if w_spec.has_scale:
+    assert w_hbm_ref.scale is not None
+    scale_bref = _bref(
+        block_specs.get_scale_spec(w_spec, tile_k, dma_tile_n, is_w2=is_w2),
+        w_hbm_ref.scale.dtype,
+    )
+  weight_bref = _bref(
+      block_specs.get_weight_spec(tile_k, dma_tile_n, is_w2=is_w2),
+      w_hbm_ref.weight.dtype,
   )
   bias_bref = None
   if w_spec.has_bias:
     assert w_hbm_ref.bias is not None
-    bias_bref = pltpu.BufferedRef.input(
-        spec=block_specs.get_bias_spec(w_spec, tile_k, dma_tile_n, is_w2=is_w2),
-        dtype_or_type=w_hbm_ref.bias.dtype,
-        buffer_count=cfg.plan.num_w_buffers,
-        use_lookahead=cfg.plan.weight_lookahead,
-        grid_rank=4,
+    bias_bref = _bref(
+        block_specs.get_bias_spec(w_spec, tile_k, dma_tile_n, is_w2=is_w2),
+        w_hbm_ref.bias.dtype,
     )
   global_scale_bref = None
   if w_spec.has_global_scale:
     assert w_hbm_ref.global_scale is not None
-    global_scale_bref = pltpu.BufferedRef.input(
-        spec=block_specs.get_global_scale_spec(dma_tile_n, is_w2=is_w2),
-        dtype_or_type=w_hbm_ref.global_scale.dtype,
-        buffer_count=cfg.plan.num_w_buffers,
-        use_lookahead=cfg.plan.weight_lookahead,
-        grid_rank=4,
+    global_scale_bref = _bref(
+        block_specs.get_global_scale_spec(dma_tile_n, is_w2=is_w2),
+        w_hbm_ref.global_scale.dtype,
     )
   if contiguous_fused:
     return data_ref.ContiguousFusedWeightRef(
@@ -1234,6 +1242,66 @@ def _make_weight_bref(
   if fuse_act:
     return data_ref.FusedWeightRef(gate=w_bref, up=w_bref)
   return w_bref
+
+
+def create_weight_brefs(
+    w_ref: data_ref.WeightRef[Any],
+    w2_ref: data_ref.WeightRef[Any] | None,
+    metadata_ref: metadata.MetadataRef[Any],
+    cfg: config.RoutingGmmConfig,
+    *,
+    w1_prefetched_count: int = 0,
+    w2_prefetched_count: int = 0,
+) -> tuple[
+    data_ref.WeightRef[pltpu.BufferedRef],
+    data_ref.WeightRef[pltpu.BufferedRef] | None,
+]:
+  """Creates weight `BufferedRef` trees for `w` and optional fused `w2`."""
+  block_specs = PipelineBlockSpecs(cfg, PipelineIndexMaps(metadata_ref, cfg))
+  w_bref = _make_weight_bref(
+      w_ref,
+      cfg.spec.w,
+      cfg.plan.tile_k,
+      cfg.plan.w_tile_n,
+      block_specs=block_specs,
+      cfg=cfg,
+      fuse_act=cfg.spec.is_fused_act,
+      contiguous_fused=cfg.contiguous_fused_w,
+      prefetched_count=w1_prefetched_count,
+  )
+  w2_bref = None
+  if cfg.spec.w2 is not None and w2_ref is not None:
+    assert cfg.plan.tile_k2 is not None
+    w2_bref = _make_weight_bref(
+        w2_ref,
+        cfg.spec.w2,
+        cfg.plan.tile_k2,
+        cfg.plan.tile_n,
+        block_specs=block_specs,
+        cfg=cfg,
+        is_w2=True,
+        prefetched_count=w2_prefetched_count,
+    )
+  return w_bref, w2_bref
+
+
+def weight_prefetch_out_types(
+    w: data_ref.WeightRef[Any],
+    w2: data_ref.WeightRef[Any] | None,
+    cfg: config.RoutingGmmConfig,
+) -> tuple[
+    tuple[data_ref.WeightRef[Any], data_ref.WeightRef[Any] | None],
+    tuple[data_ref.WeightRef[Any], data_ref.WeightRef[Any] | None],
+]:
+  """Returns `(vmem_types, sem_types)` PyTrees for external weight prefetch."""
+  w2_arg = w2 if cfg.plan.prefetch_w2 else None
+  brefs = create_weight_brefs(
+      w, w2_arg, metadata.MetadataRef.create_smem_types(cfg), cfg
+  )
+  is_bref = lambda x: isinstance(x, pltpu.BufferedRef)
+  vmem_types = jax.tree.map(lambda b: b.window_ref, brefs, is_leaf=is_bref)
+  sem_types = jax.tree.map(lambda b: b.sem_recvs, brefs, is_leaf=is_bref)
+  return vmem_types, sem_types
 
 
 def _make_index_bref(
@@ -1310,33 +1378,22 @@ class PipelineAllocs:
       in_hbm_ref: PipelineInputs[hijax.TransformedRef],
       metadata_ref: metadata.MetadataRef[hijax.TransformedRef],
       cfg: config.RoutingGmmConfig,
+      *,
+      w1_prefetched_count: int = 0,
+      w2_prefetched_count: int = 0,
   ) -> Self:
     """Creates BufferedRef allocations for all pipeline inputs and outputs."""
     pipeline_index_maps = PipelineIndexMaps(metadata_ref, cfg)
     pipeline_block_specs = PipelineBlockSpecs(cfg, pipeline_index_maps)
 
-    w_bref = _make_weight_bref(
+    w_bref, w2_bref = create_weight_brefs(
         in_hbm_ref.w,
-        cfg.spec.w,
-        cfg.plan.tile_k,
-        cfg.plan.w_tile_n,
-        block_specs=pipeline_block_specs,
-        cfg=cfg,
-        fuse_act=cfg.spec.is_fused_act,
-        contiguous_fused=cfg.contiguous_fused_w,
+        in_hbm_ref.w2,
+        metadata_ref,
+        cfg,
+        w1_prefetched_count=w1_prefetched_count,
+        w2_prefetched_count=w2_prefetched_count,
     )
-    w2_bref = None
-    if cfg.spec.w2 is not None:
-      assert in_hbm_ref.w2 is not None and cfg.plan.tile_k2 is not None
-      w2_bref = _make_weight_bref(
-          in_hbm_ref.w2,
-          cfg.spec.w2,
-          cfg.plan.tile_k2,
-          cfg.plan.tile_n,
-          block_specs=pipeline_block_specs,
-          cfg=cfg,
-          is_w2=True,
-      )
 
     x_bref = _get_buffered_ref(cfg.x).input(
         spec=pipeline_block_specs.get_x_spec(),
@@ -1419,6 +1476,33 @@ class PipelineAllocs:
     if scatter_ref is not None:
       out = out.bind_idx_ref(scatter_ref)
     return dataclasses.replace(self, inputs=inputs, out=out)
+
+  def bind_prefetched_weights(
+      self,
+      prefetched_w: tuple[Any, Any],
+  ) -> Self:
+    """Binds externally prefetched VMEM buffers and DMA semaphores."""
+    (w1_vmem, w2_vmem), (w1_sem, w2_sem) = prefetched_w
+    is_leaf = lambda x: x is None or isinstance(x, pltpu.BufferedRef)
+
+    def _bind(bref: Any, vmem_ref: Any, sem_ref: Any) -> Any:
+      if bref is None:
+        return None
+      return dataclasses.replace(
+          bref, window_ref=vmem_ref, sem_recvs=sem_ref, await_prefetch=True
+      )
+
+    w_bound = jax.tree.map(
+        _bind, self.inputs.w, w1_vmem, w1_sem, is_leaf=is_leaf
+    )
+    w2_bound = self.inputs.w2
+    if w2_vmem is not None:
+      w2_bound = jax.tree.map(
+          _bind, self.inputs.w2, w2_vmem, w2_sem, is_leaf=is_leaf
+      )
+    return dataclasses.replace(
+        self, inputs=dataclasses.replace(self.inputs, w=w_bound, w2=w2_bound)
+    )
 
   @property
   def all_tree(

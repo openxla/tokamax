@@ -159,6 +159,17 @@ class ExtendedTpuInfo:
     return self.vmem_capacity_bytes - self.vmem_reserved_bytes
 
   @property
+  def default_scoped_vmem_bytes(self) -> int:
+    """Default per-core scoped VMEM XLA reserves for standard ops."""
+    if self.generation < 5:
+      return self.vmem_capacity_bytes
+    if self.chip_version == pltpu.ChipVersion.TPU_V5E:
+      return self.vmem_capacity_bytes // 8
+    if self.generation in (5, 6):
+      return self.vmem_capacity_bytes // 4
+    return self.vmem_capacity_bytes // 2
+
+  @property
   def smem_budget_bytes(self) -> int:
     """SMEM bytes allocatable to a kernel without spilling sregs to HBM."""
     # XLA gives a custom call this fraction of SMEM by default
