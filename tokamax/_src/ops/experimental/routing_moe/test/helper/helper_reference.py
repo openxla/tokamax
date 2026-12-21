@@ -525,9 +525,14 @@ def _ragged_matmul(
     group_sizes: jax.Array,
 ) -> jax.Array:
   """Computes grouped x @ w + bias in float32."""
+  weight = w.weight
+  if weight.dtype != w.spec.dtype:
+    weight = jax.lax.bitcast_convert_type(weight, w.spec.dtype)
+    if weight.ndim > w.weight.ndim:
+      weight = weight.swapaxes(-1, -2).reshape(w.spec.shape)
   acc = jax.lax.ragged_dot(
       x,
-      _dequantize(w.weight, w.scale, x.dtype, w.global_scale),
+      _dequantize(weight, w.scale, x.dtype, w.global_scale),
       group_sizes,
       preferred_element_type=jnp.float32,
   )

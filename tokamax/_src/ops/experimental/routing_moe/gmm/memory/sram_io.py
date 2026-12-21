@@ -1143,25 +1143,37 @@ class PipelineInputs[T]:
         scatter_idx=map_memory_constraint(self.scatter_idx, idx_space),
     )
 
-  def transform_for_pipeline(self, cfg: config.RoutingGmmConfig) -> Self:
-    """Returns inputs with weights sliced for fused gate/up activation."""
-    if not cfg.spec.is_fused_act:
-      return self
+  def transform_for_pipeline(
+      self: "PipelineInputs[hijax.TransformedRef]",
+      cfg: config.RoutingGmmConfig,
+  ) -> "PipelineInputs[hijax.TransformedRef]":
+    """Bitcasts HBM weight refs and slices `w` for fused gate/up activation."""
     assert isinstance(self.w, data_ref.SingleWeightRef)
+    w = dataclasses.replace(
+        self.w, weight=self.w.weight.bitcast(cfg.spec.w.dtype)
+    )
+    w2 = self.w2
+    if w2 is not None:
+      assert isinstance(w2, data_ref.SingleWeightRef)
+      assert cfg.spec.w2 is not None
+      w2 = dataclasses.replace(w2, weight=w2.weight.bitcast(cfg.spec.w2.dtype))
+    inputs = dataclasses.replace(self, w=w, w2=w2)
+    if not cfg.spec.is_fused_act:
+      return inputs
     if cfg.contiguous_fused_w:
       w_fused = data_ref.ContiguousFusedWeightRef(
-          weight=self.w.weight,
-          scale=self.w.scale,
-          bias=self.w.bias,
-          global_scale=self.w.global_scale,
+          weight=w.weight,
+          scale=w.scale,
+          bias=w.bias,
+          global_scale=w.global_scale,
       )
-      return dataclasses.replace(self, w=w_fused)
+      return dataclasses.replace(inputs, w=w_fused)
     n = cfg.spec.w.out_size // 2
     w_fused = data_ref.FusedWeightRef(
-        gate=self.w,
-        up=jax.tree.map(lambda ref: ref.at[..., n:], self.w),
+        gate=w,
+        up=jax.tree.map(lambda ref: ref.at[..., n:], w),
     )
-    return dataclasses.replace(self, w=w_fused)
+    return dataclasses.replace(inputs, w=w_fused)
 
 
 def _make_weight_bref(
@@ -1193,7 +1205,7 @@ def _make_weight_bref(
     )
   weight_bref = pltpu.BufferedRef.input(
       spec=block_specs.get_weight_spec(tile_k, dma_tile_n, is_w2=is_w2),
-      dtype_or_type=w_hbm_ref.weight.dtype,
+      dtype_or_type=w_spec.dtype,
       buffer_count=cfg.plan.num_w_buffers,
       use_lookahead=cfg.plan.weight_lookahead,
       grid_rank=4,

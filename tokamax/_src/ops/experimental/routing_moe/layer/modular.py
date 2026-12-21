@@ -77,6 +77,7 @@ def _routing_moe_local(
     ep_shard_idx: jax.Array | None,
     *,
     cfg: config.RoutingMoEConfig,
+    logical_weight_dtype: jax.typing.DTypeLike | None = None,
 ) -> jax.Array:
   """MPMD MoE function that invokes io kernels and routing gmm."""
 
@@ -138,9 +139,15 @@ def _routing_moe_local(
   gmm_res = gmm.routing_gmm(
       x=x_compact,
       w=arg.SingleWeightWrapper.create(
-          w1, w1_scale, w1_bias, fused_gate_up=True
+          w1,
+          w1_scale,
+          w1_bias,
+          fused_gate_up=True,
+          logical_weight_dtype=logical_weight_dtype,
       ),
-      w2=arg.SingleWeightWrapper.create(w2, w2_scale, w2_bias),
+      w2=arg.SingleWeightWrapper.create(
+          w2, w2_scale, w2_bias, logical_weight_dtype=logical_weight_dtype
+      ),
       group_sizes=group_sizes,
       gather=arg.RoutingWrapper.create(topk_argsort_indices // topk),
       scatter=arg.RoutingWrapper.create(
@@ -198,6 +205,7 @@ def _routing_moe_local(
         "use_sp",
         "reduce_output",
         "plan",
+        "logical_weight_dtype",
     )
 )
 def routing_moe(
@@ -218,6 +226,8 @@ def routing_moe(
     reduce_output: bool = True,
     plan: moe_plan_lib.RoutingMoEPlan | None = None,
     ep_shard_idx: jax.Array | None = None,
+    *,
+    logical_weight_dtype: jax.typing.DTypeLike | None = None,
 ) -> jax.Array:
   """Route tokens in hidden_states into each expert based on routing.
 
@@ -227,9 +237,8 @@ def routing_moe(
     topk_indices: expert indices of selected experts [num_tokens, topk]
     w1: first moe weights [num_experts, hidden_size, intermediate_size * 2]
     w2: second moe weights [num_experts, intermediate_size, hidden_size]
-    w1_scale: optional w1 scale, `[num_experts, num_blocks, 1,
-      intermediate_size * 2]` or block-scaled `[num_experts, scale_rows,
-      intermediate_size * 2]`.
+    w1_scale: optional w1 scale, `[num_experts, num_blocks, 1, intermediate_size
+      * 2]` or block-scaled `[num_experts, scale_rows, intermediate_size * 2]`.
     w2_scale: optional w2 scale, `[num_experts, num_blocks, 1, hidden_size]` or
       block-scaled `[num_experts, scale_rows, hidden_size]`.
     w1_bias: optional bias of w1 [num_experts, 1, intermediate_size * 2]
@@ -242,6 +251,9 @@ def routing_moe(
     reduce_output: reduce output across devices.
     plan: optional MoE layer execution plan.
     ep_shard_idx: optional int32 [num_shards] that holds each ep_shard's index.
+    logical_weight_dtype: optional logical weight dtype to bitcast w1 and w2 to
+      inside the kernel without an HBM copy. Storage bitwidth must be an integer
+      multiple of logical bitwidth, with packed elements along axis 1.
 
   Returns:
     Output of moe operation. [num_tokens, hidden_size] if reduce_output=True,
@@ -269,9 +281,15 @@ def routing_moe(
       quant=None,
   )
   w1_spec = arg.SingleWeightWrapper.create(
-      w1, w1_scale, w1_bias, fused_gate_up=True
+      w1,
+      w1_scale,
+      w1_bias,
+      fused_gate_up=True,
+      logical_weight_dtype=logical_weight_dtype,
   ).spec
-  w2_spec = arg.SingleWeightWrapper.create(w2, w2_scale, w2_bias).spec
+  w2_spec = arg.SingleWeightWrapper.create(
+      w2, w2_scale, w2_bias, logical_weight_dtype=logical_weight_dtype
+  ).spec
   moe_spec = moe_spec_lib.RoutingMoESpec.create(
       x=x_spec,
       topk=topk_indices.shape[1],
@@ -296,6 +314,7 @@ def routing_moe(
       functools.partial(
           _routing_moe_local,
           cfg=cfg,
+          logical_weight_dtype=logical_weight_dtype,
       ),
       mesh=mesh,
       in_specs=(

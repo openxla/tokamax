@@ -821,6 +821,132 @@ class MoEAotUnitTest(parameterized.TestCase):
       )
     self.assertIn("tpu_custom_call", lowered.as_text("hlo"))
 
+  @parameterized.product(
+      mode=["modular", "monolithic"],
+      fuse_up_and_down=[True, False],
+  )
+  def test_routing_moe_weight_bitcast_aot(
+      self, mode: str, fuse_up_and_down: bool
+  ):
+    """Verifies logical_weight_dtype bitcasts carrier weights without a copy."""
+    (
+        mesh,
+        ep_sharding,
+        hidden_states,
+        topk_weights,
+        topk_indices,
+        w1_fp8,
+        w2_fp8,
+        w1_scale,
+        w2_scale,
+    ) = self._make_ep_aot_inputs(
+        topology_name="tpu7x=2x2x1",
+        local_num_tokens=64,
+        hidden=512,
+    )
+    w1_fp4 = jax.ShapeDtypeStruct(
+        w1_fp8.shape, jnp.float4_e2m1fn, sharding=w1_fp8.sharding
+    )
+    w2_fp4 = jax.ShapeDtypeStruct(
+        w2_fp8.shape, jnp.float4_e2m1fn, sharding=w2_fp8.sharding
+    )
+    w1_packed_int8 = jax.ShapeDtypeStruct(
+        (w1_fp8.shape[0], w1_fp8.shape[1] // 2, w1_fp8.shape[2]),
+        jnp.int8,
+        sharding=w1_fp8.sharding,
+    )
+    w2_packed_int8 = jax.ShapeDtypeStruct(
+        (w2_fp8.shape[0], w2_fp8.shape[1] // 2, w2_fp8.shape[2]),
+        jnp.int8,
+        sharding=w2_fp8.sharding,
+    )
+    gating_output = jax.ShapeDtypeStruct(
+        (hidden_states.shape[0], w1_fp4.shape[0]),
+        jnp.bfloat16,
+        sharding=ep_sharding,
+    )
+    plan = moe_plan_lib.RoutingMoEPlan(
+        gmm_plan=gmm_plan_lib.RoutingGmmPlan(
+            fuse_up_and_down=fuse_up_and_down,
+        )
+    )
+
+    def _lower(w1, w2, logical_weight_dtype):
+      if mode == "modular":
+        return modular.routing_moe.lower(
+            hidden_states,
+            topk_weights,
+            topk_indices,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            None,
+            None,
+            mesh=mesh,
+            activation="silu",
+            tp_axis=None,
+            ep_axis="ep",
+            use_sp=True,
+            plan=plan,
+            logical_weight_dtype=logical_weight_dtype,
+        )
+      return monolithic.gated_routing_moe.lower(
+          hidden_states,
+          gating_output,
+          w1,
+          w2,
+          w1_scale,
+          w2_scale,
+          None,
+          None,
+          topk=topk_indices.shape[-1],
+          renormalize=True,
+          mesh=mesh,
+          activation="silu",
+          scoring_fn="softmax",
+          tp_axis=None,
+          ep_axis="ep",
+          use_sp=True,
+          plan=plan,
+          logical_weight_dtype=logical_weight_dtype,
+      )
+
+    w1_int4 = jax.ShapeDtypeStruct(
+        w1_fp8.shape, jnp.int4, sharding=w1_fp8.sharding
+    )
+    w2_int4 = jax.ShapeDtypeStruct(
+        w2_fp8.shape, jnp.int4, sharding=w2_fp8.sharding
+    )
+    for w1_native, w2_native, native_dtype, forbidden in (
+        (w1_fp8, w2_fp8, jnp.float8_e4m3fn, "int4"),
+        (w1_fp4, w2_fp4, jnp.float4_e2m1fn, "int4"),
+        (w1_int4, w2_int4, jnp.int4, "f4e2m1fn"),
+    ):
+      baseline_hlo = _lower(w1_native, w2_native, None).as_text("hlo")
+      same_dtype_hlo = _lower(w1_native, w2_native, native_dtype).as_text("hlo")
+      self.assertEqual(same_dtype_hlo, baseline_hlo)
+      self.assertNotIn(forbidden, baseline_hlo)
+
+    for w1_carrier, w2_carrier, hlo_carrier in (
+        (w1_fp4, w2_fp4, "f4e2m1fn["),
+        (w1_packed_int8, w2_packed_int8, "s8["),
+    ):
+      hlo_text = _lower(w1_carrier, w2_carrier, jnp.int4).as_text("hlo")
+      self.assertIn("tpu_custom_call", hlo_text)
+      self.assertIn(hlo_carrier, hlo_text)
+      self.assertIn("int4", hlo_text)
+      bitcast_lines = [
+          line
+          for line in hlo_text.splitlines()
+          if "bitcast-convert(" in line
+          and ("f4e2m1fn" in line or "s4[" in line or "s8[" in line)
+      ]
+      self.assertEmpty(bitcast_lines, msg="\n".join(bitcast_lines))
+
+    with self.assertRaisesRegex(ValueError, "not validated"):
+      _lower(w1_fp4, w2_fp4, jnp.int8)
+
 
 if __name__ == "__main__":
   absltest.main()
