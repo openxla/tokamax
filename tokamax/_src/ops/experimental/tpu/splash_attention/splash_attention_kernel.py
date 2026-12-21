@@ -264,10 +264,8 @@ def _use_native_layout(
       and q.dtype == k.dtype == v.dtype == jnp.bfloat16
       and config.q_layout == config.k_layout == config.v_layout
       == QKVLayout.SEQ_MINOR
-      and config.max_logit_const == 0.0
+      and (config.max_logit_const is None or config.max_logit_const == 0.0)
       and config.use_base2_exp
-      and config.combine_log2_scale
-      and config.softmax_scale is not None
       and config.attn_logits_soft_cap is None
       and segment_ids is not None
       and mask_info.partial_mask_blocks is None
@@ -485,7 +483,12 @@ def flash_attention_kernel(
         else value
     ).astype(ref.dtype)
 
-  resident_q = q_ref[...] if native_layout else None
+  if native_layout:
+    resident_q = q_ref[...]
+    if config.use_base2_exp and config.softmax_scale is None:
+      resident_q = resident_q * LOG2E
+  else:
+    resident_q = None
 
   def kvmajor_body(kv_compute_index, has_partial_mask):
     # Keep P as [KV, Q] so V @ P accumulates directly into [D, Q].
@@ -495,29 +498,54 @@ def flash_attention_kernel(
         k_ref[:, window], resident_q, TN_DIM_NUMBERS,
         preferred_element_type=jnp.float32,
     )
-    logits *= jnp.float32(config.softmax_scale * LOG2E)
+    if config.softmax_scale is not None:
+      if config.use_base2_exp and config.combine_log2_scale:
+        logits *= jnp.float32(config.softmax_scale * LOG2E)
+      else:
+        logits *= jnp.float32(config.softmax_scale)
+        if config.use_base2_exp:
+          logits *= jnp.float32(LOG2E)
     if not config.segment_mask_on_partial_only or has_partial_mask:
       q_ids = (
           q_segment_ids_ref[:1, :]
-          if q_segment_ids_ref.shape[0] == 1
+          if q_segment_ids_ref.shape[0] <= NUM_SUBLANES
           else q_segment_ids_ref[:, :1].T
       )
       kv_ids = kv_segment_ids_ref[:1, window].T
       logits = jnp.where(kv_ids == q_ids, logits, mask_value)
-    probabilities = jnp.exp2(logits - max_logit_estimate)
-    current_l = jnp.sum(probabilities, axis=0, keepdims=True)
-    l_scratch_ref[...] += jnp.broadcast_to(current_l, l_scratch_ref.shape)
+    exp = jnp.exp2 if config.use_base2_exp else jnp.exp
+    if max_logit_estimate is None:
+      m_prev = m_scratch_ref[...]
+      l_prev = l_scratch_ref[...]
+      m_curr = jnp.max(logits, axis=0, keepdims=True)
+      m_next = jnp.maximum(m_prev, jnp.broadcast_to(m_curr, m_prev.shape))
+      probabilities = exp(logits - m_next[:1, :])
+      current_l = jnp.sum(probabilities, axis=0, keepdims=True)
+      alpha = exp(m_prev - m_next)
+      l_next = jnp.broadcast_to(current_l, l_prev.shape) + alpha * l_prev
+      m_scratch_ref[...], l_scratch_ref[...] = m_next, l_next
+    else:
+      probabilities = exp(logits - max_logit_estimate)
+      current_l = jnp.sum(probabilities, axis=0, keepdims=True)
+      l_scratch_ref[...] += jnp.broadcast_to(current_l, l_scratch_ref.shape)
+      alpha = None
     # The reference PV consumes FP32 P; do not introduce a BF16 cast here.
     values = v_ref[:, window]
     # Pad only the non-reducing PV dimension; keep stored values and gradients
     # at their original width while improving narrow-head MXU mapping.
-    pv_width = 120 if values.shape[0] == 72 else NUM_LANES
+    pv_width = (
+        120 if values.shape[0] == 72 else max(values.shape[0], NUM_LANES)
+    )
     values = jnp.pad(values, ((0, max(0, pv_width - values.shape[0])), (0, 0)))
     output_t = lax.dot_general(
         values, probabilities, NN_DIM_NUMBERS,
         preferred_element_type=jnp.float32,
     )
-    o_scratch_ref[...] += output_t[:v_ref.shape[0], :]
+    o_curr = output_t[:v_ref.shape[0], :]
+    if alpha is None:
+      o_scratch_ref[...] += o_curr
+    else:
+      o_scratch_ref[...] = alpha[:1, :] * o_scratch_ref[...] + o_curr
 
   def body(kv_compute_index, _, has_partial_mask=False):
     if native_layout:
@@ -996,16 +1024,28 @@ def _splash_attention_forward(
     )
     in_specs += [q_spec, kv_spec]
   elif segment_ids is not None:
-    in_specs += [
-        pl.BlockSpec((bq, NUM_LANES), q_segment_ids_index_map),
-        pl.BlockSpec((NUM_SUBLANES, bkv), kv_segment_ids_index_map),
-    ]
-    q_segment_ids = jax.lax.broadcast_in_dim(
-        segment_ids.q, (q_seq_len, NUM_LANES), (0,)
-    )
-    kv_segment_ids = jax.lax.broadcast_in_dim(
-        segment_ids.kv, (NUM_SUBLANES, kv_seq_len), (1,)
-    )
+    if native_layout:
+      in_specs += [
+          pl.BlockSpec((NUM_SUBLANES, bq), unravel(lambda h, i, j: (0, i))),
+          pl.BlockSpec((NUM_SUBLANES, bkv), kv_segment_ids_index_map),
+      ]
+      q_segment_ids = jax.lax.broadcast_in_dim(
+          segment_ids.q, (NUM_SUBLANES, q_seq_len), (1,)
+      )
+      kv_segment_ids = jax.lax.broadcast_in_dim(
+          segment_ids.kv, (NUM_SUBLANES, kv_seq_len), (1,)
+      )
+    else:
+      in_specs += [
+          pl.BlockSpec((bq, NUM_LANES), q_segment_ids_index_map),
+          pl.BlockSpec((NUM_SUBLANES, bkv), kv_segment_ids_index_map),
+      ]
+      q_segment_ids = jax.lax.broadcast_in_dim(
+          segment_ids.q, (q_seq_len, NUM_LANES), (0,)
+      )
+      kv_segment_ids = jax.lax.broadcast_in_dim(
+          segment_ids.kv, (NUM_SUBLANES, kv_seq_len), (1,)
+      )
   else:
     in_specs += [None, None]
     q_segment_ids = kv_segment_ids = None
