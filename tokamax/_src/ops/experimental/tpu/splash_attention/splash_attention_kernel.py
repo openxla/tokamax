@@ -870,6 +870,9 @@ def _splash_attention_forward(
     mask_info, bounds_start, bounds_end = _prune_full_mask_by_segments(
         segment_ids.q, segment_ids.kv, bq, bkv
     )
+    # Full tiles (kind == 2) are guaranteed to share a single segment ID across
+    # all Q and KV tokens, so segment masking is only needed on partial tiles.
+    config = dataclasses.replace(config, segment_mask_on_partial_only=True)
   else:
     bounds_start, bounds_end = mask_info_lib.find_bounds(mask_info.active_rows)
 
