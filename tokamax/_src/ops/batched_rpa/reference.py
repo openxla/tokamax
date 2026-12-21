@@ -189,6 +189,9 @@ def _compute_single_token(
     mask = mask & (k_positions <= token_pos)
   if sliding_window is not None:
     mask = mask & (k_positions > token_pos - sliding_window)
+    if not use_causal_mask:
+      # Non-causal sliding windows are symmetric: |q - k| < sliding_window.
+      mask = mask & (k_positions < token_pos + sliding_window)
 
   scores = jnp.where(mask[None, :], scores, -1e30)
   if attention_sink is not None:
