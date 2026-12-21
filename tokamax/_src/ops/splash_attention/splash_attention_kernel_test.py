@@ -1790,6 +1790,199 @@ class SplashAttentionTest(test_utils.SplashAttentionTestCase):
     with self.assertRaisesRegex(ValueError, "CausalMask"):
       splash.make_splash_mha_single_device(local, config=config)
 
+  @parameterized.product(
+      # (block, block_kv_compute, sliding window); the window's left side is
+      # window - 1 <= block, as in sliding-window causal attention.
+      tiling=(
+          (512, 256, 512),
+          (512, 256, 300),
+          (1024, 512, 1024),
+          (1024, 512, 700),
+      ),
+      use_segments=(False, True),
+      # (q heads, kv heads): MHA and GQA.
+      heads=((2, 2), (4, 2)),
+      standalone_local=(False, True),
+  )
+  def test_local_band_skip_bit_exact(
+      self, tiling, use_segments, heads, standalone_local
+  ):
+    """Aligned local band skip is bit-identical to the unskipped kernel."""
+    block, block_kv_compute, window = tiling
+    num_q_heads, num_kv_heads = heads
+    seq_len, head_dim = 4 * block, 128
+    k1, k2, k3, k4 = random.split(random.key(3), 4)
+    q_shape = (num_q_heads, seq_len, head_dim)
+    kv_shape = (num_kv_heads, seq_len, head_dim)
+    q = (random.normal(k1, q_shape) * 0.5).astype(jnp.bfloat16)
+    k = (random.normal(k2, kv_shape) * 0.5).astype(jnp.bfloat16)
+    v = (random.normal(k3, kv_shape) * 0.5).astype(jnp.bfloat16)
+    do = (random.normal(k4, q_shape) * 0.5).astype(jnp.bfloat16)
+    segment_ids = None
+    if use_segments:
+      # Document boundaries inside q blocks and inside compute tiles.
+      seg = jnp.searchsorted(
+          jnp.array([block // 2 + 100, 2 * block + 300]),
+          jnp.arange(seq_len),
+          side="right",
+      ).astype(jnp.int32)
+      segment_ids = splash.SegmentIds(q=seg, kv=seg)
+    if standalone_local:
+      mask = mask_lib.LocalMask(
+          shape=(seq_len, seq_len), window_size=(window - 1, 0), offset=0
+      )
+    else:
+      mask = mask_lib.CausalMask(shape=(seq_len, seq_len)) & mask_lib.LocalMask(
+          shape=(seq_len, seq_len), window_size=(window - 1, window), offset=0
+      )
+
+    config = splash.SplashConfig(
+        block_q=block,
+        block_kv=block,
+        block_kv_compute=block_kv_compute,
+        block_q_dkv=block,
+        block_kv_dkv=block,
+        block_kv_dkv_compute=block,
+        use_fused_bwd_kernel=True,
+        use_base2_exp=True,
+        interpret=self.INTERPRET,
+    )
+
+    attn = splash.make_splash_mha_single_device(mask, config=config)
+    self.assertTrue(attn.kwargs["local_band_skip"])
+
+    def build(local_band_skip):
+      def fwd_and_bwd(q, k, v, do):
+        out, vjp = jax.vjp(
+            lambda q_, k_, v_: attn(
+                q_,
+                k_,
+                v_,
+                segment_ids=segment_ids,
+                local_band_skip=local_band_skip,
+            ),
+            q,
+            k,
+            v,
+        )
+        return out, *vjp(do)
+
+      return jax.jit(fwd_and_bwd)
+
+    def num_dots(jaxpr):
+      n = 0
+      for e in jaxpr.eqns:
+        n += e.primitive.name == "dot_general"
+        for p in e.params.values():
+          for sub in p if isinstance(p, (tuple, list)) else (p,):
+            sub = getattr(sub, "jaxpr", sub)
+            if hasattr(sub, "eqns"):
+              n += num_dots(sub)
+      return n
+
+    ref_fn, opt_fn = build(False), build(True)
+    # The band path splits the partial blocks' tiles into sub-tile dots, so
+    # its forward kernel has more dots than the unskipped one.
+    self.assertGreater(
+        num_dots(jax.make_jaxpr(opt_fn)(q, k, v, do).jaxpr),
+        num_dots(jax.make_jaxpr(ref_fn)(q, k, v, do).jaxpr),
+    )
+    for name, r, o in zip(
+        ("out", "dq", "dk", "dv"), ref_fn(q, k, v, do), opt_fn(q, k, v, do)
+    ):
+      with self.subTest(name):
+        np.testing.assert_array_equal(np.asarray(o), np.asarray(r))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="window_wider_than_block",
+          left=640,
+          right=641,
+          local_offset=0,
+          block_kv=512,
+          with_causal=True,
+      ),
+      dict(
+          testcase_name="local_offset",
+          left=255,
+          right=256,
+          local_offset=128,
+          block_kv=512,
+          with_causal=True,
+      ),
+      dict(
+          testcase_name="block_q_ne_block_kv",
+          left=511,
+          right=512,
+          local_offset=0,
+          block_kv=1024,
+          with_causal=True,
+      ),
+      dict(
+          testcase_name="non_causal_local",
+          left=255,
+          right=1,
+          local_offset=0,
+          block_kv=512,
+          with_causal=False,
+      ),
+  )
+  def test_local_band_skip_unaligned_window_unchanged(
+      self, left, right, local_offset, block_kv, with_causal
+  ):
+    """Unaligned or non-causal local masks do not enable local band skip."""
+    block_q, block_kv_compute = 512, 256
+    num_q_heads, num_kv_heads, seq_len, head_dim = 4, 2, 4096, 128
+    k1, k2, k3, k4 = random.split(random.key(5), 4)
+    q_shape = (num_q_heads, seq_len, head_dim)
+    kv_shape = (num_kv_heads, seq_len, head_dim)
+    q = (random.normal(k1, q_shape) * 0.5).astype(jnp.bfloat16)
+    k = (random.normal(k2, kv_shape) * 0.5).astype(jnp.bfloat16)
+    v = (random.normal(k3, kv_shape) * 0.5).astype(jnp.bfloat16)
+    do = (random.normal(k4, q_shape) * 0.5).astype(jnp.bfloat16)
+    local = mask_lib.LocalMask(
+        shape=(seq_len, seq_len),
+        window_size=(left, right),
+        offset=local_offset,
+    )
+    mask = (
+        mask_lib.CausalMask(shape=(seq_len, seq_len)) & local
+        if with_causal
+        else local
+    )
+
+    config = splash.SplashConfig(
+        block_q=block_q,
+        block_kv=block_kv,
+        block_kv_compute=block_kv_compute,
+        block_q_dkv=block_q,
+        block_kv_dkv=block_kv,
+        block_kv_dkv_compute=block_kv,
+        use_fused_bwd_kernel=True,
+        use_base2_exp=True,
+        interpret=self.INTERPRET,
+    )
+
+    attn = splash.make_splash_mha_single_device(mask, config=config)
+    self.assertFalse(attn.kwargs["local_band_skip"])
+
+    @jax.jit
+    def fwd_and_bwd(q, k, v, do):
+      out, vjp = jax.vjp(attn, q, k, v)
+      return out, *vjp(do)
+
+    out_and_grads = fwd_and_bwd(q, k, v, do)
+    dense = jnp.asarray(mask[:, :])
+    ref_attn = functools.partial(
+        base.attention_reference, mask=dense, is_mqa=False
+    )
+    f32 = lambda x: x.astype(jnp.float32)
+    exp_out, exp_vjp = jax.vjp(ref_attn, f32(q), f32(k), f32(v))
+    expected = (exp_out, *exp_vjp(f32(do)))
+    for name, e, o in zip(("out", "dq", "dk", "dv"), expected, out_and_grads):
+      with self.subTest(f"{name}_vs_reference"):
+        self.assertLess(_rel_l2(f32(o), e), 2e-2)
+
 
 def _rel_l2(x: jax.Array, y: jax.Array) -> float:
   """Relative L2 error ‖x - y‖ / ‖y‖."""
