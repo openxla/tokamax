@@ -18,8 +18,17 @@
 
 import dataclasses
 from functools import partial  # pylint: disable=g-importing-member
+import os
 import pprint
 from typing import Any, Callable
+
+# Lock TPU to full frequency (DVFS P-state 7) before JAX/libtpu initializes,
+# unless the caller explicitly specifies xla_tpu_dvfs_p_state.
+_libtpu_init_args = os.environ.get("LIBTPU_INIT_ARGS", "")
+if "xla_tpu_dvfs_p_state" not in _libtpu_init_args:
+  os.environ["LIBTPU_INIT_ARGS"] = (
+      f"{_libtpu_init_args} --xla_tpu_dvfs_p_state=7".strip()
+  )
 
 from absl import app
 from absl import flags
@@ -57,6 +66,17 @@ flags.DEFINE_enum(
     "none",
     ["none", "mixed_256k"],
     "Segment IDs mode: none or mixed_256k.",
+)
+flags.DEFINE_enum(
+    "layout",
+    "all",
+    ["all", "head_dim_minor", "seq_minor"],
+    "QKV layout filter for tuning.",
+)
+flags.DEFINE_string(
+    "tiles",
+    "256,512,1024,2048,4096,8192",
+    "Comma-separated tile sizes to sweep for block_q/block_kv/block_kv_compute.",
 )
 
 
@@ -236,8 +256,13 @@ def run_benchmark(
 
   attention_fn = partial(attention_fn, mask=mask, mode=mode)
 
-  tiles = [256, 512, 1024, 2048, 4096, 8192]
-  layouts = [QKVLayout.HEAD_DIM_MINOR, QKVLayout.SEQ_MINOR]
+  tiles = [int(t) for t in flags.FLAGS.tiles.split(",") if t.strip()]
+  if flags.FLAGS.layout == "head_dim_minor":
+    layouts = [QKVLayout.HEAD_DIM_MINOR]
+  elif flags.FLAGS.layout == "seq_minor":
+    layouts = [QKVLayout.SEQ_MINOR]
+  else:
+    layouts = [QKVLayout.HEAD_DIM_MINOR, QKVLayout.SEQ_MINOR]
   hyperparams = {
       "block_q": tiles,
       "block_kv": tiles,
