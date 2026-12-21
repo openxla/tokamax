@@ -25,6 +25,10 @@ from tokamax._src.ops.experimental.jagged_hstu.pallas_mosaic_tpu import Config a
 from tokamax._src.ops.experimental.jagged_hstu.pallas_mosaic_tpu import PallasMosaicTpuJaggedHstuAttention as JaggedHstuAttention
 from tokamax._src.ops.experimental.lightning_indexer_training.training_pallas_mosaic_tpu import Config as LightningIndexerScoresConfig
 from tokamax._src.ops.experimental.lightning_indexer_training.training_pallas_mosaic_tpu import PallasMosaicTpuLightningIndexerScores as LightningIndexerScores
+from tokamax._src.ops.experimental.mhc_lite.api import mhc_lite_post as mhc_lite_post
+from tokamax._src.ops.experimental.mhc_lite.api import mhc_lite_pre as mhc_lite_pre
+from tokamax._src.ops.experimental.mhc_lite.common import MhcKernelConfig as MhcLiteKernelConfig
+from tokamax._src.ops.experimental.mhc_lite.common import MhcWeights as MhcLiteWeights
 from tokamax._src.ops.experimental.mla.pallas_mosaic_tpu import Config as MultiHeadLatentAttentionConfig
 from tokamax._src.ops.experimental.mla.pallas_mosaic_tpu import PallasTpuMultiHeadLatentAttention as MultiHeadLatentAttention
 from tokamax._src.ops.experimental.mla_swa.pallas_mosaic_tpu import Config as MlaSwaConfig
@@ -47,6 +51,8 @@ __all__ = (
     "JaggedHstuAttentionConfig",
     "LightningIndexerScores",
     "LightningIndexerScoresConfig",
+    "MhcLiteKernelConfig",
+    "MhcLiteWeights",
     "MlaSwa",
     "MlaSwaConfig",
     "MuirAttention",
@@ -55,4 +61,6 @@ __all__ = (
     "MultiHeadLatentAttentionConfig",
     "RoutingMoe",
     "RoutingMoeConfig",
+    "mhc_lite_post",
+    "mhc_lite_pre",
 )
