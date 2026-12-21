@@ -435,10 +435,7 @@ def flash_attention_kernel(
   if block_mask_ref is not None:
     kind = _block_mask_value(block_mask_ref, grid_idx, h, pl.num_programs(0))
     should_not_mask = kind != 1
-    if block_mask_ref.ndim == 2:
-      # A union tile can be inactive for this head group. Initialization and
-      # output stores still follow the shared grid's row boundaries.
-      should_run = kind != 0
+    should_run = kind != 0
     should_initialize = bounds_start_ref[grid_idx].astype(jnp.bool_)
     should_write = bounds_end_ref[grid_idx].astype(jnp.bool_)
     j = active_cols_ref[grid_idx].astype(jnp.int32)
@@ -711,6 +708,96 @@ def _bytes(x: jax.Array | jax.ShapeDtypeStruct | None) -> int:
   return math.ceil(math.prod(x.shape) * info(x.dtype).bits / 8)
 
 
+def _downcast_smem_array(arr: jax.Array, max_value: int) -> jax.Array:
+  if max_value <= np.iinfo(np.int8).max:
+    return arr.astype(jnp.int8)
+  if max_value <= np.iinfo(np.int16).max:
+    return arr.astype(jnp.int16)
+  return arr.astype(jnp.int32)
+
+
+def _prune_full_mask_by_segments(
+    q_seg: jax.Array,
+    kv_seg: jax.Array,
+    bq: int,
+    bkv: int,
+) -> tuple[MaskInfo, jax.Array, jax.Array]:
+  """Builds a dynamic sparse MaskInfo skipping disjoint (q_blk, kv_blk) pairs."""
+  q_blocks = q_seg.shape[0] // bq
+  kv_blocks = kv_seg.shape[0] // bkv
+  q_tiled = q_seg.reshape(q_blocks, bq)
+  kv_tiled = kv_seg.reshape(kv_blocks, bkv)
+
+  q_min = jnp.min(q_tiled, axis=1)
+  q_max = jnp.max(q_tiled, axis=1)
+  kv_min = jnp.min(kv_tiled, axis=1)
+  kv_max = jnp.max(kv_tiled, axis=1)
+
+  # Treat segment_id == 0 separately from non-zero IDs so trailing zero-padded
+  # KV blocks (e.g., [469, ..., 0]) do not inflate [min, max] to [0, 469],
+  # while still matching 0 == 0 whenever both blocks contain 0.
+  i32_max = jnp.int32(np.iinfo(np.int32).max)
+  i32_min = jnp.int32(np.iinfo(np.int32).min)
+  q_nz_min = jnp.min(jnp.where(q_tiled != 0, q_tiled, i32_max), axis=1)
+  q_nz_max = jnp.max(jnp.where(q_tiled != 0, q_tiled, i32_min), axis=1)
+  kv_nz_min = jnp.min(jnp.where(kv_tiled != 0, kv_tiled, i32_max), axis=1)
+  kv_nz_max = jnp.max(jnp.where(kv_tiled != 0, kv_tiled, i32_min), axis=1)
+  q_has_zero = jnp.any(q_tiled == 0, axis=1)
+  kv_has_zero = jnp.any(kv_tiled == 0, axis=1)
+
+  # Conservative interval overlap: zero false negatives for any int32 segment IDs.
+  nz_overlap = (q_nz_min[:, None] <= kv_nz_max[None, :]) & (
+      kv_nz_min[None, :] <= q_nz_max[:, None]
+  )
+  overlap = nz_overlap | (q_has_zero[:, None] & kv_has_zero[None, :])
+  full_same = (
+      (q_min[:, None] == q_max[:, None])
+      & (kv_min[None, :] == kv_max[None, :])
+      & (q_min[:, None] == kv_min[None, :])
+  )
+  # 0 = disjoint, 1 = partial overlap, 2 = entire tile shares one segment ID.
+  block_mask_2d = jnp.where(full_same, 2, jnp.where(overlap, 1, 0)).astype(
+      jnp.int32
+  )
+
+  active_mask = block_mask_2d > 0
+  # Keep a kind=0 sentinel on col 0 for completely unmatched Q rows so init/end
+  # write clean zeros to HBM without running the compute body.
+  empty_rows = ~jnp.any(active_mask, axis=1)
+  first_col = jnp.arange(kv_blocks, dtype=jnp.int32) == 0
+  visit_mask = active_mask | (empty_rows[:, None] & first_col[None, :])
+
+  max_blocks = q_blocks * kv_blocks
+  num_active_blocks = jnp.sum(visit_mask, dtype=jnp.int32)[None]
+  active_indices = jnp.argwhere(visit_mask, size=max_blocks, fill_value=-1)
+  raw_rows = active_indices[:, 0].astype(jnp.int32)
+  raw_cols = active_indices[:, 1].astype(jnp.int32)
+  valid = jnp.arange(max_blocks, dtype=jnp.int32) < num_active_blocks[0]
+
+  # Compute row boundaries on -1-padded raw_rows so the final active entry
+  # always gets bounds_end=1 even if it belongs to Q row 0.
+  bounds_start, bounds_end = mask_info_lib.find_bounds(raw_rows)
+
+  active_rows = jnp.where(valid, raw_rows, 0)
+  active_cols = jnp.where(valid, raw_cols, 0)
+  block_mask = jnp.where(valid, block_mask_2d[active_rows, active_cols], 0)
+
+  pruned_mask_info = MaskInfo(
+      mask_next=None,
+      active_rows=_downcast_smem_array(active_rows, max(q_blocks - 1, 0)),
+      active_cols=_downcast_smem_array(active_cols, max(kv_blocks - 1, 0)),
+      block_mask=block_mask.astype(jnp.int8),
+      num_active_blocks=num_active_blocks,
+      partial_mask_blocks=None,
+      q_sequence=None,
+  )
+  return (
+      pruned_mask_info,
+      bounds_start.astype(jnp.int8),
+      bounds_end.astype(jnp.int8),
+  )
+
+
 def _splash_attention_forward(
     mask_info: MaskInfo,
     q: jax.Array,
@@ -742,7 +829,21 @@ def _splash_attention_forward(
   bkv_compute = config.block_kv_compute
   fuse_reciprocal = config.fuse_reciprocal or not save_residuals
   save_max_logits = save_max_logits or not fuse_reciprocal
-  bounds_start, bounds_end = mask_info_lib.find_bounds(mask_info.active_rows)
+
+  # Dynamically prune disjoint (q_blk, kv_blk) pairs when using FullMask + 1D segment_ids.
+  if (
+      segment_ids is not None
+      and segment_ids.q.ndim == 1
+      and mask_info.active_rows is None
+      and mask_info.block_mask is None
+      and mask_info.partial_mask_blocks is None
+      and mask_function is None
+  ):
+    mask_info, bounds_start, bounds_end = _prune_full_mask_by_segments(
+        segment_ids.q, segment_ids.kv, bq, bkv
+    )
+  else:
+    bounds_start, bounds_end = mask_info_lib.find_bounds(mask_info.active_rows)
 
   if is_mqa:
     expected_kv_rank = 2
