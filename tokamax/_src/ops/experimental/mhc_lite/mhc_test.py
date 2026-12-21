@@ -759,6 +759,72 @@ class TestMhcAutotuningAndHeuristics(parameterized.TestCase):
           err_msg=f"Weight gradient leaf {i} mismatch",
       )
 
+  def test_post_and_pre_vmem_fallback(self):
+    """Verifies fused post_and_pre falls back to separate post+pre under tight VMEM."""
+    x, weights, permutations, _ = _make_kernel_inputs(
+        batch=1, sequence=256, streams=4, embedding=256
+    )
+    cotangent = jax.random.normal(
+        jax.random.PRNGKey(101), x.shape, dtype=x.dtype
+    )
+    tight_cfg = mhc_common.MhcKernelConfig(
+        vmem_limit_bytes=2 * 1024 * 1024, interpret=_interpret()
+    )
+    ref_cfg = mhc_common.MhcKernelConfig(interpret=_interpret())
+
+    def _run_pap(impl, cfg):
+      def _fn(x_in, w_in):
+        li1, ctx1 = mhc_api.mhc_lite_pre(
+            x_in, w_in, permutations, config=cfg, implementation=impl
+        )
+        li2, ctx2 = mhc_api.mhc_lite_post_and_pre(
+            li1, ctx1, w_in, permutations, config=cfg, implementation=impl
+        )
+        return mhc_api.mhc_lite_post(li2, ctx2, config=cfg)
+
+      out, vjp_fn = jax.vjp(_fn, x, weights)
+      dx, dw = vjp_fn(cotangent)
+      return out, dx, dw
+
+    actual_out, actual_dx, actual_dw = _run_pap("mosaic_tpu", tight_cfg)
+    fused_out, _, _ = _run_pap("mosaic_tpu", ref_cfg)
+    expected_out, expected_dx, expected_dw = _run_pap("xla", ref_cfg)
+    np.testing.assert_allclose(
+        np.asarray(actual_out, np.float32),
+        np.asarray(fused_out, np.float32),
+        rtol=5e-2,
+        atol=5e-2,
+    )
+    np.testing.assert_allclose(
+        np.asarray(actual_out, np.float32),
+        np.asarray(expected_out, np.float32),
+        rtol=5e-2,
+        atol=1.5e-1,
+    )
+    np.testing.assert_allclose(
+        np.asarray(actual_dx, np.float32),
+        np.asarray(expected_dx, np.float32),
+        rtol=5e-2,
+        atol=5e-2 * float(np.max(np.abs(np.asarray(expected_dx, np.float32))))
+        + 1e-5,
+    )
+    for i, (a_g, r_g) in enumerate(
+        zip(
+            jax.tree.leaves(actual_dw),
+            jax.tree.leaves(expected_dw),
+            strict=True,
+        )
+    ):
+      a_np = np.asarray(a_g, np.float32)
+      r_np = np.asarray(r_g, np.float32)
+      np.testing.assert_allclose(
+          a_np,
+          r_np,
+          rtol=5e-2,
+          atol=5e-2 * float(np.max(np.abs(r_np))) + 1e-5,
+          err_msg=f"post_and_pre fallback weight grad leaf {i} mismatch",
+      )
+
 
 if __name__ == "__main__":
   absltest.main()
