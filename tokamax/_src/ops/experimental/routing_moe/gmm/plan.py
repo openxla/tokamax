@@ -223,7 +223,8 @@ def _resolve_prefetched_x(
   x, gather = spec.x, spec.gather
   has_local_gather = gather is not None and gather.remote_axis is None
   can_prefetch_x = (
-      has_local_gather
+      tpu_info.num_cores == 1
+      and has_local_gather
       and smem_indices
       and not isinstance(x.quant, tensor_spec.LaneStridedQuantSpec)
       and x.row_size > 0
@@ -232,8 +233,9 @@ def _resolve_prefetched_x(
   if plan.prefetched_x is not None:
     if plan.prefetched_x and not can_prefetch_x:
       raise ValueError(
-          "prefetched_x=True requires local gather, smem_indices=True,"
-          " non-empty x without LaneStrided quantization, and untiled K."
+          "prefetched_x=True requires single-core TPU, local gather,"
+          " smem_indices=True, non-empty x without LaneStrided quantization,"
+          " and untiled K."
       )
     return plan.prefetched_x
   return can_prefetch_x and x.row_size <= 2 * tpu_info.num_sublanes

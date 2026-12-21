@@ -745,14 +745,15 @@ class RoutingGmmConfig:
           "smem_indices=True requires gather or scatter and size_out_m > 0."
       )
     if self.plan.prefetched_x and (
-        self.x.mode != RoutingMode.LOCAL
+        self.tpu_info.num_cores != 1
+        or self.x.mode != RoutingMode.LOCAL
         or self.x.memory_space != pltpu.VMEM
         or not self.plan.smem_indices
         or self.spec.x.row_size <= 0
     ):
       raise ValueError(
-          "prefetched_x=True requires LOCAL input routing in VMEM,"
-          " smem_indices=True, and size_m > 0."
+          "prefetched_x=True requires single-core TPU, LOCAL input routing in"
+          " VMEM, smem_indices=True, and size_m > 0."
       )
     if self.defer_out_to_stash:
       if self.plan.num_stash_buffers is None or self.plan.num_stash_buffers < 2:
@@ -820,11 +821,14 @@ class RoutingGmmConfig:
   def metadata_kernel_name(self) -> str:
     """Kernel name for the standalone tile-metadata helper kernel."""
     walk = "live" if self.plan.live_group_walk else "sorted"
-    return (
+    name = (
         f"routing_gmm_metadata-{walk}"
         f"-g{self.spec.size_local_groups}-m{self.spec.size_out_m}"
         f"-tm{self.plan.tile_m}"
     )
+    if self.plan.prefetched_x:
+      name += "-prefetch_x"
+    return name
 
   @property
   def kernel_name(self) -> str:

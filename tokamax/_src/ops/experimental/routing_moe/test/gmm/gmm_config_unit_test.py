@@ -848,10 +848,22 @@ class PrefetchedXConfigTest(parameterized.TestCase):
     vmem_cfg = _make_config(8, gmm_plan.RoutingGmmPlan(prefetched_x=True))
     self.assertEqual(vmem_cfg.x.mode, gmm_config.RoutingMode.LOCAL)
     self.assertEqual(vmem_cfg.x.memory_space, pltpu.VMEM)
+    self.assertEndsWith(vmem_cfg.metadata_kernel_name, "-prefetch_x")
 
     local_cfg = _make_config(8, gmm_plan.RoutingGmmPlan(prefetched_x=False))
     self.assertEqual(local_cfg.x.mode, gmm_config.RoutingMode.LOCAL)
     self.assertEqual(local_cfg.x.memory_space, pltpu.HBM)
+    self.assertNotEndsWith(local_cfg.metadata_kernel_name, "-prefetch_x")
+
+  def test_prefetched_x_rejects_megacore_in_post_init(self):
+    cfg = _make_config(
+        8, gmm_plan.RoutingGmmPlan(prefetched_x=True), quantize_w=False
+    )
+    v5p = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V5P, num_cores=2
+    )
+    with self.assertRaisesRegex(ValueError, "single-core TPU"):
+      dataclasses.replace(cfg, tpu_info=v5p)
 
 
 class IndexWindowTest(parameterized.TestCase):
