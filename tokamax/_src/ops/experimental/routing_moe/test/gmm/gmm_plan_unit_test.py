@@ -180,6 +180,8 @@ def _make_spec(
       fuse_act="silu" if with_down else None,
       size_ep=ep_size if remote_scatter else 1,
       size_row_group=routed_rows if row_group else 0,
+      rotation=None,
+      w2_rotation=None,
   )
 
 
@@ -1772,6 +1774,54 @@ class VmemEstimateTest(parameterized.TestCase):
     )
     self.assertEqual(estimate(True) - estimate(False), expected)
 
+  def test_vmem_estimate_block_scaled_fp4_uses_lhs_dtype(self):
+    if not block_scaled.is_available():
+      self.skipTest("Block-scaled matmul is not available in this build.")
+    k, tile_m, num_w_buffers = 2048, 64, 2
+    base = _make_spec(8, with_down=False, size_k=k)
+    w = dataclasses.replace(
+        base.w,
+        dtype=jnp.dtype(jnp.float4_e2m1fn),
+        quant=spec.BlockScaledQuantSpec(scale_rows=64),
+    )
+
+    def estimate(lhs_dtype: jax.typing.DTypeLike) -> int:
+      return gmm_plan._vmem_estimate(
+          x=base.x,
+          w=w,
+          w2=None,
+          matmul_dtype=jnp.dtype(lhs_dtype),
+          acc_dtype=jnp.dtype(jnp.float32),
+          out_dtype=jnp.dtype(jnp.bfloat16),
+          out_quant=None,
+          tile_m=tile_m,
+          tile_k=k,
+          tile_n=w.out_size,
+          num_xo_buffers=2,
+          num_w_buffers=num_w_buffers,
+          tpu_info=extended_tpu_info.ExtendedTpuInfo.from_chip(
+              pltpu.ChipVersion.TPU_8T
+          ),
+      )
+
+    # At k=2048, kernel_scale_rows differs (128 for FP8 vs 64 for FP4), so the
+    # exact delta verifies LHS quant bytes plus both weight and activation
+    # scale VMEM terms.
+    def scale_and_lhs_bytes(lhs_dtype: jax.typing.DTypeLike) -> int:
+      return (
+          tile_m * k * jax.dtypes.itemsize_bits(lhs_dtype) // 8
+          + num_w_buffers
+          * block_scaled.kernel_scale_rows(k, dtype=lhs_dtype)
+          * w.out_size
+          + block_scaled.activation_scale_vmem_bytes(tile_m, k, lhs_dtype)
+      )
+
+    self.assertEqual(
+        estimate(jnp.float8_e4m3fn) - estimate(jnp.float4_e2m1fn),
+        scale_and_lhs_bytes(jnp.float8_e4m3fn)
+        - scale_and_lhs_bytes(jnp.float4_e2m1fn),
+    )
+
 
 class E4m3SubchannelPlanTest(parameterized.TestCase):
   """Checks the planner for e4m3 block scales (nvfp4) with a global scale."""
@@ -2597,6 +2647,78 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
         tpu_info=tpu_info,
     )
     self.assertEqual(actual, jnp.dtype(expected))
+
+  def test_preferred_matmul_x_dtype_block_scaled_fp4_requires_explicit(self):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
+    w = self._make_w(jnp.float4_e2m1fn, _BLOCK_SCALED)
+    with self.assertRaisesRegex(ValueError, "explicit matmul_dtype"):
+      gmm_plan.preferred_matmul_x_dtype(
+          None, x_dtype=jnp.bfloat16, w=w, tpu_info=tpu_info
+      )
+    self.assertEqual(
+        gmm_plan.preferred_matmul_x_dtype(
+            gmm_plan.RoutingGmmPlan(matmul_dtype=jnp.float8_e4m3fn),
+            x_dtype=jnp.bfloat16,
+            w=w,
+            tpu_info=tpu_info,
+        ),
+        jnp.dtype(jnp.float8_e4m3fn),
+    )
+
+  def test_block_scaled_fp4_w2_requires_explicit_w2_matmul_dtype(self):
+    if not block_scaled.is_available():
+      self.skipTest("Block-scaled matmul is not available in this build.")
+    base = _make_spec(8, with_down=True, size_k=1024, size_n=1024)
+    assert base.w2 is not None
+    fp4_w = dataclasses.replace(
+        base.w,
+        dtype=jnp.dtype(jnp.float4_e2m1fn),
+        quant=spec.BlockScaledQuantSpec(
+            scale_rows=block_scaled.scale_rows(1024, dtype=jnp.float4_e2m1fn)
+        ),
+    )
+    fp4_w2 = dataclasses.replace(
+        base.w2,
+        dtype=jnp.dtype(jnp.float4_e2m1fn),
+        quant=spec.BlockScaledQuantSpec(
+            scale_rows=block_scaled.scale_rows(512, dtype=jnp.float8_e4m3fn)
+        ),
+    )
+    fp4_spec = dataclasses.replace(base, w=fp4_w, w2=fp4_w2)
+    resolved_fmt = out_format_lib.ResolvedActivationFormat.create(
+        None,
+        default_dtype=base.x.dtype,
+        default_quant=out_format_lib.ResolvedLaneStrided(
+            block_col_size=out_format_lib.tile_size
+        ),
+    )
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
+    for fuse in (True, False):
+      with self.assertRaisesRegex(ValueError, "explicit w2_matmul_dtype"):
+        gmm_plan.ResolvedGmmPlan.create(
+            gmm_plan.RoutingGmmPlan(
+                matmul_dtype=jnp.float4_e2m1fn, fuse_up_and_down=fuse
+            ),
+            spec=fp4_spec,
+            out_format=resolved_fmt,
+            tpu_info=tpu_8t,
+        )
+      resolved = gmm_plan.ResolvedGmmPlan.create(
+          gmm_plan.RoutingGmmPlan(
+              matmul_dtype=jnp.float4_e2m1fn,
+              w2_matmul_dtype=jnp.float8_e4m3fn,
+              fuse_up_and_down=fuse,
+          ),
+          spec=fp4_spec,
+          out_format=resolved_fmt,
+          tpu_info=tpu_8t,
+      )
+      self.assertEqual(resolved.matmul_dtype, jnp.dtype(jnp.float4_e2m1fn))
+      self.assertEqual(resolved.w2_matmul_dtype, jnp.dtype(jnp.float8_e4m3fn))
 
   @parameterized.product(
       chip=[

@@ -123,6 +123,8 @@ def _make_config(
       fuse_act=fuse_act,
       size_ep=size_ep,
       size_row_group=routed_rows,
+      rotation=None,
+      w2_rotation=None,
   )
   tpu_info = _tpu_info()
   resolved_plan = gmm_plan.ResolvedGmmPlan.create(
@@ -452,6 +454,8 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         fuse_act=None,
         size_ep=1,
         size_row_group=0,
+        rotation=None,
+        w2_rotation=None,
     )
     resolved_fmt = out_format_lib.ResolvedActivationFormat.create(
         None,
@@ -834,6 +838,89 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     with self.assertRaisesRegex(NotImplementedError, "sub-K tiling"):
       block_specs.get_scale_spec(w_spec, tile_k=1024, tile_n=256)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="w4a4_w4a4",
+          w1_lhs=jnp.float4_e2m1fn,
+          w2_lhs=jnp.float4_e2m1fn,
+      ),
+      dict(
+          testcase_name="w4a8_w4a8",
+          w1_lhs=jnp.float8_e4m3fn,
+          w2_lhs=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="w4a4_w4a8_mixed",
+          w1_lhs=jnp.float4_e2m1fn,
+          w2_lhs=jnp.float8_e4m3fn,
+      ),
+  )
+  def test_block_scaled_fp4_config_and_scale_spec(
+      self,
+      w1_lhs: jax.typing.DTypeLike,
+      w2_lhs: jax.typing.DTypeLike,
+  ):
+    gmm_spec, resolved_fmt, _, tpu_8t = self._block_scaled_fixture()
+    w1_rows = block_scaled.scale_rows(1024, dtype=w1_lhs)
+    w2_rows = block_scaled.scale_rows(512, dtype=w2_lhs)
+    w1 = dataclasses.replace(
+        gmm_spec.w,
+        dtype=jnp.dtype(jnp.float4_e2m1fn),
+        quant=spec.BlockScaledQuantSpec(scale_rows=w1_rows),
+        fused_gate_up=True,
+    )
+    w2 = spec.WeightSpec(
+        group_size=8,
+        in_size=512,
+        out_size=1024,
+        dtype=jnp.dtype(jnp.float4_e2m1fn),
+        quant=spec.BlockScaledQuantSpec(scale_rows=w2_rows),
+        has_global_scale=False,
+        has_bias=False,
+        fused_gate_up=False,
+    )
+    fp4_spec = dataclasses.replace(gmm_spec, w=w1, w2=w2, fuse_act="silu")
+    resolved = gmm_plan.ResolvedGmmPlan.create(
+        gmm_plan.RoutingGmmPlan(matmul_dtype=w1_lhs, w2_matmul_dtype=w2_lhs),
+        spec=fp4_spec,
+        out_format=resolved_fmt,
+        tpu_info=tpu_8t,
+    )
+    cfg = gmm_config.RoutingGmmConfig.create(
+        spec=fp4_spec, out_format=resolved_fmt, plan=resolved, tpu_info=tpu_8t
+    )
+    self.assertEqual(
+        cfg.compute.matmul_mode, gmm_config.MatmulMode.BLOCK_SCALED
+    )
+    self.assertEqual(cfg.compute.matmul_dtype, jnp.dtype(w1_lhs))
+    assert cfg.compute2 is not None
+    self.assertEqual(cfg.compute2.matmul_dtype, jnp.dtype(w2_lhs))
+    index_maps = sram_io.PipelineIndexMaps(cast(Any, None), cfg)
+    block_specs = sram_io.PipelineBlockSpecs(cfg, index_maps)
+    self.assertEqual(
+        block_specs.get_scale_spec(w1, tile_k=1024, tile_n=512).block_shape,
+        (None, w1_rows, 512),
+    )
+    self.assertEqual(
+        block_specs.get_scale_spec(
+            w2, tile_k=512, tile_n=1024, is_w2=True
+        ).block_shape,
+        (None, w2_rows, 1024),
+    )
+
+  def test_block_scaled_fp4_rejects_narrower_lhs_on_fp8_w(self):
+    gmm_spec, resolved_fmt, _, tpu_8t = self._block_scaled_fixture()
+    bad_plan = gmm_plan.ResolvedGmmPlan.create(
+        gmm_plan.RoutingGmmPlan(matmul_dtype=jnp.float4_e2m1fn),
+        spec=gmm_spec,
+        out_format=resolved_fmt,
+        tpu_info=tpu_8t,
+    )
+    with self.assertRaisesRegex(ValueError, "must not be narrower"):
+      gmm_config.RoutingGmmConfig.create(
+          spec=gmm_spec, out_format=resolved_fmt, plan=bad_plan, tpu_info=tpu_8t
+      )
+
 
 class PrefetchedXConfigTest(parameterized.TestCase):
 
@@ -1001,6 +1088,7 @@ class PostInitValidationTest(parameterized.TestCase):
             is_replicated_scale=False,
             scale_dtype=jnp.dtype(jnp.float32),
         ),
+        rotation=None,
     )
     with self.assertRaisesRegex(exc, expected_regex):
       dataclasses.replace(base, **updates)
@@ -1078,6 +1166,8 @@ class PrequantizedXConfigTest(parameterized.TestCase):
         fuse_act="silu" if with_w2 else None,
         size_ep=1,
         size_row_group=routed,
+        rotation=None,
+        w2_rotation=None,
     )
 
   def test_prequant_config_single_and_fused_w2(self):
@@ -1294,9 +1384,7 @@ class PrequantizedXConfigTest(parameterized.TestCase):
   def test_separate_x_scale_raises(self):
     good_spec = self._make_prequant_spec(16)
     x = arg.ActivationWrapper(
-        data=jnp.zeros(
-            good_spec.x.physical_compact_shape, good_spec.x.dtype
-        ),
+        data=jnp.zeros(good_spec.x.physical_compact_shape, good_spec.x.dtype),
         scale=jnp.ones((16, 1), jnp.float32),
         spec=good_spec.x,
     )
@@ -1428,6 +1516,13 @@ class PrequantizedXConfigTest(parameterized.TestCase):
       _make_config(8, gmm_plan.RoutingGmmPlan(tile_n=128), size_n=384)
     with self.assertRaisesRegex(ValueError, "multiple of 128"):
       _make_config(8, size_n=192)
+
+  def test_compute_config_rotation_requires_block_scaled(self):
+    if not block_scaled.is_available():
+      self.skipTest("Block-scaled matmul is not available in this build.")
+    cfg = _make_config(8)
+    with self.assertRaisesRegex(ValueError, "MatmulMode.BLOCK_SCALED"):
+      dataclasses.replace(cfg.compute, rotation="had32")
 
 
 if __name__ == "__main__":

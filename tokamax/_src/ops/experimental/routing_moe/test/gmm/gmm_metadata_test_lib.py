@@ -101,6 +101,8 @@ def make_gmm_config(
       fuse_act=None,
       size_ep=1,
       size_row_group=num_rows,
+      rotation=None,
+      w2_rotation=None,
   )
   resolved_out_format = out_format_lib.ResolvedActivationFormat(
       dtype=x.dtype, quant=None

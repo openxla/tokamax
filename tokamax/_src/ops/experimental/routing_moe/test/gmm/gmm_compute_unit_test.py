@@ -56,6 +56,7 @@ def _compute_config(
       dynamic_quant=quant,
       static_quant=None,
       w_quant=None,
+      rotation=None,
   )
 
 
@@ -210,6 +211,7 @@ class MatmulTest(parameterized.TestCase):
             is_replicated_scale=False,
             scale_dtype=jnp.dtype(jnp.float32),
         ),
+        rotation=None,
     )
 
     actual = compute.matmul(cfg, x_q, w_q, w_scale, bias, packed_scales)
@@ -267,6 +269,7 @@ class MatmulTest(parameterized.TestCase):
             is_replicated_scale=False,
             scale_dtype=jnp.dtype(jnp.float32),
         ),
+        rotation=None,
     )
 
     actual = compute.matmul(cfg, x_q, w_q, w_scale, bias, x_scales)
@@ -313,6 +316,7 @@ class MatmulTest(parameterized.TestCase):
             is_replicated_scale=False,
             scale_dtype=jnp.dtype(jnp.float32),
         ),
+        rotation=None,
     )
 
     actual = compute.matmul(cfg, x_q, w_q, w_scale, None, packed_scales)
@@ -347,6 +351,7 @@ class MatmulTest(parameterized.TestCase):
             is_replicated_scale=False,
             scale_dtype=jnp.dtype(jnp.float32),
         ),
+        rotation=None,
     )
     with self.assertRaisesRegex(ValueError, "x_scale must be provided"):
       compute.matmul(prequant_cfg, x, w_q, w_scale, bias)

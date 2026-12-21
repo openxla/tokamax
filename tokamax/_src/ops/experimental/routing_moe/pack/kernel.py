@@ -23,6 +23,7 @@ from jax.experimental import hijax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
@@ -134,6 +135,8 @@ def _input_pack_kernel(
     copy_in(tile_idx, slot).wait()
 
     val = in_scratch_ref.at[slot][...]
+    if (rotation := cfg.spec.rotation) is not None:
+      val = block_scaled.rotate_activations(val, rotation=rotation)
     out_spec = cfg.spec.out_spec
     if (quant := cfg.spec.out_quant) is not None:
       val, scales = _quantize_rows(
@@ -203,12 +206,13 @@ def _kernel_metadata(cfg: config.InputPackConfig) -> dict[str, str]:
   return {"xprof_metadata": json.dumps(cfg, default=to_json)}
 
 
-@jax.jit(static_argnames=("out_format", "plan"))
+@jax.jit(static_argnames=("out_format", "plan", "rotation"))
 def input_pack(
     x: jax.Array,
     out_format: out_format_lib.ActivationFormatLike | None = None,
     *,
     plan: plan_lib.InputPackPlan | None = None,
+    rotation: str | None = None,
 ) -> arg.ActivationWrapper[jax.Array]:
   """Relayouts input `x` from large 2D layout to 4D compact layout."""
   if x.ndim != 2:
@@ -226,6 +230,7 @@ def input_pack(
       dim_size=x.shape[1],
       in_dtype=x.dtype,
       out_format=resolved_format,
+      rotation=rotation,
   )
   tpu_info = extended_tpu_info.get_extended_tpu_info()
   resolved_plan = plan_lib.ResolvedInputPackPlan.create(

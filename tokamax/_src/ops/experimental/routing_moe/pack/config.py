@@ -52,6 +52,14 @@ class InputPackConfig:
             f" multiple of num_lanes ({num_lanes}). Got"
             f" block_size={quant.block_size}."
         )
+    if (
+        self.spec.rotation is not None
+        and not self.tpu_info.supports_block_scaled
+    ):
+      raise NotImplementedError(
+          "input_pack rotation requires TPU_8T or newer. Got"
+          f" {self.tpu_info.chip_version}."
+      )
 
   @classmethod
   def create(
@@ -80,4 +88,6 @@ class InputPackConfig:
     )
     if (quant := self.spec.out_quant) is not None:
       name += f"_q{self.spec.out_dtype}_bs{quant.block_size}"
+    if self.spec.rotation is not None:
+      name += f"_r{self.spec.rotation}"
     return name

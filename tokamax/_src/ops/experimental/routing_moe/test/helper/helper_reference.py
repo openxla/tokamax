@@ -266,7 +266,7 @@ def _pack_activation(
 
 @reference_of(pack_kernel.input_pack)
 @jax.jit(
-    static_argnames=("out_format", "plan"),
+    static_argnames=("out_format", "plan", "rotation"),
     # XLA may upcast elementwise ops to FP32, which breaks bit-exact tests.
     compiler_options={"xla_allow_excess_precision": False},
 )
@@ -275,9 +275,12 @@ def reference_input_pack(
     out_format: out_format_lib.ActivationFormatLike | None = None,
     *,
     plan: pack_plan.InputPackPlan | None = None,
+    rotation: str | None = None,
 ) -> arg.ActivationWrapper[jax.Array]:
   """Relayouts 2D `x` to 4D compact layout in pure XLA."""
   del plan
+  if rotation is not None:
+    x = _block_scaled_test_utils().rotate_activations_reference(x, rotation)
   return _pack_activation(x, out_format)
 
 
@@ -488,13 +491,23 @@ def _apply_act_fn(acc: jax.Array, fuse_act: str | None) -> jax.Array:
       raise NotImplementedError(f"Unsupported activation function: {fuse_act}")
 
 
-def _dequantize_block_scaled(
-    w: jax.Array, scale: jax.Array, dtype: jax.typing.DTypeLike
-) -> jax.Array:
-  """Dequantizes block-scaled `w` with `float8_e8m0fnu` `scale`."""
-  del w, scale, dtype
+def _block_scaled_test_utils() -> Any:
+  """Returns the internal block-scaled test utility module."""
   raise NotImplementedError(
       "Block-scaled matmul is not available in this build."
+  )
+
+
+def _dequantize_block_scaled(
+    w: jax.Array,
+    scale: jax.Array,
+    dtype: jax.typing.DTypeLike,
+    *,
+    lhs_dtype: jax.typing.DTypeLike | None = None,
+) -> jax.Array:
+  """Dequantizes block-scaled `w` with `float8_e8m0fnu` `scale`."""
+  return _block_scaled_test_utils().dequantize_rhs(
+      w, scale, dtype, lhs_dtype=lhs_dtype
   )
 
 
@@ -503,12 +516,14 @@ def _dequantize(
     scale: jax.Array | None,
     dtype: jax.typing.DTypeLike,
     global_scale: jax.Array | None = None,
+    *,
+    lhs_dtype: jax.typing.DTypeLike | None = None,
 ) -> jax.Array:
   """Dequantizes `w` with subchannel or block-scaled `scale` to `dtype`."""
   if scale is None:
     return w.astype(dtype)
   if scale.dtype == jnp.float8_e8m0fnu:
-    return _dequantize_block_scaled(w, scale, dtype)
+    return _dequantize_block_scaled(w, scale, dtype, lhs_dtype=lhs_dtype)
   # [g, num_blocks // packing, packing, n] -> [g, num_blocks, 1, n].
   scale = scale.reshape(scale.shape[0], -1, 1, scale.shape[-1])
   g, num_blocks, _, n = scale.shape
@@ -523,11 +538,15 @@ def _ragged_matmul(
     x: jax.Array,
     w: arg.SingleWeightWrapper[jax.Array],
     group_sizes: jax.Array,
+    *,
+    lhs_dtype: jax.typing.DTypeLike | None = None,
 ) -> jax.Array:
   """Computes grouped x @ w + bias in float32."""
   acc = jax.lax.ragged_dot(
       x,
-      _dequantize(w.weight, w.scale, x.dtype, w.global_scale),
+      _dequantize(
+          w.weight, w.scale, x.dtype, w.global_scale, lhs_dtype=lhs_dtype
+      ),
       group_sizes,
       preferred_element_type=jnp.float32,
   )
@@ -638,8 +657,42 @@ def _route_outputs(
       raise NotImplementedError(f"Unsupported output routing mode: {out_mode}.")
 
 
+def _plan_fp4_lhs_dtypes(
+    w: arg.SingleWeightWrapper[jax.Array],
+    w2: arg.SingleWeightWrapper[jax.Array] | None,
+    custom_plan: gmm_plan.RoutingGmmPlan | None,
+) -> tuple[jax.typing.DTypeLike | None, jax.typing.DTypeLike | None]:
+  """Returns planned LHS matmul dtypes for FP4 weights, if any."""
+  if custom_plan is None:
+    return None, None
+  w1_lhs = (
+      custom_plan.matmul_dtype if w.weight.dtype == jnp.float4_e2m1fn else None
+  )
+  w2_lhs = (
+      custom_plan.w2_matmul_dtype
+      if w2 is not None and w2.weight.dtype == jnp.float4_e2m1fn
+      else None
+  )
+  return w1_lhs, w2_lhs
+
+
+def _maybe_rotate(x: jax.Array, rotation: str | None) -> jax.Array:
+  """Applies reference block-scaled activation rotation when requested."""
+  if rotation is None:
+    return x
+  return _block_scaled_test_utils().rotate_activations_reference(x, rotation)
+
+
 @reference_of(gmm_kernel.routing_gmm)
-@jax.jit(static_argnames=("fuse_act", "out_format", "custom_plan"))
+@jax.jit(
+    static_argnames=(
+        "fuse_act",
+        "out_format",
+        "custom_plan",
+        "rotation",
+        "w2_rotation",
+    )
+)
 def reference_routing_gmm(
     x: arg.ActivationWrapper[jax.Array],
     w: arg.SingleWeightWrapper[jax.Array],
@@ -653,9 +706,11 @@ def reference_routing_gmm(
     fuse_act: str | None = None,
     out_format: out_format_lib.ActivationFormatLike | None = None,
     custom_plan: gmm_plan.RoutingGmmPlan | None = None,
+    rotation: str | None = None,
+    w2_rotation: str | None = None,
 ) -> arg.ActivationWrapper[jax.Array]:
   """Computes routed grouped matmul in pure XLA across routing modes."""
-  del custom_plan
+  w1_lhs_dtype, w2_lhs_dtype = _plan_fp4_lhs_dtypes(w, w2, custom_plan)
   gather_spec = None if gather is None else gather.spec
   scatter_spec = None if scatter is None else scatter.spec
   w2_spec = None if w2 is None else w2.spec
@@ -672,6 +727,8 @@ def reference_routing_gmm(
       fuse_act=fuse_act,
       size_ep=size_ep,
       size_row_group=0 if row_group is None else row_group.size,
+      rotation=rotation,
+      w2_rotation=w2_rotation,
   )
 
   local_group_sizes, row_start = _slice_local_groups(
@@ -685,9 +742,14 @@ def reference_routing_gmm(
   )
 
   inter_dtype = gmm_plan.inter_dtype(x.spec)
-  act = _apply_act_fn(_ragged_matmul(x_in, w, local_group_sizes), fuse_act)
+  x_in = _maybe_rotate(x_in, rotation)
+  act = _apply_act_fn(
+      _ragged_matmul(x_in, w, local_group_sizes, lhs_dtype=w1_lhs_dtype),
+      fuse_act,
+  )
   if w2 is not None:
-    act = _ragged_matmul(act.astype(inter_dtype), w2, local_group_sizes)
+    act_in = _maybe_rotate(act.astype(inter_dtype), w2_rotation)
+    act = _ragged_matmul(act_in, w2, local_group_sizes, lhs_dtype=w2_lhs_dtype)
 
   resolved_out_format = out_format_lib.ResolvedActivationFormat.create(
       out_format,
@@ -739,12 +801,20 @@ def compute_topk(
   )
 
 
-def _matmul(x: jax.Array, w: jax.Array, scale: jax.Array | None) -> jax.Array:
+def _matmul(
+    x: jax.Array,
+    w: jax.Array,
+    scale: jax.Array | None,
+    *,
+    lhs_dtype: jax.typing.DTypeLike | None = None,
+) -> jax.Array:
   """Computes `x @ w[0]` in `float32`, applying `scale` if set."""
   if scale is None:
     return jnp.matmul(x, w[0], preferred_element_type=jnp.float32)
   if scale.dtype == jnp.float8_e8m0fnu:
-    w_deq = _dequantize_block_scaled(w[0], scale[0], x.dtype)
+    w_deq = _dequantize_block_scaled(
+        w[0], scale[0], x.dtype, lhs_dtype=lhs_dtype
+    )
     return jnp.matmul(x, w_deq, preferred_element_type=jnp.float32)
   num_blocks = scale.shape[1]
   x_blocks = x.reshape(x.shape[0], num_blocks, -1).swapaxes(0, 1)
@@ -762,11 +832,13 @@ def shared_expert(
     w_gate: jax.Array,
     *,
     activation: str,
+    w1_lhs_dtype: jax.typing.DTypeLike | None = None,
+    w2_lhs_dtype: jax.typing.DTypeLike | None = None,
 ) -> jax.Array:
   """Computes the dense shared-expert gated MLP output in pure XLA."""
-  gate_up = _matmul(x, w1, w1_scale)
+  gate_up = _matmul(x, w1, w1_scale, lhs_dtype=w1_lhs_dtype)
   act = _apply_act_fn(gate_up, activation).astype(x.dtype)
-  down = _matmul(act, w2, w2_scale).astype(x.dtype)
+  down = _matmul(act, w2, w2_scale, lhs_dtype=w2_lhs_dtype).astype(x.dtype)
   gate_logits = jnp.matmul(x, w_gate, preferred_element_type=jnp.float32)
   return down * jax.nn.sigmoid(gate_logits).astype(x.dtype)
 
@@ -777,6 +849,8 @@ def shared_expert(
         "fold_shared_expert",
         "padded_ratio",
         "padded_prefix",
+        "w1_lhs_dtype",
+        "w2_lhs_dtype",
     )
 )
 def reference_moe(
@@ -786,6 +860,8 @@ def reference_moe(
     fold_shared_expert: bool = False,
     padded_ratio: float = 0.0,
     padded_prefix: bool = False,
+    w1_lhs_dtype: jax.typing.DTypeLike | None = None,
+    w2_lhs_dtype: jax.typing.DTypeLike | None = None,
 ) -> jax.Array:
   """Computes the full MoE layer output in pure XLA."""
   topk_weights, topk_indices = compute_topk(
@@ -807,6 +883,11 @@ def reference_moe(
       moe.w1, moe.w1_scale, moe.w1_bias, fused_gate_up=True
   )
   w2 = arg.SingleWeightWrapper.create(moe.w2, moe.w2_scale, moe.w2_bias)
+  ref_plan = None
+  if w1_lhs_dtype is not None or w2_lhs_dtype is not None:
+    ref_plan = gmm_plan.RoutingGmmPlan(
+        matmul_dtype=w1_lhs_dtype, w2_matmul_dtype=w2_lhs_dtype
+    )
   rows = reference_routing_gmm(
       _pack_activation(moe.hidden_states),
       w1,
@@ -815,6 +896,7 @@ def reference_moe(
       gather=arg.RoutingWrapper.create(sorted_to_flat // topk),
       scatter=arg.RoutingWrapper.create(sorted_to_flat),
       fuse_act=shape.activation,
+      custom_plan=ref_plan,
   )
   dtype = moe.hidden_states.dtype
   out = _topk_reduce(
@@ -830,5 +912,7 @@ def reference_moe(
         moe.w2_shared_scale,
         moe.w_shared_gate,
         activation=shape.activation,
+        w1_lhs_dtype=w1_lhs_dtype,
+        w2_lhs_dtype=w2_lhs_dtype,
     )
   return out

@@ -137,6 +137,7 @@ class ComputeConfig:
   dynamic_quant: tensor_spec.SubchannelQuantSpec | None
   static_quant: tensor_spec.SubchannelQuantSpec | None
   w_quant: tensor_spec.WeightQuantSpec | None
+  rotation: str | None
 
   def __post_init__(self) -> None:
     if self.acc_dtype not in (jnp.bfloat16.dtype, jnp.float32.dtype):
@@ -148,6 +149,13 @@ class ComputeConfig:
     if self.static_quant is not None:
       self._validate_static_quant()
     _check_lhs_not_narrower(self.matmul_dtype, self.w_dtype)
+    if (
+        self.rotation is not None
+        and self.matmul_mode != MatmulMode.BLOCK_SCALED
+    ):
+      raise ValueError(
+          f"rotation requires MatmulMode.BLOCK_SCALED. Got {self.matmul_mode}."
+      )
 
   @property
   def lhs_quant(self) -> tensor_spec.SubchannelQuantSpec | None:
@@ -160,8 +168,7 @@ class ComputeConfig:
     assert self.static_quant is not None
     if self.matmul_mode != MatmulMode.QUANTIZED:
       raise ValueError(
-          "static_quant requires MatmulMode.QUANTIZED. Got"
-          f" {self.matmul_mode}."
+          f"static_quant requires MatmulMode.QUANTIZED. Got {self.matmul_mode}."
       )
     if not isinstance(self.w_quant, tensor_spec.SubchannelQuantSpec):
       raise NotImplementedError(
@@ -185,9 +192,7 @@ class ComputeConfig:
           " both be floating-point or both be integer."
       )
     if jax.dtypes.itemsize_bits(x_dtype) != 8:
-      raise ValueError(
-          f"Pre-quantized x dtype must be 8 bits. Got {x_dtype}."
-      )
+      raise ValueError(f"Pre-quantized x dtype must be 8 bits. Got {x_dtype}.")
     if not self.tpu_info.is_dtype_supported(
         x_dtype
     ) or not self.tpu_info.is_dtype_supported(w_dtype):
@@ -211,6 +216,7 @@ def _make_compute_config(
     acc_dtype: jnp.dtype,
     block_size: int | None,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
+    rotation: str | None = None,
 ) -> ComputeConfig:
   """Builds the `ComputeConfig` for one projection from its LHS dtype."""
   if x_quant is not None:
@@ -232,6 +238,7 @@ def _make_compute_config(
         dynamic_quant=None,
         static_quant=x_quant,
         w_quant=w.quant,
+        rotation=rotation,
     )
 
   match w.quant:
@@ -279,6 +286,7 @@ def _make_compute_config(
       dynamic_quant=dynamic_quant,
       static_quant=None,
       w_quant=w.quant,
+      rotation=rotation,
   )
 
 
@@ -405,6 +413,7 @@ class RoutingGmmConfig:
         acc_dtype=plan.acc_dtype,
         block_size=plan.x_quant_block_size,
         tpu_info=tpu_info,
+        rotation=spec.rotation,
     )
     compute2_cfg = None
     if spec.w2 is not None and plan.w2_matmul_dtype is not None:
@@ -415,6 +424,7 @@ class RoutingGmmConfig:
           acc_dtype=plan.acc_dtype,
           block_size=plan.x_quant_block_size,
           tpu_info=tpu_info,
+          rotation=spec.w2_rotation,
       )
     out_spec = _resolve_out_spec(spec=spec, plan=plan, out_format=out_format)
 
@@ -514,18 +524,18 @@ class RoutingGmmConfig:
           "Block-scaled dynamic quantization requires bfloat16 x. Got"
           f" {self.x.spec.dtype}."
       )
-    if self.plan.matmul_dtype not in block_scaled.FP8_DTYPES:
+    if self.plan.matmul_dtype not in block_scaled.DTYPES:
       raise ValueError(
-          f"Block-scaled matmul_dtype must be in {block_scaled.FP8_DTYPES}."
+          f"Block-scaled matmul_dtype must be in {block_scaled.DTYPES}."
           f" Got {self.plan.matmul_dtype}."
       )
     if (
         self.plan.w2_matmul_dtype is not None
-        and self.plan.w2_matmul_dtype not in block_scaled.FP8_DTYPES
+        and self.plan.w2_matmul_dtype not in block_scaled.DTYPES
     ):
       raise ValueError(
           "Block-scaled w2_matmul_dtype must be in"
-          f" {block_scaled.FP8_DTYPES}. Got {self.plan.w2_matmul_dtype}."
+          f" {block_scaled.DTYPES}. Got {self.plan.w2_matmul_dtype}."
       )
     _validate_block_scaled_weight(self.spec.w, self.plan.matmul_dtype)
     if self.spec.w2 is not None:

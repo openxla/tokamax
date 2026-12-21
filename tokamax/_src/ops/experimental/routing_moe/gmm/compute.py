@@ -333,6 +333,7 @@ def matmul(
           w_scale,
           matmul_dtype=cfg.matmul_dtype,
           acc_dtype=cfg.acc_dtype,
+          rotation=cfg.rotation,
       )
     case config.MatmulMode.WEIGHT_ONLY_SCALE_AFTER:
       assert w_scale is not None

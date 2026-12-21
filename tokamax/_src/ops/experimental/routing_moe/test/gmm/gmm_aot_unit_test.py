@@ -281,6 +281,8 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         fuse_act=fuse_act,
         size_ep=ep if remote_scatter else 1,
         size_row_group=case.num_rows,
+        rotation=None,
+        w2_rotation=None,
     )
 
     replicated = sharding.PartitionSpec()
@@ -1218,6 +1220,8 @@ class CoreKernelBranchlessTest(parameterized.TestCase):
           fuse_act=case.shape.activation,
           size_ep=ep if remote_scatter else 1,
           size_row_group=case.num_rows,
+          rotation=None,
+          w2_rotation=None,
       )
       cfg = _resolve_config(
           gmm_spec=gmm_spec,

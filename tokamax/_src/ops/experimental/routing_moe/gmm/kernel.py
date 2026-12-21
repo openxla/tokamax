@@ -108,13 +108,32 @@ def _unfused_plans(
   w1_plan = custom_plan
   if x_spec.quant is not None:
     # Dynamic-quant block size only applies to the down projection here.
-    w1_plan = dataclasses.replace(custom_plan, x_quant_block_size=None)
+    w1_plan = dataclasses.replace(w1_plan, x_quant_block_size=None)
+  if w1_plan.w2_matmul_dtype is not None:
+    w1_plan = dataclasses.replace(w1_plan, w2_matmul_dtype=None)
   # The w2 call reads the gathered `gmm1_res`, so `prefetched_x` is skipped.
-  w2_plan = dataclasses.replace(custom_plan, prefetched_x=None)
+  w2_plan = dataclasses.replace(
+      custom_plan,
+      prefetched_x=None,
+      matmul_dtype=(
+          custom_plan.w2_matmul_dtype
+          if custom_plan.w2_matmul_dtype is not None
+          else custom_plan.matmul_dtype
+      ),
+      w2_matmul_dtype=None,
+  )
   return w1_plan, w2_plan
 
 
-@jax.jit(static_argnames=("fuse_act", "out_format", "custom_plan"))
+@jax.jit(
+    static_argnames=(
+        "fuse_act",
+        "out_format",
+        "custom_plan",
+        "rotation",
+        "w2_rotation",
+    )
+)
 def routing_gmm(
     x: arg.ActivationWrapper[jax.Array],
     w: arg.SingleWeightWrapper[jax.Array],
@@ -128,6 +147,8 @@ def routing_gmm(
     fuse_act: str | None = None,
     out_format: out_format_lib.ActivationFormatLike | None = None,
     custom_plan: plan.RoutingGmmPlan | None = None,
+    rotation: str | None = None,
+    w2_rotation: str | None = None,
 ) -> arg.ActivationWrapper[jax.Array]:
   """Computes grouped matrix multiplication with pipelined routing.
 
@@ -144,6 +165,10 @@ def routing_gmm(
     out_format: Optional target output format. Defaults to unquantized
       `bfloat16` when `x` is pre-quantized, or `x.spec.dtype` otherwise.
     custom_plan: Optional execution plan overriding heuristic defaults.
+    rotation: Optional named 32-way Hadamard rotation applied in-tile to the
+      block-scaled `w` activation tile.
+    w2_rotation: Optional named 32-way Hadamard rotation applied in-tile to the
+      block-scaled `w2` activation tile after `fuse_act`.
 
   Returns:
     Output activation in compact layout.
@@ -171,6 +196,8 @@ def routing_gmm(
       fuse_act=fuse_act,
       size_ep=size_ep,
       size_row_group=0 if row_group is None else row_group.size,
+      rotation=rotation,
+      w2_rotation=w2_rotation,
   )
   resolved_out_format = out_format_lib.ResolvedActivationFormat.create(
       out_format,
@@ -200,6 +227,7 @@ def routing_gmm(
         gather=gather,
         fuse_act=fuse_act,
         custom_plan=w1_plan,
+        rotation=rotation,
     )
     return routing_gmm(
         x=gmm1_res,
@@ -210,6 +238,7 @@ def routing_gmm(
         scatter=scatter,
         out_format=resolved_out_format,
         custom_plan=w2_plan,
+        rotation=w2_rotation,
     )
 
   cfg = config.RoutingGmmConfig.create(

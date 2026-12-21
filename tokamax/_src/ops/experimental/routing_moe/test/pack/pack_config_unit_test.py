@@ -20,6 +20,7 @@ from absl.testing import absltest
 import jax
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.pack import config as pack_config
@@ -136,6 +137,43 @@ class InputPackConfigTest(absltest.TestCase):
     )
     with self.assertRaisesRegex(NotImplementedError, "multiple of num_lanes"):
       dataclasses.replace(q_cfg, spec=bad_block_spec)
+
+  def test_rotation_requires_block_scaled_tpu_and_sets_kernel_name(self):
+    if not block_scaled.is_available():
+      self.skipTest("Block-scaled matmul is not available in this build.")
+    rot_spec = pack_spec_lib.InputPackSpec.create(
+        batch_size=128,
+        dim_size=1024,
+        in_dtype=jnp.bfloat16,
+        out_format=out_format_lib.ResolvedActivationFormat.create(
+            None,
+            default_dtype=jnp.bfloat16,
+            default_quant=out_format_lib.ResolvedSubchannel(
+                block_size=out_format_lib.tile_size
+            ),
+        ),
+        rotation="had32",
+    )
+    tpu_7x = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_7X
+    )
+    plan_7x = pack_plan.ResolvedInputPackPlan.create(
+        None, spec=rot_spec, tpu_info=tpu_7x
+    )
+    with self.assertRaisesRegex(NotImplementedError, "TPU_8T"):
+      pack_config.InputPackConfig.create(
+          spec=rot_spec, plan=plan_7x, tpu_info=tpu_7x
+      )
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
+    plan_8t = pack_plan.ResolvedInputPackPlan.create(
+        None, spec=rot_spec, tpu_info=tpu_8t
+    )
+    cfg = pack_config.InputPackConfig.create(
+        spec=rot_spec, plan=plan_8t, tpu_info=tpu_8t
+    )
+    self.assertIn("_rhad32", cfg.kernel_name)
 
 
 if __name__ == "__main__":

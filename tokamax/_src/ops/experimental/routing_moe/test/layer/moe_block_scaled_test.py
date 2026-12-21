@@ -20,10 +20,16 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
+from tokamax._src.ops.experimental.routing_moe.layer import modular
+from tokamax._src.ops.experimental.routing_moe.layer import monolithic
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 from tokamax._src.ops.experimental.routing_moe.test.layer import moe_test_lib
@@ -98,6 +104,54 @@ class MoEBlockScaledTest(parameterized.TestCase):
         renormalize=renormalize,
     )
     self._check_layer(shape, mode=mode)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="w4a4_modular",
+          mode="modular",
+          w1_lhs=jnp.float4_e2m1fn,
+          w2_lhs=jnp.float4_e2m1fn,
+          fuse=True,
+      ),
+      dict(
+          testcase_name="w4a8_monolithic",
+          mode="monolithic",
+          w1_lhs=jnp.float8_e4m3fn,
+          w2_lhs=jnp.float8_e4m3fn,
+          fuse=True,
+      ),
+      dict(
+          testcase_name="w4a4_w4a8_mixed",
+          mode="modular",
+          w1_lhs=jnp.float4_e2m1fn,
+          w2_lhs=jnp.float8_e4m3fn,
+          fuse=True,
+      ),
+      dict(
+          testcase_name="w4a4_unfused",
+          mode="monolithic",
+          w1_lhs=jnp.float4_e2m1fn,
+          w2_lhs=jnp.float4_e2m1fn,
+          fuse=False,
+      ),
+  )
+  def test_single_device_fp4(
+      self,
+      *,
+      mode: moe_test_lib.Mode,
+      w1_lhs: jax.typing.DTypeLike,
+      w2_lhs: jax.typing.DTypeLike,
+      fuse: bool,
+  ):
+    shape = dataclasses.replace(
+        _BLOCK_SCALED_BASIC, w_dtype=jnp.dtype(jnp.float4_e2m1fn)
+    )
+    plan = moe_plan_lib.RoutingMoEPlan(
+        gmm_plan=gmm_plan_lib.RoutingGmmPlan(
+            matmul_dtype=w1_lhs, w2_matmul_dtype=w2_lhs, fuse_up_and_down=fuse
+        )
+    )
+    self._check_layer(shape, mode=mode, num_tokens=16, plan=plan)
 
   @parameterized.named_parameters(
       dict(
@@ -255,6 +309,90 @@ class MoEBlockScaledTest(parameterized.TestCase):
         num_tokens=num_tokens,
         reduce_output=False,
     )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="modular_had32", mode="modular", rotation="had32"),
+      dict(
+          testcase_name="monolithic_octahad32",
+          mode="monolithic",
+          rotation="octahad32",
+      ),
+  )
+  def test_single_device_rotated_mxfp4(self, *, mode: str, rotation: str):
+    shape = helper_shapes.MoEShape(
+        "block_scaled_rot",
+        num_experts=4,
+        top_k=2,
+        hidden_size=512,
+        intermediate_size=512,
+    )
+    inputs = helper_inputs.MoEInputs.generate(shape, 16, seed=99)
+    fp4 = jnp.float4_e2m1fn
+    w1_q, w1_s = block_scaled.quantize(
+        inputs.w1, fp4, lhs_dtype=fp4, rotation=rotation
+    )
+    w2_q, w2_s = block_scaled.quantize(
+        inputs.w2, fp4, lhs_dtype=fp4, rotation=rotation
+    )
+    mesh = helper_inputs.make_mesh(helper_cases.MoESharding())
+    plan = moe_plan_lib.RoutingMoEPlan(
+        gmm_plan=gmm_plan_lib.RoutingGmmPlan(
+            matmul_dtype=fp4, w2_matmul_dtype=fp4
+        )
+    )
+    if mode == "modular":
+      topk_w, topk_i = helper_inputs.top_k(inputs.gating_output, shape.top_k)
+      actual = modular.routing_moe(
+          inputs.hidden_states,
+          topk_w,
+          topk_i,
+          w1_q,
+          w2_q,
+          w1_s,
+          w2_s,
+          None,
+          None,
+          mesh,
+          shape.activation,
+          tp_axis=None,
+          ep_axis=None,
+          plan=plan,
+          w1_rotation=rotation,
+          w2_rotation=rotation,
+      )
+    else:
+      actual = monolithic.gated_routing_moe(
+          inputs.hidden_states,
+          inputs.gating_output,
+          w1_q,
+          w2_q,
+          w1_s,
+          w2_s,
+          None,
+          None,
+          shape.top_k,
+          shape.renormalize,
+          mesh,
+          shape.activation,
+          "softmax",
+          tp_axis=None,
+          ep_axis=None,
+          plan=plan,
+          w1_rotation=rotation,
+          w2_rotation=rotation,
+      )
+    expected = helper_reference.reference_moe(inputs, shape)
+    # Rotating both w1 (hoisted in pack) and w2 (in-tile) keeps the output
+    # aligned with the unrotated reference; double- or missed-rotation fails.
+    actual_f32 = actual.astype(jnp.float32)
+    expected_f32 = expected.astype(jnp.float32)
+    cos = float(
+        jnp.sum(actual_f32 * expected_f32)
+        / (jnp.linalg.norm(actual_f32) * jnp.linalg.norm(expected_f32))
+    )
+    self.assertGreater(cos, 0.90)
+    atol = 0.45 * float(jnp.abs(expected_f32).max())
+    helper_assert.assert_close(actual, expected, rtol=0.45, atol=atol)
 
 
 if __name__ == "__main__":

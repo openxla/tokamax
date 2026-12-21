@@ -14,7 +14,7 @@
 # ==============================================================================
 """Ragged dot Pallas-Mosaic-TPU implementation."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import dataclasses
 import functools
 import itertools
@@ -25,6 +25,7 @@ import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 from jax.sharding import ManualAxisType
 import pydantic
+from tokamax._src import block_scaled
 from tokamax._src import quantization
 from tokamax._src.ops import fuser_adapter
 from tokamax._src.ops import op
@@ -33,13 +34,14 @@ from tokamax._src.ops.gmm_v2 import gmm_v2 as gmm_backend
 from tokamax._src.ops.gmm_v2 import tgmm_v2 as tgmm_backend
 from tokamax._src.ops.ragged_dot import base
 
-
 QArray = base.QArray
 AsQArray = base.AsQArray
+OctaQuantArray = block_scaled.OctaQuantArray
 Residuals = None
 type FusibleOperand = (
-    jax.Array | QArray | AsQArray | fuser_adapter.InputFusion
+    jax.Array | QArray | AsQArray | OctaQuantArray | fuser_adapter.InputFusion
 )
+
 
 @pydantic.dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
 class Config:
@@ -55,6 +57,7 @@ class Config:
   tile_n: pydantic.PositiveInt | None = None
   bucket_base: pydantic.PositiveInt | None = None
   lhs_buffer_count: pydantic.PositiveInt | None = None
+
 
 DEFAULT_RAGGED_DOT_DIM_NUMS = base.DEFAULT_RAGGED_DOT_DIM_NUMS
 DLHS_RAGGED_DOT_DIM_NUMS = base.TRANS_RHS_RAGGED_DOT_DIM_NUMS
@@ -83,6 +86,56 @@ def _has_manual_axes(manual_axis_type) -> bool:
       or getattr(manual_axis_type, "reduced", None)
   )
 
+
+@dataclasses.dataclass(frozen=True)
+class _DefaultVjp:
+  """Default VJP callable for `PallasMosaicTpuV2RaggedDot`."""
+
+  qdtype: str | None
+  dlhs_config: Config | None
+  drhs_config: Config | None
+  rotation: str | None
+
+  def __call__(self, residuals, out, dout, lhs, rhs, **kwargs):
+    if self.rotation is not None:
+      raise NotImplementedError(
+          "rotation is not supported on the ragged_dot backward path."
+      )
+    if isinstance(rhs, OctaQuantArray):
+      raise NotImplementedError(
+          "OctaQuant is not supported on the ragged_dot backward path."
+      )
+
+    # Build a fresh sub-op for the backward sub-calls. `num_actual_groups`
+    # only matters for the drhs (tgmm) path; leave it `None` otherwise.
+    def make_fn(num_actual_groups=None, config=None):
+      return lambda *args, **kw: PallasMosaicTpuV2RaggedDot(  # pylint: disable=unnecessary-lambda
+          qdtype=self.qdtype,
+          num_actual_groups=num_actual_groups,
+          config=config,
+      )(
+          *args, **kw
+      )
+
+    # Under expert parallelism `group_sizes` is global, but the original
+    # local weights `rhs` (available here on the backward path) carry the
+    # actual local group count. Capture it and thread it into the tgmm
+    # sub-op, since the drhs `_fwd` only sees `lhs`/`dout`, not the weights.
+    num_actual_groups = rhs.shape[0]
+    return base.vjp(
+        residuals,
+        out,
+        dout,
+        lhs,
+        rhs,
+        dlhs_ragged_dot=make_fn(config=self.dlhs_config),
+        drhs_ragged_dot=make_fn(
+            num_actual_groups=num_actual_groups, config=self.drhs_config
+        ),
+        **kwargs,
+    )
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
 class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
   """Pallas-Mosaic-TPU ragged dot implementation v2.
@@ -104,61 +157,85 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
   num_actual_groups: int | None = None
   dlhs_config: Config | None = None
   drhs_config: Config | None = None
+  rotation: str | None = None
 
-  def __post_init__(self):
+  def _default_vjp(self) -> _DefaultVjp:
     qdtype: str | None = (
         self.qdtype if self.qdtype is None else jnp.dtype(self.qdtype).name
     )
+    # The dlhs pass is a transposed-rhs gmm whose output dimension is the
+    # forward `k`, so the forward tiling does not carry over to it. For
+    # example, swapping a forward `tile_n` that splits `n` across MegaCore
+    # TensorCores into the dlhs `tile_k` leaves a single dlhs output tile
+    # that runs on one core. Without an explicit `dlhs_config`, the dlhs
+    # sub-op picks its own tiling (autotuning cache or heuristic).
+    drhs_config = (
+        self.drhs_config if self.drhs_config is not None else self.config
+    )
+    return _DefaultVjp(
+        qdtype=qdtype,
+        dlhs_config=self.dlhs_config,
+        drhs_config=drhs_config,
+        rotation=self.rotation,
+    )
+
+  def __post_init__(self):
     if self.vjp is None:
+      object.__setattr__(self, "vjp", self._default_vjp())
 
-      # Build a fresh sub-op for the backward sub-calls. `num_actual_groups`
-      # only matters for the drhs (tgmm) path; leave it `None` otherwise.
-      def make_fn(num_actual_groups=None, config=None):
-        return lambda *args, **kw: PallasMosaicTpuV2RaggedDot(  # pylint: disable=unnecessary-lambda
-            qdtype=qdtype,
-            num_actual_groups=num_actual_groups,
-            config=config,
-        )(*args, **kw)
+  @override
+  def replace(self, **kwargs):
+    if "vjp" not in kwargs and isinstance(self.vjp, _DefaultVjp):
+      return dataclasses.replace(self, **kwargs, vjp=None)
+    return base.RaggedDot.replace(self, **kwargs)
 
-      # The dlhs pass is a transposed-rhs gmm whose output dimension is the
-      # forward `k`, so the forward tiling does not carry over to it. For
-      # example, swapping a forward `tile_n` that splits `n` across MegaCore
-      # TensorCores into the dlhs `tile_k` leaves a single dlhs output tile
-      # that runs on one core. Without an explicit `dlhs_config`, the dlhs
-      # sub-op picks its own tiling (autotuning cache or heuristic).
-      dlhs_config = self.dlhs_config
+  @property
+  @override
+  def _use_on_disk_autotuning_cache(self) -> bool:
+    return self.rotation is None
 
-      if self.drhs_config is not None:
-        drhs_config = self.drhs_config
-      else:
-        drhs_config = self.config
-
-      def _vjp(residuals, out, dout, lhs, rhs, **kwargs):
-        # Under expert parallelism `group_sizes` is global, but the original
-        # local weights `rhs` (available here on the backward path) carry the
-        # actual local group count. Capture it and thread it into the tgmm
-        # sub-op, since the drhs `_fwd` only sees `lhs`/`dout`, not the weights.
-        num_actual_groups = rhs.shape[0]
-        return base.vjp(
-            residuals,
-            out,
-            dout,
-            lhs,
-            rhs,
-            dlhs_ragged_dot=make_fn(config=dlhs_config),
-            drhs_ragged_dot=make_fn(
-                num_actual_groups=num_actual_groups, config=drhs_config
-            ),
-            **kwargs,
-        )
-
-      object.__setattr__(self, "vjp", _vjp)
+  @override
+  def bind(
+      self,
+      lhs: jax.Array | QArray | AsQArray | base.AbstractArray,
+      rhs: jax.Array | QArray | AsQArray | OctaQuantArray | base.AbstractArray,
+      *,
+      group_sizes: (
+          jax.Array | base.GroupSizes | Sequence[int] | base.AbstractArray
+      ),
+      ragged_dot_dimension_numbers: (
+          jax.lax.RaggedDotDimensionNumbers | None
+      ) = None,
+      precision: jax.lax.PrecisionLike = None,
+      preferred_element_type: jax.typing.DTypeLike | None = None,
+      return_residuals: bool = False,
+      group_offset: jax.Array | base.AbstractArray | None = None,
+      activation: base.ActivationFunction | None = None,
+      manual_axis_type: ManualAxisType | None = None,
+      zero_initialize: bool = False,
+      fuse_gateup_activation: str | None = None,
+  ) -> op.BoundArguments:
+    return base.RaggedDot.bind(
+        self,
+        lhs,
+        rhs,  # pyrefly: ignore[bad-argument-type]
+        group_sizes=group_sizes,
+        ragged_dot_dimension_numbers=ragged_dot_dimension_numbers,
+        precision=precision,
+        preferred_element_type=preferred_element_type,
+        return_residuals=return_residuals,
+        group_offset=group_offset,
+        activation=activation,
+        manual_axis_type=manual_axis_type,
+        zero_initialize=zero_initialize,
+        fuse_gateup_activation=fuse_gateup_activation,
+    )
 
   @override
   def _fwd(
       self,
       lhs: jax.Array | QArray | AsQArray,
-      rhs: jax.Array | QArray | AsQArray,
+      rhs: jax.Array | QArray | AsQArray | OctaQuantArray,
       *,
       group_sizes: jax.Array | base.GroupSizes,
       ragged_dot_dimension_numbers: jax.lax.RaggedDotDimensionNumbers,
@@ -198,6 +275,12 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
       config: Config,
       **kwargs,
   ) -> jax.Array:
+    if self.rotation is not None:
+      raise NotImplementedError("rotation is not supported with kernel fusion.")
+    if isinstance(rhs, OctaQuantArray):
+      raise NotImplementedError(
+          "OctaQuant is not supported with kernel fusion."
+      )
     if isinstance(lhs, QArray):
       lhs = fuser_adapter.materialize(lhs)
     if isinstance(rhs, (QArray, AsQArray)):
@@ -282,40 +365,88 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
         )
     )
     if ragged_dot_dimension_numbers == DEFAULT_RAGGED_DOT_DIM_NUMS:  # gmm fwd
-      if isinstance(rhs, AsQArray):
-        rhs = rhs.as_qarray()
-      if isinstance(rhs, QArray):
-        if rhs.zero_point is not None:
-          raise NotImplementedError("Zero point quantization is not supported.")
+      rhs_is_block_scaled = False
+      octaquant_kwargs: dict[str, object] = {}
+      if isinstance(rhs, OctaQuantArray):
+        if self.rotation is not None and self.rotation != rhs.rotation:
+          raise ValueError(
+              f"Op rotation ({self.rotation!r}) conflicts with OctaQuantArray"
+              f" rotation ({rhs.rotation!r})."
+          )
+        if rhs.k != lhs.shape[1]:
+          raise ValueError(
+              f"OctaQuantArray k ({rhs.k}) does not match lhs contracting"
+              f" dimension ({lhs.shape[1]})."
+          )
         rhs_val = rhs.qvalue
         rhs_scale = rhs.scale
-        if rhs_scale.ndim == 3:
-          rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
-        elif rhs_scale.ndim == 2:
-          rhs_scale = rhs_scale[:, None, None, :]
-        rhs_quant_dtype = (
-            jnp.dtype(rhs.qtype) if rhs.qtype is not None else rhs.qvalue.dtype
-        )
-        packing_factor = gmm_backend.get_packing_factor(
-            rhs_val.dtype, rhs_quant_dtype
-        )
-        size_group, size_k, size_n = rhs_val.shape
-        size_k *= packing_factor
-        if (
-            rhs_scale.ndim != 4
-            or rhs_scale.shape != (size_group, rhs_scale.shape[1], 1, size_n)
-            or size_k % rhs_scale.shape[1] != 0
-        ):
-          raise NotImplementedError(
-              f"Unsupported rhs_scale shape {rhs.scale.shape} for rhs shape"
-              f" {rhs.shape}."
-          )
+        if rhs_scale.ndim == 4 and rhs_scale.shape[2] == 1:
+          rhs_scale = rhs_scale[:, :, 0, :]
+        rhs_quant_dtype = jnp.dtype(rhs.qvalue.dtype)
+        rhs_is_block_scaled = True
+        octaquant_kwargs = {
+            "octaquant_inv_col_scale": rhs.inv_col_scale,
+            "octaquant_k_fp8": rhs.k_fp8,
+            "octaquant_hadamard_on_fp8_subchannels": (
+                rhs.hadamard_on_fp8_subchannels
+            ),
+            "octaquant_fp8_residual_k": rhs.fp8_residual_k,
+            "rotation": rhs.rotation,
+        }
       else:
-        rhs_val = rhs
-        rhs_scale = None
-        rhs_quant_dtype = None
+        if isinstance(rhs, AsQArray):
+          rhs = rhs.as_qarray()
+        if isinstance(rhs, QArray):
+          if rhs.zero_point is not None:
+            raise NotImplementedError(
+                "Zero point quantization is not supported."
+            )
+          rhs_val = rhs.qvalue
+          rhs_scale = rhs.scale
+          rhs_quant_dtype = (
+              jnp.dtype(rhs.qtype)
+              if rhs.qtype is not None
+              else rhs.qvalue.dtype
+          )
+          if gmm_backend.is_block_scaled_scale(rhs_scale):
+            rhs_is_block_scaled = True
+            if rhs_scale.ndim == 4 and rhs_scale.shape[2] == 1:
+              rhs_scale = rhs_scale[:, :, 0, :]
+          else:
+            if rhs_scale.ndim == 3:
+              rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+            elif rhs_scale.ndim == 2:
+              rhs_scale = rhs_scale[:, None, None, :]
+            packing_factor = gmm_backend.get_packing_factor(
+                rhs_val.dtype, rhs_quant_dtype
+            )
+            size_group, size_k, size_n = rhs_val.shape
+            size_k *= packing_factor
+            if (
+                rhs_scale.ndim != 4
+                or rhs_scale.shape != (
+                    size_group,
+                    rhs_scale.shape[1],
+                    1,
+                    size_n,
+                )
+                or size_k % rhs_scale.shape[1] != 0
+            ):
+              raise NotImplementedError(
+                  f"Unsupported rhs_scale shape {rhs.scale.shape} for rhs shape"
+                  f" {rhs.shape}."
+              )
+        else:
+          rhs_val = rhs
+          rhs_scale = None
+          rhs_quant_dtype = None
 
       if isinstance(lhs, AsQArray):
+        if rhs_is_block_scaled and lhs.tiled_axes is not None:
+          raise NotImplementedError(
+              "Block-scaled rhs uses fixed hardware block scaling and does not"
+              f" support custom lhs.tiled_axes={lhs.tiled_axes}."
+          )
         if lhs.channelwise_axes or (
             lhs.tiled_axes is not None
             and dict(lhs.tiled_axes) != {0: 1, 1: 512}
@@ -333,7 +464,7 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
             if lhs_qtype not in (jnp.float32, jnp.bfloat16, jnp.float16)
             else None
         )
-        if lhs_quant_dtype is not None:
+        if lhs_quant_dtype is not None and not rhs_is_block_scaled:
           tpu_info = pltpu.get_tpu_info()
           if not tpu_info.is_matmul_supported(
               lhs_quant_dtype, rhs_val.dtype
@@ -358,6 +489,10 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
         else:
           lhs_scale = None
       elif isinstance(lhs, QArray):
+        if rhs_is_block_scaled:
+          raise NotImplementedError(
+              "Block-scaled rhs does not support QArray lhs."
+          )
         if lhs.zero_point is not None:
           raise NotImplementedError("Zero point quantization is not supported.")
         if lhs.scale is not None and lhs.scale.size != 1:
@@ -389,10 +524,26 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
             )
       else:
         lhs_val = lhs
-        maybe_quantize_lhs = False
+        maybe_quantize_lhs = rhs_is_block_scaled
         lhs_scale = None
         lhs_quant_dtype = None
 
+      if rhs_is_block_scaled:
+        if lhs_scale is not None:
+          raise NotImplementedError(
+              "Block-scaled rhs does not support fixed lhs_scale."
+          )
+        if lhs_val.dtype != jnp.bfloat16:
+          raise NotImplementedError(
+              f"Block-scaled rhs requires bfloat16 lhs, got {lhs_val.dtype}."
+          )
+
+      if octaquant_kwargs:
+        extra_kwargs = octaquant_kwargs
+      elif self.rotation is not None:
+        extra_kwargs = {"rotation": self.rotation}
+      else:
+        extra_kwargs = {}
       out = gmm_fn(
           lhs_val,
           rhs_val,
@@ -413,8 +564,17 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
           fuse_act=fuse_gateup_activation,
           lhs_quant_dtype=lhs_quant_dtype,
           rhs_quant_dtype=rhs_quant_dtype,
+          **extra_kwargs,
       )
     elif ragged_dot_dimension_numbers == DLHS_RAGGED_DOT_DIM_NUMS:  # dlhs
+      if self.rotation is not None:
+        raise NotImplementedError(
+            "rotation is only supported for forward ragged_dot."
+        )
+      if isinstance(rhs, OctaQuantArray):
+        raise NotImplementedError(
+            "OctaQuant is only supported for forward ragged_dot."
+        )
       if isinstance(lhs, AsQArray):
         lhs_val = lhs.value
         maybe_quantize_lhs = True
@@ -433,6 +593,12 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
         lhs_scale = None
         lhs_quant_dtype = None
 
+      if isinstance(rhs, QArray) and gmm_backend.is_block_scaled_scale(
+          rhs.scale
+      ):
+        raise NotImplementedError(
+            "Block-scaled rhs is only supported for forward ragged_dot."
+        )
       rhs_val = (
           quantization.as_array(rhs)
           if isinstance(rhs, (QArray, AsQArray))
@@ -463,6 +629,14 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
           lhs_quant_dtype=lhs_quant_dtype,
       )
     elif ragged_dot_dimension_numbers == DRHS_RAGGED_DOT_DIM_NUMS:  # drhs
+      if self.rotation is not None:
+        raise NotImplementedError(
+            "rotation is only supported for forward ragged_dot."
+        )
+      if isinstance(rhs, OctaQuantArray):
+        raise NotImplementedError(
+            "OctaQuant is only supported for forward ragged_dot."
+        )
       # Captured from the original local weights in the custom vjp. Under
       # expert parallelism this is the local group count, which `group_sizes`
       # (global) cannot provide. A direct (non-autodiff) drhs call has no
@@ -577,7 +751,9 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
         for i in range(8)
         if 128 * (2**i) <= m and 128 * (2**i) <= max_tile_m
     ]
-    tile_k_range = _tile_candidates(k)
+    tile_k_range = (
+        {k} if isinstance(rhs, OctaQuantArray) else _tile_candidates(k)
+    )
     tile_n_range = _tile_candidates(n)
     lhs_buffer_count_range = (
         [None]
@@ -593,12 +769,14 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
             bucket_base=tile_m // num_buckets,
             lhs_buffer_count=lhs_buffer_count,
         )
-        for tile_m, tile_k, tile_n, num_buckets, lhs_buffer_count in itertools.product(
-            tile_m_range,
-            tile_k_range,
-            tile_n_range,
-            buckets_range,
-            lhs_buffer_count_range,
+        for tile_m, tile_k, tile_n, num_buckets, lhs_buffer_count in (
+            itertools.product(
+                tile_m_range,
+                tile_k_range,
+                tile_n_range,
+                buckets_range,
+                lhs_buffer_count_range,
+            )
         )
         if tile_m // num_buckets >= 64
     }

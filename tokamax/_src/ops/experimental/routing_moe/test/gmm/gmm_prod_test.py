@@ -78,6 +78,8 @@ def _resolved_plan(
       fuse_act="silu",
       size_ep=1,
       size_row_group=routing.row_group.size,
+      rotation=None,
+      w2_rotation=None,
   )
   resolved_out_format = out_format.ResolvedActivationFormat.create(
       None,

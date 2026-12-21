@@ -252,9 +252,7 @@ def resolve_quant_block_size(
   if block_size <= 0:
     raise ValueError(f"block_size must be positive. Got {block_size}.")
   if min_block_size <= 0:
-    raise ValueError(
-        f"min_block_size must be positive. Got {min_block_size}."
-    )
+    raise ValueError(f"min_block_size must be positive. Got {min_block_size}.")
   per_shard = input_size // k_shards
   if per_shard % block_size == 0:
     return block_size
@@ -318,23 +316,24 @@ def nvfp4_quantize(
   return q, scale.reshape(group, -1, packing, n), global_scale
 
 
-@jax.jit(static_argnames=("quant_dtype", "k_shards"))
+@jax.jit(static_argnames=("quant_dtype", "k_shards", "lhs_dtype"))
 def block_scaled_quantize(
     x: jax.Array,
     quant_dtype: jax.typing.DTypeLike,
     *,
     k_shards: int = 1,
+    lhs_dtype: jax.typing.DTypeLike | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-  """Quantizes `x` into strided block-scaled FP8 data and `e8m0` scales."""
+  """Quantizes `x` into strided block-scaled data and `e8m0` scales."""
   if k_shards < 1 or x.shape[-2] % k_shards != 0:
     raise ValueError(
         f"k_shards={k_shards} must be >= 1 and divide k={x.shape[-2]}."
     )
   if k_shards == 1:
-    return block_scaled_lib.quantize(x, quant_dtype)
+    return block_scaled_lib.quantize(x, quant_dtype, lhs_dtype=lhs_dtype)
   q_parts, scale_parts = zip(
       *(
-          block_scaled_lib.quantize(part, quant_dtype)
+          block_scaled_lib.quantize(part, quant_dtype, lhs_dtype=lhs_dtype)
           for part in jnp.split(x, k_shards, axis=-2)
       ),
       strict=True,
@@ -487,6 +486,8 @@ class MoEInputs:
       block_scaled: bool = False,
       w2_k_shards: int = 1,
       shared_w2_k_shards: int = 1,
+      w1_lhs_dtype: jax.typing.DTypeLike | None = None,
+      w2_lhs_dtype: jax.typing.DTypeLike | None = None,
   ) -> Self:
     """Quantizes every weight to `w_dtype` with attached scales.
 
@@ -502,6 +503,8 @@ class MoEInputs:
         sub-channel quantization.
       w2_k_shards: Number of K-dimension shards for `w2`.
       shared_w2_k_shards: Number of K-dimension shards for `w2_shared`.
+      w1_lhs_dtype: Optional LHS dtype for block-scaled `w1` and `w1_shared`.
+      w2_lhs_dtype: Optional LHS dtype for block-scaled `w2` and `w2_shared`.
 
     Returns:
       A copy of `self` with weights quantized to `w_dtype` and scales attached.
@@ -517,9 +520,12 @@ class MoEInputs:
         *,
         k_shards: int = 1,
         derive_block_size: bool = False,
+        lhs_dtype: jax.typing.DTypeLike | None = None,
     ) -> tuple[jax.Array, jax.Array]:
       if block_scaled:
-        return block_scaled_quantize(w, w_dtype, k_shards=k_shards)
+        return block_scaled_quantize(
+            w, w_dtype, k_shards=k_shards, lhs_dtype=lhs_dtype
+        )
       quant_block_size = block_size
       if derive_block_size:
         quant_block_size = resolve_quant_block_size(
@@ -532,20 +538,32 @@ class MoEInputs:
         *,
         k_shards: int = 1,
         derive_block_size: bool = False,
+        lhs_dtype: jax.typing.DTypeLike | None = None,
     ) -> tuple[jax.Array | None, jax.Array | None]:
       if w is None:
         return None, None
-      return _quant(w, k_shards=k_shards, derive_block_size=derive_block_size)
+      return _quant(
+          w,
+          k_shards=k_shards,
+          derive_block_size=derive_block_size,
+          lhs_dtype=lhs_dtype,
+      )
 
-    w1, w1_scale = _quant(self.w1)
+    w1, w1_scale = _quant(self.w1, lhs_dtype=w1_lhs_dtype)
     w2, w2_scale = _quant(
-        self.w2, k_shards=w2_k_shards, derive_block_size=True
+        self.w2,
+        k_shards=w2_k_shards,
+        derive_block_size=True,
+        lhs_dtype=w2_lhs_dtype,
     )
-    w1_shared, w1_shared_scale = _maybe_quant(self.w1_shared)
+    w1_shared, w1_shared_scale = _maybe_quant(
+        self.w1_shared, lhs_dtype=w1_lhs_dtype
+    )
     w2_shared, w2_shared_scale = _maybe_quant(
         self.w2_shared,
         k_shards=shared_w2_k_shards,
         derive_block_size=True,
+        lhs_dtype=w2_lhs_dtype,
     )
     return dataclasses.replace(
         self,

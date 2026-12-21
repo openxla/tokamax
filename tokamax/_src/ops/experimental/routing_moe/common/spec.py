@@ -269,10 +269,14 @@ class WeightSpec:
               f" scale packing ({self.scale_packing})."
           )
       case BlockScaledQuantSpec():
-        fp8_dtypes = (jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e5m2))
-        if self.dtype not in fp8_dtypes:
+        supported_dtypes = (
+            jnp.dtype(jnp.float8_e4m3fn),
+            jnp.dtype(jnp.float8_e5m2),
+            jnp.dtype(jnp.float4_e2m1fn),
+        )
+        if self.dtype not in supported_dtypes:
           raise ValueError(
-              f"BlockScaledQuantSpec requires dtype in {fp8_dtypes}. Got"
+              f"BlockScaledQuantSpec requires dtype in {supported_dtypes}. Got"
               f" {self.dtype}."
           )
     if self.fused_gate_up and self.out_size % 2 != 0:
