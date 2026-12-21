@@ -549,6 +549,15 @@ SHARDS: ShardMap = {
         minutes=4,
         compat_minutes=2,
     ),
+    'experimental-causal-conv1d': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/causal_conv1d/api_test.py',
+            'tokamax/_src/ops/experimental/causal_conv1d/base_test.py',
+            'tokamax/_src/ops/experimental/causal_conv1d/pallas_mosaic_tpu_test.py',
+        ),
+        minutes=2,
+        compat_minutes=1,
+    ),
     'experimental-fused-fp8-matmul': Spec(
         paths=(
             'tokamax/_src/ops/experimental/fused_fp8_matmul/base_test.py',
