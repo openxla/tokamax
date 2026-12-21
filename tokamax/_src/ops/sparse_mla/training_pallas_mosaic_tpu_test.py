@@ -1047,7 +1047,7 @@ class PallasMosaicTpuOpTest(parameterized.TestCase):
     self.assertFalse(op.supports_symbolic_shapes)
     for t, h, expected_qb, expected_split in (
         (16, 8, 16, 2),
-        (16, 128, 8, 2),
+        (16, 128, 4, 2),
         (8, 1, 8, 1),
     ):
       ba = op.bind(
@@ -1094,6 +1094,34 @@ class PallasMosaicTpuOpTest(parameterized.TestCase):
     cfg_nope = op._get_heuristics_config(ba_nope)
     self.assertEqual(cfg_nope.qb, 16)
     self.assertIn(cfg_nope, op._get_autotuning_configs(ba_nope))
+
+    # Small top-k (K <= 512) caps qb * h at 512; K > 512 and 512 < H <= 1024
+    # fallback keep 1024.
+    for t, h, k, d_nope, d_rope, expected_qb, expected_seg in (
+        (32768, 64, 512, 512, 0, 8, 512),
+        (32768, 64, 513, 512, 0, 16, 512),
+        (32768, 32, 512, 512, 0, 16, 512),
+        (32768, 16, 512, 512, 0, 32, 512),
+        (32768, 8, 512, 512, 0, 32, 512),
+        (32, 1024, 512, 512, 0, 1, 512),
+        (4096, 128, 2048, 512, 64, 8, 512),
+    ):
+      with self.subTest(t=t, h=h, k=k):
+        k_rope_arg = (
+            jax.ShapeDtypeStruct((1, 32768, d_rope), jnp.bfloat16)
+            if d_rope
+            else None
+        )
+        ba_cfg = op.bind(
+            jax.ShapeDtypeStruct((1, t, h, d_nope + d_rope), jnp.bfloat16),
+            jax.ShapeDtypeStruct((1, 32768, d_nope), jnp.bfloat16),
+            jax.ShapeDtypeStruct((1, t, k), jnp.int32),
+            k_rope=k_rope_arg,
+        )
+        cfg_shape = op._get_heuristics_config(ba_cfg)
+        self.assertEqual(cfg_shape.qb, expected_qb)
+        self.assertEqual(cfg_shape.seg, expected_seg)
+        self.assertIn(cfg_shape, op._get_autotuning_configs(ba_cfg))
 
   def test_unsupported_shapes_cap_fallback_and_cross_compile(self):
     op = tpu_op.PallasMosaicTpuSparseMlaTraining()

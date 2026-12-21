@@ -52,6 +52,9 @@ LANES = 128
 QB_CANDIDATES = (32, 16, 8, 4, 2, 1)
 SEG_CANDIDATES = (512, 256, 128)
 TARGET_BLOCK_ROWS = 1024
+# Small top-k workloads (k <= 512) run faster with a tighter qb * h cap.
+SMALL_K_TARGET_BLOCK_ROWS = 512
+SMALL_K_ROW_CAP_THRESHOLD = 512
 # Largest (running max with sink) - (max logit without sink) for which lse_ns
 # rescales from the sink-inclusive softmax sum before recomputing directly.
 _OWN_MAX_GAP = 40.0
@@ -189,19 +192,28 @@ def min_num_chunks(
 
 def select_heuristic_qb_seg(t: int, h: int, k: int) -> tuple[int, int]:
   """Selects heuristic `(qb, seg)` for query length `t`, heads `h`, and `k`."""
-  qb = next(
-      (
-          c
-          for c in QB_CANDIDATES
-          if t % c == 0 and (c * h) % 8 == 0 and c * h <= TARGET_BLOCK_ROWS
-      ),
-      None,
+  row_cap = (
+      SMALL_K_TARGET_BLOCK_ROWS
+      if k <= SMALL_K_ROW_CAP_THRESHOLD
+      else TARGET_BLOCK_ROWS
   )
-  if qb is None:
+  caps = (
+      (row_cap, TARGET_BLOCK_ROWS, None)
+      if row_cap < TARGET_BLOCK_ROWS
+      else (row_cap, None)
+  )
+  qb = None
+  for cap in caps:
     qb = next(
-        (c for c in QB_CANDIDATES if t % c == 0 and (c * h) % 8 == 0),
+        (
+            c
+            for c in QB_CANDIDATES
+            if t % c == 0 and (c * h) % 8 == 0 and (cap is None or c * h <= cap)
+        ),
         None,
     )
+    if qb is not None:
+      break
   if qb is None:
     raise NotImplementedError(
         f"No valid query block size qb <= 32 divides T={t} with (qb * H) % 8"
