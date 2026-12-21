@@ -78,6 +78,11 @@ flags.DEFINE_string(
     "256,512,1024,2048,4096,8192",
     "Comma-separated tile sizes to sweep for block_q/block_kv/block_kv_compute.",
 )
+flags.DEFINE_bool(
+    "use_cauchy_schwarz_softmax",
+    False,
+    "Whether to enable mean-centered Cauchy-Schwarz softmax.",
+)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -243,6 +248,7 @@ def run_benchmark(
         k_layout=k_layout,
         v_layout=v_layout,
         use_experimental_scheduler=use_experimental_scheduler,
+        use_cauchy_schwarz_softmax=flags.FLAGS.use_cauchy_schwarz_softmax,
     )
 
     f = get_benchmark_func(
