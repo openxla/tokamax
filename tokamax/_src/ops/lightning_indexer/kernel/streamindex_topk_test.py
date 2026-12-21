@@ -17,7 +17,7 @@
 # pylint: disable=redefined-outer-name
 
 import functools
-from typing import NamedTuple
+from typing import Literal, NamedTuple, overload
 from unittest import mock
 
 from absl.testing import absltest
@@ -45,6 +45,7 @@ _EE_H_I = 4
 _EE_D = 128
 
 
+@overload
 def streamindex_topk_ref(
     q,
     weights,
@@ -57,10 +58,47 @@ def streamindex_topk_ref(
     comp_ratio,
     H_I,
     H_KV,
+    return_scores: Literal[False] = False,
+) -> np.ndarray: ...
+
+
+@overload
+def streamindex_topk_ref(
+    q,
+    weights,
+    kv,
+    block_table,
+    T_list,
+    S_list,
+    cu_q_lens,
+    k,
+    comp_ratio,
+    H_I,
+    H_KV,
+    return_scores: Literal[True],
+) -> tuple[np.ndarray, np.ndarray]: ...
+
+
+def streamindex_topk_ref(
+    q,
+    weights,
+    kv,
+    block_table,
+    T_list,
+    S_list,
+    cu_q_lens,
+    k,
+    comp_ratio,
+    H_I,
+    H_KV,
+    return_scores: bool = False,
 ):
   """Naive NumPy reference implementation for StreamIndex Top-K."""
   num_tokens = q.shape[0]
   expected_topk = np.full((num_tokens, k), -1, dtype=np.int32)
+  expected_scores = None
+  if return_scores:
+    expected_scores = np.full((num_tokens, k), -np.inf, dtype=np.float32)
   B = len(T_list)
 
   for b in range(B):
@@ -98,11 +136,16 @@ def streamindex_topk_ref(
     for t_idx in range(T_seq):
       for i in range(k):
         idx = seq_expected[t_idx, i]
-        if naive_scores[t_idx, idx] == -np.inf:
+        score = naive_scores[t_idx, idx]
+        if score == -np.inf:
           expected_topk[q_start + t_idx, i] = -1
         else:
           expected_topk[q_start + t_idx, i] = idx
+          if expected_scores is not None:
+            expected_scores[q_start + t_idx, i] = score
 
+  if expected_scores is not None:
+    return expected_topk, expected_scores
   return expected_topk
 
 
@@ -1616,8 +1659,8 @@ class ChunkedStreamIndexTopKTest(parameterized.TestCase):
           32,
           _SAL,
       ),
-      # 12. SEQ_ALONG_LANE over 256-token pages, so a page spans two
-      # lane windows instead of one.
+      # 12. SEQ_ALONG_LANE over 256-token pages, so a page holds two
+      # 128-lane tiles instead of one.
       (
           "seq_along_lane_page256",
           2,
@@ -1839,7 +1882,13 @@ class ChunkedStreamIndexTopKTest(parameterized.TestCase):
 
   @parameterized.product(
       kv_layout=[_HAS, _SAL],
-      block_sizes=[((1, 128, 128), (32, 32, 16)), (8, 2)],
+      block_sizes=[
+          (128, (1, 128, 128), (32, 32, 16)),
+          (128, 8, 2),
+          # Two 256-token pages per KV block: SEQ_ALONG_LANE addresses a lane
+          # tile by (page, tile within the page); both are non-zero only here.
+          (256, 8, 2),
+      ],
       verify_q_len=[6, 7],
       tc_topk=[False, True],
   )
@@ -1854,8 +1903,8 @@ class ChunkedStreamIndexTopKTest(parameterized.TestCase):
     and 7-row query blocks (padded to 8 rows per head) that only this pass
     runs, in both cache layouts and with the serving block sizes.
     """
-    bq_sz, bkv_p = block_sizes
-    page_size, H_I, D, comp_ratio = 128, 4, 128, 1
+    page_size, bq_sz, bkv_p = block_sizes
+    H_I, D, comp_ratio = 4, 128, 1
     T_list = (1, 1, verify_q_len, verify_q_len, verify_q_len, 3, 12)
     B = len(T_list)
     S = 2 * page_size
@@ -1892,7 +1941,7 @@ class ChunkedStreamIndexTopKTest(parameterized.TestCase):
         })
     )
 
-    expected = streamindex_topk_ref(
+    expected, expected_scores = streamindex_topk_ref(
         q=inputs.q,
         weights=inputs.weights,
         kv=inputs.dequantized_kv,
@@ -1904,6 +1953,7 @@ class ChunkedStreamIndexTopKTest(parameterized.TestCase):
         comp_ratio=comp_ratio,
         H_I=H_I,
         H_KV=1,
+        return_scores=True,
     )
     self._verify_padding_at_end(static_idx)
     np.testing.assert_array_equal(
@@ -1913,7 +1963,9 @@ class ChunkedStreamIndexTopKTest(parameterized.TestCase):
     )
 
     # Same positions with bit-identical scores as the mixed pass, row by row,
-    # and rows outside the segment untouched by the split.
+    # rows outside the segment untouched by the split, and per-position scores
+    # matching the naive NumPy reference (so a key-tile lookup bug shared by
+    # both passes fails even when k == S selects every visible column).
     def by_position(idx, scores):
       rows = []
       for i, s in zip(idx, scores):
@@ -1922,15 +1974,30 @@ class ChunkedStreamIndexTopKTest(parameterized.TestCase):
         rows.append((i[valid][order], s[valid][order]))
       return rows
 
-    for row, (mi, ms), (si, ss) in zip(
+    self.assertEqual(static_scores.dtype, np.int32)
+    for row, (mi, ms), (si, ss), (ri, rs) in zip(
         range(len(mixed_idx)),
         by_position(mixed_idx, mixed_scores),
         by_position(static_idx, static_scores),
+        by_position(expected, expected_scores),
+        strict=True,
     ):
       np.testing.assert_array_equal(
           si, mi, err_msg=f"row {row}: positions differ"
       )
       np.testing.assert_array_equal(ss, ms, err_msg=f"row {row}: scores differ")
+      np.testing.assert_array_equal(
+          si, ri, err_msg=f"row {row}: ref positions differ"
+      )
+      # `return_scores` packs f32 scores as i32 bits; default TPU matmul
+      # rounds f32 queries to bf16 before f32 accumulation.
+      np.testing.assert_allclose(
+          ss.view(np.float32),
+          rs,
+          rtol=1e-2,
+          atol=0.3,
+          err_msg=f"row {row}: scores differ from naive reference",
+      )
 
 
 _SEL_PAGE_SIZE = 128

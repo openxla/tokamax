@@ -217,13 +217,13 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
 
   The HBM cache is `[total_pages, kv_sublane_groups, kv_packing, page_size]`,
   i.e. one page is a single contiguous block whose minor-most dimension is the
-  token (lane) dimension. Gathering `bkv_p` pages into one block therefore
-  means writing each page into a *lane* window of the VMEM buffer, instead of
-  the sublane window used by the HEAD_ALONG_SUBLANE layout.
+  token (lane) dimension. The VMEM block keeps one slab per page,
+  `[seq_batch, bkv_p, kv_sublane_groups, kv_packing, page_size]`, so each page
+  moves as one contiguous copy instead of splitting across strided lane
+  windows.
   """
 
   bkv_p: int = dataclasses.field(default=1, metadata=dict(static=True))
-  page_size: int = dataclasses.field(default=128, metadata=dict(static=True))
   pages_per_seq: int = dataclasses.field(default=1, metadata=dict(static=True))
   seq_batch_size: int = dataclasses.field(default=1, metadata=dict(static=True))
   chunk_idx: int = dataclasses.field(default=0, metadata=dict(static=True))
@@ -237,7 +237,6 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
       buffer_count: int,
       use_lookahead: bool,
       bkv_p: int,
-      page_size: int,
       pages_per_seq: int,
       seq_batch_size: int,
       grid_rank: int = 1,
@@ -254,7 +253,6 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
     )
     return cls(
         bkv_p=bkv_p,
-        page_size=page_size,
         pages_per_seq=pages_per_seq,
         seq_batch_size=seq_batch_size,
         chunk_idx=chunk_idx,
@@ -272,7 +270,6 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
       buffer_count: int,
       use_lookahead: bool,
       bkv_p: int,
-      page_size: int,
       pages_per_seq: int,
       seq_batch_size: int,
       grid_rank: int = 1,
@@ -286,7 +283,6 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
         buffer_count=buffer_count,
         use_lookahead=use_lookahead,
         bkv_p=bkv_p,
-        page_size=page_size,
         pages_per_seq=pages_per_seq,
         seq_batch_size=seq_batch_size,
         grid_rank=grid_rank,
@@ -322,19 +318,11 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
       for i in range(self.bkv_p):
         page_idx = jnp.minimum(page_indices_offset + i, num_page_indices - 1)
         safe_page = jnp.minimum(page_indices_ref[page_idx], max_hbm_pages - 1)
-        # One page is contiguous in HBM; it lands in lanes
-        # [i * page_size, (i + 1) * page_size) of the block. The offset is a
-        # compile-time constant and page_size is a multiple of the lane count,
-        # so the destination slice is always tile aligned.
-        dst_lane_start = i * self.page_size
+        # One page is contiguous in HBM and keeps that layout in its own slab
+        # of the block, so it moves as one contiguous copy.
         pltpu.make_async_copy(
             cache_kv_hbm.at[safe_page],
-            vmem_dst.at[
-                batch_idx,
-                :,
-                :,
-                pl.ds(dst_lane_start, self.page_size),
-            ],
+            vmem_dst.at[batch_idx, i],
             sem,
         ).start()
 
