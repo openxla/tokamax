@@ -351,6 +351,13 @@ def ragged_paged_attention(
           mode=mode,
           decode_query_size=decode_query_size,
       )
+      effective_blocks = scheduler.adjust_auto_block_sizes(
+          effective_blocks,
+          model_cfgs=model_cfgs,
+          serve_cfgs=mode_serve_cfgs,
+          vmem_limit_bytes=vmem_limit_bytes,
+          mode=mode,
+      )
     cfgs = configs.RpaConfigs(
         block=effective_blocks,
         model=model_cfgs,

@@ -64,7 +64,9 @@ def generate_rpa_metadata_ref(
   pages = _to_ints(page_indices)
   ownership = _cpu_ownership(scheduler, extra_scalars)
 
-  tiles = _enumerate_tiles(cu_q, q_offs, kv_cache, kv_new, distribution, cfgs)
+  tiles = _enumerate_tiles(
+      cu_q, q_offs, kv_cache, kv_new, distribution, scheduler, cfgs
+  )
   sched = _allocate_schedule(len(tiles), cfgs)
   for slot, tile in enumerate(tiles):
     step, lane = divmod(slot, cfgs.batch_size)
@@ -99,12 +101,14 @@ def _enumerate_tiles(
     kv_cache_lens: list[int],
     kv_new_lens: list[int],
     distribution: jax.typing.ArrayLike,
+    scheduler: scheduler_lib.BaseScheduler,
     cfgs: configs.RpaConfigs,
 ) -> list[_Tile]:
   """Walks active sequences, Q blocks, and K blocks in schedule order."""
   start_seq, end_seq = (
       int(x) for x in cfgs.seq_range(jnp.asarray(distribution, dtype=jnp.int32))
   )
+  logical_bkv = scheduler.get_logical_bkv_sz(cfgs)
   tiles: list[_Tile] = []
   for s in range(start_seq, end_seq):
     q_seq_start, q_seq_end = cu_q[s], cu_q[s + 1]
@@ -112,12 +116,18 @@ def _enumerate_tiles(
     kv_cache_len = kv_cache_lens[s]
     kv_len = kv_cache_len + kv_new_lens[s]
     num_q = _cdiv(q_len, cfgs.bq_sz)
-    num_k = _cdiv(kv_len, cfgs.bkv_sz)
+    num_k = _cdiv(kv_len, logical_bkv)
     for q_block in range(num_q):
       q_start_row = q_seq_start + q_block * cfgs.bq_sz
       q_tokens = min(cfgs.bq_sz, max(0, q_seq_end - q_start_row))
       start_k, end_k = _active_k_range(
-          q_block, q_tokens, q_offsets[s], kv_cache_len, num_k, cfgs
+          q_block,
+          q_tokens,
+          q_offsets[s],
+          kv_cache_len,
+          num_k,
+          cfgs,
+          logical_bkv=logical_bkv,
       )
       for k_block in range(start_k, end_k):
         tiles.append(
@@ -144,20 +154,21 @@ def _active_k_range(
     kv_cache_len: int,
     num_k: int,
     cfgs: configs.RpaConfigs,
+    *,
+    logical_bkv: int | None = None,
 ) -> tuple[int, int]:
   """Returns `[start_k, end_k)` KV blocks attended by `q_block`."""
+  bkv = cfgs.bkv_sz if logical_bkv is None else logical_bkv
   q_first_pos = q_offset + q_block * cfgs.bq_sz
   q_last_pos = q_first_pos + q_tokens - 1
 
   start_k = 0
   if (window := cfgs.model.sliding_window) is not None:
-    start_k = max(0, q_first_pos - window + 1) // cfgs.bkv_sz
+    start_k = max(0, q_first_pos - window + 1) // bkv
   if cfgs.serve.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
-    start_k = max(start_k, kv_cache_len // cfgs.bkv_sz)
+    start_k = max(start_k, kv_cache_len // bkv)
 
-  end_k = (
-      min(num_k, q_last_pos // cfgs.bkv_sz + 1) if cfgs.model.causal else num_k
-  )
+  end_k = min(num_k, q_last_pos // bkv + 1) if cfgs.model.causal else num_k
   return start_k, end_k
 
 
@@ -208,7 +219,7 @@ def _fill_tile_slot(
       cfgs,
   )
   _fill_cached_kv_dmas(
-      sched, step, lane, tile, kv_left_cache, pages, ownership, cfgs
+      sched, step, lane, tile, k_pos, kv_left_cache, pages, ownership, cfgs
   )
   if cfgs.is_seq_along_lane:
     _fill_new_kv_seq_along_lane(
@@ -290,6 +301,7 @@ def _fill_cached_kv_dmas(
     step: int,
     lane: int,
     tile: _Tile,
+    k_pos: int,
     kv_left_cache: int,
     pages: list[int],
     ownership: paging.PageOwnership,
@@ -301,9 +313,10 @@ def _fill_cached_kv_dmas(
       not cfgs.is_seq_along_lane
       and serve.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY
   )
+  kv_p_start = k_pos // serve.page_size
   for i in range(cfgs.bkv_p_cache):
     vmem_dst = i * serve.page_size
-    logical_page = tile.k_block * cfgs.bkv_p + i
+    logical_page = kv_p_start + i
     if skip_cache or (
         ownership.is_striped and not ownership.owns(logical_page)
     ):
@@ -513,10 +526,21 @@ def _k_start_pos(
     extra_scalars: Sequence[Any],
     cfgs: configs.RpaConfigs,
 ) -> int:
-  if type(scheduler).get_kv_start is scheduler_lib.BaseScheduler.get_kv_start:
+  """Returns the page-aligned physical KV window origin for `tile`."""
+  if (
+      type(scheduler).get_kv_window_start
+      is scheduler_lib.BaseScheduler.get_kv_window_start
+      and type(scheduler).get_kv_start
+      is scheduler_lib.BaseScheduler.get_kv_start
+  ):
     return tile.k_block * cfgs.bkv_sz
   return int(
-      scheduler.get_kv_start(jnp.int32(tile.k_block), cfgs, extra_scalars)
+      scheduler.get_kv_window_start(
+          jnp.int32(tile.k_block),
+          jnp.int32(tile.kv_cache_len),
+          cfgs,
+          extra_scalars,
+      )
   )
 
 
