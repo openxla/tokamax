@@ -142,6 +142,39 @@ class RoutingMoEConfigTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       dict(
+          testcase_name="sp_prefill_allows_prefetch",
+          num_tokens=2048,
+          use_sp=True,
+          expected=True,
+      ),
+      dict(
+          testcase_name="sp_decode_skips_prefetch",
+          num_tokens=64,
+          use_sp=True,
+          expected=False,
+      ),
+      dict(
+          testcase_name="non_sp_prefill_skips_prefetch",
+          num_tokens=2048,
+          use_sp=False,
+          expected=False,
+      ),
+  )
+  def test_allow_gmm_weight_prefetch(
+      self, *, num_tokens: int, use_sp: bool, expected: bool
+  ):
+    cfg = _make_config(
+        ep_axis=("ep",),
+        tp_axis=None,
+        mesh_shape=(4,),
+        axis_names=("ep",),
+        num_tokens=num_tokens,
+        use_sp=use_sp,
+    )
+    self.assertEqual(cfg.allow_gmm_weight_prefetch, expected)
+
+  @parameterized.named_parameters(
+      dict(
           testcase_name="remote_scatter_without_ep",
           spec_updates=dict(ep_axis=()),
           exc=ValueError,

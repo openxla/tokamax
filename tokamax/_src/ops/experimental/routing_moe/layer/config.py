@@ -70,6 +70,17 @@ class RoutingMoEConfig:
     return self.plan.scatter_format
 
   @property
+  def allow_gmm_weight_prefetch(self) -> bool:
+    """Whether SP activation all-gather is large enough to overlap weight DMA."""
+    # Minimum per-shard tokens for SP activation all-gather to expose enough ICI
+    # wait on TC to overlap initial weight prefetching.
+    min_local_tokens = 256
+    return (
+        self.spec.num_gather_shards > 1
+        and self.spec.local_num_tokens >= min_local_tokens
+    )
+
+  @property
   def output_collective(self) -> OutputCollective:
     """The cross-device collective applied to unpacked MoE outputs."""
     reduction_axis = self.spec.reduction_axis

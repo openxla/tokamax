@@ -2031,6 +2031,110 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     ref_tol = 1.5e-1 if eff_w_dtype == jnp.float4_e2m1fn or fp8_out else 1e-1
     _assert_close_to_max(actual.astype(np.float32), ref, ref_tol)
 
+  @parameterized.named_parameters(
+      dict(testcase_name="fused_w1_w2"),
+      dict(testcase_name="fused_w1_only", prefetch_w2=False),
+      dict(testcase_name="fused_quant_and_bias", quant=True, has_bias=True),
+      dict(testcase_name="fused_k2_sliced", tile_k2=512),
+      dict(testcase_name="unfused_two_kernel", fused=False),
+      dict(testcase_name="weight_lookahead_false", weight_lookahead=False),
+      dict(testcase_name="empty_local_shard", shard_mode="empty"),
+      dict(testcase_name="single_step", shard_mode="single"),
+  )
+  def test_prefetched_w(
+      self,
+      *,
+      fused: bool = True,
+      prefetch_w2: bool | None = None,
+      quant: bool = False,
+      has_bias: bool = False,
+      tile_k2: int | None = None,
+      weight_lookahead: bool | None = None,
+      shard_mode: str = "full",
+  ):
+    shape = dataclasses.replace(
+        helper_shapes.BASIC,
+        has_bias=has_bias,
+        w_dtype=jnp.dtype(jnp.float8_e4m3fn) if quant else None,
+        w_quant_block_size=512 if quant else None,
+    )
+    case_spec = helper_cases.Case("prefetched_w", shape, 256)
+    case = gmm_test_lib.GmmCase.make_case(
+        case_spec, quant_w1=quant, quant_w2=quant
+    )
+    routing = case.routing
+    group_sizes = routing.group_sizes
+    row_group = routing.row_group
+    group_offset = None
+    w1, w2 = case.w1, case.w2
+    if shard_mode == "empty":
+      # Route all tokens outside this shard's local expert window (num_gm == 0).
+      group_sizes = jnp.zeros_like(group_sizes).at[0].set(case_spec.num_rows)
+      row_group = jnp.zeros_like(row_group)
+      group_offset = jnp.array([1], dtype=jnp.int32)
+      w1 = arg.SingleWeightWrapper.create(
+          case.w1.weight[1:], fused_gate_up=case.w1.spec.fused_gate_up
+      )
+      w2 = arg.SingleWeightWrapper.create(case.w2.weight[1:])
+    elif shard_mode == "single":
+      # Route 1 row into this shard's local window (num_gm == 1).
+      group_sizes = (
+          jnp.zeros_like(group_sizes)
+          .at[0]
+          .set(case_spec.num_rows - 1)
+          .at[1]
+          .set(1)
+      )
+      row_group = jnp.zeros_like(row_group).at[-1].set(1)
+      group_offset = jnp.array([1], dtype=jnp.int32)
+      w1 = arg.SingleWeightWrapper.create(
+          case.w1.weight[1:], fused_gate_up=case.w1.spec.fused_gate_up
+      )
+      w2 = arg.SingleWeightWrapper.create(case.w2.weight[1:])
+
+    base_plan = gmm_plan.RoutingGmmPlan(
+        fuse_up_and_down=fused,
+        tile_k2=tile_k2,
+        weight_lookahead=weight_lookahead,
+        prefetched_w=False,
+    )
+    prefetch_plan = gmm_plan.RoutingGmmPlan(
+        fuse_up_and_down=fused,
+        tile_k2=tile_k2,
+        weight_lookahead=weight_lookahead,
+        prefetched_w=True,
+        prefetch_w2=prefetch_w2,
+    )
+    kwargs = dict(
+        w2=w2,
+        group_sizes=group_sizes,
+        row_group=row_group,
+        group_offset=group_offset,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act=shape.activation,
+    )
+    expected = kernel.routing_gmm(
+        case.x_compact, w1, custom_plan=base_plan, **kwargs
+    )
+    actual = kernel.routing_gmm(
+        case.x_compact, w1, custom_plan=prefetch_plan, **kwargs
+    )
+    if shard_mode == "empty":
+      jax.block_until_ready(actual.data)
+      self.assertEqual(actual.data.shape, expected.data.shape)
+      self.assertEqual(actual.data.dtype, expected.data.dtype)
+      return
+    rows = (
+        np.asarray(routing.scatter.indices[-1:])
+        if shard_mode == "single"
+        else np.asarray(routing.scattered_rows)
+    )
+    actual_rows = np.asarray(gmm_test_lib.to_large_layout(actual))[rows]
+    expected_rows = np.asarray(gmm_test_lib.to_large_layout(expected))[rows]
+    self.assertGreater(np.count_nonzero(actual_rows), 0)
+    helper_assert.assert_bit_exact(actual_rows, expected_rows)
+
 
 class RemoteRoutingGmmUnitTest(parameterized.TestCase):
 

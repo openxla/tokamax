@@ -175,6 +175,27 @@ class MoEUnitTest(MoETestCase):
     )
     self.check_matches_reference(helper_shapes.BASIC, layout, plan=plan)
 
+  @parameterized.product(
+      remote_scatter=[False, True],
+      w_dtype=[None, jnp.float8_e4m3fn],
+  )
+  def test_sp_weight_prefetch(
+      self,
+      remote_scatter: bool,
+      w_dtype: jax.typing.DTypeLike | None,
+  ):
+    """Checks auto-enabled weight prefetch across SP all-gather."""
+    dtype = None if w_dtype is None else jnp.dtype(w_dtype)
+    shape = dataclasses.replace(helper_shapes.BASIC, w_dtype=dtype)
+    layout = moe_test_lib.WeightLayout(
+        helper_cases.MoESharding(ep=2), use_sp=True
+    )
+    plan = moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=remote_scatter,
+        gather_format=_FP8_GATHER_FORMAT if dtype is not None else None,
+    )
+    self.check_matches_reference(shape, layout, num_tokens=512, plan=plan)
+
   @parameterized.product(sharding=_UNIT_SHARDINGS, use_sp=[True, False])
   def test_fp8_gather(self, sharding: helper_cases.MoESharding, use_sp: bool):
     shape = dataclasses.replace(

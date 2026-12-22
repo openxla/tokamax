@@ -21,7 +21,10 @@ CPU against a fixed TPU generation.
 import dataclasses
 import functools
 import math
+import os
+import sys
 from typing import Any, cast
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -195,6 +198,7 @@ def _resolve(
     tpu_info: extended_tpu_info.ExtendedTpuInfo | None = None,
     w_dtype: jnp.dtype | None = None,
     row_group: bool = True,
+    allow_auto_prefetch_w: bool = False,
     **spec_kwargs: Any,
 ) -> gmm_plan.ResolvedGmmPlan:
   """Resolves the plan of `_make_spec(num_tokens, ...)`."""
@@ -220,6 +224,7 @@ def _resolve(
       spec=gmm_spec,
       out_format=resolved_out_format,
       tpu_info=_tpu_info() if tpu_info is None else tpu_info,
+      allow_auto_prefetch_w=allow_auto_prefetch_w,
   )
 
 
@@ -2789,6 +2794,558 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
     )
     expected_dtype = None if expected is None else jnp.dtype(expected)
     self.assertEqual(actual, expected_dtype)
+
+
+class PrefetchedWTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      dict(testcase_name="tpu7x", chip=pltpu.ChipVersion.TPU_7X),
+      dict(testcase_name="tpu8i", chip=pltpu.ChipVersion.TPU_8I),
+      dict(testcase_name="v6e", chip=pltpu.ChipVersion.TPU_V6E),
+  )
+  def test_prefetched_w_auto_across_chips(self, chip: pltpu.ChipVersion):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    small_resolved = _resolve(
+        512,
+        None,
+        size_k=1024,
+        size_k2=512,
+        size_n=1024,
+        quantized=False,
+        with_down=True,
+        tpu_info=tpu_info,
+        allow_auto_prefetch_w=True,
+    )
+    self.assertTrue(small_resolved.prefetched_w)
+    self.assertTrue(small_resolved.prefetch_w2)
+    self.assertLess(small_resolved.vmem_limit_bytes, tpu_info.vmem_budget_bytes)
+
+  def test_prefetched_w_defaults_and_buffer_cap(self):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_7X
+    )
+    fp8 = jnp.dtype(jnp.float8_e4m3fn)
+    # Qwen3.5 397B fp8 fused weights: w1=8 MiB, w2=4 MiB per buffer.
+    default_resolved = _resolve(
+        8192,
+        None,
+        size_k=4096,
+        size_k2=1024,
+        size_n=4096,
+        w_dtype=fp8,
+        with_down=True,
+        tpu_info=tpu_info,
+    )
+    self.assertFalse(default_resolved.prefetched_w)
+    self.assertFalse(default_resolved.prefetch_w2)
+    self.assertEqual(default_resolved.num_w_buffers, 3)
+
+    # Enabling prefetched_w caps num_w_buffers from 3 to 2 so both w1 (16 MiB)
+    # and w2 (8 MiB) fit in cross_op_vmem_budget (~30 MiB).
+    prefetched = _resolve(
+        8192,
+        gmm_plan.RoutingGmmPlan(prefetched_w=True),
+        size_k=4096,
+        size_k2=1024,
+        size_n=4096,
+        w_dtype=fp8,
+        with_down=True,
+        tpu_info=tpu_info,
+    )
+    self.assertTrue(prefetched.prefetched_w)
+    self.assertTrue(prefetched.prefetch_w2)
+    self.assertEqual(prefetched.num_w_buffers, 2)
+
+    # Explicit prefetch_w2=False keeps w2 scoped and retains num_w_buffers=3.
+    w1_only = _resolve(
+        8192,
+        gmm_plan.RoutingGmmPlan(prefetched_w=True, prefetch_w2=False),
+        size_k=4096,
+        size_k2=1024,
+        size_n=4096,
+        w_dtype=fp8,
+        with_down=True,
+        tpu_info=tpu_info,
+    )
+    self.assertTrue(w1_only.prefetched_w)
+    self.assertFalse(w1_only.prefetch_w2)
+    self.assertEqual(w1_only.num_w_buffers, 3)
+
+    # Unfused two-weight outer plan skips prefetch_w resolution and keeps
+    # num_w_buffers uncapped for w2.
+    unfused = _resolve(
+        8192,
+        gmm_plan.RoutingGmmPlan(fuse_up_and_down=False, prefetched_w=True),
+        size_k=4096,
+        size_k2=1024,
+        size_n=4096,
+        w_dtype=fp8,
+        with_down=True,
+        tpu_info=tpu_info,
+    )
+    self.assertFalse(unfused.prefetched_w)
+    self.assertFalse(unfused.prefetch_w2)
+
+  def test_auto_prefetch_w_gracefully_skips_infeasible_plans(self):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_7X
+    )
+    fp8 = jnp.dtype(jnp.float8_e4m3fn)
+    # Oversized w1 (24 MiB/buf) skips auto prefetch without raising.
+    oversized = _resolve(
+        512,
+        None,
+        size_k=6144,
+        size_k2=2048,
+        size_n=6144,
+        w_dtype=fp8,
+        with_down=True,
+        tpu_info=tpu_info,
+        allow_auto_prefetch_w=True,
+    )
+    self.assertFalse(oversized.prefetched_w)
+
+    # Tight vmem_limit_bytes override skips auto prefetch without OOM/error.
+    tight_vmem = _resolve(
+        512,
+        gmm_plan.RoutingGmmPlan(vmem_limit_bytes=16 * 1024 * 1024),
+        size_k=1024,
+        size_k2=512,
+        size_n=1024,
+        quantized=False,
+        with_down=True,
+        tpu_info=tpu_info,
+        allow_auto_prefetch_w=True,
+    )
+    self.assertFalse(tight_vmem.prefetched_w)
+
+    # Explicit prefetched_x=True skips auto prefetch without ValueError.
+    with_prefetched_x = _resolve(
+        16,
+        gmm_plan.RoutingGmmPlan(prefetched_x=True),
+        size_k=1024,
+        size_k2=512,
+        size_n=1024,
+        quantized=False,
+        with_down=True,
+        tpu_info=tpu_info,
+        allow_auto_prefetch_w=True,
+    )
+    self.assertFalse(with_prefetched_x.prefetched_w)
+
+    # Explicit prefetched_x=True + prefetched_w=True exercises the prefetched_x
+    # VMEM reserve in cross_op_vmem_budget.
+    both_prefetched = _resolve(
+        16,
+        gmm_plan.RoutingGmmPlan(prefetched_x=True, prefetched_w=True),
+        size_k=1024,
+        size_k2=512,
+        size_n=1024,
+        quantized=False,
+        with_down=True,
+        tpu_info=tpu_info,
+    )
+    self.assertTrue(both_prefetched.prefetched_x)
+    self.assertTrue(both_prefetched.prefetched_w)
+
+    # Explicit prefetched_w=False overrides allow_auto_prefetch_w.
+    disabled = _resolve(
+        512,
+        gmm_plan.RoutingGmmPlan(prefetched_w=False),
+        size_k=1024,
+        size_k2=512,
+        size_n=1024,
+        quantized=False,
+        with_down=True,
+        tpu_info=tpu_info,
+        allow_auto_prefetch_w=True,
+    )
+    self.assertFalse(disabled.prefetched_w)
+
+  def test_prefetched_w_validation_errors(self):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_7X
+    )
+    dual_core = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V5P, num_cores=2
+    )
+    with self.assertRaisesRegex(ValueError, "size_out_m > 0"):
+      _resolve(
+          0,
+          gmm_plan.RoutingGmmPlan(prefetched_w=True),
+          tpu_info=tpu_info,
+      )
+    with self.assertRaisesRegex(ValueError, "single-core TC"):
+      _resolve(
+          64,
+          gmm_plan.RoutingGmmPlan(prefetched_w=True),
+          quantized=False,
+          tpu_info=dual_core,
+      )
+    with self.assertRaisesRegex(ValueError, "exceeding VMEM budget"):
+      _resolve(
+          512,
+          gmm_plan.RoutingGmmPlan(prefetched_w=True, num_w_buffers=4),
+          size_k=4096,
+          size_n=2048,
+          w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+          with_down=False,
+          fused_gate_up=True,
+          tpu_info=tpu_info,
+      )
+    with self.assertRaisesRegex(ValueError, "prefetch_w2=True requires"):
+      _resolve(
+          64,
+          gmm_plan.RoutingGmmPlan(prefetched_w=False, prefetch_w2=True),
+          with_down=True,
+          tpu_info=tpu_info,
+      )
+    with self.assertRaisesRegex(ValueError, "prefetch_w2=True requires"):
+      _resolve(
+          64,
+          gmm_plan.RoutingGmmPlan(prefetch_w2=True),
+          with_down=True,
+          tpu_info=tpu_info,
+      )
+    with self.assertRaisesRegex(ValueError, "prefetch_w2=True requires fused"):
+      _resolve(
+          64,
+          gmm_plan.RoutingGmmPlan(prefetched_w=True, prefetch_w2=True),
+          with_down=False,
+          tpu_info=tpu_info,
+      )
+    with self.assertRaisesRegex(ValueError, "prefetch_w2=True requires fused"):
+      _resolve(
+          64,
+          gmm_plan.RoutingGmmPlan(
+              fuse_up_and_down=False, prefetched_w=True, prefetch_w2=True
+          ),
+          with_down=True,
+          tpu_info=tpu_info,
+      )
+
+  def test_prefetched_w_w1_only_caps_buffers_for_scoped_w2_and_headroom(self):
+    mib = 1024 * 1024
+    # With w2 scoped, each buffer grows external VMEM by w1_per_buf (10 MiB)
+    # and scoped VMEM by w2_scoped_per_buf (10 MiB). Under a 64 MiB limit and
+    # 0.9 usage fraction, 3 buffers need 30 MiB external + 40 MiB scoped
+    # (exceeding 0.9 * 34 MiB = 30.6 MiB), so w1-only must cap from 3 down to 2.
+    capped = gmm_plan._cap_prefetch_w_buffers(
+        3,
+        w1_per_buf=10 * mib,
+        w2_per_buf=10 * mib,
+        w2_scoped_per_buf=10 * mib,
+        scoped_no_w=10 * mib,
+        cross_op_budget=30 * mib,
+        vmem_limit_bytes=64 * mib,
+        vmem_usage_fraction=0.9,
+        pair_budget=30 * mib,
+        want_w2=False,
+    )
+    self.assertEqual(capped, 2)
+
+    # Exact floating-point boundary at vmem_usage_fraction=0.9: 2 buffers need
+    # 2 MiB external + 27 MiB scoped == int(0.9 * 30 MiB) and must not be
+    # truncated down to 1 by float division.
+    exact_boundary = gmm_plan._cap_prefetch_w_buffers(
+        3,
+        w1_per_buf=1 * mib,
+        w2_per_buf=1 * mib,
+        w2_scoped_per_buf=1 * mib,
+        scoped_no_w=25 * mib,
+        cross_op_budget=30 * mib,
+        vmem_limit_bytes=32 * mib,
+        vmem_usage_fraction=0.9,
+        pair_budget=30 * mib,
+        want_w2=False,
+    )
+    self.assertEqual(exact_boundary, 2)
+
+    # Verify vmem_usage_fraction headroom is enforced at the exact boundary:
+    # 20 MiB external + 18 MiB scoped fits at 1.0x (38 <= 39 MiB) but fails
+    # at 0.9x (0.9 * 19 = 17.1 MiB < 18 MiB).
+    self.assertEqual(
+        gmm_plan._max_ext_vmem_bytes(
+            18 * mib,
+            cross_op_budget=30 * mib,
+            vmem_limit_bytes=39 * mib,
+            vmem_usage_fraction=1.0,
+        ),
+        21 * mib,
+    )
+    self.assertEqual(
+        gmm_plan._max_ext_vmem_bytes(
+            18 * mib,
+            cross_op_budget=30 * mib,
+            vmem_limit_bytes=39 * mib,
+            vmem_usage_fraction=0.9,
+        ),
+        19 * mib,
+    )
+
+    # End-to-end: explicit prefetch_w2=True with num_w_buffers=3 exceeds the
+    # cross-op budget (36 MiB > 30 MiB), while num_w_buffers=2 fits (24 MiB).
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_7X
+    )
+    fp8 = jnp.dtype(jnp.float8_e4m3fn)
+    with self.assertRaisesRegex(ValueError, "exceeding VMEM budget"):
+      _resolve(
+          8192,
+          gmm_plan.RoutingGmmPlan(
+              num_w_buffers=3,
+              prefetched_w=True,
+              prefetch_w2=True,
+          ),
+          size_k=4096,
+          size_k2=1024,
+          size_n=4096,
+          w_dtype=fp8,
+          with_down=True,
+          tpu_info=tpu_info,
+      )
+    fits_two = _resolve(
+        8192,
+        gmm_plan.RoutingGmmPlan(
+            num_w_buffers=2,
+            prefetched_w=True,
+            prefetch_w2=True,
+        ),
+        size_k=4096,
+        size_k2=1024,
+        size_n=4096,
+        w_dtype=fp8,
+        with_down=True,
+        tpu_info=tpu_info,
+    )
+    self.assertTrue(fits_two.prefetched_w)
+    self.assertTrue(fits_two.prefetch_w2)
+    self.assertEqual(fits_two.num_w_buffers, 2)
+
+  def test_weight_vmem_bytes_uses_get_sublane_tiling_for_block_scaled(self):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
+    w_spec = spec.WeightSpec(
+        group_size=16,
+        in_size=1024,
+        out_size=1024,
+        dtype=jnp.dtype(jnp.float8_e4m3fn),
+        quant=spec.BlockScaledQuantSpec(scale_rows=32),
+        has_bias=False,
+        has_global_scale=False,
+        fused_gate_up=False,
+    )
+    got = gmm_plan.weight_vmem_bytes(
+        w_spec,
+        k_tile=1024,
+        n_tile=1024,
+        num_w_buffers=2,
+        num_w_refs=1,
+        tpu_info=tpu_info,
+    )
+    scale_tiling = tpu_info.get_sublane_tiling(jnp.dtype(jnp.float8_e8m0fnu))
+    w_tiling = tpu_info.get_sublane_tiling(jnp.dtype(jnp.float8_e4m3fn))
+    expected_w = 2 * ((1024 + w_tiling - 1) // w_tiling * w_tiling) * 1024
+    expected_s = (
+        2 * ((32 + scale_tiling - 1) // scale_tiling * scale_tiling) * 1024
+    )
+    self.assertEqual(got, expected_w + expected_s)
+
+  def test_weight_vmem_bytes_accounts_for_scale_packing_and_global_scale(self):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_7X
+    )
+    w_spec = spec.WeightSpec(
+        group_size=16,
+        in_size=4096,
+        out_size=1024,
+        dtype=jnp.dtype(jnp.float4_e2m1fn),
+        quant=spec.SubchannelQuantSpec(
+            block_size=16,
+            is_replicated_scale=False,
+            scale_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        ),
+        has_bias=False,
+        has_global_scale=True,
+        fused_gate_up=False,
+    )
+    got = gmm_plan.weight_vmem_bytes(
+        w_spec,
+        k_tile=4096,
+        n_tile=1024,
+        num_w_buffers=2,
+        num_w_refs=1,
+        tpu_info=tpu_info,
+    )
+    expected_w = 2 * 4096 * 1024 // 2
+    expected_s = 2 * (4096 // 16 // 4) * 8 * 1024 * 4
+    expected_gs = 2 * 8 * 1024 * 4
+    self.assertEqual(got, expected_w + expected_s + expected_gs)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="default_unset",
+          env={},
+          argv=["prog"],
+          expected_scoped_bytes=32 * 1024 * 1024,
+      ),
+      dict(
+          testcase_name="argv_clamped_to_full_vmem",
+          env={},
+          argv=["prog", "--xla_tpu_scoped_vmem_limit_kib=196608"],
+          expected_scoped_bytes=64 * 1024 * 1024 - 64 * 1024,
+      ),
+      dict(
+          testcase_name="argv_zero_reserves_zero",
+          env={},
+          argv=["prog", "--xla_tpu_scoped_vmem_limit_kib=0"],
+          expected_scoped_bytes=0,
+      ),
+      dict(
+          testcase_name="argv_last_flag_resets_to_default",
+          env={},
+          argv=[
+              "prog",
+              "--xla_tpu_scoped_vmem_limit_kib=196608",
+              "--xla_tpu_scoped_vmem_limit_kib=-1",
+          ],
+          expected_scoped_bytes=32 * 1024 * 1024,
+      ),
+      dict(
+          testcase_name="argv_separate_token_negative_resets_to_default",
+          env={},
+          argv=[
+              "prog",
+              "--xla_tpu_scoped_vmem_limit_kib=196608",
+              "--xla_tpu_scoped_vmem_limit_kib",
+              "-1",
+          ],
+          expected_scoped_bytes=32 * 1024 * 1024,
+      ),
+      dict(
+          testcase_name="argv_separate_token_and_partial_budget",
+          env={},
+          argv=["prog", "--xla_tpu_scoped_vmem_limit_kib", "49152"],
+          expected_scoped_bytes=48 * 1024 * 1024,
+      ),
+      dict(
+          testcase_name="dangling_separate_token_does_not_swallow_next_flag",
+          env={},
+          argv=[
+              "prog",
+              "--xla_tpu_scoped_vmem_limit_kib",
+              "--xla_tpu_scoped_vmem_limit_kib=49152",
+          ],
+          expected_scoped_bytes=48 * 1024 * 1024,
+      ),
+      dict(
+          testcase_name="end_of_flags_separator_stops_argv_parsing",
+          env={"LIBTPU_INIT_ARGS": "--xla_tpu_scoped_vmem_limit_kib=16384"},
+          argv=["prog", "--", "--xla_tpu_scoped_vmem_limit_kib=196608"],
+          expected_scoped_bytes=16 * 1024 * 1024,
+      ),
+      dict(
+          testcase_name="libtpu_init_args_smaller_limit",
+          env={"LIBTPU_INIT_ARGS": "--xla_tpu_scoped_vmem_limit_kib=16384"},
+          argv=["prog"],
+          expected_scoped_bytes=16 * 1024 * 1024,
+      ),
+      dict(
+          testcase_name="argv_overrides_env",
+          env={"LIBTPU_INIT_ARGS": "--xla_tpu_scoped_vmem_limit_kib=196608"},
+          argv=["prog", "-xla_tpu_scoped_vmem_limit_kib=49152"],
+          expected_scoped_bytes=48 * 1024 * 1024,
+      ),
+      dict(
+          testcase_name="malformed_value_falls_back_to_default",
+          env={"LIBTPU_INIT_ARGS": "--xla_tpu_scoped_vmem_limit_kib=abc"},
+          argv=["prog"],
+          expected_scoped_bytes=32 * 1024 * 1024,
+      ),
+  )
+  def test_cross_op_vmem_budget_respects_scoped_vmem_flag(
+      self,
+      env: dict[str, str],
+      argv: list[str],
+      expected_scoped_bytes: int,
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_7X
+    )
+    with (
+        mock.patch.dict(os.environ, env, clear=True),
+        mock.patch.object(sys, "argv", argv),
+    ):
+      scoped = gmm_plan.default_scoped_vmem_bytes(tpu_info)
+      got = gmm_plan.cross_op_vmem_budget(tpu_info=tpu_info)
+    self.assertEqual(scoped, expected_scoped_bytes)
+    expected = max(
+        tpu_info.vmem_budget_bytes - expected_scoped_bytes - 2 * 1024 * 1024, 0
+    )
+    self.assertEqual(got, expected)
+
+  def test_auto_prefetch_w_disabled_when_scoped_vmem_flag_exhausts_cross_op(
+      self,
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_7X
+    )
+    fp8 = jnp.dtype(jnp.float8_e4m3fn)
+    resolve = functools.partial(
+        _resolve,
+        8192,
+        gmm_plan.RoutingGmmPlan(),
+        size_k=4096,
+        size_k2=1024,
+        size_n=4096,
+        w_dtype=fp8,
+        with_down=True,
+        allow_auto_prefetch_w=True,
+        tpu_info=tpu_info,
+    )
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch.object(sys, "argv", ["prog"]),
+    ):
+      self.assertTrue(resolve().prefetched_w)
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch.object(
+            sys, "argv", ["prog", "--xla_tpu_scoped_vmem_limit_kib=196608"]
+        ),
+    ):
+      resolved = resolve()
+    self.assertFalse(resolved.prefetched_w)
+    self.assertFalse(resolved.prefetch_w2)
+
+  def test_prefetched_w_keeps_remaining_scoped_vmem_with_msa_margin(self):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_7X
+    )
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch.object(sys, "argv", ["prog"]),
+    ):
+      resolved = _resolve(
+          1024,
+          gmm_plan.RoutingGmmPlan(prefetched_w=True),
+          size_k=4096,
+          size_k2=1024,
+          size_n=4096,
+          w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+          with_down=True,
+          tpu_info=tpu_info,
+      )
+    self.assertTrue(resolved.prefetched_w)
+    self.assertTrue(resolved.prefetch_w2)
+    # 24 MiB of weights + 384 KiB of subchannel scales on 64 MiB TPU7x leaves
+    # ~37.56 MiB scoped VMEM (budget minus external weights and 2 MiB margin).
+    ext_w_bytes = 24 * 1024 * 1024 + 384 * 1024
+    expected_limit = (
+        tpu_info.vmem_budget_bytes - ext_w_bytes - 2 * 1024 * 1024
+    ) & ~4095
+    self.assertEqual(resolved.vmem_limit_bytes, expected_limit)
 
 
 class GmmPlanDefaultsTest(parameterized.TestCase):

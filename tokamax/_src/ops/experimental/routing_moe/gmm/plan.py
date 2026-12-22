@@ -24,6 +24,9 @@ separate avoids carrying `None` unions past planning.
 from collections.abc import Callable, Sequence
 import dataclasses
 import functools
+import math
+import os
+import sys
 from typing import Self
 
 import jax
@@ -75,6 +78,10 @@ class RoutingGmmPlan:
   weight_lookahead: bool | None = None
   # Keep small x in VMEM outside the kernel so rows gather in VMEM.
   prefetched_x: bool | None = None
+  # Prefetch the first weight tile asynchronously before routing_gmm.
+  prefetched_w: bool | None = None
+  # Also prefetch fused `w2` alongside `w` when `prefetched_w` is enabled.
+  prefetch_w2: bool | None = None
 
   # Meta tuning fields that influence how other tuning fields are chosen.
   # ----------------------------------------------------------------------------
@@ -124,6 +131,8 @@ class RoutingGmmPlan:
         "smem_indices",
         "weight_lookahead",
         "prefetched_x",
+        "prefetched_w",
+        "prefetch_w2",
         "max_num_w_buffers",
     ),
     internal=(
@@ -239,6 +248,480 @@ def _resolve_prefetched_x(
   return can_prefetch_x and x.row_size <= 2 * tpu_info.num_sublanes
 
 
+def _align_vmem_bytes(nbytes: int) -> int:
+  """Aligns a VMEM byte limit down to the 4 KiB hardware granularity."""
+  return nbytes & ~4095
+
+
+def _prefetched_x_vmem_reserve(
+    x: tensor_spec.ActivationSpec,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> int:
+  """VMEM bytes reserved outside scoped VMEM when `prefetched_x` is enabled."""
+  sublanes = tpu_info.num_sublanes
+  padded_m = pl.cdiv(x.row_size, sublanes) * sublanes
+  return 2 * padded_m * x.num_physical_chunks * tpu_info.sublane_bytes
+
+
+def _prefetch_vmem_ceiling(
+    vmem_limit_bytes: int,
+    *,
+    spec: gmm_spec_lib.RoutingGmmSpec,
+    prefetched_x: bool,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> int:
+  """Effective VMEM ceiling for `ext_w_bytes + scoped_vmem` during `routing_gmm`."""
+  msa_vmem_margin_bytes = 2 * 1024 * 1024
+  x_reserve = (
+      _prefetched_x_vmem_reserve(spec.x, tpu_info) if prefetched_x else 0
+  )
+  chip_cap = max(
+      tpu_info.vmem_budget_bytes - x_reserve - msa_vmem_margin_bytes, 0
+  )
+  return _align_vmem_bytes(min(vmem_limit_bytes, chip_cap))
+
+
+def _max_ext_vmem_bytes(
+    scoped_est: int,
+    *,
+    cross_op_budget: int,
+    vmem_limit_bytes: int,
+    vmem_usage_fraction: float,
+) -> int:
+  """Max external weight VMEM leaving `vmem_usage_fraction` headroom."""
+  reserved = math.ceil(scoped_est / vmem_usage_fraction)
+  while (
+      reserved <= vmem_limit_bytes
+      and int(vmem_usage_fraction * reserved) < scoped_est
+  ):
+    reserved += 1
+  return min(cross_op_budget, max(vmem_limit_bytes - reserved, 0))
+
+
+def _cap_prefetch_w_buffers(
+    num_w_buffers: int,
+    *,
+    w1_per_buf: int,
+    w2_per_buf: int,
+    w2_scoped_per_buf: int,
+    scoped_no_w: int,
+    cross_op_budget: int,
+    vmem_limit_bytes: int,
+    vmem_usage_fraction: float,
+    pair_budget: int,
+    want_w2: bool | None,
+) -> int:
+  """Caps auto-grown weight buffers so external rings fit within VMEM budgets."""
+  pair_per_buf = w1_per_buf + w2_per_buf
+  if w2_per_buf > 0 and (want_w2 is None or want_w2):
+    if 2 * pair_per_buf <= pair_budget:
+      return min(num_w_buffers, pair_budget // pair_per_buf)
+    if want_w2:
+      return num_w_buffers
+  # When w2 stays scoped, each buffer grows external VMEM by `w1_per_buf` and
+  # scoped VMEM by `w2_scoped_per_buf` (requiring `vmem_usage_fraction` margin).
+  max_w1 = min(num_w_buffers, cross_op_budget // w1_per_buf)
+  while max_w1 >= 2 and max_w1 * w1_per_buf > _max_ext_vmem_bytes(
+      scoped_no_w + max_w1 * w2_scoped_per_buf,
+      cross_op_budget=cross_op_budget,
+      vmem_limit_bytes=vmem_limit_bytes,
+      vmem_usage_fraction=vmem_usage_fraction,
+  ):
+    max_w1 -= 1
+  return max_w1 if max_w1 >= 2 else num_w_buffers
+
+
+def _resolve_prefetch_w2(
+    want_w2: bool | None,
+    *,
+    w2_per_buf: int,
+    pair_bytes: int,
+    pair_budget: int,
+) -> bool:
+  """Resolves whether fused `w2` is prefetched alongside `w1`."""
+  if want_w2:
+    if pair_bytes > pair_budget:
+      raise ValueError(
+          f"prefetch_w2=True needs {pair_bytes} bytes for w1+w2, exceeding"
+          f" VMEM budget of {pair_budget} bytes."
+      )
+    return True
+  if want_w2 is not None or w2_per_buf == 0:
+    return False
+  return pair_bytes <= pair_budget
+
+
+def _validate_prefetch_w_flags(
+    plan: RoutingGmmPlan,
+    *,
+    spec: gmm_spec_lib.RoutingGmmSpec,
+    fuse_up_and_down: bool,
+) -> None:
+  """Validates explicit `prefetch_w2` preconditions."""
+  if not plan.prefetch_w2:
+    return
+  if not plan.prefetched_w:
+    raise ValueError("prefetch_w2=True requires prefetched_w=True.")
+  if spec.w2 is None or not fuse_up_and_down:
+    raise ValueError("prefetch_w2=True requires fused w2.")
+
+
+def _should_resolve_prefetch_w(
+    plan: RoutingGmmPlan,
+    *,
+    spec: gmm_spec_lib.RoutingGmmSpec,
+    fuse_up_and_down: bool,
+    prefetched_x: bool,
+    allow_auto_prefetch_w: bool,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> bool:
+  """Reports whether to attempt weight prefetch sizing for `plan`."""
+  if plan.prefetched_w is not None and not plan.prefetched_w:
+    return False
+  if spec.w2 is not None and not fuse_up_and_down:
+    # Unfused two-weight calls recurse into separate w1/w2 kernels; skip outer
+    # resolution so w1 is validated against its own unfused tiling.
+    return False
+  strict = bool(plan.prefetched_w)
+  if not strict and (
+      not allow_auto_prefetch_w
+      or prefetched_x
+      or plan.vmem_limit_bytes is not None
+  ):
+    return False
+  if tpu_info.num_cores != 1 or spec.size_out_m <= 0:
+    if strict:
+      raise ValueError(
+          "prefetched_w=True requires single-core TC execution and"
+          " size_out_m > 0."
+      )
+    return False
+  return True
+
+
+def _weight_ring_per_buf_bytes(
+    spec: gmm_spec_lib.RoutingGmmSpec,
+    *,
+    tiling: "Tiling",
+    fuse_up_and_down: bool,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> tuple[int, int]:
+  """Returns per-buffer external VMEM bytes `(w1_per_buf, w2_per_buf)`."""
+  w1_n_tile = tiling.tile_n if tiling.tile_k2 is None else tiling.tile_k2
+  w1_per_buf = weight_vmem_bytes(
+      spec.w,
+      k_tile=tiling.tile_k,
+      n_tile=w1_n_tile,
+      num_w_buffers=1,
+      num_w_refs=2 if spec.is_fused_act else 1,
+      tpu_info=tpu_info,
+  )
+  if not (fuse_up_and_down and spec.w2 is not None):
+    return w1_per_buf, 0
+  assert tiling.tile_k2 is not None
+  w2_per_buf = weight_vmem_bytes(
+      spec.w2,
+      k_tile=tiling.tile_k2,
+      n_tile=tiling.tile_n,
+      num_w_buffers=1,
+      num_w_refs=1,
+      tpu_info=tpu_info,
+  )
+  return w1_per_buf, w2_per_buf
+
+
+def _resolve_prefetched_w(
+    plan: RoutingGmmPlan,
+    *,
+    spec: gmm_spec_lib.RoutingGmmSpec,
+    tiling: "Tiling",
+    fuse_up_and_down: bool,
+    prefetched_x: bool,
+    vmem_limit_bytes: int,
+    vmem_usage_fraction: float,
+    allow_auto_prefetch_w: bool,
+    scoped_vmem_fn: Callable[..., int],
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> tuple[bool, bool, "Tiling", int]:
+  """Resolves weight prefetching, `prefetch_w2`, `num_w_buffers`, and ext bytes."""
+  _validate_prefetch_w_flags(plan, spec=spec, fuse_up_and_down=fuse_up_and_down)
+  if not _should_resolve_prefetch_w(
+      plan,
+      spec=spec,
+      fuse_up_and_down=fuse_up_and_down,
+      prefetched_x=prefetched_x,
+      allow_auto_prefetch_w=allow_auto_prefetch_w,
+      tpu_info=tpu_info,
+  ):
+    return False, False, tiling, 0
+
+  w1_per_buf, w2_per_buf = _weight_ring_per_buf_bytes(
+      spec, tiling=tiling, fuse_up_and_down=fuse_up_and_down, tpu_info=tpu_info
+  )
+  cross_op_budget = cross_op_vmem_budget(
+      spec, prefetched_x=prefetched_x, tpu_info=tpu_info
+  )
+  scoped_no_w = scoped_vmem_fn(num_w2_buffers=0)
+  w2_scoped_per_buf = (
+      scoped_vmem_fn(num_w2_buffers=1) - scoped_no_w if w2_per_buf > 0 else 0
+  )
+  pair_budget = _max_ext_vmem_bytes(
+      scoped_no_w,
+      cross_op_budget=cross_op_budget,
+      vmem_limit_bytes=vmem_limit_bytes,
+      vmem_usage_fraction=vmem_usage_fraction,
+  )
+
+  num_w_buffers = tiling.num_w_buffers
+  if plan.num_w_buffers is None:
+    num_w_buffers = _cap_prefetch_w_buffers(
+        num_w_buffers,
+        w1_per_buf=w1_per_buf,
+        w2_per_buf=w2_per_buf,
+        w2_scoped_per_buf=w2_scoped_per_buf,
+        scoped_no_w=scoped_no_w,
+        cross_op_budget=cross_op_budget,
+        vmem_limit_bytes=vmem_limit_bytes,
+        vmem_usage_fraction=vmem_usage_fraction,
+        pair_budget=pair_budget,
+        want_w2=plan.prefetch_w2,
+    )
+
+  pair_bytes = num_w_buffers * (w1_per_buf + w2_per_buf)
+  w1_bytes = num_w_buffers * w1_per_buf
+  prefetch_w2 = _resolve_prefetch_w2(
+      plan.prefetch_w2,
+      w2_per_buf=w2_per_buf,
+      pair_bytes=pair_bytes,
+      pair_budget=pair_budget,
+  )
+  scoped_est = (
+      scoped_no_w
+      if prefetch_w2
+      else scoped_no_w + num_w_buffers * w2_scoped_per_buf
+  )
+  ext_w_bytes = pair_bytes if prefetch_w2 else w1_bytes
+  eff_budget = _max_ext_vmem_bytes(
+      scoped_est,
+      cross_op_budget=cross_op_budget,
+      vmem_limit_bytes=vmem_limit_bytes,
+      vmem_usage_fraction=vmem_usage_fraction,
+  )
+  if ext_w_bytes > eff_budget:
+    if plan.prefetched_w:
+      raise ValueError(
+          f"prefetched_w=True needs {ext_w_bytes} bytes for external weights,"
+          f" exceeding VMEM budget of {eff_budget} bytes."
+      )
+    return False, False, tiling, 0
+
+  if num_w_buffers != tiling.num_w_buffers:
+    tiling = dataclasses.replace(tiling, num_w_buffers=num_w_buffers)
+  return True, prefetch_w2, tiling, ext_w_bytes
+
+
+def _resolve_prefetch_and_xo_vmem(
+    plan: RoutingGmmPlan,
+    *,
+    defaults: GmmPlanDefaults,
+    spec: gmm_spec_lib.RoutingGmmSpec,
+    tiling: "Tiling",
+    fuse_up_and_down: bool,
+    matmul_dtype: jnp.dtype,
+    w2_matmul_dtype: jnp.dtype | None,
+    acc_dtype: jnp.dtype,
+    out_format: out_format_lib.ResolvedActivationFormat,
+    num_stash_buffers: int | None,
+    stash_dtype: jnp.dtype | None,
+    smem_indices: bool,
+    prefetched_x: bool,
+    vmem_limit_bytes: int,
+    vmem_usage_fraction: float,
+    allow_auto_prefetch_w: bool,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> tuple[bool, bool, bool, "Tiling", int, int]:
+  """Resolves weight prefetch, `num_xo_buffers`, and scoped VMEM limit."""
+  scoped_vmem_fn = functools.partial(
+      _vmem_estimate,
+      x=spec.x,
+      w=spec.w,
+      w2=spec.w2 if fuse_up_and_down else None,
+      is_fused_act=spec.is_fused_act,
+      matmul_dtype=matmul_dtype,
+      w2_matmul_dtype=w2_matmul_dtype,
+      acc_dtype=acc_dtype,
+      out_dtype=out_format.dtype,
+      out_quant=out_format.quant,
+      tile_m=tiling.tile_m,
+      tile_k=tiling.tile_k,
+      tile_k2=tiling.tile_k2,
+      tile_n=tiling.tile_n,
+      num_xo_buffers=tiling.num_xo_buffers,
+      num_w_buffers=0,
+      num_stash_buffers=num_stash_buffers,
+      stash_dtype=stash_dtype,
+      tpu_info=tpu_info,
+  )
+  prefetch_ceiling = _prefetch_vmem_ceiling(
+      vmem_limit_bytes, spec=spec, prefetched_x=prefetched_x, tpu_info=tpu_info
+  )
+  prefetched_w, prefetch_w2, tiling, ext_w_bytes = _resolve_prefetched_w(
+      plan,
+      spec=spec,
+      tiling=tiling,
+      fuse_up_and_down=fuse_up_and_down,
+      prefetched_x=prefetched_x,
+      vmem_limit_bytes=prefetch_ceiling,
+      vmem_usage_fraction=vmem_usage_fraction,
+      allow_auto_prefetch_w=allow_auto_prefetch_w,
+      scoped_vmem_fn=scoped_vmem_fn,
+      tpu_info=tpu_info,
+  )
+  if prefetched_w:
+    vmem_limit_bytes = _align_vmem_bytes(max(prefetch_ceiling - ext_w_bytes, 0))
+  weight_lookahead = _resolve_weight_lookahead(
+      plan,
+      spec=spec,
+      tile_m=tiling.tile_m,
+      num_w_buffers=tiling.num_w_buffers,
+  )
+  num_xo_buffers = tiling.num_xo_buffers
+  if spec.w2 is None or fuse_up_and_down:
+    xo_vmem_limit = int(vmem_usage_fraction * vmem_limit_bytes)
+    num_xo_buffers = _grow_num_xo_buffers(
+        plan,
+        defaults=defaults,
+        tiling=tiling,
+        matmul_dtype=matmul_dtype,
+        w2_matmul_dtype=w2_matmul_dtype,
+        acc_dtype=acc_dtype,
+        num_stash_buffers=num_stash_buffers,
+        stash_dtype=stash_dtype,
+        fuse_up_and_down=fuse_up_and_down,
+        smem_indices=smem_indices,
+        spec=spec,
+        out_format=out_format,
+        vmem_limit_bytes=xo_vmem_limit,
+        tpu_info=tpu_info,
+        num_w1_buffers=0 if prefetched_w else tiling.num_w_buffers,
+        num_w2_buffers=0 if prefetch_w2 else tiling.num_w_buffers,
+    )
+  return (
+      prefetched_w,
+      prefetch_w2,
+      weight_lookahead,
+      tiling,
+      num_xo_buffers,
+      vmem_limit_bytes,
+  )
+
+
+def _parse_scoped_vmem_limit_kib(tokens: Sequence[str]) -> int | None:
+  """Returns the last `--xla_tpu_scoped_vmem_limit_kib` value in `tokens`."""
+  flag = "xla_tpu_scoped_vmem_limit_kib"
+  eq_prefixes = (f"--{flag}=", f"-{flag}=")
+  sep_flags = (f"--{flag}", f"-{flag}")
+  value = None
+  i = 0
+  while i < len(tokens):
+    tok = tokens[i]
+    if tok == "--":
+      break
+    if tok in sep_flags and i + 1 < len(tokens):
+      raw, step = tokens[i + 1], 2
+    elif tok.startswith(eq_prefixes):
+      raw, step = tok.split("=", 1)[1], 1
+    else:
+      i += 1
+      continue
+    try:
+      value = int(raw)
+      i += step
+    except ValueError:
+      i += 1
+  return value
+
+
+def default_scoped_vmem_bytes(
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> int:
+  """Returns XLA's default scoped VMEM reservation for standard ops."""
+  kib = None
+  if raw_env := os.environ.get("LIBTPU_INIT_ARGS"):
+    kib = _parse_scoped_vmem_limit_kib(raw_env.split())
+  if (argv_kib := _parse_scoped_vmem_limit_kib(sys.argv[1:])) is not None:
+    kib = argv_kib
+  if kib is None or kib < 0:
+    return tpu_info.default_scoped_vmem_bytes
+  return min(kib * 1024, tpu_info.vmem_budget_bytes)
+
+
+def cross_op_vmem_budget(
+    spec: gmm_spec_lib.RoutingGmmSpec | None = None,
+    *,
+    prefetched_x: bool = False,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> int:
+  """Returns VMEM bytes available for buffers kept live across XLA ops."""
+  msa_vmem_margin_bytes = 2 * 1024 * 1024
+  x_reserve = 0
+  if prefetched_x:
+    assert spec is not None
+    x_reserve = _prefetched_x_vmem_reserve(spec.x, tpu_info)
+  return max(
+      tpu_info.vmem_budget_bytes
+      - default_scoped_vmem_bytes(tpu_info)
+      - x_reserve
+      - msa_vmem_margin_bytes,
+      0,
+  )
+
+
+def weight_vmem_bytes(
+    weight: tensor_spec.WeightSpec,
+    *,
+    k_tile: int,
+    n_tile: int,
+    num_w_buffers: int,
+    num_w_refs: int,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> int:
+  """Upper-bound VMEM bytes for one projection's external weight ring buffers."""
+  sublanes = tpu_info.num_sublanes
+  lanes = tpu_info.num_lanes
+  w_bits = jax.dtypes.itemsize_bits(weight.dtype)
+  w_sublanes = tpu_info.get_sublane_tiling(weight.dtype)
+  w_rows = pl.cdiv(k_tile, w_sublanes) * w_sublanes
+  w_cols = pl.cdiv(n_tile, lanes) * lanes
+  total = num_w_refs * num_w_buffers * w_rows * w_cols * w_bits // 8
+  bytes_per_fp32 = 4
+  match weight.quant:
+    case None:
+      pass
+    case tensor_spec.SubchannelQuantSpec(block_size=block_size):
+      num_blocks = pl.cdiv(k_tile, block_size)
+      num_scale_slices = pl.cdiv(num_blocks, weight.scale_packing)
+      total += (
+          num_w_refs
+          * num_w_buffers
+          * num_scale_slices
+          * sublanes
+          * w_cols
+          * bytes_per_fp32
+      )
+    case tensor_spec.BlockScaledQuantSpec(scale_rows=scale_rows):
+      scale_sublanes = tpu_info.get_sublane_tiling(
+          jnp.dtype(jnp.float8_e8m0fnu)
+      )
+      padded_scale_rows = pl.cdiv(scale_rows, scale_sublanes) * scale_sublanes
+      total += num_w_refs * num_w_buffers * padded_scale_rows * w_cols
+  if weight.has_global_scale:
+    total += num_w_refs * num_w_buffers * sublanes * w_cols * bytes_per_fp32
+  if weight.has_bias:
+    total += num_w_refs * num_w_buffers * sublanes * w_cols * bytes_per_fp32
+  return total
+
+
 def _resolve_vmem_limit_bytes(
     plan: RoutingGmmPlan,
     *,
@@ -249,11 +732,10 @@ def _resolve_vmem_limit_bytes(
   """Resolves the kernel VMEM limit in bytes."""
   vmem_budget = tpu_info.vmem_budget_bytes
   if prefetched_x and plan.vmem_limit_bytes is None:
-    sublanes = tpu_info.num_sublanes
-    padded_m = pl.cdiv(spec.x.row_size, sublanes) * sublanes
-    x_bytes = padded_m * spec.x.num_physical_chunks * tpu_info.sublane_bytes
     # Leave headroom outside scoped VMEM so XLA can stage `x` in VMEM.
-    return (vmem_budget - 2 * x_bytes) & ~4095
+    return _align_vmem_bytes(
+        vmem_budget - _prefetched_x_vmem_reserve(spec.x, tpu_info)
+    )
   return min(plan.vmem_limit_bytes or vmem_budget, vmem_budget)
 
 
@@ -296,6 +778,8 @@ class ResolvedGmmPlan:
   smem_indices: bool
   weight_lookahead: bool
   prefetched_x: bool
+  prefetched_w: bool
+  prefetch_w2: bool
 
   @property
   def w_tile_n(self) -> int:
@@ -353,6 +837,7 @@ class ResolvedGmmPlan:
       spec: gmm_spec_lib.RoutingGmmSpec,
       out_format: out_format_lib.ResolvedActivationFormat,
       tpu_info: extended_tpu_info.ExtendedTpuInfo,
+      allow_auto_prefetch_w: bool = False,
   ) -> Self:
     """Resolves unset plan fields into concrete execution parameters."""
     if plan is None:
@@ -424,30 +909,32 @@ class ResolvedGmmPlan:
         w=spec.w2,
         defaults=defaults,
     )
-    weight_lookahead = _resolve_weight_lookahead(
+    (
+        prefetched_w,
+        prefetch_w2,
+        weight_lookahead,
+        tiling,
+        num_xo_buffers,
+        vmem_limit_bytes,
+    ) = _resolve_prefetch_and_xo_vmem(
         plan,
+        defaults=defaults,
         spec=spec,
-        tile_m=tiling.tile_m,
-        num_w_buffers=tiling.num_w_buffers,
+        tiling=tiling,
+        fuse_up_and_down=fuse_up_and_down,
+        matmul_dtype=matmul_dtype,
+        w2_matmul_dtype=w2_matmul_dtype,
+        acc_dtype=acc_dtype,
+        out_format=out_format,
+        num_stash_buffers=num_stash_buffers,
+        stash_dtype=stash_dtype,
+        smem_indices=smem_indices,
+        prefetched_x=prefetched_x,
+        vmem_limit_bytes=vmem_limit_bytes,
+        vmem_usage_fraction=vmem_usage_fraction,
+        allow_auto_prefetch_w=allow_auto_prefetch_w,
+        tpu_info=tpu_info,
     )
-    num_xo_buffers = tiling.num_xo_buffers
-    if spec.w2 is None or fuse_up_and_down:
-      num_xo_buffers = _grow_num_xo_buffers(
-          plan,
-          defaults=defaults,
-          tiling=tiling,
-          matmul_dtype=matmul_dtype,
-          w2_matmul_dtype=w2_matmul_dtype,
-          acc_dtype=acc_dtype,
-          num_stash_buffers=num_stash_buffers,
-          stash_dtype=stash_dtype,
-          fuse_up_and_down=fuse_up_and_down,
-          smem_indices=smem_indices,
-          spec=spec,
-          out_format=out_format,
-          vmem_limit_bytes=effective_vmem_limit_bytes,
-          tpu_info=tpu_info,
-      )
     return cls(
         tile_m=tiling.tile_m,
         tile_k=tiling.tile_k,
@@ -468,6 +955,8 @@ class ResolvedGmmPlan:
         smem_indices=smem_indices,
         weight_lookahead=weight_lookahead,
         prefetched_x=prefetched_x,
+        prefetched_w=prefetched_w,
+        prefetch_w2=prefetch_w2,
     )
 
 
@@ -1429,6 +1918,7 @@ def _vmem_estimate(
     tile_n: int,
     num_xo_buffers: int,
     num_w_buffers: int,
+    num_w2_buffers: int | None = None,
     num_stash_buffers: int | None = None,
     stash_dtype: jnp.dtype | None = None,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
@@ -1491,7 +1981,9 @@ def _vmem_estimate(
         tile_m=tile_m,
         k_tile=tile_k2,
         n_tile=tile_n,
-        num_w_buffers=num_w_buffers,
+        num_w_buffers=(
+            num_w_buffers if num_w2_buffers is None else num_w2_buffers
+        ),
         num_w_refs=1,
         tpu_info=tpu_info,
         is_prequant=False,
@@ -1735,6 +2227,8 @@ def _grow_num_xo_buffers(
     out_format: out_format_lib.ResolvedActivationFormat,
     vmem_limit_bytes: int,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
+    num_w1_buffers: int,
+    num_w2_buffers: int,
 ) -> int:
   """Grows activation buffer count into spare VMEM on remote-scatter prefill."""
   if plan.num_xo_buffers is not None:
@@ -1787,7 +2281,8 @@ def _grow_num_xo_buffers(
         tile_k2=tiling.tile_k2,
         tile_n=tiling.tile_n,
         num_xo_buffers=num_xo_buffers,
-        num_w_buffers=tiling.num_w_buffers,
+        num_w_buffers=num_w1_buffers,
+        num_w2_buffers=num_w2_buffers,
         num_stash_buffers=num_stash_buffers,
         stash_dtype=stash_dtype,
         tpu_info=tpu_info,

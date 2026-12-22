@@ -126,6 +126,9 @@ class MetadataUnitTest(parameterized.TestCase):
           ([1, 4, 4, 7, 12], 4, 4),
           # Non-power-of-two size_out_m=13 on the final EP shard [12, 16).
           ([0, 2, 3, 5, 7, 9, 11, 12, 12, 13, 15, 15, 15], 12, 4),
+          # Unaligned prefix (offset=11, not divisible by 8) and tail groups
+          # (num_local=5, not divisible by 4).
+          ([0, 1, 3, 5, 8, 9, 10, 11, 12, 12, 15], 11, 5),
       ],
       plan=gmm_metadata_test_lib.PLANS,
   )
@@ -155,17 +158,27 @@ class MetadataUnitTest(parameterized.TestCase):
     expected = gmm_metadata_test_lib.expected_metadata(routing, cfg.plan.tile_m)
     helper_assert.assert_bit_exact(actual, expected)
 
-  def test_empty_routing_falls_back_to_sorted_metadata(self):
+  @parameterized.named_parameters(
+      dict(testcase_name="four_local_groups", num_local_experts=4),
+      # max_num_gm=1, sink_gm_id=0: speculative empty-group write lands on
+      # sink_gm_id and relies on post-walk sentinel zeroing.
+      dict(
+          testcase_name="single_local_group_sink_at_zero", num_local_experts=1
+      ),
+  )
+  def test_empty_routing_falls_back_to_sorted_metadata(
+      self, num_local_experts: int
+  ):
     routing = helper_inputs.Routing.make_routing(
         jnp.zeros((0, 1), dtype=jnp.int32),
         16,
         group_offset=4,
-        num_local_experts=4,
+        num_local_experts=num_local_experts,
     )
     cfg = gmm_metadata_test_lib.make_gmm_config(
         num_rows=0,
         num_global_groups=16,
-        num_local_groups=4,
+        num_local_groups=num_local_experts,
         size_k=512,
         size_n=512,
         custom_plan=gmm_plan.RoutingGmmPlan(tile_m=8),
@@ -175,6 +188,47 @@ class MetadataUnitTest(parameterized.TestCase):
     self.assertFalse(cfg.plan.live_group_walk)
     actual = gmm_metadata_test_lib.fill_metadata(routing, cfg)
     self.assertEqual(actual.shape, (0, 3))
+
+  @parameterized.named_parameters(
+      dict(testcase_name="sorted_walk", live_group_walk=False),
+      dict(testcase_name="live_walk", live_group_walk=True),
+  )
+  def test_unrolled_walk_tile_boundaries(self, live_group_walk: bool):
+    tile_m = extended_tpu_info.get_extended_tpu_info().num_sublanes
+    # Explicit tile_m=num_sublanes ensures multi-tile chunks (> tile_m),
+    # exact-tile boundaries (== tile_m), and sink_gm_id saturation are hit.
+    cases = [
+        # Mixed 0, < tile_m, == tile_m, > tile_m in one 4-group chunk.
+        ([0] * 3 + [4] * (tile_m + 3) + [5] * 2 + [6] * tile_m, 4, 4, False),
+        # All-single-tile chunk hitting exact count == tile_m and count == 0.
+        ([4] * tile_m + [5] * 1 + [7] * tile_m, 4, 4, False),
+        # Exact sink_gm_id boundary: G=2, M=tile_m+2 -> num_gm=3 == sink_gm_id.
+        ([0] + [1] * (tile_m + 1), 0, 2, True),
+    ]
+    for experts, group_offset, num_local, expect_sink_bound in cases:
+      topk_indices = jnp.asarray(experts, dtype=jnp.int32).reshape(-1, 1)
+      routing = helper_inputs.Routing.make_routing(
+          topk_indices,
+          16,
+          group_offset=group_offset,
+          num_local_experts=num_local,
+      )
+      cfg = gmm_metadata_test_lib.make_gmm_config(
+          num_rows=topk_indices.size,
+          num_global_groups=16,
+          num_local_groups=num_local,
+          size_k=512,
+          size_n=512,
+          custom_plan=gmm_plan.RoutingGmmPlan(
+              tile_m=tile_m, live_group_walk=live_group_walk
+          ),
+      )
+      self.assertEqual(cfg.plan.tile_m, tile_m)
+      actual = gmm_metadata_test_lib.fill_metadata(routing, cfg)
+      expected = gmm_metadata_test_lib.expected_metadata(routing, tile_m)
+      if expect_sink_bound:
+        self.assertLen(actual, cfg.sink_gm_id)
+      helper_assert.assert_bit_exact(actual, expected)
 
   @parameterized.named_parameters(
       dict(testcase_name="none_offset", offset=None),
