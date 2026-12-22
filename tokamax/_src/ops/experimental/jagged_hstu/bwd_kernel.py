@@ -36,6 +36,20 @@ from tokamax._src.ops.experimental.jagged_hstu import common
 FUSED_BWD_VMEM_HEADROOM_BYTES = 2 * 1024 * 1024
 _FUSED_BWD_SCORE_TILES = 4
 _FUSED_BWD_PREFETCH_BYTES = 2 * 1024 * 1024
+_DIAG_STRIP_ROWS = 256
+_TAIL_LOOP_STEP_ROWS = 256
+
+
+def _diag_query_strips(
+    block: int, strip_rows: int = _DIAG_STRIP_ROWS
+) -> tuple[tuple[int, int, int], ...]:
+  """Returns `(first, rows, keys)` causal strips covering a square diagonal."""
+  strips = []
+  for first in range(0, block, strip_rows):
+    rows = min(strip_rows, block - first)
+    keys = min(block, pl.cdiv(first + rows, 128) * 128)
+    strips.append((first, rows, keys))
+  return tuple(strips)
 
 
 def _scale_transposed_to_packed(
@@ -598,61 +612,308 @@ def _init_dq_accumulator(
     pltpu.sync_copy(slot_ref, dq_acc_ref)
 
 
-def _accumulate_query_block_pairs(
+def _make_query_mask_coords(
+    query_block: jax.Array,
+    max_id: jax.Array,
+    block_q: int,
+    *,
+    row_offset: int | jax.Array = 0,
+    num_q_rows: int | None = None,
+) -> tuple[jax.Array, jax.Array]:
+  """Returns `(q_pos, q_ids)` broadcast vectors for a masked query slice."""
+  q_rows = block_q if num_q_rows is None else num_q_rows
+  q_pos = (
+      query_block * block_q + row_offset + jnp.arange(q_rows, dtype=jnp.int32)
+  )[:, None]
+  return q_pos, jnp.minimum(q_pos, max_id)
+
+
+def _step_backward_kv_q_slice(
+    # Inputs.
     q_t_ref,  # [H, tq, Dqk] bf16        VMEM head-major
     do_t_ref,  # [H, tq, Dv] bf16         VMEM head-major
     q_tt_ref,  # [H, Dqk, tq] bf16        VMEM transposed
     do_tt_ref,  # [H, Dv, tq] bf16         VMEM transposed
     k_t_ref,  # [nk, H, tk, Dqk] bf16    VMEM head-major
     v_t_ref,  # [nk, H, tk, Dv] bf16     VMEM head-major
+    # Outputs.
+    dq_acc_ref,  # [H, tq, Dqk] f32         VMEM accumulator
+    dk_acc_ref,  # [nk, H, Dqk, tk] f32     VMEM feature-major
+    dv_acc_ref,  # [nk, H, Dv, tk] f32      VMEM feature-major
+    kv_block: jax.Array,
+    *,
+    chunk_start: jax.Array,
+    alpha: float,
+    block_q: int,
+    block_k: int,
+    row_offset: int | jax.Array = 0,
+    num_q_rows: int | None = None,
+    num_kv_rows: int | None = None,
+    mask_q: tuple[jax.Array, jax.Array] | None = None,
+) -> None:
+  """Accumulates one `(num_q_rows, num_kv_rows)` tile into `dq`/`dk`/`dv`."""
+  q_rows = block_q if num_q_rows is None else num_q_rows
+  kv_rows = block_k if num_kv_rows is None else num_kv_rows
+  if q_rows == block_q:
+    q_tile = q_t_ref[...]
+    do_tile = do_t_ref[...]
+    q_t_tile = q_tt_ref[...]
+    do_t_tile = do_tt_ref[...]
+    dq_dst_ref = dq_acc_ref
+  else:
+    q_slice = (
+        slice(row_offset, row_offset + q_rows)
+        if isinstance(row_offset, int)
+        else pl.ds(pl.multiple_of(row_offset, q_rows), q_rows)
+    )
+    q_tile = q_t_ref[:, q_slice, :]
+    do_tile = do_t_ref[:, q_slice, :]
+    q_t_tile = q_tt_ref[:, :, q_slice]
+    do_t_tile = do_tt_ref[:, :, q_slice]
+    dq_dst_ref = dq_acc_ref.at[:, q_slice, :]
+
+  if kv_rows == block_k:
+    k_tile = k_t_ref[kv_block]
+    v_tile = v_t_ref[kv_block]
+    dk_dst_ref = dk_acc_ref.at[kv_block]
+    dv_dst_ref = dv_acc_ref.at[kv_block]
+  else:
+    k_tile = k_t_ref[kv_block, :, :kv_rows, :]
+    v_tile = v_t_ref[kv_block, :, :kv_rows, :]
+    dk_dst_ref = dk_acc_ref.at[kv_block, :, :, :kv_rows]
+    dv_dst_ref = dv_acc_ref.at[kv_block, :, :, :kv_rows]
+
+  valid = None
+  if mask_q is not None:
+    q_pos, q_ids = mask_q
+    k_pos = (
+        chunk_start + kv_block * block_k + jnp.arange(kv_rows, dtype=jnp.int32)
+    )[None, :]
+    # Staged Q/dO/K/V rows past `length` are zero, so `< length` is redundant.
+    valid = (k_pos < q_ids) | (k_pos == q_pos)
+
+  dq_update, dk_t_update, dv_t_update = _fused_backward_tile_updates(
+      q_tile,
+      do_tile,
+      q_t_tile,
+      do_t_tile,
+      k_tile,
+      v_tile,
+      valid,
+      alpha=alpha,
+  )
+  dq_dst_ref[...] = dq_dst_ref[...] + dq_update
+  dk_dst_ref[...] = dk_dst_ref[...] + dk_t_update
+  dv_dst_ref[...] = dv_dst_ref[...] + dv_t_update
+
+
+def _step_diag_strips(
+    step_slice: Callable[..., None],
+    make_mask_q: Callable[..., tuple[jax.Array, jax.Array]],
+    diag_kv_block: jax.Array,
+    diag_strips: tuple[tuple[int, int, int], ...],
+    *,
+    tile_end: jax.Array,
+) -> None:
+  """Dispatches the active prefix of diagonal strips for `diag_kv_block`."""
+  # Mutually exclusive prefix blocks avoid sequential scf.if barriers between
+  # strips (which drain the Mosaic pipeline and cost ~1-3% on TPU7x).
+  for count in range(1, len(diag_strips) + 1):
+
+    def _run_prefix(num_strips: int = count) -> None:
+      for first, strip_rows, keys in diag_strips[:num_strips]:
+        step_slice(
+            diag_kv_block,
+            row_offset=first,
+            num_q_rows=strip_rows,
+            num_kv_rows=keys,
+            mask_q=make_mask_q(row_offset=first, num_q_rows=strip_rows),
+        )
+
+    if len(diag_strips) == 1:
+      _run_prefix()
+      return
+    if count == 1:
+      fits = tile_end <= diag_strips[1][0]
+    elif count < len(diag_strips):
+      fits = (tile_end > diag_strips[count - 1][0]) & (
+          tile_end <= diag_strips[count][0]
+      )
+    else:
+      fits = tile_end > diag_strips[count - 1][0]
+    pl.when(fits)(_run_prefix)
+
+
+def _accumulate_kv_range(
+    step_slice: Callable[..., None],
+    make_mask_q: Callable[..., tuple[jax.Array, jax.Array]],
+    num_interior_blocks: int | jax.Array,
+    kv_end: int | jax.Array,
+    *,
+    row_offset: int | jax.Array = 0,
+    num_q_rows: int | None = None,
+) -> None:
+  """Accumulates unmasked and masked key blocks in `[0, kv_end)`."""
+
+  # Keep sibling loops (no lax.cond returning tensors) to avoid VMEM spills.
+  @pl.loop(0, num_interior_blocks)
+  def _interior(kv_block: jax.Array) -> None:
+    step_slice(kv_block, row_offset=row_offset, num_q_rows=num_q_rows)
+
+  @pl.when(num_interior_blocks < kv_end)
+  def _masked() -> None:
+    mask_q = make_mask_q(row_offset=row_offset, num_q_rows=num_q_rows)
+
+    @pl.loop(num_interior_blocks, kv_end)
+    def _body(kv_block: jax.Array) -> None:
+      step_slice(
+          kv_block,
+          row_offset=row_offset,
+          num_q_rows=num_q_rows,
+          mask_q=mask_q,
+      )
+
+
+def _accumulate_kv_blocks(
+    step_slice: Callable[..., None],
+    make_mask_q: Callable[..., tuple[jax.Array, jax.Array]],
+    num_interior_blocks: int | jax.Array,
+    kv_end: int | jax.Array,
+    *,
+    tile_end: jax.Array,
+    max_tail_rows: int,
+) -> None:
+  """Accumulates key blocks `[0, kv_end)`, splitting partial end-of-seq tails."""
+  if max_tail_rows <= 0:
+    _accumulate_kv_range(step_slice, make_mask_q, num_interior_blocks, kv_end)
+    return
+
+  @pl.when(kv_end > 0)
+  def _run() -> None:
+    is_partial = tile_end <= max_tail_rows
+
+    @pl.when(jnp.logical_not(is_partial))
+    def _full() -> None:
+      _accumulate_kv_range(step_slice, make_mask_q, num_interior_blocks, kv_end)
+
+    @pl.when(is_partial)
+    def _partial_tail() -> None:
+      if max_tail_rows == _TAIL_LOOP_STEP_ROWS:
+        # Static 1-step slice for block_q=512 avoids a dynamic loop and pl.ds.
+        _accumulate_kv_range(
+            step_slice,
+            make_mask_q,
+            num_interior_blocks,
+            kv_end,
+            num_q_rows=_TAIL_LOOP_STEP_ROWS,
+        )
+        return
+      num_steps = common.cdiv(tile_end, _TAIL_LOOP_STEP_ROWS)
+
+      @pl.loop(0, num_steps)
+      def _tail_step(step_idx: jax.Array) -> None:
+        _accumulate_kv_range(
+            step_slice,
+            make_mask_q,
+            num_interior_blocks,
+            kv_end,
+            row_offset=step_idx * _TAIL_LOOP_STEP_ROWS,
+            num_q_rows=_TAIL_LOOP_STEP_ROWS,
+        )
+
+
+def _accumulate_query_block_pairs(
+    # Inputs.
+    q_t_ref,  # [H, tq, Dqk] bf16        VMEM head-major
+    do_t_ref,  # [H, tq, Dv] bf16         VMEM head-major
+    q_tt_ref,  # [H, Dqk, tq] bf16        VMEM transposed
+    do_tt_ref,  # [H, Dv, tq] bf16         VMEM transposed
+    k_t_ref,  # [nk, H, tk, Dqk] bf16    VMEM head-major
+    v_t_ref,  # [nk, H, tk, Dv] bf16     VMEM head-major
+    # Outputs.
     dq_acc_ref,  # [H, tq, Dqk] f32         VMEM accumulator
     dk_acc_ref,  # [nk, H, Dqk, tk] f32     VMEM feature-major
     dv_acc_ref,  # [nk, H, Dv, tk] f32      VMEM feature-major
     *,
-    query_positions: jax.Array,
+    query_block: jax.Array,
+    chunk: jax.Array,
+    chunk_start: jax.Array,
     length: jax.Array,
     max_id: jax.Array,
-    chunk_start: jax.Array,
+    num_kv_blocks: int | jax.Array,
     num_interior_blocks: int | jax.Array,
     num_pair_blocks: int | jax.Array,
     alpha: float,
+    block_q: int,
     block_k: int,
+    chunk_rows: int,
+    has_off_diag: bool,
 ) -> None:
   """Accumulates all causal key blocks in the current chunk for one query."""
-
-  def _accumulate_step(
-      kv_block, *, key_offsets: jax.Array | None = None
-  ) -> None:
-    valid = None
-    if key_offsets is not None:
-      key_positions = chunk_start + kv_block * block_k + key_offsets
-      valid = common.causal_target_mask(
-          query_positions, key_positions, length, max_id
-      )
-    dq_update, dk_t_update, dv_t_update = _fused_backward_tile_updates(
-        q_t_ref[...],
-        do_t_ref[...],
-        q_tt_ref[...],
-        do_tt_ref[...],
-        k_t_ref[kv_block],
-        v_t_ref[kv_block],
-        valid,
-        alpha=alpha,
+  diag_strips = (
+      _diag_query_strips(block_q)
+      if block_q == block_k and block_q >= 512
+      else None
+  )
+  max_tail_rows = (
+      ((block_q - 1) // _TAIL_LOOP_STEP_ROWS) * _TAIL_LOOP_STEP_ROWS
+      if block_q >= 512
+      else 0
+  )
+  step_slice = functools.partial(
+      _step_backward_kv_q_slice,
+      q_t_ref,
+      do_t_ref,
+      q_tt_ref,
+      do_tt_ref,
+      k_t_ref,
+      v_t_ref,
+      dq_acc_ref,
+      dk_acc_ref,
+      dv_acc_ref,
+      chunk_start=chunk_start,
+      alpha=alpha,
+      block_q=block_q,
+      block_k=block_k,
+  )
+  make_mask_q = functools.partial(
+      _make_query_mask_coords,
+      query_block,
+      max_id,
+      block_q,
+  )
+  tile_end = length - query_block * block_q
+  if diag_strips is not None and not has_off_diag:
+    _step_diag_strips(
+        step_slice, make_mask_q, jnp.int32(0), diag_strips, tile_end=tile_end
     )
-    dq_acc_ref[...] = dq_acc_ref[...] + dq_update
-    dk_acc_ref[kv_block] = dk_acc_ref[kv_block] + dk_t_update
-    dv_acc_ref[kv_block] = dv_acc_ref[kv_block] + dv_t_update
+    return
 
-  # Keep sibling loops (no lax.cond returning tensors) to avoid VMEM spills.
-  @pl.loop(0, num_interior_blocks)
-  def _accumulate_interior_block(kv_block) -> None:
-    _accumulate_step(kv_block)
+  if diag_strips is None:
+    diag_pair = None
+    kv_end = num_pair_blocks
+  else:
+    diag_kv_block = query_block - chunk * (chunk_rows // block_k)
+    has_diag = diag_kv_block < num_kv_blocks
+    diag_pair = (diag_kv_block, has_diag)
+    kv_end = jnp.where(has_diag, num_pair_blocks - 1, num_pair_blocks)
 
-  k_offsets = jnp.arange(block_k, dtype=jnp.int32)
+  _accumulate_kv_blocks(
+      step_slice,
+      make_mask_q,
+      num_interior_blocks,
+      kv_end,
+      tile_end=tile_end,
+      max_tail_rows=max_tail_rows,
+  )
+  if diag_strips is not None and diag_pair is not None:
+    diag_kv_block, has_diag = diag_pair
 
-  @pl.loop(num_interior_blocks, num_pair_blocks)
-  def _accumulate_key_block(kv_block) -> None:
-    _accumulate_step(kv_block, key_offsets=k_offsets)
+    @pl.when(has_diag)
+    def _diag() -> None:
+      _step_diag_strips(
+          step_slice, make_mask_q, diag_kv_block, diag_strips, tile_end=tile_end
+      )
 
 
 def _finalize_dq_accumulator(
@@ -717,6 +978,7 @@ def _accumulate_key_chunk_queries(
     block_q: int,
     block_k: int,
     chunk_rows: int,
+    has_off_diag: bool,
 ) -> None:
   """Streams Q/dO blocks from the chunk's diagonal to sequence end."""
   multi_chunk = dq_partial_hbm_ref is not None
@@ -774,14 +1036,19 @@ def _accumulate_key_chunk_queries(
         dq_acc_ref,
         dk_acc_ref,
         dv_acc_ref,
-        query_positions=query_positions,
+        query_block=query_block,
+        chunk=chunk,
+        chunk_start=chunk_start,
         length=length,
         max_id=max_id,
-        chunk_start=chunk_start,
+        num_kv_blocks=num_kv_blocks,
         num_interior_blocks=num_interior_blocks,
         num_pair_blocks=num_pair_blocks,
         alpha=alpha,
+        block_q=block_q,
         block_k=block_k,
+        chunk_rows=chunk_rows,
+        has_off_diag=has_off_diag,
     )
     _finalize_dq_accumulator(
         dq_acc_ref,
@@ -1209,6 +1476,7 @@ def _run_program(
       block_q=tiling.block_q,
       block_k=tiling.block_k,
       chunk_rows=tiling.chunk_rows,
+      has_off_diag=tiling.max_seq_len > tiling.block_q,
   )
 
   # 3. Write the chunk's dK/dV via 2 rotating staging slots.

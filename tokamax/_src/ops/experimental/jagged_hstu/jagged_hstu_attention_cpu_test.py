@@ -19,6 +19,7 @@ from __future__ import annotations
 import collections
 from collections.abc import Iterator, Sequence
 import contextlib
+import itertools
 import math
 from typing import Any, cast
 from unittest import mock
@@ -1842,6 +1843,56 @@ class JaggedHstuAttentionCpuTest(parameterized.TestCase):
       self.assertTrue(bool(jnp.any(actual != 0)))
       np.testing.assert_array_equal(actual, expected)
 
+  def test_fused_backward_lean_mask_matches_causal_target_mask_on_padded_diag(
+      self,
+  ):
+    """Dropping `< length` matches `causal_target_mask` on zero-padded tiles."""
+    key = jax.random.key(7)
+    k1, k2, k3, k4 = jax.random.split(key, 4)
+    heads, block, dqk, dv = 2, 8, 10, 4
+    q_raw = jax.random.normal(k1, (heads, block, dqk), dtype=jnp.bfloat16)
+    do_raw = jax.random.normal(k2, (heads, block, dv), dtype=jnp.bfloat16)
+    k_raw = jax.random.normal(k3, (heads, block, dqk), dtype=jnp.bfloat16)
+    v_raw = jax.random.normal(k4, (heads, block, dv), dtype=jnp.bfloat16)
+    pos = jnp.arange(block, dtype=jnp.int32)
+    for length, num_targets in ((5, 0), (5, 2), (5, 5)):
+      with self.subTest(length=length, num_targets=num_targets):
+        max_id = length - num_targets
+        row_valid = (pos < length)[None, :, None]
+        q_tile = jnp.where(row_valid, q_raw, 0)
+        do_tile = jnp.where(row_valid, do_raw, 0)
+        k_tile = jnp.where(row_valid, k_raw, 0)
+        v_tile = jnp.where(row_valid, v_raw, 0)
+        q_pos, q_ids = bwd_kernel._make_query_mask_coords(
+            jnp.int32(0), jnp.int32(max_id), block
+        )
+        lean_valid = (pos[None, :] < q_ids) | (pos[None, :] == q_pos)
+        full_valid = common.causal_target_mask(
+            pos, pos, jnp.int32(length), jnp.int32(max_id)
+        )
+        lean = bwd_kernel._fused_backward_tile_updates(
+            q_tile,
+            do_tile,
+            jnp.swapaxes(q_tile, 1, 2),
+            jnp.swapaxes(do_tile, 1, 2),
+            k_tile,
+            v_tile,
+            lean_valid,
+            alpha=0.35,
+        )
+        full = bwd_kernel._fused_backward_tile_updates(
+            q_tile,
+            do_tile,
+            jnp.swapaxes(q_tile, 1, 2),
+            jnp.swapaxes(do_tile, 1, 2),
+            k_tile,
+            v_tile,
+            full_valid,
+            alpha=0.35,
+        )
+        for actual, expected in zip(lean, full, strict=True):
+          np.testing.assert_array_equal(actual, expected)
+
   def test_stage_head_major_masks_nan_invalid_rows(self):
     k1, k2, k3, k4 = jax.random.split(jax.random.key(1), 4)
     q_staged = jax.random.normal(k1, (8, 2, 8), dtype=jnp.bfloat16)
@@ -1929,6 +1980,144 @@ class JaggedHstuAttentionCpuTest(parameterized.TestCase):
         [grad, grad, grad] + ([partials] if has_partials else []),
     )
 
+  def _bind_vjp(
+      self,
+      vjp_op: pallas_mosaic_tpu_vjp.PallasMosaicTpuJaggedHstuAttentionVjp,
+      seq_len: int,
+      heads: int = 4,
+      dim: int = 128,
+      *,
+      dtype: jax.typing.DTypeLike = jnp.bfloat16,
+  ):
+    qkv = jax.ShapeDtypeStruct((seq_len, heads, dim), dtype)
+    return vjp_op.bind(
+        None,
+        None,
+        qkv,
+        qkv,
+        qkv,
+        qkv,
+        jax.ShapeDtypeStruct((2,), jnp.int32),
+        jax.ShapeDtypeStruct((1,), jnp.int32),
+        max_seq_len=seq_len,
+    )
+
+  def test_vjp_heuristics_block_thresholds(self):
+    vjp_op = pallas_mosaic_tpu_vjp.PallasMosaicTpuJaggedHstuAttentionVjp(
+        bypass_device_check=True
+    )
+    square_640_and_3x3 = set(itertools.product((128, 256, 512), repeat=2)) | {
+        (640, 640)
+    }
+    with _abstract_tpu_mesh():
+      expected_cases = (
+          (255, 128, 256),
+          (256, 256, 256),
+          (512, 256, 512),
+          (513, 640, 640),
+          (640, 640, 640),
+          (641, 512, 1024),
+          (1024, 512, 1024),
+          (2048, 512, 2048),
+          (3488, 512, 3584),
+          (4096, 512, 4096),
+          (8192, 512, 4608),
+          (16384, 512, 4608),
+      )
+      for max_seq_len, block, chunk_rows in expected_cases:
+        with self.subTest(max_seq_len=max_seq_len):
+          ba = self._bind_vjp(vjp_op, max_seq_len)
+          cfg = vjp_op._get_heuristics_config(ba)
+          self.assertEqual(
+              cfg,
+              pallas_mosaic_tpu_vjp.Config(
+                  block_q=block, block_k=block, chunk_rows=chunk_rows
+              ),
+          )
+          autotune = vjp_op._get_autotuning_configs(ba)
+          self.assertIn(cfg, autotune)
+          if max_seq_len > 512:
+            self.assertEqual(
+                {(c.block_q, c.block_k) for c in autotune},
+                square_640_and_3x3,
+            )
+
+      # H=6, D=128 at N=640 overflows 90% TPU7x VMEM at block=640 -> 512,
+      # and autotuning prunes (640, 640) while keeping (512, 512).
+      ba_step_512 = self._bind_vjp(vjp_op, 640, heads=6, dim=128)
+      cfg_step_512 = vjp_op._get_heuristics_config(ba_step_512)
+      self.assertEqual((cfg_step_512.block_q, cfg_step_512.block_k), (512, 512))
+      autotune_step_512 = vjp_op._get_autotuning_configs(ba_step_512)
+      self.assertIn(cfg_step_512, autotune_step_512)
+      self.assertNotIn(
+          (640, 640), {(c.block_q, c.block_k) for c in autotune_step_512}
+      )
+
+      # H=8, D=128 at N=640 and N=3488 overflows 640/512 -> 256.
+      for seq_len in (640, 3488):
+        with self.subTest(step_256_seq_len=seq_len):
+          ba_step_256 = self._bind_vjp(vjp_op, seq_len, heads=8, dim=128)
+          cfg_step_256 = vjp_op._get_heuristics_config(ba_step_256)
+          self.assertEqual(
+              (cfg_step_256.block_q, cfg_step_256.block_k), (256, 256)
+          )
+          autotune_step_256 = vjp_op._get_autotuning_configs(ba_step_256)
+          self.assertIn(cfg_step_256, autotune_step_256)
+          self.assertNotIn(
+              (512, 512), {(c.block_q, c.block_k) for c in autotune_step_256}
+          )
+
+  def test_bwd_diag_strips_and_long_block_tracing(self):
+    self.assertEqual(
+        bwd_kernel._diag_query_strips(256),
+        ((0, 256, 256),),
+    )
+    self.assertEqual(
+        bwd_kernel._diag_query_strips(512),
+        ((0, 256, 256), (256, 256, 512)),
+    )
+    self.assertEqual(
+        bwd_kernel._diag_query_strips(640),
+        ((0, 256, 256), (256, 256, 512), (512, 128, 640)),
+    )
+    packed = jax.ShapeDtypeStruct((2048, 4, 128), jnp.bfloat16)
+    offsets = jax.ShapeDtypeStruct((3,), jnp.int32)
+    targets = jax.ShapeDtypeStruct((2,), jnp.int32)
+    with _abstract_tpu_mesh():
+      for max_seq_len, block_q, block_k in (
+          (512, 512, 512),
+          (640, 640, 640),
+          (3488, 512, 512),
+          (3488, 640, 640),
+          (1100, 512, 256),
+      ):
+        with self.subTest(
+            max_seq_len=max_seq_len, block_q=block_q, block_k=block_k
+        ):
+          jaxpr = jax.make_jaxpr(
+              lambda do_, q_, k_, v_, off_, tgt_, n=max_seq_len, bq=block_q, bk=block_k: (
+                  _native_backward(
+                      do_,
+                      q_,
+                      k_,
+                      v_,
+                      off_,
+                      tgt_,
+                      1.0 / n,
+                      max_seq_len=n,
+                      alpha=1.0 / math.sqrt(128),
+                      block_q=bq,
+                      block_k=bk,
+                  )
+              )
+          )(packed, packed, packed, packed, offsets, targets)
+          self.assertLen(jaxpr.out_avals, 3)
+          bwd_kernels = _nested_eqns(jaxpr, 'mpmd_map')
+          self.assertLen(bwd_kernels, 1)
+          self.assertIn(
+              'pallas_jagged_hstu_attention_bwd_fused', str(bwd_kernels[0])
+          )
+
   def test_vjp_heuristics_vmem_fallback_short_seq_and_non_bf16(self):
     vjp_op = pallas_mosaic_tpu_vjp.PallasMosaicTpuJaggedHstuAttentionVjp(
         bypass_device_check=True
@@ -1939,55 +2128,20 @@ class JaggedHstuAttentionCpuTest(parameterized.TestCase):
     with _abstract_tpu_mesh():
       # H=24, D=256 overflows the 90% TPU7x VMEM budget (~55.6 MiB) at
       # block=256, so heuristics falls back to block=128.
-      wide_bf16 = jax.ShapeDtypeStruct((512, 24, 256), jnp.bfloat16)
-      ba_wide = vjp_op.bind(
-          None,
-          None,
-          wide_bf16,
-          wide_bf16,
-          wide_bf16,
-          wide_bf16,
-          offsets,
-          targets,
-          max_seq_len=512,
-      )
+      ba_wide = self._bind_vjp(vjp_op, 512, heads=24, dim=256)
       cfg_wide = vjp_op._get_heuristics_config(ba_wide)
-      self.assertEqual(cfg_wide.block_q, 128)
-      self.assertEqual(cfg_wide.block_k, 128)
+      self.assertEqual((cfg_wide.block_q, cfg_wide.block_k), (128, 128))
       self.assertIsNotNone(cfg_wide.chunk_rows)
       self.assertGreater(cfg_wide.chunk_rows, 0)
 
       # Short sequences (max_seq_len < 256) pick 128x128 directly.
-      short_bf16 = jax.ShapeDtypeStruct((128, 4, 128), jnp.bfloat16)
-      ba_short = vjp_op.bind(
-          None,
-          None,
-          short_bf16,
-          short_bf16,
-          short_bf16,
-          short_bf16,
-          jnp.asarray([0, 128], dtype=jnp.int32),
-          targets,
-          max_seq_len=128,
-      )
       self.assertEqual(
-          vjp_op._get_heuristics_config(ba_short),
+          vjp_op._get_heuristics_config(self._bind_vjp(vjp_op, 128)),
           pallas_mosaic_tpu_vjp.Config(
               block_q=128, block_k=128, chunk_rows=128
           ),
       )
-      short_200 = jax.ShapeDtypeStruct((200, 4, 128), jnp.bfloat16)
-      ba_200 = vjp_op.bind(
-          None,
-          None,
-          short_200,
-          short_200,
-          short_200,
-          short_200,
-          jnp.asarray([0, 200], dtype=jnp.int32),
-          targets,
-          max_seq_len=200,
-      )
+      ba_200 = self._bind_vjp(vjp_op, 200)
       self.assertEqual(
           vjp_op._get_heuristics_config(ba_200),
           pallas_mosaic_tpu_vjp.Config(
@@ -1997,35 +2151,14 @@ class JaggedHstuAttentionCpuTest(parameterized.TestCase):
 
       # Valid bf16 shapes exceeding VMEM even at block=128 raise
       # NotImplementedError rather than ValueError.
-      too_wide_bf16 = jax.ShapeDtypeStruct((128, 64, 256), jnp.bfloat16)
-      ba_too_wide = vjp_op.bind(
-          None,
-          None,
-          too_wide_bf16,
-          too_wide_bf16,
-          too_wide_bf16,
-          too_wide_bf16,
-          jnp.asarray([0, 128], dtype=jnp.int32),
-          targets,
-          max_seq_len=128,
-      )
       with self.assertRaisesRegex(NotImplementedError, r'does not fit in VMEM'):
-        vjp_op._get_heuristics_config(ba_too_wide)
+        vjp_op._get_heuristics_config(
+            self._bind_vjp(vjp_op, 128, heads=64, dim=256)
+        )
 
       # Large float32 inputs raise NotImplementedError rather than a VMEM
       # ValueError from sizing f32 buffers.
-      large_f32 = jax.ShapeDtypeStruct((512, 32, 256), jnp.float32)
-      ba_f32 = vjp_op.bind(
-          None,
-          None,
-          large_f32,
-          large_f32,
-          large_f32,
-          large_f32,
-          offsets,
-          targets,
-          max_seq_len=512,
-      )
+      ba_f32 = self._bind_vjp(vjp_op, 512, heads=32, dim=256, dtype=jnp.float32)
       with self.assertRaisesRegex(NotImplementedError, 'bf16'):
         vjp_op._get_heuristics_config(ba_f32)
       self.assertEmpty(vjp_op._get_autotuning_configs(ba_f32))
@@ -2066,19 +2199,9 @@ class JaggedHstuAttentionCpuTest(parameterized.TestCase):
           },
           {(128, 128)},
       )
-      long_bf16 = jax.ShapeDtypeStruct((16384, 4, 128), jnp.bfloat16)
-      ba_long = vjp_op.bind(
-          None,
-          None,
-          long_bf16,
-          long_bf16,
-          long_bf16,
-          long_bf16,
-          jnp.asarray([0, 16384], dtype=jnp.int32),
-          targets,
-          max_seq_len=16384,
+      self.assertLen(
+          vjp_op._get_autotuning_configs(self._bind_vjp(vjp_op, 16384)), 10
       )
-      self.assertLen(vjp_op._get_autotuning_configs(ba_long), 9)
 
   def test_vjp_config_vmem_limit_bytes_enforced_and_propagated(self):
     packed = jax.ShapeDtypeStruct((1024, 4, 128), jnp.bfloat16)

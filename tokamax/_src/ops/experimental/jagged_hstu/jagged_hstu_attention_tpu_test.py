@@ -634,21 +634,52 @@ class JaggedHstuAttentionTpuTest(parameterized.TestCase):
           self, actual_dv, expected_dv, label='dv'
       )
 
-  def test_native_backward_masks_stale_vmem_nan_rows(self):
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='block_128',
+          block=128,
+          max_seq_len=256,
+          lengths=(256, 200),
+          num_targets=(0, 0),
+      ),
+      dict(
+          testcase_name='block_512',
+          block=512,
+          max_seq_len=1536,
+          lengths=(1536, 700, 1536, 300, 1536, 1200),
+          num_targets=(0, 700, 0, 20, 0, 100),
+      ),
+      dict(
+          testcase_name='block_640',
+          block=640,
+          max_seq_len=1920,
+          lengths=(1920, 800, 1920, 1100, 1920, 1200),
+          num_targets=(0, 800, 0, 50, 0, 100),
+      ),
+  )
+  def test_native_backward_masks_stale_vmem_nan_rows(
+      self,
+      block: int,
+      max_seq_len: int,
+      lengths: Sequence[int],
+      num_targets: Sequence[int],
+  ):
     """NaN rows left in VMEM staging by an earlier sequence do not leak."""
-    lengths = [256, 200]
-    max_seq_len = 256
     alpha = 1.0 / math.sqrt(128)
     inv_n = 1.0 / max_seq_len
     q, k, v, do, offsets = _make_bf16_inputs(lengths, heads=4, dqk=128, dv=128)
-    targets = jnp.zeros((2,), dtype=jnp.int32)
-    # Sequence 0 fills both double-buffered 128-row staging slots with NaN;
-    # sequence 1 stages 200 rows, leaving NaN in rows 72..127 of its second
-    # block (where query_block 1 also runs the unmasked interior loop).
-    do_nan = do.at[:256].set(jnp.nan)
-    q_nan = q.at[:256].set(jnp.nan)
-    k_nan = k.at[:256].set(jnp.nan)
-    v_nan = v.at[:256].set(jnp.nan)
+    targets = jnp.asarray(num_targets, dtype=jnp.int32)
+    spans = [
+        slice(int(offsets[i]), int(offsets[i + 1])) for i in range(len(lengths))
+    ]
+    # Even-indexed full sequences fill VMEM staging buffers with NaNs;
+    # odd-indexed sequences hit diagonal strips, partial tails, and targets.
+    do_nan, q_nan, k_nan, v_nan = do, q, k, v
+    for s in spans[::2]:
+      do_nan = do_nan.at[s].set(jnp.nan)
+      q_nan = q_nan.at[s].set(jnp.nan)
+      k_nan = k_nan.at[s].set(jnp.nan)
+      v_nan = v_nan.at[s].set(jnp.nan)
     bwd = jax.jit(
         lambda do_, q_, k_, v_, off_, tgt_: _native_backward(
             do_,
@@ -660,27 +691,32 @@ class JaggedHstuAttentionTpuTest(parameterized.TestCase):
             jnp.asarray(inv_n, dtype=jnp.float32),
             max_seq_len=max_seq_len,
             alpha=alpha,
-            block_q=128,
-            block_k=128,
+            block_q=block,
+            block_k=block,
         )
     )
     batched = bwd(do_nan, q_nan, k_nan, v_nan, offsets, targets)
+    clean_lengths = [lengths[i] for i in range(1, len(lengths), 2)]
+    clean_targets = [num_targets[i] for i in range(1, len(num_targets), 2)]
     alone = bwd(
-        do[256:],
-        q[256:],
-        k[256:],
-        v[256:],
-        jnp.asarray([0, 200], dtype=jnp.int32),
-        jnp.zeros((1,), dtype=jnp.int32),
+        jnp.concatenate([do[s] for s in spans[1::2]], axis=0),
+        jnp.concatenate([q[s] for s in spans[1::2]], axis=0),
+        jnp.concatenate([k[s] for s in spans[1::2]], axis=0),
+        jnp.concatenate([v[s] for s in spans[1::2]], axis=0),
+        jnp.asarray([0, *np.cumsum(clean_lengths)], dtype=jnp.int32),
+        jnp.asarray(clean_targets, dtype=jnp.int32),
     )
     for label, got, want in zip(
         ('dq', 'dk', 'dv'), batched, alone, strict=True
     ):
       with self.subTest(output=label):
-        got_seq1 = np.asarray(got[256:].astype(jnp.float32))
-        want_seq1 = np.asarray(want.astype(jnp.float32))
-        self.assertFalse(np.isnan(got_seq1).any())
-        np.testing.assert_array_equal(got_seq1, want_seq1)
+        got_clean = np.concatenate(
+            [np.asarray(got[s].astype(jnp.float32)) for s in spans[1::2]],
+            axis=0,
+        )
+        want_clean = np.asarray(want.astype(jnp.float32))
+        self.assertFalse(np.isnan(got_clean).any())
+        np.testing.assert_array_equal(got_clean, want_clean)
 
   @parameterized.named_parameters(
       dict(testcase_name='n4096', max_seq_len=4096),
@@ -1087,15 +1123,15 @@ class JaggedHstuAttentionTpuTest(parameterized.TestCase):
           testcase_name='block_512',
           block=512,
           max_seq_len=1536,
-          lengths=(1536, 700, 1536, 300, 1536, 1024),
-          num_targets=(0, 700, 0, 20, 0, 600),
+          lengths=(1536, 700, 1536, 300, 1536, 1200),
+          num_targets=(0, 700, 0, 20, 0, 100),
       ),
       dict(
           testcase_name='block_640',
           block=640,
           max_seq_len=1920,
-          lengths=(1920, 800, 1920, 1100, 1920, 400),
-          num_targets=(0, 800, 0, 50, 0, 400),
+          lengths=(1920, 800, 1920, 1100, 1920, 1200),
+          num_targets=(0, 800, 0, 50, 0, 100),
       ),
   )
   def test_native_forward_masks_stale_vmem_nan_rows(
@@ -1280,39 +1316,28 @@ class JaggedHstuAttentionFusedBwdTpuTest(parameterized.TestCase):
     _skip_unless_supported_tpu(self)
 
   @parameterized.named_parameters(
+      dict(testcase_name='n523', max_seq_len=523),
       dict(testcase_name='n4096', max_seq_len=4096),
       dict(testcase_name='n8192', max_seq_len=8192),
       dict(testcase_name='n12288', max_seq_len=12288),
       dict(testcase_name='n16384', max_seq_len=16384),
       dict(
-          testcase_name='n4096_block_512',
-          max_seq_len=4096,
-          block_q=512,
-          block_k=512,
-      ),
-      dict(
-          testcase_name='n8192_block_512',
-          max_seq_len=8192,
-          block_q=512,
-          block_k=512,
-      ),
-      dict(
-          testcase_name='n12288_block_512',
-          max_seq_len=12288,
-          block_q=512,
-          block_k=512,
-      ),
-      dict(
-          testcase_name='n16384_block_512',
+          testcase_name='n16384_block_256',
           max_seq_len=16384,
-          block_q=512,
-          block_k=512,
+          block_q=256,
+          block_k=256,
       ),
       dict(
           testcase_name='n16384_block_128',
           max_seq_len=16384,
           block_q=128,
           block_k=128,
+      ),
+      dict(
+          testcase_name='n3488_block_640',
+          max_seq_len=3488,
+          block_q=640,
+          block_k=640,
       ),
       dict(
           testcase_name='n16384_block_640',
@@ -1322,13 +1347,6 @@ class JaggedHstuAttentionFusedBwdTpuTest(parameterized.TestCase):
       ),
       dict(testcase_name='n16384_h8', max_seq_len=16384, heads=8),
       dict(testcase_name='n16384_d256', max_seq_len=16384, head_dim=256),
-      dict(
-          testcase_name='n16384_d256_block_512',
-          max_seq_len=16384,
-          head_dim=256,
-          block_q=512,
-          block_k=512,
-      ),
       dict(
           testcase_name='n16384_h8_d256',
           max_seq_len=16384,
@@ -1360,26 +1378,49 @@ class JaggedHstuAttentionFusedBwdTpuTest(parameterized.TestCase):
       max_seq_len: int,
       heads: int = 4,
       head_dim: int = 128,
-      block_q: int = pallas_mosaic_tpu_vjp.DEFAULT_BLOCK,
-      block_k: int = pallas_mosaic_tpu_vjp.DEFAULT_BLOCK,
+      block_q: int | None = None,
+      block_k: int | None = None,
       dv_dim: int | None = None,
   ):
     """Checks the key chunk the backward picks compiles within TPU VMEM."""
     dv_dim = dv_dim or head_dim
-    chunk_kwargs = dict(
-        block_q=block_q,
-        block_k=block_k,
-        num_heads=heads,
-        dqk=head_dim,
-        dv_dim=dv_dim,
-        dtype=jnp.bfloat16,
-    )
     total_length = 2 * max_seq_len
     packed = jax.ShapeDtypeStruct((total_length, heads, head_dim), jnp.bfloat16)
     packed_v = jax.ShapeDtypeStruct((total_length, heads, dv_dim), jnp.bfloat16)
     offsets = jax.ShapeDtypeStruct((3,), jnp.int32)
     targets = jax.ShapeDtypeStruct((2,), jnp.int32)
     scale = jax.ShapeDtypeStruct((), jnp.float32)
+    if block_q is None and block_k is None:
+      vjp_op = pallas_mosaic_tpu_vjp.PallasMosaicTpuJaggedHstuAttentionVjp()
+      cfg = vjp_op._get_heuristics_config(
+          vjp_op.bind(
+              None,
+              None,
+              packed_v,
+              packed,
+              packed,
+              packed_v,
+              offsets,
+              targets,
+              max_seq_len=max_seq_len,
+          )
+      )
+      resolved_q, resolved_k = cfg.block_q, cfg.block_k
+    else:
+      resolved_q = (
+          pallas_mosaic_tpu_vjp.DEFAULT_BLOCK if block_q is None else block_q
+      )
+      resolved_k = (
+          pallas_mosaic_tpu_vjp.DEFAULT_BLOCK if block_k is None else block_k
+      )
+    chunk_kwargs = dict(
+        block_q=resolved_q,
+        block_k=resolved_k,
+        num_heads=heads,
+        dqk=head_dim,
+        dv_dim=dv_dim,
+        dtype=jnp.bfloat16,
+    )
     backward = jax.jit(
         lambda do_, q_, k_, v_, off_, tgt_, scale_: _native_backward(
             do_,
@@ -1559,6 +1600,15 @@ class JaggedHstuAttentionFusedBwdTpuTest(parameterized.TestCase):
           inv_n=0.0019,
       ),
       dict(
+          testcase_name='chunks_block_q_512_block_k_256',
+          lengths=[200, 513, 768, 1100],
+          num_targets=[20, 0, 200, 50],
+          max_seq_len=1100,
+          block_q=512,
+          block_k=256,
+          chunk_rows=512,
+      ),
+      dict(
           testcase_name='chunks_empty_and_single_token_sequences',
           lengths=[0, 1, 0, 520, 1, 256, 0],
           num_targets=[0, 0, 0, 25, 1, 0, 0],
@@ -1640,6 +1690,7 @@ class JaggedHstuAttentionFusedBwdTpuTest(parameterized.TestCase):
           num_targets=[64, 5, 0, 3000],
           max_seq_len=16384,
           fwd_block=640,
+          bwd_block=640,
       ),
       dict(
           testcase_name='block_512_12288',
@@ -1817,6 +1868,28 @@ class JaggedHstuAttentionFusedBwdTpuTest(parameterized.TestCase):
             256,
         ),
         (
+            'block_512_tail_rows',
+            (300, 135, 7, 200, 512, 700, 1024),
+            (10, 135, 1, 0, 0, 700, 64),
+            13,
+            512,
+            512,
+            None,
+            None,
+            128,
+        ),
+        (
+            'block_640_tail_rows',
+            (1, 256, 400, 513, 640, 750, 1024),
+            (1, 256, 20, 513, 0, 100, 64),
+            19,
+            640,
+            640,
+            None,
+            None,
+            128,
+        ),
+        (
             'only_empty_sequences',
             (0, 0),
             (0, 0),
@@ -1896,24 +1969,49 @@ class JaggedHstuAttentionFusedBwdTpuTest(parameterized.TestCase):
               )
 
   @parameterized.named_parameters(
-      dict(testcase_name='chunk_128', chunk_rows=128),
-      dict(testcase_name='chunk_256', chunk_rows=256),
-      dict(testcase_name='chunk_512', chunk_rows=512),
+      dict(
+          testcase_name='block_128',
+          block=128,
+          max_seq_len=1024,
+          lengths=_CHUNK_EDGE_LENGTHS,
+          num_targets=_CHUNK_EDGE_TARGETS,
+          chunk_sizes=(128, 256, 512, 1024),
+      ),
+      dict(
+          testcase_name='block_512',
+          block=512,
+          max_seq_len=2048,
+          lengths=(0, 1, 256, 257, 512, 700, 1024, 1300, 2048),
+          num_targets=(0, 1, 256, 10, 0, 700, 32, 600, 64),
+          chunk_sizes=(512, 1536, 2048),
+      ),
+      dict(
+          testcase_name='block_640',
+          block=640,
+          max_seq_len=2048,
+          lengths=(0, 1, 256, 400, 513, 640, 700, 1100, 1400, 2048),
+          num_targets=(0, 1, 256, 20, 513, 0, 300, 1100, 50, 64),
+          chunk_sizes=(640, 1280, 2560),
+      ),
   )
   def test_native_fused_backward_does_not_depend_on_chunk_rows(
-      self, chunk_rows: int
+      self,
+      block: int,
+      max_seq_len: int,
+      lengths: Sequence[int],
+      num_targets: Sequence[int],
+      chunk_sizes: Sequence[int],
   ):
     """Splitting sequences into key chunks does not change a single bit."""
-    max_seq_len = 1024
     alpha = 1.0 / math.sqrt(128)
-    q, k, v, do, offsets = _make_bf16_inputs(_CHUNK_EDGE_LENGTHS)
+    q, k, v, do, offsets = _make_bf16_inputs(lengths)
     args = (
         do,
         q,
         k,
         v,
         offsets,
-        jnp.asarray(_CHUNK_EDGE_TARGETS, dtype=jnp.int32),
+        jnp.asarray(num_targets, dtype=jnp.int32),
         jnp.asarray(1.0 / max_seq_len, jnp.float32),
     )
 
@@ -1923,8 +2021,8 @@ class JaggedHstuAttentionFusedBwdTpuTest(parameterized.TestCase):
               *xs,
               max_seq_len=max_seq_len,
               alpha=alpha,
-              block_q=128,
-              block_k=128,
+              block_q=block,
+              block_k=block,
               chunk_rows=rows_per_chunk,
           )
       )
@@ -1932,12 +2030,130 @@ class JaggedHstuAttentionFusedBwdTpuTest(parameterized.TestCase):
           np.asarray(x.astype(jnp.float32)) for x in backward(*args)
       )
 
-    one_chunk = run(1024)
-    for label, chunked, unchunked in zip(
-        ('dq', 'dk', 'dv'), run(chunk_rows), one_chunk, strict=True
-    ):
-      with self.subTest(output=label):
-        np.testing.assert_array_equal(chunked, unchunked)
+    one_chunk = run(chunk_sizes[-1])
+    for output in one_chunk:
+      self.assertFalse(np.isnan(output).any())
+    for rows_per_chunk in chunk_sizes[:-1]:
+      for label, chunked, unchunked in zip(
+          ('dq', 'dk', 'dv'), run(rows_per_chunk), one_chunk, strict=True
+      ):
+        with self.subTest(chunk_rows=rows_per_chunk, output=label):
+          np.testing.assert_array_equal(chunked, unchunked)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='block_512', block=512, max_seq_len=2048),
+      dict(testcase_name='block_640', block=640, max_seq_len=2048),
+      dict(testcase_name='block_512_no_off_diag', block=512, max_seq_len=512),
+      dict(
+          testcase_name='block_640_no_off_diag',
+          block=640,
+          max_seq_len=640,
+          check_extra_regimes=True,
+      ),
+  )
+  def test_native_backward_diag_strips_and_partial_tail_parity(
+      self,
+      block: int,
+      max_seq_len: int,
+      check_extra_regimes: bool = False,
+  ):
+    """Checks f32 logistic SiLU + diag strips + partial tail against fp32."""
+    all_cases = (
+        (0, 0),
+        (1, 1),
+        (255, 255),
+        (256, 16),
+        (257, 0),
+        (511, 20),
+        (512, 0),
+        (513, 257),
+        (639, 64),
+        (640, 640),
+        (768, 0),
+        (769, 256),
+        (896, 100),
+        (897, 897),
+        (1152, 0),
+        (1153, 300),
+        (2048, 64),
+    )
+    lengths = [length for length, _ in all_cases if length <= max_seq_len]
+    num_targets = [
+        target for length, target in all_cases if length <= max_seq_len
+    ]
+    alpha = 1.0 / math.sqrt(128)
+    inv_n = 1.0 / max_seq_len
+    offsets = jnp.asarray([0, *np.cumsum(lengths)], dtype=jnp.int32)
+    targets = jnp.asarray(num_targets, dtype=jnp.int32)
+
+    q_n, k_n, v_n, do_n, _ = _make_bf16_inputs(lengths, seed=37)
+    bwd = jax.jit(
+        lambda do_, q_, k_, v_, off_, tgt_: _native_backward(
+            do_,
+            q_,
+            k_,
+            v_,
+            off_,
+            tgt_,
+            jnp.asarray(inv_n, dtype=jnp.float32),
+            max_seq_len=max_seq_len,
+            alpha=alpha,
+            block_q=block,
+            block_k=block,
+        )
+    )
+    regimes = [('normal', do_n, q_n, k_n, v_n, 5e-3)]
+    if check_extra_regimes:
+      qk_key, v_key, do_key = jax.random.split(jax.random.key(41), 3)
+      q_s = jax.random.uniform(
+          qk_key, q_n.shape, jnp.float32, -0.05, 0.05
+      ).astype(jnp.bfloat16)
+      k_s = jax.random.uniform(
+          jax.random.fold_in(qk_key, 1), k_n.shape, jnp.float32, -0.05, 0.05
+      ).astype(jnp.bfloat16)
+      v_s = jax.random.uniform(
+          v_key, v_n.shape, jnp.float32, -0.05, 0.05
+      ).astype(jnp.bfloat16)
+      do_s = jax.random.uniform(
+          do_key, do_n.shape, jnp.float32, -0.05, 0.05
+      ).astype(jnp.bfloat16)
+      # Negative-biased scores centered around -4 in [-10, -2].
+      q_neg = (q_n.astype(jnp.float32) + 0.6).astype(jnp.bfloat16)
+      k_neg = (k_n.astype(jnp.float32) - 0.6).astype(jnp.bfloat16)
+      regimes.extend([
+          ('scaled', do_s, q_s, k_s, v_s, 3e-3),
+          ('neg_bias', do_n, q_neg, k_neg, v_n, 5e-3),
+      ])
+    for label, do_, q_, k_, v_, max_rel_l2 in regimes:
+      _, expected = reference_utils.fp32_reference_fwd_and_bwd(
+          q_,
+          k_,
+          v_,
+          do_,
+          offsets,
+          targets,
+          lengths,
+          max_seq_len=max_seq_len,
+          alpha=alpha,
+          inv_n=inv_n,
+      )
+      actuals = bwd(do_, q_, k_, v_, offsets, targets)
+      for grad_name, actual, exp in zip(
+          ('dq', 'dk', 'dv'), actuals, expected, strict=True
+      ):
+        with self.subTest(regime=label, output=grad_name):
+          actual_f32 = np.asarray(actual.astype(jnp.float32))
+          self.assertTrue(
+              bool(np.isfinite(actual_f32).all()),
+              f'{label} {grad_name} non-finite',
+          )
+          _assert_bf16_matches_fp32_oracle(
+              self,
+              actual,
+              exp,
+              label=f'bwd_b{block}_{label}_{grad_name}',
+              max_rel_l2=max_rel_l2,
+          )
 
   def test_api_mosaic_tpu_forward_and_jax_vjp_parity(self):
     lengths = [135, 600, 256]
