@@ -78,6 +78,26 @@ flags.DEFINE_string(
     "256,512,1024,2048,4096,8192",
     "Comma-separated tile sizes to sweep for block_q/block_kv/block_kv_compute.",
 )
+flags.DEFINE_string(
+    "block_q_tiles",
+    "",
+    "Optional comma-separated tile sizes for block_q (defaults to --tiles).",
+)
+flags.DEFINE_string(
+    "block_kv_tiles",
+    "",
+    "Optional comma-separated tile sizes for block_kv (defaults to --tiles).",
+)
+flags.DEFINE_string(
+    "block_kv_compute_tiles",
+    "",
+    "Optional comma-separated tile sizes for block_kv_compute (defaults to --tiles).",
+)
+flags.DEFINE_integer(
+    "fwd_vmem_limit_mib",
+    0,
+    "Optional forward VMEM limit in MiB (0 uses Mosaic default).",
+)
 flags.DEFINE_bool(
     "use_cauchy_schwarz_softmax",
     False,
@@ -235,6 +255,11 @@ def run_benchmark(
       mode: str,
       use_experimental_scheduler: bool,
   ):
+    vmem_limit_bytes = (
+        flags.FLAGS.fwd_vmem_limit_mib * 1024 * 1024
+        if flags.FLAGS.fwd_vmem_limit_mib > 0
+        else None
+    )
     config = splash.SplashConfig(
         block_q=block_q,
         block_kv=block_kv,
@@ -247,6 +272,7 @@ def run_benchmark(
         q_layout=q_layout,
         k_layout=k_layout,
         v_layout=v_layout,
+        fwd_vmem_limit_bytes=vmem_limit_bytes,
         use_experimental_scheduler=use_experimental_scheduler,
         use_cauchy_schwarz_softmax=flags.FLAGS.use_cauchy_schwarz_softmax,
     )
@@ -262,7 +288,15 @@ def run_benchmark(
 
   attention_fn = partial(attention_fn, mask=mask, mode=mode)
 
+  def _parse_tiles(raw: str, fallback: list[int]) -> list[int]:
+    if not raw.strip():
+      return fallback
+    return [int(t) for t in raw.split(",") if t.strip()]
+
   tiles = [int(t) for t in flags.FLAGS.tiles.split(",") if t.strip()]
+  block_q_tiles = _parse_tiles(flags.FLAGS.block_q_tiles, tiles)
+  block_kv_tiles = _parse_tiles(flags.FLAGS.block_kv_tiles, tiles)
+  block_kv_compute_tiles = _parse_tiles(flags.FLAGS.block_kv_compute_tiles, tiles)
   if flags.FLAGS.layout == "head_dim_minor":
     layouts = [QKVLayout.HEAD_DIM_MINOR]
   elif flags.FLAGS.layout == "seq_minor":
@@ -270,9 +304,9 @@ def run_benchmark(
   else:
     layouts = [QKVLayout.HEAD_DIM_MINOR, QKVLayout.SEQ_MINOR]
   hyperparams = {
-      "block_q": tiles,
-      "block_kv": tiles,
-      "block_kv_compute": tiles,
+      "block_q": block_q_tiles,
+      "block_kv": block_kv_tiles,
+      "block_kv_compute": block_kv_compute_tiles,
       "block_q_dkv": [None],
       "block_kv_dkv": [None],
       "block_kv_dkv_compute": [None],

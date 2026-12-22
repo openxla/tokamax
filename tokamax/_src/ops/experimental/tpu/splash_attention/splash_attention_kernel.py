@@ -638,7 +638,9 @@ def flash_attention_kernel(
     # at their original width while improving narrow-head MXU mapping.
     pv_width = 120 if v_dim == 72 else max(v_dim, NUM_LANES)
     fuse_pv_rowsum = (
-        v_dim % NUM_SUBLANES == 0 and pv_width - v_dim >= NUM_SUBLANES
+        bound is not None
+        and v_dim % NUM_SUBLANES == 0
+        and pv_width - v_dim >= NUM_SUBLANES
     )
     if bound is None:
       m_prev = m_scratch_ref[...]
