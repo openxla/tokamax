@@ -14,6 +14,7 @@
 # ==============================================================================
 """Public functional and operator API for Batched Ragged Paged Attention."""
 
+from collections.abc import Callable, Sequence
 from typing import Any, Literal
 import immutabledict
 import jax
@@ -35,9 +36,35 @@ try:
 except ImportError:
   pass
 
+_DEFAULT_IMPLEMENTATIONS: tuple[str, ...] = (
+    ("mosaic_tpu", "reference")
+    if "mosaic_tpu" in _IMPLEMENTATIONS
+    else ("reference",)
+)
+
 IMPLEMENTATIONS: immutabledict.immutabledict[str, base.BatchedRpa] = (
     immutabledict.immutabledict(_IMPLEMENTATIONS)
 )
+del _IMPLEMENTATIONS
+
+
+def _normalize_implementations(
+    implementation: (
+        Implementation
+        | Callable[..., Any]
+        | Sequence[Implementation | Callable[..., Any]]
+        | None
+    ),
+) -> tuple[str | Callable[..., Any], ...]:
+  """Normalizes an implementation argument into a non-empty sequence."""
+  if implementation is None:
+    return _DEFAULT_IMPLEMENTATIONS
+  if isinstance(implementation, str) or callable(implementation):
+    return (implementation,)
+  implementations = tuple(implementation)
+  if not implementations:
+    raise ValueError("`implementation` must not be an empty sequence.")
+  return implementations
 
 
 def batched_ragged_paged_attention(
@@ -78,15 +105,16 @@ def batched_ragged_paged_attention(
     return_lse: bool = False,
     quantize_p: bool = False,
     decode_only: bool = False,
-    implementation: Implementation | None = None,
+    implementation: (
+        Implementation
+        | Callable[..., Any]
+        | Sequence[Implementation | Callable[..., Any]]
+        | None
+    ) = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
   """Computes batched ragged paged attention using the selected implementation."""
-  if implementation is None:
-    op_impl = _IMPLEMENTATIONS.get("mosaic_tpu", _IMPLEMENTATIONS["reference"])
-  else:
-    op_impl = _IMPLEMENTATIONS[implementation]
-
-  return op_impl(
+  implementations = _normalize_implementations(implementation)
+  kwargs = dict(
       queries=queries,
       keys=keys,
       values=values,
@@ -124,6 +152,27 @@ def batched_ragged_paged_attention(
       quantize_p=quantize_p,
       decode_only=decode_only,
   )
+
+  errors = []
+  for impl in implementations:
+    if isinstance(impl, str):
+      if impl not in IMPLEMENTATIONS:
+        raise ValueError(
+            f"Unknown implementation: {impl}. You may need to add a dependency"
+            " on the corresponding backend."
+        )
+      impl_fn = IMPLEMENTATIONS[impl]
+    else:
+      impl_fn = impl
+
+    try:
+      return impl_fn(**kwargs)
+    except NotImplementedError as e:
+      if len(implementations) == 1:
+        raise
+      errors.append(e)
+
+  raise ExceptionGroup("all implementations failed", errors)
 
 
 ragged_paged_attention = batched_ragged_paged_attention

@@ -14,13 +14,17 @@
 # ==============================================================================
 """Tests for Batched RPA base operator."""
 
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
+import immutabledict
 import jax
 import jax.numpy as jnp
 from tokamax._src.ops.batched_rpa import api
 from tokamax._src.ops.batched_rpa import arg_specs
 from tokamax._src.ops.batched_rpa import base
+from tokamax._src.ops.batched_rpa import pallas_mosaic_tpu
 from tokamax._src.ops.batched_rpa import reference
 from tokamax._src.ops.batched_rpa.kernel import configs
 
@@ -807,6 +811,115 @@ class BatchedRpaBaseTest(parameterized.TestCase):
   def test_arg_specs_bind_cache_key_sm_scale(self, spec):
     self.assertEqual(spec.args["sm_scale"], base.SM_SCALE)
 
+  def _make_minimal_api_kwargs(self):
+    k1, k2, k3 = jax.random.split(jax.random.key(42), 3)
+    return dict(
+        queries=jax.random.normal(k1, (4, 4, 64), dtype=jnp.bfloat16),
+        keys=jax.random.normal(k2, (4, 2, 64), dtype=jnp.bfloat16),
+        values=jax.random.normal(k3, (4, 2, 64), dtype=jnp.bfloat16),
+        kv_cache=jnp.zeros((8, 8, 2, 2, 128), dtype=jnp.bfloat16),
+        kv_lens=jnp.array([8, 8], dtype=jnp.int32),
+        page_indices=jnp.array([0, 1, 2, 3], dtype=jnp.int32),
+        cu_q_lens=jnp.array([0, 2, 4], dtype=jnp.int32),
+        distribution=jnp.array([0, 0, 2], dtype=jnp.int32),
+    )
+
+  def test_api_default_falls_back_on_not_implemented(self):
+    kwargs = self._make_minimal_api_kwargs()
+    expected_out = api.batched_ragged_paged_attention(
+        **kwargs, implementation="reference"
+    )[0]
+
+    unsupported = mock.Mock(
+        side_effect=NotImplementedError("unsupported device")
+    )
+
+    with (
+        mock.patch.object(
+            api,
+            "IMPLEMENTATIONS",
+            immutabledict.immutabledict(
+                mosaic_tpu=unsupported,
+                reference=api.IMPLEMENTATIONS["reference"],
+            ),
+        ),
+        mock.patch.object(
+            api, "_DEFAULT_IMPLEMENTATIONS", ("mosaic_tpu", "reference")
+        ),
+    ):
+      out = api.batched_ragged_paged_attention(**kwargs, implementation=None)[0]
+      with self.assertRaisesRegex(
+          ExceptionGroup, "all implementations failed"
+      ) as cm:
+        api.batched_ragged_paged_attention(
+            **kwargs, use_per_token_scale=True, implementation=None
+        )
+
+    self.assertEqual(unsupported.call_count, 2)
+    self.assertLen(cm.exception.exceptions, 2)
+    self.assertTrue(jnp.array_equal(out, expected_out))
+
+  def test_api_default_unmocked(self):
+    kwargs = self._make_minimal_api_kwargs()
+    mosaic_impl = api.IMPLEMENTATIONS["mosaic_tpu"]
+    self.assertIsInstance(mosaic_impl, pallas_mosaic_tpu.PallasTpuBatchedRpa)
+    expected_out = api.batched_ragged_paged_attention(
+        **kwargs, implementation="reference"
+    )[0]
+    out = api.batched_ragged_paged_attention(**kwargs, implementation=None)[0]
+    if mosaic_impl.supported_on(jax.devices()[0]):
+      # Fresh kwargs because `mosaic_tpu` donates `kv_cache`.
+      mosaic_out = api.batched_ragged_paged_attention(
+          **self._make_minimal_api_kwargs(), implementation="mosaic_tpu"
+      )[0]
+      self.assertTrue(jnp.allclose(out, expected_out, atol=0.15, rtol=0.15))
+      self.assertTrue(jnp.array_equal(out, mosaic_out))
+    else:
+      with self.assertRaises(NotImplementedError):
+        api.batched_ragged_paged_attention(
+            **kwargs, implementation="mosaic_tpu"
+        )
+      self.assertTrue(jnp.array_equal(out, expected_out))
+
+  def test_api_sequence_callable_and_errors(self):
+    kwargs = self._make_minimal_api_kwargs()
+    expected_out = api.batched_ragged_paged_attention(
+        **kwargs, implementation=base.BatchedRpa()
+    )[0]
+
+    def _fail(**_):
+      raise NotImplementedError("nope")
+
+    out = api.batched_ragged_paged_attention(
+        **kwargs, implementation=(_fail, "reference")
+    )[0]
+    self.assertTrue(jnp.array_equal(out, expected_out))
+
+    with self.assertRaisesRegex(ValueError, "Unknown implementation: unknown"):
+      api.batched_ragged_paged_attention(
+          **kwargs,
+          # pyrefly: ignore[bad-argument-type] - intentionally invalid name.
+          implementation="unknown",
+      )
+    with self.assertRaisesRegex(ValueError, "Unknown implementation: unknown"):
+      api.batched_ragged_paged_attention(
+          **kwargs,
+          # pyrefly: ignore[bad-argument-type] - intentionally invalid name.
+          implementation=("unknown", "reference"),
+      )
+    with self.assertRaisesRegex(ValueError, "must not be an empty sequence"):
+      api.batched_ragged_paged_attention(**kwargs, implementation=())
+    with self.assertRaisesRegex(NotImplementedError, "nope"):
+      api.batched_ragged_paged_attention(**kwargs, implementation=_fail)
+    with self.assertRaisesRegex(NotImplementedError, "nope"):
+      api.batched_ragged_paged_attention(**kwargs, implementation=(_fail,))
+    with self.assertRaisesRegex(
+        ExceptionGroup, "all implementations failed"
+    ) as cm:
+      api.batched_ragged_paged_attention(
+          **kwargs, implementation=(_fail, _fail)
+      )
+    self.assertLen(cm.exception.exceptions, 2)
 
 if __name__ == "__main__":
   absltest.main()
