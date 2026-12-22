@@ -431,6 +431,7 @@ def flash_attention_kernel(
     config: SplashConfig,
     native_layout: bool = False,
     in_kernel_cs: bool = False,
+    packed_subtile_mask: bool = False,
 ):
   del mask_next_ref, active_rows_ref
   cs_bound_scratch_ref = extra_scratch_refs[0] if in_kernel_cs else None
@@ -583,7 +584,7 @@ def flash_attention_kernel(
         else value
     ).astype(ref.dtype)
 
-  if native_layout:
+  if native_layout and not packed_subtile_mask:
     resident_q = q_ref[...]
     if config.use_base2_exp and config.softmax_scale is None:
       resident_q = resident_q * LOG2E
@@ -591,7 +592,12 @@ def flash_attention_kernel(
     resident_q = None
 
   def _load_resident_q():
-    return resident_q
+    if resident_q is not None:
+      return resident_q
+    q_val = q_ref[...]
+    if config.use_base2_exp and config.softmax_scale is None:
+      q_val = q_val * LOG2E
+    return q_val
 
   def kvmajor_body(
       kv_compute_index,
@@ -603,7 +609,7 @@ def flash_attention_kernel(
     # Keep P as [KV, Q] so V @ P accumulates directly into [D, Q].
     # This avoids padding D in the minor axis of the output scratch buffer.
     window = pl.ds(kv_compute_index * bkv_compute, bkv_compute)
-    q_mat = q_native if q_native is not None else resident_q
+    q_mat = q_native if q_native is not None else _load_resident_q()
     logits = lax.dot_general(
         k_ref[:, window], q_mat, TN_DIM_NUMBERS,
         preferred_element_type=jnp.float32,
@@ -815,7 +821,104 @@ def flash_attention_kernel(
       k_ref.shape[0 if config.k_layout == HEAD_DIM_MINOR else 1] // bkv_compute
   )
 
-  if cs_bound_ref is not None:
+  if packed_subtile_mask:
+    all_full_code = sum(2 << (2 * s) for s in range(num_iters))
+    all_full_i32 = jnp.int32(np.uint32(all_full_code).astype(np.int32))
+    is_all_full = kind == all_full_i32
+    unroll_all_full = config.fwd_kv_unroll and num_iters <= 2
+
+    def _subtile_kind(s):
+      return lax.shift_right_logical(kind, s * jnp.int32(2)) & jnp.int32(3)
+
+    def _online_subtile_step(s, _):
+      sk = _subtile_kind(s)
+
+      @pl.when(sk == 2)
+      def _():
+        body(s, None, has_partial_mask=False)
+
+      @pl.when(sk == 1)
+      def _():
+        body(s, None, has_partial_mask=True)
+
+    if cs_bound_ref is not None:
+      def _cs_subtile_step(s, _):
+        sk = _subtile_kind(s)
+
+        @pl.when(sk == 2)
+        def _():
+          body(
+              s,
+              None,
+              has_partial_mask=False,
+              fixed_max_bound=None if in_kernel_cs else cs_bound,
+              use_m_scratch_bound=in_kernel_cs,
+          )
+
+        @pl.when(sk == 1)
+        def _():
+          body(
+              s,
+              None,
+              has_partial_mask=True,
+              fixed_max_bound=None if in_kernel_cs else cs_bound,
+              use_m_scratch_bound=in_kernel_cs,
+          )
+
+      @pl.when(
+          jnp.logical_and(jnp.logical_and(is_all_full, should_run), use_cs)
+      )
+      def _():
+        q_nat = (
+            _load_resident_q()
+            if (native_layout and unroll_all_full)
+            else None
+        )
+        lax.fori_loop(
+            0,
+            num_iters,
+            partial(
+                body,
+                fixed_max_bound=None if in_kernel_cs else cs_bound,
+                q_native=q_nat,
+                use_m_scratch_bound=in_kernel_cs,
+            ),
+            None,
+            unroll=unroll_all_full,
+        )
+
+      @pl.when(
+          jnp.logical_and(
+              jnp.logical_and(jnp.logical_not(is_all_full), should_run),
+              use_cs,
+          )
+      )
+      def _():
+        lax.fori_loop(0, num_iters, _cs_subtile_step, None, unroll=False)
+
+      @pl.when(jnp.logical_and(should_run, jnp.logical_not(use_cs)))
+      def _():
+        lax.fori_loop(0, num_iters, _online_subtile_step, None, unroll=False)
+    else:
+      @pl.when(jnp.logical_and(is_all_full, should_run))
+      def _():
+        q_nat = (
+            _load_resident_q()
+            if (native_layout and unroll_all_full)
+            else None
+        )
+        lax.fori_loop(
+            0,
+            num_iters,
+            partial(body, q_native=q_nat),
+            None,
+            unroll=unroll_all_full,
+        )
+
+      @pl.when(jnp.logical_and(jnp.logical_not(is_all_full), should_run))
+      def _():
+        lax.fori_loop(0, num_iters, _online_subtile_step, None, unroll=False)
+  elif cs_bound_ref is not None:
     @pl.when(
         jnp.logical_and(jnp.logical_and(should_not_mask, should_run), use_cs)
     )
@@ -981,12 +1084,27 @@ def _prune_full_mask_by_segments(
     kv_seg: jax.Array,
     bq: int,
     bkv: int,
-) -> tuple[MaskInfo, jax.Array, jax.Array]:
-  """Builds a dynamic sparse MaskInfo skipping disjoint (q_blk, kv_blk) pairs."""
+    bkv_compute: int | None = None,
+) -> tuple[MaskInfo, jax.Array, jax.Array, bool]:
+  """Builds a dynamic sparse MaskInfo with optional 2-bit subtile states."""
   q_blocks = q_seg.shape[0] // bq
   kv_blocks = kv_seg.shape[0] // bkv
+  sub_per_blk = (
+      1
+      if (
+          bkv_compute is None
+          or bkv == bkv_compute
+          or bkv % bkv_compute != 0
+          or bkv // bkv_compute > 16
+      )
+      else bkv // bkv_compute
+  )
+  packed_subtiles = sub_per_blk > 1
+  fine_bkv = bkv // sub_per_blk
+  fine_kv_blocks = kv_seg.shape[0] // fine_bkv
+
   q_tiled = q_seg.reshape(q_blocks, bq)
-  kv_tiled = kv_seg.reshape(kv_blocks, bkv)
+  kv_tiled = kv_seg.reshape(fine_kv_blocks, fine_bkv)
 
   q_min = jnp.min(q_tiled, axis=1)
   q_max = jnp.max(q_tiled, axis=1)
@@ -1015,12 +1133,24 @@ def _prune_full_mask_by_segments(
       & (kv_min[None, :] == kv_max[None, :])
       & (q_min[:, None] == kv_min[None, :])
   )
-  # 0 = disjoint, 1 = partial overlap, 2 = entire tile shares one segment ID.
-  block_mask_2d = jnp.where(full_same, 2, jnp.where(overlap, 1, 0)).astype(
+  # 0 = disjoint, 1 = partial overlap, 2 = entire subtile shares one segment ID.
+  fine_mask_2d = jnp.where(full_same, 2, jnp.where(overlap, 1, 0)).astype(
       jnp.int32
   )
 
-  active_mask = block_mask_2d > 0
+  if packed_subtiles:
+    fine_3d = fine_mask_2d.reshape(q_blocks, kv_blocks, sub_per_blk)
+    active_mask = jnp.any(fine_3d > 0, axis=-1)
+    shifts = (2 * jnp.arange(sub_per_blk, dtype=jnp.uint32))[None, None, :]
+    block_mask_2d = jnp.sum(
+        fine_3d.astype(jnp.uint32) << shifts, axis=-1
+    ).astype(jnp.int32)
+    bm_dtype = jnp.int32
+  else:
+    block_mask_2d = fine_mask_2d
+    active_mask = block_mask_2d > 0
+    bm_dtype = jnp.int8
+
   # Keep a kind=0 sentinel on col 0 for completely unmatched Q rows so init/end
   # write clean zeros to HBM without running the compute body.
   empty_rows = ~jnp.any(active_mask, axis=1)
@@ -1046,7 +1176,7 @@ def _prune_full_mask_by_segments(
       mask_next=None,
       active_rows=_downcast_smem_array(active_rows, max(q_blocks - 1, 0)),
       active_cols=_downcast_smem_array(active_cols, max(kv_blocks - 1, 0)),
-      block_mask=block_mask.astype(jnp.int8),
+      block_mask=block_mask.astype(bm_dtype),
       num_active_blocks=num_active_blocks,
       partial_mask_blocks=None,
       q_sequence=None,
@@ -1055,6 +1185,7 @@ def _prune_full_mask_by_segments(
       pruned_mask_info,
       bounds_start.astype(jnp.int8),
       bounds_end.astype(jnp.int8),
+      packed_subtiles,
   )
 
 
@@ -1079,7 +1210,7 @@ def _compute_active_kv_cs_stats_pallas(
   p2_max = mask_info.active_cols.shape[0]
   n_p2 = mask_info.num_active_blocks[0].astype(jnp.int32)
   valid_p2 = (jnp.arange(p2_max, dtype=jnp.int32) < n_p2) & (
-      mask_info.block_mask.astype(jnp.int32) > 0
+      mask_info.block_mask.astype(jnp.int32) != 0
   )
   active_kv_fine = (
       jnp.zeros((kv_blocks,), dtype=jnp.bool_)
@@ -1296,6 +1427,7 @@ def _splash_attention_forward(
   save_max_logits = save_max_logits or not fuse_reciprocal
 
   # Dynamically prune disjoint (q_blk, kv_blk) pairs when using FullMask + 1D segment_ids.
+  packed_subtile_mask = False
   if (
       segment_ids is not None
       and segment_ids.q.ndim == 1
@@ -1304,8 +1436,10 @@ def _splash_attention_forward(
       and mask_info.partial_mask_blocks is None
       and mask_function is None
   ):
-    mask_info, bounds_start, bounds_end = _prune_full_mask_by_segments(
-        segment_ids.q, segment_ids.kv, bq, bkv
+    mask_info, bounds_start, bounds_end, packed_subtile_mask = (
+        _prune_full_mask_by_segments(
+            segment_ids.q, segment_ids.kv, bq, bkv, bkv_compute=bkv_compute
+        )
     )
     # Full tiles (kind == 2) are guaranteed to share a single segment ID across
     # all Q and KV tokens, so segment masking is only needed on partial tiles.
@@ -1820,6 +1954,7 @@ def _splash_attention_forward(
             mask_function=mask_function,
             native_layout=native_layout,
             in_kernel_cs=in_kernel_cs,
+            packed_subtile_mask=packed_subtile_mask,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=6,
