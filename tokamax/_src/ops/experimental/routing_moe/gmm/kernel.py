@@ -220,9 +220,15 @@ def routing_gmm(
   )
 
   # Step 2: Compute per-tile SMEM metadata in a standalone helper kernel.
-  metadata_ref = metadata.compute_metadata(
-      group_sizes, group_offset, cfg, row_group=row_group
-  )
+  if cfg.plan.prefetched_x:
+    metadata_ref, x_vmem = metadata.compute_metadata_and_prefetch_x(
+        group_sizes, group_offset, x.data, cfg, row_group=row_group
+    )
+    x = dataclasses.replace(x, data=x_vmem)
+  else:
+    metadata_ref = metadata.compute_metadata(
+        group_sizes, group_offset, cfg, row_group=row_group
+    )
 
   # Step 3: Prepare kernel inputs and memory space constraints.
   metadata_ref, inputs, out = _prepare_kernel_args(

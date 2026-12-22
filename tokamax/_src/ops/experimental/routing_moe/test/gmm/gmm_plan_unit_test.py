@@ -986,29 +986,40 @@ def _leaf_name(path: jax.tree_util.KeyPath) -> str:
   return jax.tree_util.keystr(path, simple=True, separator=".")
 
 
+def _record_smem_refs(allocs: dict[str, int], tree: Any) -> None:
+  for path, ref in jax.tree_util.tree_leaves_with_path(tree):
+    if ref.memory_space == pltpu.SMEM:
+      key = _leaf_name(path)
+      assert key not in allocs
+      allocs[key] = _shape_bytes(ref.shape, ref.dtype)
+
+
 def _traced_metadata_smem_allocations(
     cfg: gmm_config.RoutingGmmConfig,
     metadata_in: metadata.MetadataInputs[jax.Array],
+    smem_scratch: metadata.MetadataInputs[Any] | None = None,
 ) -> dict[str, int]:
   """Logical bytes of each SMEM allocation for the metadata helper kernel."""
-  if jax.typeof(metadata_in.group_sizes).memory_space != pltpu.SMEM:
+  if jax.typeof(metadata_in.group_offset).memory_space != pltpu.SMEM:
     raise ValueError(
         "smem_allocations must be called under jit, where SMEM constraints are"
         " active."
     )
-  allocs = {}
+  expected_space = pltpu.VMEM if smem_scratch is not None else pltpu.SMEM
+  actual_space = jax.typeof(metadata_in.group_sizes).memory_space
+  if actual_space != expected_space:
+    raise ValueError(
+        f"Expected group_sizes in {expected_space}, got {actual_space}."
+    )
+  allocs: dict[str, int] = {}
   for path, leaf in jax.tree_util.tree_leaves_with_path(metadata_in):
     if jax.typeof(leaf).memory_space == pltpu.SMEM:
       key = _leaf_name(path)
       assert key not in allocs
       allocs[key] = _shape_bytes(leaf.shape, leaf.dtype)
-  for path, ref in jax.tree_util.tree_leaves_with_path(
-      metadata.MetadataRef.create_smem_types(cfg)
-  ):
-    if ref.memory_space == pltpu.SMEM:
-      key = _leaf_name(path)
-      assert key not in allocs
-      allocs[key] = _shape_bytes(ref.shape, ref.dtype)
+  if smem_scratch is not None:
+    _record_smem_refs(allocs, smem_scratch)
+  _record_smem_refs(allocs, metadata.MetadataRef.create_smem_types(cfg))
   return allocs
 
 
@@ -1099,10 +1110,18 @@ def _trace_and_record(
     metadata_allocs: dict[str, int],
     gmm_allocs: dict[str, int],
 ) -> None:
-  metadata_in = metadata._prepare_metadata_inputs(
-      group_sizes, None, cfg, row_group=row_group
+  if cfg.plan.prefetched_x:
+    metadata_in, smem_scratch = metadata._prepare_prefetch_x_inputs_and_scratch(
+        group_sizes, None, cfg, row_group=row_group
+    )
+  else:
+    metadata_in = metadata._prepare_metadata_inputs(
+        group_sizes, None, cfg, row_group=row_group
+    )
+    smem_scratch = None
+  metadata_allocs.update(
+      _traced_metadata_smem_allocations(cfg, metadata_in, smem_scratch)
   )
-  metadata_allocs.update(_traced_metadata_smem_allocations(cfg, metadata_in))
   metadata_ref, inputs, _ = kernel._prepare_kernel_args(
       act_data,
       w_wrapper,
@@ -1232,6 +1251,23 @@ class SmemBudgetTest(parameterized.TestCase):
           None,
           cfg,
           row_group=None,
+      )
+
+  def test_compute_metadata_and_prefetch_x_rejects_megacore(self):
+    cfg = _make_config(
+        8, gmm_plan.RoutingGmmPlan(prefetched_x=False), quantized=False
+    )
+    v5p = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V5P, num_cores=2
+    )
+    megacore_cfg = dataclasses.replace(cfg, tpu_info=v5p)
+    with self.assertRaisesRegex(ValueError, "requires single-core TPU"):
+      metadata.compute_metadata_and_prefetch_x(
+          jnp.zeros((cfg.spec.num_global_groups,), jnp.int32),
+          None,
+          jnp.zeros(cfg.spec.x.physical_compact_shape, cfg.spec.x.dtype),
+          megacore_cfg,
+          row_group=jnp.zeros((cfg.spec.size_out_m,), jnp.int32),
       )
 
   def test_separate_kernel_smem_budgets_allow_combined_over_budget(self):
@@ -2286,6 +2322,16 @@ class PrefetchedXTest(parameterized.TestCase):
     custom_plan = gmm_plan.RoutingGmmPlan(smem_indices=False)
     self.assertFalse(_resolve(8, custom_plan).prefetched_x)
 
+  def test_prefetched_x_disabled_on_megacore(self) -> None:
+    v5p_2c = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V5P, num_cores=2
+    )
+    v5p_1c = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V5P, num_cores=1
+    )
+    self.assertFalse(_resolve(8, quantized=False, tpu_info=v5p_2c).prefetched_x)
+    self.assertTrue(_resolve(8, quantized=False, tpu_info=v5p_1c).prefetched_x)
+
   @parameterized.parameters((32, True), (8, False))
   def test_explicit_prefetched_x_is_kept(
       self, num_tokens: int, prefetched_x: bool
@@ -2320,6 +2366,12 @@ class PrefetchedXTest(parameterized.TestCase):
           num_tokens=0,
           size_out_m_override=8,
       ),
+      dict(
+          testcase_name="megacore_v5p",
+          custom_plan=gmm_plan.RoutingGmmPlan(prefetched_x=True),
+          num_tokens=8,
+          chip=pltpu.ChipVersion.TPU_V5P,
+      ),
   )
   def test_invalid_prefetched_x_raises(
       self,
@@ -2327,13 +2379,21 @@ class PrefetchedXTest(parameterized.TestCase):
       num_tokens: int,
       routed: bool = True,
       size_out_m_override: int | None = None,
+      chip: pltpu.ChipVersion | None = None,
   ) -> None:
+    tpu_info = (
+        None
+        if chip is None
+        else extended_tpu_info.ExtendedTpuInfo.from_chip(chip, num_cores=2)
+    )
     with self.assertRaisesRegex(ValueError, r"prefetched_x=True requires"):
       _resolve(
           num_tokens,
           custom_plan,
+          quantized=chip is None,
           routed=routed,
           size_out_m_override=size_out_m_override,
+          tpu_info=tpu_info,
       )
 
 

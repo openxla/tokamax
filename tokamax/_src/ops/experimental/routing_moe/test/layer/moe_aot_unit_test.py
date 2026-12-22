@@ -18,6 +18,7 @@ from collections.abc import Sequence
 import dataclasses
 import itertools
 import re
+from typing import Any
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -56,47 +57,76 @@ _HLO_TOPK_RECV = r"%topk_all_gather_\S+_recv\b"
 _HLO_SHARED_EXPERT = r"=\s*\S+\s+(fusion|dot|convolution)\(.*shared_expert/"
 _HLO_GMM_METADATA = r"%routing_gmm_metadata-"
 _HLO_ROUTING_GMM = r"%routing_gmm-"
+_TRANSPARENT_HLO_OPS = frozenset({"kBitcast", "kGetTupleElement"})
 
 
-def _compile_moe_entry_lines(
+def _is_all_gather_done(inst: Any) -> bool:
+  return inst.opcode.name == "kAllGatherDone" or (
+      inst.opcode.name == "kAsyncDone" and inst.name.startswith("all-gather")
+  )
+
+
+def _forward_consumers(root: Any) -> list[Any]:
+  """Returns non-transparent HLO consumers reachable from `root`."""
+  consumers = []
+  visited = {root}
+  stack = list(root.users())
+  while stack:
+    user = stack.pop()
+    if user in visited:
+      continue
+    visited.add(user)
+    if user.opcode.name in _TRANSPARENT_HLO_OPS:
+      stack.extend(user.users())
+    else:
+      consumers.append(user)
+  return consumers
+
+
+def _compile_moe(
     case: helper_cases.Case,
     layout: moe_test_lib.WeightLayout,
     *,
     topology: str = "tpu7x=2x2x1",
     reduce_output: bool = True,
     plan: moe_plan_lib.RoutingMoEPlan | None = None,
-) -> list[str]:
-  """AOT-compiles `case` via `moe_test_lib` and returns its ENTRY HLO lines."""
+) -> jax.stages.Compiled:
+  """AOT-compiles `case` via `moe_test_lib`."""
   topo = topologies.get_topology_desc(topology, platform="tpu")
   moe_case = moe_test_lib.MoECase.make_abstract(
       case, layout, devices=topo.devices
   )
-  hlo_text = (
-      moe_case.lower("modular", reduce_output=reduce_output, plan=plan)
-      .compile()
-      .as_text()
-  )
+  return moe_case.lower(
+      "modular", reduce_output=reduce_output, plan=plan
+  ).compile()
+
+
+def _entry_lines(compiled: jax.stages.Compiled) -> list[str]:
+  hlo_text = compiled.as_text()
   assert hlo_text is not None
   return hlo_text[hlo_text.rfind("ENTRY ") :].splitlines()
 
 
-def _compile_ep8_sp_entry_lines(
+def _compile_ep8_sp(
     shape: helper_shapes.MoEShape,
     num_tokens: int,
     *,
     remote_scatter: bool,
-) -> list[str]:
-  """AOT-compiles an EP=8 SP modular MoE case and returns ENTRY HLO lines."""
+    gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None,
+) -> jax.stages.Compiled:
+  """AOT-compiles an EP=8 SP modular MoE case."""
   ep_sharding = helper_cases.MoESharding(ep=8)
   case = helper_cases.Case(
       f"{shape.name}_{num_tokens}_ep8", shape, num_tokens, ep_sharding
   )
   layout = moe_test_lib.WeightLayout(ep_sharding, use_sp=True)
-  return _compile_moe_entry_lines(
+  return _compile_moe(
       case,
       layout,
       reduce_output=remote_scatter,
-      plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter),
+      plan=moe_plan_lib.RoutingMoEPlan(
+          remote_scatter=remote_scatter, gmm_plan=gmm_plan
+      ),
   )
 
 
@@ -310,6 +340,112 @@ class MoEAotUnitTest(parameterized.TestCase):
     for prev, curr in itertools.pairwise(indices):
       self.assertLess(prev, curr, msg=summary)
 
+  def _assert_prefetched_x_from_all_gather(
+      self, compiled: jax.stages.Compiled
+  ) -> None:
+    """Asserts all-gather flows straight to metadata HBM input without MSA copy."""
+    modules = helper_hlo.hlo_modules(compiled)
+    ag_dones = [
+        inst
+        for inst, _ in helper_hlo.instructions(modules)
+        if _is_all_gather_done(inst)
+    ]
+    self.assertNotEmpty(ag_dones)
+    for ag_done in ag_dones:
+      bad_copies = [
+          u.to_string()
+          for u in _forward_consumers(ag_done)
+          if u.opcode.name in ("kCopyStart", "kCopy")
+      ]
+      self.assertEmpty(
+          bad_copies,
+          msg=f"Unexpected MSA copy consuming {ag_done.name}: {bad_copies}",
+      )
+    custom_calls = helper_hlo.tpu_custom_calls(modules)
+    meta_calls = [
+        c for c in custom_calls if c.name.startswith("routing_gmm_metadata-")
+    ]
+    gmm_calls = [c for c in custom_calls if c.name.startswith("routing_gmm-")]
+    self.assertLen(meta_calls, 1, msg=[c.name for c in meta_calls])
+    self.assertLen(gmm_calls, 1, msg=[c.name for c in gmm_calls])
+    meta_inst, gmm_inst = meta_calls[0], gmm_calls[0]
+    self.assertIn("-prefetch_x", meta_inst.name)
+    meta_operands = meta_inst.operands()
+    self.assertIn(
+        "S(1)",
+        helper_hlo.output_shape(meta_operands[0]),
+        msg=f"Expected VMEM group_sizes, got: {meta_operands[0].to_string()}",
+    )
+    if "-live-" in meta_inst.name:
+      self.assertIn(
+          "S(1)",
+          helper_hlo.output_shape(meta_operands[2]),
+          msg=f"Expected VMEM row_group, got: {meta_operands[2].to_string()}",
+      )
+    x_in = meta_operands[-1]
+    self.assertNotRegex(
+        helper_hlo.output_shape(x_in),
+        r"S\((?!0\))\d+\)",
+        msg=f"Expected HBM x input to metadata kernel, got: {x_in.to_string()}",
+    )
+    producer = x_in
+    while producer.opcode.name in _TRANSPARENT_HLO_OPS:
+      producer = producer.operands()[0]
+    self.assertTrue(
+        _is_all_gather_done(producer),
+        msg=(
+            "Expected all-gather-done feeding metadata x, got:"
+            f" {producer.to_string()}"
+        ),
+    )
+    x_vmem = gmm_inst.operands()[4]
+    self.assertEqual(x_vmem.opcode.name, "kGetTupleElement")
+    self.assertEqual(x_vmem.operands()[0], meta_inst)
+    self.assertIn(
+        "S(1)", helper_hlo.output_shape(x_vmem), msg=x_vmem.to_string()
+    )
+    self.assertRegex(x_vmem.to_string(), r"\bindex=4\b")
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="bf16_prefill_remote_scatter",
+          shape=_BASIC_SHARED,
+          num_tokens=8192,
+          remote_scatter=True,
+          gmm_plan=None,
+      ),
+      dict(
+          testcase_name="bf16_decode_streaming_x_remote_scatter",
+          shape=_BASIC_SHARED,
+          num_tokens=8,
+          remote_scatter=True,
+          gmm_plan=gmm_plan_lib.RoutingGmmPlan(prefetched_x=False),
+      ),
+  )
+  def test_routing_moe_overlaps_topk_all_gather_with_shared_expert_aot(
+      self,
+      *,
+      shape: helper_shapes.MoEShape,
+      num_tokens: int,
+      remote_scatter: bool,
+      gmm_plan: gmm_plan_lib.RoutingGmmPlan | None,
+  ):
+    compiled = _compile_ep8_sp(
+        shape, num_tokens, remote_scatter=remote_scatter, gmm_plan=gmm_plan
+    )
+    self._assert_hlo_order(
+        _entry_lines(compiled),
+        (
+            _HLO_AG_START,
+            _HLO_TOPK_SEND,
+            _HLO_SHARED_EXPERT,
+            _HLO_TOPK_RECV,
+            _HLO_GMM_METADATA,
+            _HLO_AG_DONE,
+            _HLO_ROUTING_GMM,
+        ),
+    )
+
   @parameterized.named_parameters(
       dict(
           testcase_name="bf16_decode_remote_scatter",
@@ -324,34 +460,73 @@ class MoEAotUnitTest(parameterized.TestCase):
           remote_scatter=False,
       ),
       dict(
-          testcase_name="bf16_prefill_remote_scatter",
-          shape=_BASIC_SHARED,
-          num_tokens=8192,
-          remote_scatter=True,
-      ),
-      dict(
           testcase_name="qwen_35_397b_fp8_decode",
           shape=helper_shapes.QWEN_35_397B,
           num_tokens=8,
           remote_scatter=True,
       ),
   )
-  def test_routing_moe_overlaps_topk_all_gather_with_shared_expert_aot(
+  def test_routing_moe_decode_shared_expert_prefetches_x_in_metadata_aot(
       self,
       *,
       shape: helper_shapes.MoEShape,
       num_tokens: int,
       remote_scatter: bool,
   ):
-    entry_lines = _compile_ep8_sp_entry_lines(
-        shape, num_tokens, remote_scatter=remote_scatter
-    )
+    compiled = _compile_ep8_sp(shape, num_tokens, remote_scatter=remote_scatter)
     self._assert_hlo_order(
-        entry_lines,
+        _entry_lines(compiled),
         (
             _HLO_AG_START,
             _HLO_TOPK_SEND,
             _HLO_SHARED_EXPERT,
+            _HLO_TOPK_RECV,
+            _HLO_AG_DONE,
+            _HLO_GMM_METADATA,
+            _HLO_ROUTING_GMM,
+        ),
+    )
+    self._assert_prefetched_x_from_all_gather(compiled)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="bf16_decode_streaming_x_remote_scatter",
+          shape=helper_shapes.BASIC,
+          num_tokens=8,
+          remote_scatter=True,
+          gmm_plan=gmm_plan_lib.RoutingGmmPlan(prefetched_x=False),
+      ),
+      dict(
+          testcase_name="bf16_prefill_remote_scatter",
+          shape=helper_shapes.BASIC,
+          num_tokens=8192,
+          remote_scatter=True,
+          gmm_plan=None,
+      ),
+      dict(
+          testcase_name="fp8_prefill_remote_scatter",
+          shape=_BASIC_FP8,
+          num_tokens=2048,
+          remote_scatter=True,
+          gmm_plan=None,
+      ),
+  )
+  def test_routing_moe_overlaps_gmm_metadata_with_activation_all_gather_aot(
+      self,
+      *,
+      shape: helper_shapes.MoEShape,
+      num_tokens: int,
+      remote_scatter: bool,
+      gmm_plan: gmm_plan_lib.RoutingGmmPlan | None,
+  ):
+    """Verifies GMM metadata runs before activation all-gather completes."""
+    compiled = _compile_ep8_sp(
+        shape, num_tokens, remote_scatter=remote_scatter, gmm_plan=gmm_plan
+    )
+    self._assert_hlo_order(
+        _entry_lines(compiled),
+        (
+            _HLO_AG_START,
             _HLO_TOPK_RECV,
             _HLO_GMM_METADATA,
             _HLO_AG_DONE,
@@ -372,40 +547,26 @@ class MoEAotUnitTest(parameterized.TestCase):
           num_tokens=8,
           remote_scatter=False,
       ),
-      dict(
-          testcase_name="bf16_prefill_remote_scatter",
-          shape=helper_shapes.BASIC,
-          num_tokens=8192,
-          remote_scatter=True,
-      ),
-      dict(
-          testcase_name="fp8_prefill_remote_scatter",
-          shape=_BASIC_FP8,
-          num_tokens=2048,
-          remote_scatter=True,
-      ),
   )
-  def test_routing_moe_overlaps_gmm_metadata_with_activation_all_gather_aot(
+  def test_routing_moe_decode_prefetches_x_in_metadata_aot(
       self,
       *,
       shape: helper_shapes.MoEShape,
       num_tokens: int,
       remote_scatter: bool,
   ):
-    """Verifies GMM metadata runs before activation all-gather completes."""
-    entry_lines = _compile_ep8_sp_entry_lines(
-        shape, num_tokens, remote_scatter=remote_scatter
-    )
+    compiled = _compile_ep8_sp(shape, num_tokens, remote_scatter=remote_scatter)
     self._assert_hlo_order(
-        entry_lines,
+        _entry_lines(compiled),
         (
             _HLO_AG_START,
             _HLO_TOPK_RECV,
-            _HLO_GMM_METADATA,
             _HLO_AG_DONE,
+            _HLO_GMM_METADATA,
             _HLO_ROUTING_GMM,
         ),
     )
+    self._assert_prefetched_x_from_all_gather(compiled)
 
   @parameterized.named_parameters(
       dict(

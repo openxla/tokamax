@@ -301,14 +301,14 @@ def _fill_metadata_kernel(
   )
 
 
-def _prepare_metadata_inputs(
+def _normalize_metadata_inputs(
     group_sizes: jax.Array,
     group_offset: jax.Array | None,
     cfg: config.RoutingGmmConfig,
     *,
     row_group: jax.Array | None = None,
 ) -> MetadataInputs[jax.Array]:
-  """Normalizes metadata inputs and binds SMEM memory space constraints."""
+  """Normalizes metadata inputs to int32 and validates `row_group`."""
   if group_offset is None:
     group_offset = jnp.array([0], dtype=jnp.int32)
   else:
@@ -318,14 +318,84 @@ def _prepare_metadata_inputs(
     if row_group is None:
       raise ValueError("live_group_walk=True requires row_group.")
     row_group_i32 = row_group.astype(jnp.int32)
-  metadata_in = MetadataInputs(
+  return MetadataInputs(
       group_sizes=group_sizes.astype(jnp.int32),
       group_offset=group_offset,
       row_group=row_group_i32,
   )
+
+
+def _metadata_vmem_limit_bytes(
+    metadata_in: MetadataInputs[jax.Array],
+    cfg: config.RoutingGmmConfig,
+) -> int:
+  """Caps scoped VMEM to one int32 VREG tile per metadata input."""
+  # XLA can place 1-element inputs in kNone (S(6)) and stage them through one
+  # scoped VMEM register tile (e.g. num_experts=1 on TPU v6e). Cap scoped VMEM
+  # instead of using Mosaic's default so live VMEM buffers stay resident across
+  # this helper.
+  vreg_bytes = (
+      cfg.tpu_info.num_sublanes
+      * cfg.tpu_info.num_lanes
+      * jnp.dtype(jnp.int32).itemsize
+  )
+  return len(jax.tree.leaves(metadata_in)) * vreg_bytes
+
+
+def _prepare_metadata_inputs(
+    group_sizes: jax.Array,
+    group_offset: jax.Array | None,
+    cfg: config.RoutingGmmConfig,
+    *,
+    row_group: jax.Array | None = None,
+) -> MetadataInputs[jax.Array]:
+  """Normalizes metadata inputs and binds SMEM memory space constraints."""
+  metadata_in = _normalize_metadata_inputs(
+      group_sizes, group_offset, cfg, row_group=row_group
+  )
   return jax.tree.map(
       lambda x: pltpu.with_memory_space_constraint(x, pltpu.SMEM), metadata_in
   )
+
+
+def _fill_metadata_with_x_prefetch_kernel(
+    # Inputs (`group_sizes`/`row_group` in VMEM, `group_offset` in SMEM).
+    metadata_in_ref: MetadataInputs[hijax.TransformedRef],
+    x_hbm_ref: hijax.TransformedRef,
+    # Outputs.
+    metadata_ref: MetadataRef[hijax.TransformedRef],
+    x_vmem_ref: hijax.TransformedRef,
+    # Scratch.
+    group_sizes_smem_ref: hijax.TransformedRef,
+    row_group_smem_ref: hijax.TransformedRef | None,
+    x_dma_sem: hijax.TransformedRef,
+    group_sizes_sem: hijax.TransformedRef,
+    row_group_sem: hijax.TransformedRef | None,
+) -> None:
+  """Overlaps `x` HBM->VMEM prefetch with VMEM->SMEM staging and walk."""
+  x_copy = pltpu.make_async_copy(x_hbm_ref, x_vmem_ref, x_dma_sem)
+  x_copy.start()
+  group_sizes_copy = pltpu.make_async_copy(
+      metadata_in_ref.group_sizes, group_sizes_smem_ref, group_sizes_sem
+  )
+  group_sizes_copy.start()
+  row_group_copy = None
+  if metadata_in_ref.row_group is not None:
+    assert row_group_smem_ref is not None and row_group_sem is not None
+    row_group_copy = pltpu.make_async_copy(
+        metadata_in_ref.row_group, row_group_smem_ref, row_group_sem
+    )
+    row_group_copy.start()
+  group_sizes_copy.wait()
+  if row_group_copy is not None:
+    row_group_copy.wait()
+  smem_in = MetadataInputs(
+      group_sizes=group_sizes_smem_ref,
+      group_offset=metadata_in_ref.group_offset,
+      row_group=row_group_smem_ref,
+  )
+  _fill_metadata_kernel(smem_in, metadata_ref)
+  x_copy.wait()
 
 
 @jax.named_scope("compute_metadata")
@@ -340,16 +410,7 @@ def compute_metadata(
   metadata_in = _prepare_metadata_inputs(
       group_sizes, group_offset, cfg, row_group=row_group
   )
-  # XLA can stage 1-element SMEM inputs through one VMEM register tile on the
-  # stack (e.g. num_experts=1 on TPU v6e). Cap scoped VMEM to one int32 VREG
-  # tile per input instead of Mosaic's default so live VMEM buffers (such as
-  # prefetched_x) stay resident across this helper.
-  vreg_bytes = (
-      cfg.tpu_info.num_sublanes
-      * cfg.tpu_info.num_lanes
-      * jnp.dtype(jnp.int32).itemsize
-  )
-  vmem_limit_bytes = len(jax.tree.leaves(metadata_in)) * vreg_bytes
+  vmem_limit_bytes = _metadata_vmem_limit_bytes(metadata_in, cfg)
   return pl.kernel(
       _fill_metadata_kernel,
       mesh=pltpu.TensorCoreMesh(
@@ -362,3 +423,90 @@ def compute_metadata(
       ),
       name=cfg.metadata_kernel_name,
   )(metadata_in)
+
+
+def _prepare_prefetch_x_inputs_and_scratch(
+    group_sizes: jax.Array,
+    group_offset: jax.Array | None,
+    cfg: config.RoutingGmmConfig,
+    *,
+    row_group: jax.Array | None = None,
+) -> tuple[MetadataInputs[jax.Array], MetadataInputs[pl.MemoryRef | None]]:
+  """Prepares VMEM/SMEM inputs and SMEM scratch specs for x-prefetching."""
+  raw_in = _normalize_metadata_inputs(
+      group_sizes, group_offset, cfg, row_group=row_group
+  )
+  # Keep `group_sizes` and `row_group` in VMEM so their VMEM->SMEM staging
+  # runs concurrently with the `x_data` HBM->VMEM DMA instead of blocking it
+  # in Mosaic's prologue.
+  row_group_vmem = (
+      None
+      if raw_in.row_group is None
+      else pltpu.with_memory_space_constraint(raw_in.row_group, pltpu.VMEM)
+  )
+  metadata_in = MetadataInputs(
+      group_sizes=pltpu.with_memory_space_constraint(
+          raw_in.group_sizes, pltpu.VMEM
+      ),
+      group_offset=pltpu.with_memory_space_constraint(
+          raw_in.group_offset, pltpu.SMEM
+      ),
+      row_group=row_group_vmem,
+  )
+  smem_scratch = MetadataInputs(
+      group_sizes=pltpu.SMEM(
+          metadata_in.group_sizes.shape, metadata_in.group_sizes.dtype
+      ),
+      group_offset=None,
+      row_group=(
+          None
+          if row_group_vmem is None
+          else pltpu.SMEM(row_group_vmem.shape, row_group_vmem.dtype)
+      ),
+  )
+  return metadata_in, smem_scratch
+
+
+@jax.named_scope("compute_metadata")
+def compute_metadata_and_prefetch_x(
+    group_sizes: jax.Array,
+    group_offset: jax.Array | None,
+    x_data: jax.Array,
+    cfg: config.RoutingGmmConfig,
+    *,
+    row_group: jax.Array | None = None,
+) -> tuple[MetadataRef[jax.Array], jax.Array]:
+  """Computes SMEM metadata while staging `x_data` from HBM into VMEM."""
+  if cfg.tpu_info.num_cores != 1:
+    raise ValueError(
+        "compute_metadata_and_prefetch_x requires single-core TPU, got"
+        f" num_cores={cfg.tpu_info.num_cores}."
+    )
+  metadata_in, smem_scratch = _prepare_prefetch_x_inputs_and_scratch(
+      group_sizes, group_offset, cfg, row_group=row_group
+  )
+  x_hbm = pltpu.with_memory_space_constraint(x_data, pltpu.HBM)
+  vmem_limit_bytes = _metadata_vmem_limit_bytes(metadata_in, cfg)
+  row_group_sem = (
+      None if smem_scratch.row_group is None else pltpu.SemaphoreType.DMA
+  )
+  return pl.kernel(
+      _fill_metadata_with_x_prefetch_kernel,
+      mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=1),
+      out_type=(
+          MetadataRef.create_smem_types(cfg),
+          pltpu.VMEM(x_data.shape, x_data.dtype),
+      ),
+      scratch_types=(
+          smem_scratch.group_sizes,
+          smem_scratch.row_group,
+          pltpu.SemaphoreType.DMA,
+          pltpu.SemaphoreType.DMA,
+          row_group_sem,
+      ),
+      compiler_params=pltpu.CompilerParams(
+          vmem_limit_bytes=vmem_limit_bytes,
+          disable_bounds_checks=True,
+      ),
+      name=cfg.metadata_kernel_name,
+  )(metadata_in, x_hbm)

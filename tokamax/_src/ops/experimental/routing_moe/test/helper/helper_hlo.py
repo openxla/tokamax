@@ -55,6 +55,12 @@ def instructions(modules: Sequence[Any]) -> list[tuple[Any, bool]]:
   return result
 
 
+def output_shape(inst: Any) -> str:
+  """Returns the HLO output shape token (including layout/memory space)."""
+  rhs = inst.to_string().split(" = ", maxsplit=1)[1]
+  return rhs.split(" ", maxsplit=1)[0]
+
+
 def tpu_custom_calls(modules: Sequence[Any]) -> list[Any]:
   """Returns every `tpu_custom_call` instruction in `modules`."""
   return [

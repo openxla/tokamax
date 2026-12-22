@@ -954,22 +954,88 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
       modules: Sequence[Any],
       cfg: gmm_config.RoutingGmmConfig,
       meta_inst: Any,
+      *,
+      allow_small_used_vmem: bool = False,
   ) -> None:
     # Metadata kernel uses 0 VMEM on normal shapes and caps scoped VMEM to at
-    # most one int32 VREG tile per SMEM input so XLA MSA never evicts
+    # most one int32 VREG tile per metadata input so XLA MSA never evicts
     # prefetched VMEM buffers across it.
     used_vmem = dict(helper_hlo.extract_tpu_custom_call_vmem_bytes(modules))
     scoped_vmem = dict(
         helper_hlo.extract_tpu_custom_call_scoped_vmem_bytes(modules)
     )
+    num_inputs = 3 if cfg.plan.live_group_walk else 2
     max_scoped = (
-        3
+        num_inputs
         * cfg.tpu_info.num_sublanes
         * cfg.tpu_info.num_lanes
         * jnp.dtype(jnp.int32).itemsize
     )
-    self.assertEqual(used_vmem[meta_inst.name], 0)
+    if allow_small_used_vmem:
+      self.assertLessEqual(used_vmem[meta_inst.name], max_scoped)
+    else:
+      self.assertEqual(used_vmem[meta_inst.name], 0)
     self.assertLessEqual(scoped_vmem[meta_inst.name], max_scoped)
+
+  def _assert_prefetched_x_flows_from_metadata(
+      self,
+      meta_inst: Any,
+      gmm_inst: Any,
+      *,
+      live_group_walk: bool,
+      allow_small_used_vmem: bool = False,
+  ) -> None:
+    # When prefetched_x=True, `group_sizes` (and `row_group`) enter in VMEM
+    # (`S(1)`, or `S(6)` kNone for 1-element inputs staged in scoped VMEM) while
+    # `x` enters from HBM and flows directly into `routing_gmm` via GTE in VMEM
+    # (`S(1)`), with no MSA HBM->VMEM copy between them.
+    operands = meta_inst.operands()
+    expected_spaces = ("S(1)", "S(6)") if allow_small_used_vmem else ("S(1)",)
+    checked_inputs = [("group_sizes", 0)]
+    if live_group_walk:
+      checked_inputs.append(("row_group", 2))
+    for label, op_idx in checked_inputs:
+      shape_str = helper_hlo.output_shape(operands[op_idx])
+      self.assertTrue(
+          any(space in shape_str for space in expected_spaces),
+          msg=(
+              f"Expected {expected_spaces} {label} input, got:"
+              f" {operands[op_idx].to_string()}"
+          ),
+      )
+    x_in = operands[-1]
+    self.assertNotRegex(
+        helper_hlo.output_shape(x_in),
+        r"S\((?!0\))\d+\)",
+        msg=f"Expected HBM x input to metadata kernel, got: {x_in.to_string()}",
+    )
+    x_producer = x_in
+    while x_producer.opcode.name in ("kBitcast", "kGetTupleElement"):
+      x_producer = x_producer.operands()[0]
+    self.assertNotIn(
+        x_producer.opcode.name,
+        ("kCopyDone", "kCopy"),
+        msg=f"Unexpected MSA copy feeding metadata x: {x_producer.to_string()}",
+    )
+    x_operand = gmm_inst.operands()[4]
+    op_str = x_operand.to_string()
+    self.assertEqual(
+        x_operand.opcode.name,
+        "kGetTupleElement",
+        msg=(
+            "Prefetched x did not pass directly from metadata kernel:\n"
+            f"meta={meta_inst.to_string()}\n"
+            f"operand={op_str}\n"
+            f"gmm={gmm_inst.to_string()}"
+        ),
+    )
+    self.assertEqual(x_operand.operands()[0], meta_inst)
+    self.assertIn(
+        "S(1)",
+        helper_hlo.output_shape(x_operand),
+        msg=f"Expected VMEM S(1): {op_str}",
+    )
+    self.assertRegex(op_str, r"\bindex=4\b")
 
   def _assert_metadata_flows_in_smem(
       self,
@@ -977,26 +1043,52 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
       compiled: jax.stages.Compiled,
       *,
       expected_meta_operands: int,
+      allow_small_used_vmem: bool = False,
   ) -> None:
     """Asserts metadata kernel uses minimal VMEM and passes SMEM to GMM."""
     modules = helper_hlo.hlo_modules(compiled)
     meta_inst, gmm_inst = self._find_meta_and_gmm_calls(modules, cfg)
     self._assert_tile_operands_in_smem(meta_inst, gmm_inst)
-    # Metadata kernel operands must only come from routing inputs, never x,
-    # weights, or routing indices.
+    if cfg.plan.prefetched_x:
+      self._assert_prefetched_x_flows_from_metadata(
+          meta_inst,
+          gmm_inst,
+          live_group_walk=cfg.plan.live_group_walk,
+          allow_small_used_vmem=allow_small_used_vmem,
+      )
     self.assertLen(
         meta_inst.operands(),
         expected_meta_operands,
         msg=meta_inst.to_string(),
     )
-    self._assert_metadata_vmem(modules, cfg, meta_inst)
+    self._assert_metadata_vmem(
+        modules, cfg, meta_inst, allow_small_used_vmem=allow_small_used_vmem
+    )
 
   @parameterized.named_parameters(
-      dict(testcase_name="live_group_walk", live_group_walk=True),
-      dict(testcase_name="sorted_walk", live_group_walk=False),
+      dict(
+          testcase_name="live_group_walk_prefetched_x",
+          live_group_walk=True,
+          prefetched_x=True,
+      ),
+      dict(
+          testcase_name="sorted_walk_prefetched_x",
+          live_group_walk=False,
+          prefetched_x=True,
+      ),
+      dict(
+          testcase_name="live_group_walk_streaming_x",
+          live_group_walk=True,
+          prefetched_x=False,
+      ),
+      dict(
+          testcase_name="sorted_walk_streaming_x",
+          live_group_walk=False,
+          prefetched_x=False,
+      ),
   )
   def test_metadata_helper_stays_in_smem_without_hbm_copy(
-      self, live_group_walk: bool
+      self, live_group_walk: bool, prefetched_x: bool
   ):
     case = helper_cases.DECODE_16
     helper_util.skip_unless_supported(
@@ -1005,12 +1097,15 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
     cfg, compiled = self._compile_for_hlo(
         case,
         custom_plan=gmm_plan.RoutingGmmPlan(
-            fuse_up_and_down=True, live_group_walk=live_group_walk
+            fuse_up_and_down=True,
+            live_group_walk=live_group_walk,
+            prefetched_x=prefetched_x,
         ),
     )
-    self.assertTrue(cfg.plan.prefetched_x)
+    self.assertEqual(cfg.plan.prefetched_x, prefetched_x)
+    expected_operands = (3 if live_group_walk else 2) + int(prefetched_x)
     self._assert_metadata_flows_in_smem(
-        cfg, compiled, expected_meta_operands=3 if live_group_walk else 2
+        cfg, compiled, expected_meta_operands=expected_operands
     )
 
   def test_metadata_helper_megacore_v5p_aot(self):
@@ -1021,11 +1116,46 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         case,
         topology="v5p=2x2x1",
         custom_plan=gmm_plan.RoutingGmmPlan(
-            fuse_up_and_down=True, live_group_walk=True, prefetched_x=False
+            fuse_up_and_down=True, live_group_walk=True
         ),
     )
     self.assertEqual(cfg.tpu_info.num_cores, 2)
+    self.assertFalse(cfg.plan.prefetched_x)
     self._assert_metadata_flows_in_smem(cfg, compiled, expected_meta_operands=3)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="sorted_walk", live_group_walk=False),
+      dict(testcase_name="live_group_walk", live_group_walk=True),
+  )
+  def test_metadata_helper_single_expert_prefetched_x_v6e_aot(
+      self, live_group_walk: bool
+  ):
+    if jax.default_backend() not in ("cpu", "tpu"):
+      self.skipTest("TPU AOT compilation requires CPU or TPU backend.")
+    shape = helper_shapes.MoEShape(
+        "single_expert",
+        num_experts=1,
+        top_k=1,
+        hidden_size=512,
+        intermediate_size=256,
+    )
+    case = helper_cases.Case("single_expert_1", shape, num_tokens=1)
+    cfg, compiled = self._compile_for_hlo(
+        case,
+        topology="v6e=1x1",
+        custom_plan=gmm_plan.RoutingGmmPlan(
+            fuse_up_and_down=True,
+            live_group_walk=live_group_walk,
+            prefetched_x=True,
+        ),
+    )
+    self.assertTrue(cfg.plan.prefetched_x)
+    self._assert_metadata_flows_in_smem(
+        cfg,
+        compiled,
+        expected_meta_operands=4 if live_group_walk else 3,
+        allow_small_used_vmem=True,
+    )
 
   @parameterized.named_parameters(
       dict(
@@ -1077,7 +1207,10 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
     cfg, compiled = self._compile_for_hlo(
         case,
         custom_plan=gmm_plan.RoutingGmmPlan(
-            tile_m=8, fuse_up_and_down=False, live_group_walk=True
+            tile_m=8,
+            fuse_up_and_down=False,
+            live_group_walk=True,
+            prefetched_x=False,
         ),
     )
     modules = helper_hlo.hlo_modules(compiled)

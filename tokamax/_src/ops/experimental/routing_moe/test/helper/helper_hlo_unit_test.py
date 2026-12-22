@@ -88,6 +88,19 @@ class HelperHloUnitTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "Expected compiled runtime"):
       helper_hlo.hlo_modules(stub)
 
+  def test_output_shape(self):
+    inst = _FakeInstruction(
+        name="x",
+        opcode=_FakeOpcode("kGetTupleElement"),
+        text=(
+            "%x = bf16[8,1,2,128]{3,2,1,0:T(2,128)S(1)}"
+            " get-tuple-element(%m), index=4"
+        ),
+    )
+    self.assertEqual(
+        helper_hlo.output_shape(inst), "bf16[8,1,2,128]{3,2,1,0:T(2,128)S(1)}"
+    )
+
   def test_extract_tpu_custom_call_vmem_bytes(self):
     copy = _FakeInstruction(
         name="copy.0",
