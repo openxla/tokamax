@@ -99,7 +99,7 @@ class CorrectnessMtpTest(jtu.JaxTestCase):
       )
 
     def run_case(distribution, decode_q_sz):
-      out, new_cache = wrapper.ragged_paged_attention(
+      out, new_cache = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
           q,
           k,
           v,
@@ -235,7 +235,7 @@ class CorrectnessMtpTest(jtu.JaxTestCase):
     cu_q_lens = np.full(max_seqs + 1, total_tokens, dtype=np.int32)
     cu_q_lens[: num_seqs + 1] = np.cumsum((0, *q_lens))
 
-    out, cache = wrapper.ragged_paged_attention(
+    out, cache = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         jnp.asarray(q),
         jnp.asarray(k),
         jnp.asarray(v),
@@ -278,7 +278,7 @@ class CorrectnessMtpTest(jtu.JaxTestCase):
         [0, bucket, total_tokens] + [total_tokens] * 6, dtype=jnp.int32
     )
 
-    out, cache = wrapper.ragged_paged_attention(
+    out, cache = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         q,
         k,
         v,

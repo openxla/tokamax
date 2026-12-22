@@ -122,7 +122,7 @@ class FusedFp8MatmulTestBase(parameterized.TestCase):
     lhs, rhs = random_inputs(m, k, n, dtype)
     actual = self._matmul(lhs, rhs)
     expected = jax.jit(base.FusedFp8Matmul())(lhs, rhs)
-    self.assertEqual(actual.shape, expected.shape)
+    self.assertEqual(actual.shape, expected.shape)  # pyrefly: ignore[missing-attribute] # https://github.com/jax-ml/jax/pull/14688
     self.assertEqual(actual.dtype, dtype)
     self.assert_close_to_reference(actual, expected, k=k)
 

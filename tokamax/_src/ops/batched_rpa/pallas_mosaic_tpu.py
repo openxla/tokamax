@@ -325,7 +325,7 @@ class PallasTpuBatchedRpa(base.BatchedRpa[Config]):
     )
 
     if return_lse:
-      return (result[0], result[1], result[2]), None
+      return (result[0], result[1], result[2]), None  # pyrefly: ignore[bad-index] # https://github.com/jax-ml/jax/pull/14688
     return (result[0], result[1]), None
 
   @override

@@ -528,7 +528,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
     if auto_prefill_block_sizes:
       prefill_block_sizes = None
 
-    output, updated_kv_cache = wrapper.ragged_paged_attention(
+    output, updated_kv_cache = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         *jax.tree.map(lambda x: x.copy(), rpa_args),
         **kwargs,
         decode_block_sizes=decode_block_sizes,
@@ -1393,7 +1393,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
     )
     kv_lens_arr = jnp.asarray(kv_lens, jnp.int32)
-    _, cache = wrapper.ragged_paged_attention(
+    _, cache = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         jnp.zeros((sum(kv_lens), num_q_heads, head_dim), dtype),
         jnp.asarray(np.concatenate(ks), dtype),
         jnp.asarray(np.concatenate(vs), dtype),
@@ -1404,7 +1404,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         jnp.array([0, 0, num_seqs], jnp.int32),
         **common,
     )
-    out, _ = wrapper.ragged_paged_attention(
+    out, _ = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         jnp.asarray(q, dtype),
         jnp.asarray(np.stack([k[-1] for k in ks]), dtype),
         jnp.asarray(np.stack([v[-1] for v in vs]), dtype),
@@ -1513,7 +1513,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
     blocks = configs.BlockSizes(
         bq_sz=512, bq_c_sz=64, bkv_sz=1024, batch_size=2
     )
-    out, _, lse = wrapper.ragged_paged_attention(
+    out, _, lse = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         q,
         k,
         v,
@@ -1529,7 +1529,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         soft_cap=soft_cap,
         decode_block_sizes=blocks,
         prefill_block_sizes=blocks,
-        out_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         return_lse=True,
         quantize_p=quantize_p,
     )
@@ -1656,7 +1656,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
     decode_blocks = configs.BlockSizes(
         bq_sz=1, bq_c_sz=1, bkv_sz=bkv_sz, batch_size=batch_size
     )
-    out, _, lse = wrapper.ragged_paged_attention(
+    out, _, lse = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         q_raw,
         nan_kv,
         nan_kv,
@@ -1669,7 +1669,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         skip_kv_update=True,
         decode_block_sizes=decode_blocks,
         prefill_block_sizes=blocks,
-        out_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         return_lse=True,
         page_bitmask=jnp.asarray(pm_table.reshape(-1)),
     )
@@ -1747,7 +1747,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         (sum(q_lens), num_kv_heads, head_dim), jnp.nan, jnp.bfloat16
     )
 
-    out, _ = wrapper.ragged_paged_attention(
+    out, _ = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         q_raw,
         nan_kv,
         nan_kv,
@@ -1834,7 +1834,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
     distribution = jnp.asarray([num_seqs, num_seqs, num_seqs], dtype=jnp.int32)
     nan_kv = jnp.full((sum(q_lens), num_kv_heads, head_dim), jnp.nan, dtype)
 
-    out, _ = wrapper.ragged_paged_attention(
+    out, _ = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         q_raw,
         nan_kv,
         nan_kv,
@@ -1936,7 +1936,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         out_dtype=jnp.float32,
         return_lse=True,
     )
-    out_bf16, _ = wrapper.ragged_paged_attention(
+    out_bf16, _ = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         q,
         k,
         v,
@@ -1948,9 +1948,9 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         attention_sink=sink,
         sm_scale=sm_scale,
         prefill_block_sizes=prefill_blocks,
-        out_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
-    out_fp32, _, lse = wrapper.ragged_paged_attention(
+    out_fp32, _, lse = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         q,
         k,
         v,
@@ -1962,7 +1962,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         attention_sink=sink,
         sm_scale=sm_scale,
         prefill_block_sizes=prefill_blocks,
-        out_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         softmax_acc_dtype=jnp.float32,
         return_lse=True,
     )

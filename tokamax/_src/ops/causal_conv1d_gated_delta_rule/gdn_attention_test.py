@@ -505,7 +505,7 @@ class GDNAttentionTest(parameterized.TestCase):
       chunked_kwargs["num_spec_tokens"] = num_spec_tokens
     new_states_chunked, output_chunked = gdn_attention_jitted(
         states=(conv_state, recurrent_state),
-        **chunked_kwargs,
+        **chunked_kwargs,  # pyrefly: ignore[bad-argument-type]. # https://github.com/jax-ml/jax/pull/14688
     )
 
     # Compare results
@@ -2822,8 +2822,8 @@ def _run_seam(pool, idx, kwargs, split=_SEAM_SPLIT):
   out_pool, out = wrapper.fused_conv1d_gdn(
       states=_merge(pool, split),
       state_indices=idx,
-      conv_dtype=jnp.float32,
-      recurrent_dtype=jnp.float32,
+      conv_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+      recurrent_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
       **kwargs,
   )
   return _split(out_pool, pool.shape), out
@@ -3021,8 +3021,8 @@ class GdnSeamMatchesRoundTripTest(parameterized.TestCase):
       return wrapper.fused_conv1d_gdn(
           states=_merge(jnp.copy(src)),
           state_indices=jnp.zeros((n,), dtype=jnp.int32),
-          conv_dtype=jnp.float32,
-          recurrent_dtype=jnp.float32,
+          conv_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+          recurrent_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           read_offsets=jnp.full((n,), read_ckpt, dtype=jnp.int32),
           ckpt_indices=ckpt_blocks,
           num_spec_tokens=num_spec,
@@ -3058,8 +3058,8 @@ class GdnSeamMatchesRoundTripTest(parameterized.TestCase):
     out_pool, _ = wrapper.fused_conv1d_gdn(
         states=_merge(jnp.copy(pool)),
         state_indices=jnp.zeros((n,), dtype=jnp.int32),
-        conv_dtype=jnp.float32,
-        recurrent_dtype=jnp.float32,
+        conv_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+        recurrent_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         read_offsets=jnp.zeros((n,), dtype=jnp.int32),
         ckpt_indices=jnp.asarray(ckpt_blocks),
         num_spec_tokens=num_spec,
@@ -3283,8 +3283,8 @@ class GdnPooledSpecWindowsTest(parameterized.TestCase):
           states=_merge(pool, split),
           state_indices=pool_idx,
           ckpt_indices=ckpt_indices,
-          conv_dtype=jnp.float32,
-          recurrent_dtype=jnp.float32,
+          conv_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+          recurrent_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           **kwargs,
       )
       pool = _split(pool, pool_shape)
@@ -3330,8 +3330,8 @@ class GdnPooledBf16RecurrentTest(parameterized.TestCase):
     out_pool, out = wrapper.fused_conv1d_gdn(
         states=_merge(pool),
         state_indices=idx,
-        conv_dtype=jnp.float32,
-        recurrent_dtype=jnp.bfloat16,
+        conv_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+        recurrent_dtype=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         **kwargs,
     )
     new_ssm, new_conv = _read_states_bf16(_split(out_pool, pool.shape), idx)

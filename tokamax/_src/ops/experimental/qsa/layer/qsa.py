@@ -382,7 +382,7 @@ def _attend(
         has_kv[:, None], jnp.clip(pages_c, 0, num_virtual_pages - 1), 0
     )
     distribution = jnp.array([n_active, n_active, n_active], jnp.int32)
-    out_c, cache = rpa_wrapper.ragged_paged_attention(
+    out_c, cache = rpa_wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         q_c,
         dummy_kv,
         dummy_kv,
@@ -496,7 +496,7 @@ def _attend_grouped(
     dummy_kv = jnp.zeros(
         (q_c.shape[0], config.num_kv_heads, config.head_dim), main_pool.dtype
     )
-    out_c, cache = rpa_wrapper.ragged_paged_attention(
+    out_c, cache = rpa_wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         q_c,
         dummy_kv,
         dummy_kv,

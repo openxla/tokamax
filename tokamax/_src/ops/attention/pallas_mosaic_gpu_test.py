@@ -428,9 +428,9 @@ class PallasMosaicGpuFlashAttentionTest(test_base.AttentionTestBase):
     fn = jax.jit(functools.partial(impl, mask=mask))
     expected = fn(q, k, v)
     is_empty_row = (kind == 0).T[None, :, :, None]
-    self.assertFalse(jnp.any(jnp.where(is_empty_row, expected, 0)))
+    self.assertFalse(jnp.any(jnp.where(is_empty_row, expected, 0)))  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     for _ in range(50):
-      self.assertTrue(jnp.array_equal(fn(q, k, v), expected))
+      self.assertTrue(jnp.array_equal(fn(q, k, v), expected))  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
 
   @parameterized.parameters(True, False)
   def test_sm100_heuristic_persistent_mode(self, has_loop_allocations):

@@ -775,7 +775,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         batch_size=rpa_batch_size,
     )
 
-    output, updated_kv_cache = ragged_paged_attention(
+    output, updated_kv_cache = ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         *rpa_args,
         **kwargs,
         decode_block_sizes=decode_block_sizes,

@@ -146,7 +146,7 @@ class PallasMosaicTpuV2OpParameterPipingTest(parameterized.TestCase):
         grad,
         group_sizes=group_sizes,
         num_actual_groups=num_groups,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     chex.assert_trees_all_close(via_op, via_kernel, atol=2e-2, rtol=2e-2)
 
@@ -183,7 +183,7 @@ class PallasMosaicTpuV2OpParameterPipingTest(parameterized.TestCase):
         grad,
         group_sizes=group_sizes,
         num_actual_groups=num_groups,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         tile_info=gmm_backend.TileSizes(
             tile_m=tile_m, tile_k=tile_k, tile_n=tile_n, bucket_base=tile_m
         ),
@@ -237,7 +237,7 @@ class PallasMosaicTpuV2OpParameterPipingTest(parameterized.TestCase):
             group_sizes=group_sizes,
             rhs_scale=grad_scale,
             num_actual_groups=num_groups,
-            preferred_element_type=jnp.bfloat16,
+            preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         )
       chex.assert_trees_all_close(via_op, via_kernel, atol=2e-2, rtol=2e-2)
 
@@ -285,7 +285,7 @@ class PallasMosaicTpuV2OpParameterPipingTest(parameterized.TestCase):
         rhs_scale=grad_scale,
         group_offset=group_offset_arr,
         num_actual_groups=num_local_groups,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     chex.assert_trees_all_close(via_op, via_kernel, atol=2e-2, rtol=2e-2)
 
@@ -533,7 +533,7 @@ class PallasMosaicTpuV2OpParameterPipingTest(parameterized.TestCase):
         lhs, rhs, group_sizes=group_sizes, preferred_element_type=jnp.float32
     )
     via_kernel = gmm_backend.gmm_v2(
-        lhs, rhs, group_sizes=group_sizes, preferred_element_type=jnp.float32
+        lhs, rhs, group_sizes=group_sizes, preferred_element_type=jnp.float32  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     self.assertEqual(via_op.dtype, jnp.float32)
     self.assertEqual(via_kernel.dtype, jnp.float32)
@@ -657,7 +657,7 @@ class PallasMosaicTpuV2OpParameterPipingTest(parameterized.TestCase):
         group_sizes=group_sizes,
         rhs_scale=rhs_scale,
         maybe_quantize_lhs=False,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     dlhs_ref = gmm_backend.gmm_v2(
         grad,
@@ -862,7 +862,7 @@ class PallasMosaicTpuV2OpParameterPipingTest(parameterized.TestCase):
         grad,
         group_sizes=group_sizes,
         num_actual_groups=num_groups,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     chex.assert_trees_all_close(out_fused, out_ref, atol=2e-2, rtol=2e-2)
 

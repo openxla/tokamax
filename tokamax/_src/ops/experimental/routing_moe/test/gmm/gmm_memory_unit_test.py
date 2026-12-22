@@ -208,9 +208,9 @@ class RoutingGmmMemoryUnitTest(parameterized.TestCase):
             smem_indices=smem_indices,
             live_group_walk=live_group_walk,
         ),
-        **kwargs,
+        **kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
-    expected = helper_reference.reference_routing_gmm(x_compact, w, **kwargs)
+    expected = helper_reference.reference_routing_gmm(x_compact, w, **kwargs)  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     self.assertEqual(actual.spec, expected.spec)
     rows = routing.scattered_rows if routed_out else routing.sorted_rows
     if num_skipped == 8 and group_offset == 8:
@@ -286,9 +286,9 @@ class RoutingGmmMemoryUnitTest(parameterized.TestCase):
             tile_n=tile_n,
             fuse_up_and_down=fuse_up_and_down,
         ),
-        **kwargs,
+        **kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
-    expected = helper_reference.reference_routing_gmm(x_compact, w1, **kwargs)
+    expected = helper_reference.reference_routing_gmm(x_compact, w1, **kwargs)  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     rows = routing.scattered_rows
     helper_assert.assert_bit_exact(
         gmm_test_lib.to_large_layout(actual)[rows],
@@ -385,9 +385,9 @@ class RoutingGmmMemoryUnitTest(parameterized.TestCase):
             matmul_dtype=matmul_dtype,
             tile_n=256,
         ),
-        **kwargs,
+        **kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
-    expected = helper_reference.reference_routing_gmm(x_compact, w, **kwargs)
+    expected = helper_reference.reference_routing_gmm(x_compact, w, **kwargs)  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     rows = routing.scattered_rows
     helper_assert.assert_bit_exact(
         gmm_test_lib.to_large_layout(actual)[rows],
@@ -420,10 +420,10 @@ class RoutingGmmMemoryUnitTest(parameterized.TestCase):
         helper_reference.reference_input_pack(x_poisoned),
         w,
         custom_plan=gmm_plan.RoutingGmmPlan(acc_dtype=jnp.float32, tile_n=256),
-        **kwargs,
+        **kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     expected = helper_reference.reference_routing_gmm(
-        helper_reference.reference_input_pack(x_raw), w, **kwargs
+        helper_reference.reference_input_pack(x_raw), w, **kwargs  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     rows = routing.scattered_rows
     helper_assert.assert_bit_exact(
@@ -465,9 +465,9 @@ class RoutingGmmMemoryUnitTest(parameterized.TestCase):
         x_compact,
         w,
         custom_plan=gmm_plan.RoutingGmmPlan(acc_dtype=jnp.float32),
-        **kwargs,
+        **kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
-    expected = helper_reference.reference_routing_gmm(x_compact, w, **kwargs)
+    expected = helper_reference.reference_routing_gmm(x_compact, w, **kwargs)  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     rows = np.asarray(routing.scattered_rows)
     helper_assert.assert_bit_exact(
         np.asarray(actual.data)[rows], np.asarray(expected.data)[rows]

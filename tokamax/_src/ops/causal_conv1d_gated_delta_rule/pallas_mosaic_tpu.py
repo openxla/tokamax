@@ -89,7 +89,7 @@ class PallasMosaicTpuCausalConv1dGatedDeltaRule(
       if mixed_tile_size is None:
         mixed_tile_size = config.mixed_tile_size
 
-    return (
+    return (  # pyrefly: ignore[bad-return] # https://github.com/jax-ml/jax/pull/14688
         wrapper.fused_conv1d_gdn(
             qkv=qkv,
             b=b,

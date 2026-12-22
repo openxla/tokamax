@@ -94,10 +94,10 @@ def full_attention_block(
   t_rpa = q.shape[1]
   qs = jax.ShapeDtypeStruct((t_rpa, s.num_q_heads, s.head_dim), s.q_dtype)
   kvs = jax.ShapeDtypeStruct((t_rpa, s.num_kv_heads, s.head_dim), s.kv_dtype)
-  o_raw, kv_cache = wrapper.ragged_paged_attention(
-      qs,
-      kvs,
-      kvs,
+  o_raw, kv_cache = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
+      qs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+      kvs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+      kvs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
       kv_cache,
       kv_lens,
       page_indices,

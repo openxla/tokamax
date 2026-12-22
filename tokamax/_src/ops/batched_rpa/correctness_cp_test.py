@@ -390,7 +390,7 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
     context_lses = []
     for rank in range(cp_group_size):
       cp_rank = jnp.array([rank], dtype=jnp.int32)
-      query_out, updated_kv_cache, query_lse = wrapper.ragged_paged_attention(
+      query_out, updated_kv_cache, query_lse = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
           q,
           k,
           v,
@@ -443,7 +443,7 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
         print(f"KV cache for rank {rank}, seq {i} passed!")
       print(f"Compute attention for context only on rank {rank}")
 
-      context_out, final_kv_cache, context_lse = wrapper.ragged_paged_attention(
+      context_out, final_kv_cache, context_lse = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
           q,
           k,
           v,

@@ -122,14 +122,14 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
         w1,
         gather=routing.gather,
         fuse_act="silu",
-        **routing.kernel_kwargs,
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     ref = helper_reference.reference_routing_gmm(
         x_compact,
         w1,
         gather=routing.gather,
         fuse_act="silu",
-        **routing.kernel_kwargs,
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     actual = np.asarray(gmm_test_lib.to_large_layout(out)[routing.sorted_rows])
     expected = np.asarray(
@@ -147,14 +147,14 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
         w1,
         gather=routing.gather,
         fuse_act="silu",
-        **routing.kernel_kwargs,
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     ref = helper_reference.reference_routing_gmm(
         x_compact,
         w1,
         gather=routing.gather,
         fuse_act="silu",
-        **routing.kernel_kwargs,
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     actual = np.asarray(gmm_test_lib.to_large_layout(out)[routing.sorted_rows])
     expected = np.asarray(
@@ -173,14 +173,14 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
         custom_plan=gmm_plan.RoutingGmmPlan(
             matmul_dtype=jnp.float8_e4m3fn, acc_dtype=jnp.float32
         ),
-        **routing.kernel_kwargs,
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     ref = helper_reference.reference_routing_gmm(
         x_compact,
         w1,
         gather=routing.gather,
         fuse_act="silu",
-        **routing.kernel_kwargs,
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     actual = np.asarray(gmm_test_lib.to_large_layout(out)[routing.sorted_rows])
     expected = np.asarray(
@@ -199,13 +199,13 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
         x_sorted_compact,
         w2,
         scatter=routing.scatter,
-        **routing.kernel_kwargs,
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     ref = helper_reference.reference_routing_gmm(
         x_sorted_compact,
         w2,
         scatter=routing.scatter,
-        **routing.kernel_kwargs,
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     actual = np.asarray(gmm_test_lib.to_large_layout(out))
     expected = np.asarray(gmm_test_lib.to_large_layout(ref))
@@ -224,14 +224,14 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
         w2,
         scatter=routing.scatter,
         out_format=_FP8_OUT_FORMAT,
-        **routing.kernel_kwargs,
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     self.assertEqual(out.data.dtype, jnp.float8_e4m3fn)
     ref = helper_reference.reference_routing_gmm(
         x_sorted_compact,
         w2,
         scatter=routing.scatter,
-        **routing.kernel_kwargs,
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     actual = np.asarray(gmm_test_lib.dequantize_rows(out.data))
     expected = np.asarray(gmm_test_lib.to_large_layout(ref))
@@ -314,7 +314,7 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
         scatter=routing.scatter,
         fuse_act="silu",
         custom_plan=custom_plan,
-        **routing.kernel_kwargs,
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     ref = helper_reference.reference_routing_gmm(
         x_compact,
@@ -323,7 +323,7 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
         gather=routing.gather,
         scatter=routing.scatter,
         fuse_act="silu",
-        **routing.kernel_kwargs,
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     actual = np.asarray(gmm_test_lib.to_large_layout(out))
     expected = np.asarray(gmm_test_lib.to_large_layout(ref))

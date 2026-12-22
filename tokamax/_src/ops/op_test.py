@@ -983,10 +983,10 @@ class OpTest(parameterized.TestCase):
     x = jnp.ones((4, 2))
     y = jnp.full((4, 2), 2.0)
 
-    self.assertTrue(jnp.array_equal(jax.jit(op)(x, y), x + y))
+    self.assertTrue(jnp.array_equal(jax.jit(op)(x, y), x + y))  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     self.assertTrue(
         jnp.array_equal(
-            jax.jit(jax.vmap(op, in_axes=(0, None)))(x, y[0]),
+            jax.jit(jax.vmap(op, in_axes=(0, None)))(x, y[0]),  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
             x + y,
         )
     )

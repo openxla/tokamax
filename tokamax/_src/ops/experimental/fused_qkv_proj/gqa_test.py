@@ -112,10 +112,10 @@ def fused_qkv_rpa(
   t = x.shape[0]
   qs = jax.ShapeDtypeStruct((t, s.num_q_heads, s.head_dim), s.q_dtype)
   kvs = jax.ShapeDtypeStruct((t, s.num_kv_heads, s.head_dim), s.kv_dtype)
-  out, kv_cache = wrapper.ragged_paged_attention(
-      qs,
-      kvs,
-      kvs,
+  out, kv_cache = wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
+      qs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+      kvs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+      kvs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
       kv_cache,
       kv_lens,
       page_indices,

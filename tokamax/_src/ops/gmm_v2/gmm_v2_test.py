@@ -573,9 +573,9 @@ class GmmTest(parameterized.TestCase):
         preferred_element_type=jnp.bfloat16,
     )
     fused = gmm_v2.gmm_v2(
-        lhs, rhs_q, group_sizes, partial_sum=partial_sum, **kwargs
+        lhs, rhs_q, group_sizes, partial_sum=partial_sum, **kwargs  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
-    unfused = gmm_v2.gmm_v2(lhs, rhs_q, group_sizes, **kwargs)
+    unfused = gmm_v2.gmm_v2(lhs, rhs_q, group_sizes, **kwargs)  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     expected = jnp.where(is_local_row, unfused + partial_sum, 0)
 
     assert_arrays_all_close(fused, expected)
@@ -901,7 +901,7 @@ class GmmTest(parameterized.TestCase):
         group_sizes,
         num_groups,
         partial_sum=partial_sum,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         tile_info=tile_fn,
         vmem_limit_bytes=vmem_limit_bytes,
     )
@@ -998,7 +998,7 @@ class GmmTest(parameterized.TestCase):
         group_sizes,
         num_local_groups,
         group_offset=group_offset,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     self.assertEqual(actual.shape, (num_local_groups, in_size, out_size))
     # diff = jnp.abs(expected - actual)
@@ -1047,7 +1047,7 @@ class GmmTest(parameterized.TestCase):
         group_sizes,
         num_local_groups,
         group_offset=group_offset,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     self.assertEqual(actual.shape, (num_local_groups, in_size, out_size))
     assert_arrays_all_close(actual, expected)
@@ -1079,7 +1079,7 @@ class GmmTest(parameterized.TestCase):
         grad,
         group_sizes,
         num_groups,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         tile_info=tile_info,
     )
     self.assertEqual(actual.shape, (num_groups, in_size, out_size))
@@ -1129,7 +1129,7 @@ class GmmTest(parameterized.TestCase):
         group_sizes,
         num_local_groups,
         group_offset=group_offset,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         tile_info=tile_info,
     )
     self.assertEqual(actual.shape, (num_local_groups, in_size, out_size))
@@ -1188,7 +1188,7 @@ class GmmTest(parameterized.TestCase):
         group_sizes,
         num_local_groups,
         group_offset=group_offset_arr,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         tile_info=tile_info,
     )
     self.assertEqual(actual.shape, (num_local_groups, in_size, out_size))
@@ -1237,7 +1237,7 @@ class GmmTest(parameterized.TestCase):
         group_sizes,
         num_local_groups,
         group_offset=group_offset,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     self.assertEqual(actual.shape, (num_local_groups, in_size, out_size))
     assert_arrays_all_close(actual, expected)
@@ -1273,7 +1273,7 @@ class GmmTest(parameterized.TestCase):
         group_sizes,
         num_local_groups,
         group_offset=group_offset,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         tile_info=tile_info,
     )
     self.assertEqual(actual.shape, (num_local_groups, in_size, out_size))
@@ -1306,7 +1306,7 @@ class GmmTest(parameterized.TestCase):
         group_sizes,
         num_local_groups,
         group_offset=group_offset,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         tile_info=gmm_v2.TileSizes(
             tile_m=32, tile_k=128, tile_n=128, bucket_base=32
         ),
@@ -1342,7 +1342,7 @@ class GmmTest(parameterized.TestCase):
         group_sizes,
         num_local_groups,
         group_offset=group_offset,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         tile_info=gmm_v2.TileSizes(
             tile_m=32, tile_k=128, tile_n=128, bucket_base=32
         ),
@@ -1405,7 +1405,7 @@ class GmmTest(parameterized.TestCase):
         num_local_groups,
         rhs_scale=grad_scale,
         group_offset=group_offset_arr,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     self.assertEqual(actual.shape, (num_local_groups, in_size, out_size))
     chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
@@ -1461,7 +1461,7 @@ class GmmTest(parameterized.TestCase):
             num_groups,
             rhs_scale=grad_scale,
             tile_info=tile_info,
-            preferred_element_type=jnp.bfloat16,
+            preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         )
       self.assertEqual(actual.shape, (num_groups, in_size, out_size))
       chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
@@ -1525,7 +1525,7 @@ class GmmTest(parameterized.TestCase):
         num_local_groups,
         rhs_scale=grad_scale,
         group_offset=group_offset_arr,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     self.assertEqual(actual.shape, (num_local_groups, in_size, out_size))
     chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
@@ -1567,7 +1567,7 @@ class GmmTest(parameterized.TestCase):
             num_groups,
             rhs_scale=grad_scale,
             tile_info=tile_info,
-            preferred_element_type=jnp.bfloat16,
+            preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         )
       self.assertEqual(actual.shape, (num_groups, in_size, out_size))
       chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
@@ -1606,10 +1606,10 @@ class GmmTest(parameterized.TestCase):
         tile_info=tile_info,
         preferred_element_type=jnp.bfloat16,
     )
-    out_per_group = tgmm_v2.tgmm_v2(lhs, rhs, rhs_scale=rhs_scale, **kwargs)
+    out_per_group = tgmm_v2.tgmm_v2(lhs, rhs, rhs_scale=rhs_scale, **kwargs)  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     for g in range(num_local_groups):
       out_pooled = tgmm_v2.tgmm_v2(
-          lhs, rhs, rhs_scale=rhs_scale[g : g + 1], **kwargs
+          lhs, rhs, rhs_scale=rhs_scale[g : g + 1], **kwargs  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
       )
       chex.assert_trees_all_equal(out_per_group[g], out_pooled[g])
 
@@ -1632,7 +1632,7 @@ class GmmTest(parameterized.TestCase):
           group_sizes,
           num_groups,
           rhs_scale=rhs_scale,
-          preferred_element_type=jnp.bfloat16,
+          preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
       )
 
   @parameterized.product(
@@ -1727,7 +1727,7 @@ class GmmTest(parameterized.TestCase):
               group_offset=group_offset_arr,
               lhs_scale=lhs_scale,
               tile_info=tile_info,
-              preferred_element_type=jnp.bfloat16,
+              preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           )
         self.assertEqual(actual.shape, (num_local_groups, in_size, out_size))
         chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
@@ -1741,7 +1741,7 @@ class GmmTest(parameterized.TestCase):
         rhs_scale=rhs_scale,
         group_offset=group_offset_arr,
         lhs_scale=lhs_scale,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     self.assertEqual(actual.shape, (num_local_groups, in_size, out_size))
     chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
@@ -1787,8 +1787,8 @@ class GmmTest(parameterized.TestCase):
         num_groups,
         rhs_scale=rhs_scale,
         lhs_scale=lhs_scale,
-        preferred_element_type=jnp.bfloat16,
-        acc_dtype=jnp.int32,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+        acc_dtype=jnp.int32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         transpose_out=transpose_out,
     )
     self.assertGreater(float(jnp.max(jnp.abs(actual))), 0.0)
@@ -1828,10 +1828,10 @@ class GmmTest(parameterized.TestCase):
         tile_info=tile_info,
         preferred_element_type=jnp.bfloat16,
     )
-    out_per_group = tgmm_v2.tgmm_v2(lhs, rhs, lhs_scale=lhs_scale, **kwargs)
+    out_per_group = tgmm_v2.tgmm_v2(lhs, rhs, lhs_scale=lhs_scale, **kwargs)  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     for g in range(num_local_groups):
       out_pooled = tgmm_v2.tgmm_v2(
-          lhs, rhs, lhs_scale=lhs_scale[g : g + 1], **kwargs
+          lhs, rhs, lhs_scale=lhs_scale[g : g + 1], **kwargs  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
       )
       chex.assert_trees_all_equal(out_per_group[g], out_pooled[g])
 
@@ -1854,7 +1854,7 @@ class GmmTest(parameterized.TestCase):
           group_sizes,
           num_groups,
           lhs_scale=lhs_scale,
-          preferred_element_type=jnp.bfloat16,
+          preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
       )
 
   @parameterized.product(
@@ -1890,7 +1890,7 @@ class GmmTest(parameterized.TestCase):
         num_local_groups,
         group_offset=group_offset,
         partial_sum=partial_sum,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     self.assertEqual(actual.shape, (num_local_groups, in_size, out_size))
     assert_arrays_all_close(actual, expected)
@@ -1912,12 +1912,12 @@ class GmmTest(parameterized.TestCase):
         group_sizes,
         num_groups,
         partial_sum=partial_sum,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     unfused = (
         tgmm_v2.tgmm_v2(
             lhs, grad, group_sizes, num_groups,
-            preferred_element_type=jnp.bfloat16,
+            preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         )
         + partial_sum
     )
@@ -1952,7 +1952,7 @@ class GmmTest(parameterized.TestCase):
         num_local_groups,
         group_offset=group_offset,
         partial_sum=partial_sum,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         tile_info=gmm_v2.TileSizes(
             tile_m=32, tile_k=128, tile_n=128, bucket_base=32
         ),
@@ -1989,7 +1989,7 @@ class GmmTest(parameterized.TestCase):
         group_sizes,
         num_groups,
         partial_sum=partial_sum,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     self.assertEqual(actual.shape, (num_groups, in_size, out_size))
     assert_arrays_all_close(actual, expected)
@@ -2029,7 +2029,7 @@ class GmmTest(parameterized.TestCase):
         num_groups,
         rhs_scale=grad_scale,
         partial_sum=partial_sum,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
 
@@ -2071,7 +2071,7 @@ class GmmTest(parameterized.TestCase):
         num_groups,
         partial_sum=partial_sum,
         lhs_scale=lhs_scale,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=4e-1)
 
@@ -2091,7 +2091,7 @@ class GmmTest(parameterized.TestCase):
             group_sizes,
             4,
             partial_sum=partial_sum,
-            preferred_element_type=jnp.bfloat16,
+            preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         )
     with self.assertRaisesRegex(ValueError, "must match output dtype"):
       tgmm_v2.tgmm_v2(
@@ -2100,7 +2100,7 @@ class GmmTest(parameterized.TestCase):
           group_sizes,
           4,
           partial_sum=partial_sum.astype(jnp.float32),
-          preferred_element_type=jnp.bfloat16,
+          preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
       )
 
   @parameterized.parameters(500, 512)
@@ -2115,7 +2115,7 @@ class GmmTest(parameterized.TestCase):
 
     plain = jax.jit(
         lambda l, g, gs: tgmm_v2.tgmm_v2(
-            l, g, gs, num_groups, preferred_element_type=jnp.bfloat16
+            l, g, gs, num_groups, preferred_element_type=jnp.bfloat16  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         )
     )
     plain_text = plain.lower(lhs, grad, group_sizes).compile().as_text()
@@ -2137,7 +2137,7 @@ class GmmTest(parameterized.TestCase):
                 gs,
                 num_groups,
                 partial_sum=p,
-                preferred_element_type=jnp.bfloat16,
+                preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
             )
         )
         fused_text = (
@@ -3063,7 +3063,7 @@ class GmmTest(parameterized.TestCase):
         rhs_packed_int32_xor,
         group_sizes,
         rhs_scale=rhs_scale,
-        rhs_quant_dtype=jnp.int4,
+        rhs_quant_dtype=jnp.int4,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
 
     assert actual.shape == (batch_size, out_size)
@@ -3114,7 +3114,7 @@ class GmmTest(parameterized.TestCase):
         rhs_scale=rhs_scale,
         tile_info=tiles,
         maybe_quantize_lhs=maybe_quantize_lhs,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
     expected = reference_gmm(
@@ -3172,7 +3172,7 @@ class GmmTest(parameterized.TestCase):
         group_offset=group_offset_arr,
         lhs_scale=lhs_scale,
         maybe_quantize_lhs=False,
-        preferred_element_type=jnp.float32,
+        preferred_element_type=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     expected = reference_gmm(
         lhs_q.astype(jnp.float32),
@@ -3200,7 +3200,7 @@ class GmmTest(parameterized.TestCase):
           group_sizes,
           rhs_scale=rhs_scale,
           maybe_quantize_lhs=False,
-          preferred_element_type=jnp.float32,
+          preferred_element_type=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
       )
 
   @parameterized.product(
@@ -3245,7 +3245,7 @@ class GmmTest(parameterized.TestCase):
         num_local_groups,
         rhs_scale=grad_scale if has_rhs_scale else None,
         group_offset=group_offset_arr,
-        preferred_element_type=jnp.float32,
+        preferred_element_type=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     if not has_rhs_scale:
       actual = actual * grad_scale
@@ -3285,7 +3285,7 @@ class GmmTest(parameterized.TestCase):
         num_local_groups,
         group_offset=group_offset_arr,
         tile_info=tiles,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         transpose_out=True,
     )
     self.assertEqual(actual.shape, (num_local_groups, out_size, in_size))
@@ -3367,7 +3367,7 @@ class GmmTest(parameterized.TestCase):
         group_offset=group_offset_arr,
         lhs_scale=lhs_scale,
         tile_info=tiles,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         transpose_out=True,
     )
     self.assertEqual(actual.shape, (num_local_groups, out_size, in_size))
@@ -3411,7 +3411,7 @@ class GmmTest(parameterized.TestCase):
         rhs_scale=b,
         group_offset=group_offset_arr,
         lhs_scale=a,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         transpose_out=True,
     )
     swapped = tgmm_v2.tgmm_v2(
@@ -3422,7 +3422,7 @@ class GmmTest(parameterized.TestCase):
         rhs_scale=a,
         group_offset=group_offset_arr,
         lhs_scale=b,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     chex.assert_trees_all_equal(transposed, swapped)
 
@@ -3461,7 +3461,7 @@ class GmmTest(parameterized.TestCase):
         rhs_scale=rhs_scale,
         partial_sum=ps,
         tile_info=tiles,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         transpose_out=False,
     )
     actual = tgmm_v2.tgmm_v2(
@@ -3472,7 +3472,7 @@ class GmmTest(parameterized.TestCase):
         rhs_scale=rhs_scale,
         partial_sum=ps_t,
         tile_info=tiles,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         transpose_out=True,
     )
     self.assertEqual(actual.shape, (num_groups, out_size, in_size))
@@ -3503,7 +3503,7 @@ class GmmTest(parameterized.TestCase):
             s,
             num_groups,
             tile_info=tiles,
-            preferred_element_type=jnp.bfloat16,
+            preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
             transpose_out=True,
         )
     )
@@ -3519,7 +3519,7 @@ class GmmTest(parameterized.TestCase):
             num_groups,
             partial_sum=p,
             tile_info=tiles,
-            preferred_element_type=jnp.bfloat16,
+            preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
             transpose_out=True,
         )
     )
@@ -3542,7 +3542,7 @@ class GmmTest(parameterized.TestCase):
           gs,
           4,
           partial_sum=jnp.zeros((4, 256, 384), dtype=jnp.bfloat16),
-          preferred_element_type=jnp.bfloat16,
+          preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           transpose_out=True,
       )
     # Wrong partial_sum dtype.
@@ -3553,7 +3553,7 @@ class GmmTest(parameterized.TestCase):
           gs,
           4,
           partial_sum=jnp.zeros((4, 384, 256), dtype=jnp.float32),
-          preferred_element_type=jnp.bfloat16,
+          preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           transpose_out=True,
       )
 
@@ -3597,7 +3597,7 @@ class GmmTest(parameterized.TestCase):
           gs,
           4,
           rhs_scale=jnp.ones(bad_shape, dtype=jnp.float32),
-          preferred_element_type=jnp.bfloat16,
+          preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           transpose_out=True,
       )
 
@@ -3675,9 +3675,9 @@ class GmmTest(parameterized.TestCase):
         maybe_quantize_lhs=False,
         preferred_element_type=jnp.float32,
     )
-    expected = gmm_v2.gmm_v2(lhs, rhs, group_sizes, **common)
+    expected = gmm_v2.gmm_v2(lhs, rhs, group_sizes, **common)  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     actual = gmm_v2.gmm_v2(
-        lhs, rhs_t, group_sizes, transpose_rhs=True, **common
+        lhs, rhs_t, group_sizes, transpose_rhs=True, **common  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     assert_arrays_all_close(actual, expected)
 
@@ -3714,9 +3714,9 @@ class GmmTest(parameterized.TestCase):
         maybe_quantize_lhs=True,
         preferred_element_type=jnp.float32,
     )
-    expected = gmm_v2.gmm_v2(lhs, rhs, group_sizes, **common)
+    expected = gmm_v2.gmm_v2(lhs, rhs, group_sizes, **common)  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     actual = gmm_v2.gmm_v2(
-        lhs, rhs_t, group_sizes, transpose_rhs=True, **common
+        lhs, rhs_t, group_sizes, transpose_rhs=True, **common  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     assert_arrays_all_close(actual, expected)
 
@@ -3750,9 +3750,9 @@ class GmmTest(parameterized.TestCase):
         maybe_quantize_lhs=False,
         preferred_element_type=jnp.float32,
     )
-    expected = gmm_v2.gmm_v2(lhs, rhs, group_sizes, **common)
+    expected = gmm_v2.gmm_v2(lhs, rhs, group_sizes, **common)  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     actual = gmm_v2.gmm_v2(
-        lhs, rhs_t, group_sizes, transpose_rhs=True, **common
+        lhs, rhs_t, group_sizes, transpose_rhs=True, **common  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     assert_arrays_all_close(actual, expected)
 
@@ -3789,7 +3789,7 @@ class GmmTest(parameterized.TestCase):
         tile_info=tiles,
         transpose_rhs=transpose_rhs,
         maybe_quantize_lhs=False,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     assert_arrays_all_close(actual, expected)
 
@@ -3829,7 +3829,7 @@ class GmmTest(parameterized.TestCase):
         tile_info=base_tiles,
         transpose_rhs=transpose_rhs,
         fuse_act=fuse_act,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     opt_tiles = gmm_v2.TileSizes(
         tile_m=128,
@@ -3845,7 +3845,7 @@ class GmmTest(parameterized.TestCase):
         tile_info=opt_tiles,
         transpose_rhs=transpose_rhs,
         fuse_act=fuse_act,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     chex.assert_trees_all_equal(actual, expected)
 
@@ -4988,7 +4988,7 @@ class GmmV2VmapTest(parameterized.TestCase):
           y,
           gs,
           num_actual_groups=num_groups,
-          preferred_element_type=jnp.bfloat16,
+          preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
       )
 
     with config.disable_multi_core_mode(disable_multi_core_mode):
@@ -5094,7 +5094,7 @@ class GmmV2OddLaneMultipleMegaCoreTest(parameterized.TestCase):
             group_sizes,
             transpose_rhs=transpose_rhs,
             tile_info=tile_info,
-            preferred_element_type=jnp.bfloat16,
+            preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         )
         self.assertEqual(actual.shape, (batch_size, out_size))
         assert_arrays_all_close(actual, expected)
@@ -5161,7 +5161,7 @@ class GmmV2OddLaneMultipleMegaCoreTest(parameterized.TestCase):
             group_sizes,
             num_actual_groups=num_groups,
             tile_info=tile_info,
-            preferred_element_type=jnp.bfloat16,
+            preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         )
         self.assertEqual(actual.shape, (num_groups, in_size, out_size))
         assert_arrays_all_close(actual, expected)
@@ -5228,10 +5228,10 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         rhs_bias=rhs_bias,
         lhs_scale=lhs_scale,
         tile_info=tiles,
-        acc_dtype=jnp.float32,
+        acc_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         maybe_quantize_lhs=True,
         fuse_act=fuse_act,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     raw_ref = reference_gmm(
         lhs_q.astype(jnp.float32),
@@ -5265,10 +5265,10 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         preferred_element_type=jnp.bfloat16,
     )
     out_row = gmm_v2.gmm_v2(
-        lhs_q, rhs_q, gs, lhs_scale=uniform_row_scale, **common_kw
+        lhs_q, rhs_q, gs, lhs_scale=uniform_row_scale, **common_kw  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     out_scalar = gmm_v2.gmm_v2(
-        lhs_q, rhs_q, gs, lhs_scale=scalar_scale, **common_kw
+        lhs_q, rhs_q, gs, lhs_scale=scalar_scale, **common_kw  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     chex.assert_trees_all_equal(out_row, out_scalar)
 
@@ -5307,7 +5307,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         lhs_scale=lhs_scale,
         tile_info=tiles,
         maybe_quantize_lhs=True,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     # Match `test_gmm_quantize_lhs_with_lhs_scale`: simulate the fp8 round-trip
     # and allow bf16 in-kernel accumulation vs f32 reference accumulation.
@@ -5402,7 +5402,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
             bf16_lhs,
             bf16_rhs,
             gs_128,
-            lhs_quant_dtype=jnp.float8_e4m3fn,
+            lhs_quant_dtype=jnp.float8_e4m3fn,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
             maybe_quantize_lhs=True,
         ),
         gmm_v2.gmm_v2(bf16_lhs, bf16_rhs, gs_128),
@@ -5606,7 +5606,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         rhs_scale=jnp.expand_dims(rhs_scale_q, axis=2),
         lhs_scale=row_scale.reshape(num_m, 1),
         maybe_quantize_lhs=True,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     expected = reference_gmm(
         lhs_q.astype(jnp.float32),
@@ -5663,7 +5663,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         rhs_scale=rhs_scale,
         lhs_scale=lhs_scale,
         maybe_quantize_lhs=True,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     self.assertEqual(actual.shape, (size_m, out_size))
     self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
@@ -5742,7 +5742,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         gs,
         lhs_scale=lhs_scale,
         maybe_quantize_lhs=maybe_quantize_lhs,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     expected = reference_gmm(
         lhs.astype(jnp.float32), rhs, gs, lhs_scale=lhs_scale
@@ -5789,9 +5789,9 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         gs,
         rhs_scale=rhs_scale,
         lhs_scale=lhs_scale,
-        rhs_quant_dtype=jnp.int4,
+        rhs_quant_dtype=jnp.int4,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         maybe_quantize_lhs=True,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     expected = reference_gmm(
         lhs_q.astype(jnp.float32),
@@ -5830,12 +5830,12 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         gs,
         rhs_scale=rhs_scale,
         tile_info=tiles,
-        acc_dtype=jnp.float32,
+        acc_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         maybe_quantize_lhs=True,
         lhs_quant_block_size=lhs_quant_block_size,
         lhs_f32_scale=lhs_f32_scale,
         lhs_hoist_quant=False,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     hoisted = gmm_v2.gmm_v2(
         lhs,
@@ -5843,12 +5843,12 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         gs,
         rhs_scale=rhs_scale,
         tile_info=tiles,
-        acc_dtype=jnp.float32,
+        acc_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         maybe_quantize_lhs=True,
         lhs_quant_block_size=lhs_quant_block_size,
         lhs_f32_scale=lhs_f32_scale,
         lhs_hoist_quant=True,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     self.assertFalse(bool(jnp.any(jnp.isnan(unhoisted))))
     chex.assert_trees_all_equal(hoisted, unhoisted)
@@ -5880,9 +5880,9 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
           rhs_scale=rhs_scale,
           lhs_scale=b_scale.reshape(m_rows, 1),
           tile_info=tiles,
-          acc_dtype=jnp.float32,
+          acc_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           maybe_quantize_lhs=False,
-          preferred_element_type=jnp.bfloat16,
+          preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
       )
       chex.assert_trees_all_close(
           unhoisted, prequant_tpu, rtol=1.5e-2, atol=2e-2
@@ -6018,7 +6018,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
           gs,
           tile_info=tiles,
           transpose_rhs=True,
-          preferred_element_type=jnp.bfloat16,
+          preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
       )
       actual = gmm_v2.gmm_v2(
           lhs,
@@ -6027,7 +6027,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
           tile_info=tiles,
           transpose_rhs=True,
           rhs_contract_scale=contract_scale,
-          preferred_element_type=jnp.bfloat16,
+          preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
       )
     self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
     chex.assert_trees_all_equal(actual, expected)
@@ -6053,7 +6053,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         rhs_f32,
         gs,
         transpose_rhs=True,
-        preferred_element_type=jnp.float32,
+        preferred_element_type=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     actual = gmm_v2.gmm_v2(
         lhs,
@@ -6062,7 +6062,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         transpose_rhs=True,
         rhs_contract_scale=scale_4d,
         rhs_dequant_dtype=jnp.float32,
-        preferred_element_type=jnp.float32,
+        preferred_element_type=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     chex.assert_trees_all_equal(actual, expected)
 
@@ -6107,7 +6107,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         gs,
         tile_info=tiles,
         fuse_act=fuse_act,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     actual = gmm_v2.gmm_v2(
         lhs,
@@ -6117,7 +6117,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         tile_info=tiles,
         fuse_act=fuse_act,
         dequant_rhs_in_vmem=True,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     chex.assert_trees_all_equal(actual, expected)
 
@@ -6206,7 +6206,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         tile_info=tiles,
         fuse_act=fuse_act,
         transpose_rhs=True,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     actual = gmm_v2.gmm_v2(
         lhs,
@@ -6217,7 +6217,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         fuse_act=fuse_act,
         transpose_rhs=True,
         dequant_rhs_in_vmem=True,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     chex.assert_trees_all_equal(actual, expected)
 
@@ -6303,7 +6303,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         gs,
         tile_info=tiles,
         transpose_rhs=transpose_rhs,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     actual = gmm_v2.gmm_v2(
         lhs,
@@ -6313,7 +6313,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         tile_info=tiles,
         transpose_rhs=transpose_rhs,
         dequant_rhs_in_vmem=True,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     self.assertFalse(bool(jnp.any(jnp.isnan(actual))))
     chex.assert_trees_all_close(actual, expected, rtol=1e-2, atol=1e-4)
@@ -6403,7 +6403,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
           gs,
           rhs_scale=rhs_scale,
           lhs_scale=jnp.ones((100, 1), dtype=jnp.float32),
-          lhs_quant_dtype=jnp.float8_e5m2,
+          lhs_quant_dtype=jnp.float8_e5m2,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           dequant_rhs_in_vmem=True,
       )
     with self.assertRaisesRegex(
@@ -6414,7 +6414,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
           rhs_fp8_e5m2,
           gs,
           rhs_scale=rhs_scale,
-          lhs_quant_dtype=jnp.float8_e5m2,
+          lhs_quant_dtype=jnp.float8_e5m2,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           dequant_rhs_in_vmem=True,
       )
     with self.assertRaisesRegex(NotImplementedError, "transpose_rhs=True"):
@@ -6426,7 +6426,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
           lhs,
           jnp.swapaxes(rhs_fp8_e5m2, 1, 2),
           gs,
-          lhs_quant_dtype=jnp.float8_e5m2,
+          lhs_quant_dtype=jnp.float8_e5m2,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           transpose_rhs=True,
           rhs_contract_scale=contract_scale,
       )
@@ -6646,7 +6646,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         rhs_deq,
         gs,
         transpose_rhs=True,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     actual = gmm_v2.gmm_v2(
         lhs,
@@ -6655,7 +6655,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         transpose_rhs=True,
         vmem_limit_bytes=vmem_limit_bytes,
         rhs_contract_scale=contract_scale,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     if vmem_limit_bytes is None:
       chex.assert_trees_all_equal(actual, expected)
@@ -6723,7 +6723,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         gs,
         tile_info=tiles,
         transpose_rhs=transpose_rhs,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     actual = gmm_v2.gmm_v2(
         lhs,
@@ -6733,7 +6733,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         tile_info=tiles,
         transpose_rhs=transpose_rhs,
         dequant_rhs_in_vmem=True,
-        preferred_element_type=jnp.bfloat16,
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     chex.assert_trees_all_equal(actual, expected)
 
@@ -6810,7 +6810,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         partial_sum=partial_sum,
         tile_info=tiles,
         transpose_rhs=transpose_rhs,
-        preferred_element_type=out_dtype,
+        preferred_element_type=out_dtype,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     actual = gmm_v2.gmm_v2(
         lhs,
@@ -6822,7 +6822,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         transpose_rhs=transpose_rhs,
         dequant_rhs_in_vmem=True,
         rhs_dequant_dtype=rhs_dequant_dtype,
-        preferred_element_type=out_dtype,
+        preferred_element_type=out_dtype,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     chex.assert_trees_all_equal(actual, expected)
 

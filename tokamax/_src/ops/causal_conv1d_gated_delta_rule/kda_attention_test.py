@@ -916,11 +916,11 @@ class KdaAttentionTest(parameterized.TestCase):
         kernel_size=kernel_size,
         attention_mode=config.AttentionMode.KDA,
         gate_lower_bound=gate_lower_bound,
-        conv_dtype=jnp.float32,
+        conv_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         recurrent_dtype=recurrent_dtype,
     )
     new_conv, new_rec = _unpack_state_pool(
-        new_pool,
+        new_pool,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
         conv_state.shape,
         conv_state.dtype,
         recurrent_state.shape,

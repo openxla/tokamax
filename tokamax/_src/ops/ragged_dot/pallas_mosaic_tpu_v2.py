@@ -394,8 +394,8 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
         lhs_quant_dtype = None
 
       out = gmm_fn(
-          lhs_val,
-          rhs_val,
+          lhs_val,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+          rhs_val,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           group_sizes,
           rhs_scale,
           None,  # rhs_bias
@@ -405,8 +405,8 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
           if explicit_tiles is not None
           else gmm_backend.calculate_tiling_from_request,
           vmem_limit_bytes=vmem_limit_bytes,
-          precision=precision,
-          preferred_element_type=preferred_element_type,
+          precision=precision,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+          preferred_element_type=preferred_element_type,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           acc_dtype=acc_dtype,
           maybe_quantize_lhs=maybe_quantize_lhs,
           zero_initialize=zero_initialize,
@@ -440,8 +440,8 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
       )
 
       out = gmm_fn(
-          lhs_val,  # [m, n]
-          rhs_val,  # [num_groups, k, n]
+          lhs_val,  # [m, n]  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+          rhs_val,  # [num_groups, k, n]  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           group_sizes,
           None,  # rhs_scale
           None,  # rhs_bias
@@ -451,8 +451,8 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
           if explicit_tiles is not None
           else gmm_backend.calculate_tiling_from_request,
           vmem_limit_bytes=vmem_limit_bytes,
-          precision=precision,
-          preferred_element_type=preferred_element_type
+          precision=precision,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+          preferred_element_type=preferred_element_type  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           if preferred_element_type is not None
           else lhs_val.dtype,
           acc_dtype=acc_dtype,
@@ -460,7 +460,7 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
           zero_initialize=zero_initialize,
           fuse_act=None,
           transpose_rhs=True,
-          lhs_quant_dtype=lhs_quant_dtype,
+          lhs_quant_dtype=lhs_quant_dtype,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
       )
     elif ragged_dot_dimension_numbers == DRHS_RAGGED_DOT_DIM_NUMS:  # drhs
       # Captured from the original local weights in the custom vjp. Under
@@ -499,8 +499,8 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
         rhs_scale = None
 
       out = tgmm_fn(
-          lhs_val,  # [m, k]
-          rhs_val,  # [m, n]
+          lhs_val,  # [m, k]  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+          rhs_val,  # [m, n]  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           group_sizes,
           num_actual_groups,
           rhs_scale=rhs_scale,
@@ -509,8 +509,8 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
           if explicit_tiles is not None
           else tgmm_backend.calculate_tgmm_tiling_from_request,
           vmem_limit_bytes=vmem_limit_bytes,
-          precision=precision,
-          preferred_element_type=preferred_element_type
+          precision=precision,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+          preferred_element_type=preferred_element_type  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           if preferred_element_type is not None
           else lhs_val.dtype,
           acc_dtype=acc_dtype,

@@ -390,7 +390,7 @@ class CausalConv1dGatedDeltaRuleTestBase(parameterized.TestCase):
     new_states_chunked, output_chunked = self._gdn_jitted(**common_kwargs)
 
     # Compare results
-    np.testing.assert_allclose(output_chunked, output_ref, rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(output_chunked, output_ref, rtol=2e-2, atol=2e-2)  # pyrefly: ignore[no-matching-overload] # https://github.com/jax-ml/jax/pull/14688
     np.testing.assert_allclose(
         new_states_chunked[0], new_states_ref[0], rtol=2e-2, atol=2e-2
     )
@@ -634,7 +634,7 @@ class CausalConv1dGatedDeltaRuleTestBase(parameterized.TestCase):
     )
     states, output = gdn_fn(**kwargs)
 
-    np.testing.assert_allclose(output, output_ref, rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(output, output_ref, rtol=2e-2, atol=2e-2)  # pyrefly: ignore[no-matching-overload] # https://github.com/jax-ml/jax/pull/14688
     for state, state_ref in zip(states, states_ref, strict=True):
       np.testing.assert_allclose(state, state_ref, rtol=2e-2, atol=2e-2)
 
@@ -721,14 +721,14 @@ class CausalConv1dGatedDeltaRuleTestBase(parameterized.TestCase):
     )
     states, output = gdn_fn(**kwargs)
 
-    self.assertEqual(output_ref.dtype, jnp.bfloat16)
+    self.assertEqual(output_ref.dtype, jnp.bfloat16)  # pyrefly: ignore[missing-attribute] # https://github.com/jax-ml/jax/pull/14688
     self.assertEqual(output.dtype, output_ref.dtype)
-    self.assertEqual(states_ref[0].dtype, jnp.float32)
+    self.assertEqual(states_ref[0].dtype, jnp.float32)  # pyrefly: ignore[missing-attribute] # https://github.com/jax-ml/jax/pull/14688
     self.assertEqual(states_ref[1].dtype, jnp.dtype(recurrent_state_dtype))
     self.assertEqual(states[0].dtype, states_ref[0].dtype)
     self.assertEqual(states[1].dtype, states_ref[1].dtype)
 
-    np.testing.assert_allclose(output, output_ref, rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(output, output_ref, rtol=2e-2, atol=2e-2)  # pyrefly: ignore[no-matching-overload] # https://github.com/jax-ml/jax/pull/14688
     for state, state_ref in zip(states, states_ref, strict=True):
       np.testing.assert_allclose(state, state_ref, rtol=2e-2, atol=2e-2)
 

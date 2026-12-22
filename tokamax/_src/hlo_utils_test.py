@@ -273,7 +273,7 @@ class DumpHloLibTest(parameterized.TestCase):
 
     expected = fn_lowered.compile()(x)
     fn2, x2 = benchmarking.standardize_function(ba2.op, kwargs=ba2.arguments)
-    diff_summary = numerics.array_diff_summary(expected, jax.jit(fn2)(x2))
+    diff_summary = numerics.array_diff_summary(expected, jax.jit(fn2)(x2))  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     self.assertGreater(diff_summary.percent_close * 100, 99.99)
 
   @parameterized.parameters(*REPRESENTATION_TYPES)
@@ -311,7 +311,7 @@ class DumpHloLibTest(parameterized.TestCase):
     self.assertEqual(ba.op, ba2.op)
 
     expected = fn_lowered.compile()(x)
-    diff_summary = numerics.array_diff_summary(expected, jax.jit(fn2)(x2))
+    diff_summary = numerics.array_diff_summary(expected, jax.jit(fn2)(x2))  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     self.assertGreater(diff_summary.percent_close * 100, 99.99)
 
   @parameterized.product(

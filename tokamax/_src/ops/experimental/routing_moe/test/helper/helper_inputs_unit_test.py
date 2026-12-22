@@ -967,7 +967,7 @@ class ReferenceRoutingGmmTest(parameterized.TestCase):
         gather=shard_routing.gather if use_gather else None,
         scatter=shard_routing.scatter if use_scatter else None,
         fuse_act="silu",
-        **shard_routing.kernel_kwargs,
+        **shard_routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     shard_large = shard_out.data.reshape(shard_out.spec.large_shape)
     written = (
