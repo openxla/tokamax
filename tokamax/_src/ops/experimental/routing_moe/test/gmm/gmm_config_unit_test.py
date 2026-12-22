@@ -196,7 +196,6 @@ class OutSpecAndValidationTest(parameterized.TestCase):
 
   def test_default_out_format_uses_input_dtype_and_unquantized(self):
     cfg = _make_config(8)
-    self.assertFalse(cfg.defer_out_to_stash)
     self.assertEqual(
         cfg.out.spec,
         spec.ActivationSpec(
@@ -205,14 +204,6 @@ class OutSpecAndValidationTest(parameterized.TestCase):
             dtype=jnp.dtype(jnp.bfloat16),
             quant=None,
         ),
-    )
-
-  def test_quantized_out_enables_defer_out_to_stash(self):
-    fmt = out_format_lib.ActivationFormat(
-        dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
-    )
-    self.assertTrue(
-        _make_config(8, out_format=fmt, size_n=1024).defer_out_to_stash
     )
 
   def test_remote_scatter_divides_out_rows_by_size_ep(self):
@@ -278,55 +269,6 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     )
     with self.assertRaisesRegex(NotImplementedError, "Only LaneStrided"):
       _make_config(8, out_format=fmt, size_n=1024)
-
-  @parameterized.named_parameters(
-      dict(
-          testcase_name="num_stash_buffers",
-          custom_plan=gmm_plan.RoutingGmmPlan(num_stash_buffers=2),
-      ),
-      dict(
-          testcase_name="stash_dtype",
-          custom_plan=gmm_plan.RoutingGmmPlan(stash_dtype=jnp.bfloat16),
-      ),
-  )
-  def test_stash_fields_on_unquantized_out_raise_value_error(
-      self, custom_plan: gmm_plan.RoutingGmmPlan
-  ):
-    with self.assertRaisesRegex(
-        ValueError, "has no effect when output is not quantized"
-    ):
-      _make_config(8, custom_plan)
-
-  @parameterized.named_parameters(
-      dict(
-          testcase_name="zero_buffers",
-          custom_plan=gmm_plan.RoutingGmmPlan(num_stash_buffers=0),
-          expected_regex="num_stash_buffers other than 2",
-      ),
-      dict(
-          testcase_name="one_buffer",
-          custom_plan=gmm_plan.RoutingGmmPlan(num_stash_buffers=1),
-          expected_regex="num_stash_buffers other than 2",
-      ),
-      dict(
-          testcase_name="three_buffers",
-          custom_plan=gmm_plan.RoutingGmmPlan(num_stash_buffers=3),
-          expected_regex="num_stash_buffers other than 2",
-      ),
-      dict(
-          testcase_name="float32_stash_dtype",
-          custom_plan=gmm_plan.RoutingGmmPlan(stash_dtype=jnp.float32),
-          expected_regex="stash_dtype other than bfloat16",
-      ),
-  )
-  def test_unsupported_stash_fields_on_quantized_out_raise_not_implemented(
-      self, custom_plan: gmm_plan.RoutingGmmPlan, expected_regex: str
-  ):
-    fmt = out_format_lib.ActivationFormat(
-        dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
-    )
-    with self.assertRaisesRegex(NotImplementedError, expected_regex):
-      _make_config(8, custom_plan, out_format=fmt, size_n=1024)
 
   def test_unquantized_f32_default_plan_promotes_acc_dtype_to_f32(self):
     cfg = _make_config(8, x_dtype=jnp.float32, quantize_w=False)

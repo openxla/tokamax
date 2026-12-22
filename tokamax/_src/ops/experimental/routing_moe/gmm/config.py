@@ -535,7 +535,7 @@ class RoutingGmmConfig:
   def _validate_unquantized_out(
       self, out_spec: tensor_spec.ActivationSpec
   ) -> None:
-    """Validates unquantized output dtype and stash overrides."""
+    """Validates unquantized output dtype."""
     if out_spec.dtype != self.inter_dtype:
       raise NotImplementedError(
           "Unquantized output dtype conversion is not supported yet."
@@ -545,29 +545,17 @@ class RoutingGmmConfig:
           "Unquantized output dtype must be bfloat16 or float32. Got"
           f" {out_spec.dtype}."
       )
-    if self.plan.num_stash_buffers is not None:
-      raise ValueError(
-          "plan.num_stash_buffers has no effect when output is not quantized."
-      )
-    if self.plan.stash_dtype is not None:
-      raise ValueError(
-          "plan.stash_dtype has no effect when output is not quantized."
-      )
 
   def _validate_out(self) -> None:
     """Validates output dtype, quantization, and chunk alignment."""
     out_spec = self.out.spec
     if out_spec.quant is None:
       self._validate_unquantized_out(out_spec)
-      _check_acc_not_narrower(
-          self.plan.acc_dtype, out_spec.dtype, "output dtype"
-      )
     else:
       self._validate_quantized_out(out_spec)
-      assert self.plan.stash_dtype is not None
-      _check_acc_not_narrower(
-          self.plan.acc_dtype, self.plan.stash_dtype, "stash_dtype"
-      )
+    _check_acc_not_narrower(
+        self.plan.acc_dtype, out_spec.dtype, "output dtype"
+    )
 
     if self.out.mode == RoutingMode.REMOTE:
       # Ensure a single positive integer (31-bits) can house both
@@ -584,7 +572,7 @@ class RoutingGmmConfig:
   def _validate_quantized_out(
       self, out_spec: tensor_spec.ActivationSpec
   ) -> None:
-    """Validates quantized output dtype and stash overrides."""
+    """Validates quantized output dtype and quantization spec."""
     if self.spec.scatter is None:
       raise NotImplementedError("Quantized output needs a scatter.")
     if not isinstance(out_spec.quant, tensor_spec.LaneStridedQuantSpec):
@@ -594,16 +582,6 @@ class RoutingGmmConfig:
     if out_spec.dtype.itemsize != 1:
       raise ValueError(
           f"Quantized output requires a 1-byte dtype. Got {out_spec.dtype}."
-      )
-    if self.plan.num_stash_buffers != 2:
-      raise NotImplementedError(
-          "num_stash_buffers other than 2 is not supported yet. Got"
-          f" {self.plan.num_stash_buffers}."
-      )
-    if self.plan.stash_dtype != jnp.bfloat16.dtype:
-      raise NotImplementedError(
-          "stash_dtype other than bfloat16 is not supported yet. Got"
-          f" {self.plan.stash_dtype}."
       )
     if out_spec.quant.block_col_size != self.plan.tile_n:
       raise ValueError(
@@ -754,12 +732,6 @@ class RoutingGmmConfig:
           "prefetched_x=True requires LOCAL input routing in VMEM,"
           " smem_indices=True, and size_m > 0."
       )
-    if self.defer_out_to_stash:
-      if self.plan.num_stash_buffers is None or self.plan.num_stash_buffers < 2:
-        raise ValueError(
-            "num_stash_buffers must be larger than 2. Got"
-            f" {self.plan.num_stash_buffers}"
-        )
 
   @property
   def idx_window(self) -> IndexWindow:
@@ -810,11 +782,6 @@ class RoutingGmmConfig:
   def contiguous_fused_w(self) -> bool:
     """Whether fused gate and up weights are fetched as one `[K, 2*N]` block."""
     return self.spec.is_fused_act and self.num_n == 1 and self.num_k2 == 1
-
-  @property
-  def defer_out_to_stash(self) -> bool:
-    """Whether output VMEM writes are deferred to `out_stash` until copy-out."""
-    return self.out.spec.quant is not None
 
   @property
   def metadata_kernel_name(self) -> str:

@@ -89,18 +89,71 @@ def store_out(vmem_ref: hijax.TransformedRef, value: jax.Array) -> None:
   layout_util.store_large_to_compact(vmem_ref, value)
 
 
-def store_quant_out(
+def store_quant_out_scale(
     vmem_ref: hijax.TransformedRef,
-    value: jax.Array,
     scale: jax.Array,
+    *,
+    num_chunks: int,
 ) -> None:
-  """Stores quantized compact chunks and trailing f32 scales into VMEM."""
-  packed = pltpu.bitcast(value, jnp.uint32)
+  """Stores per-lane f32 quantization scales into the trailing scale chunk."""
   layout_util.store_compact_chunk(
-      vmem_ref, 0, packed.shape[0], pltpu.bitcast(scale, jnp.uint32)
+      vmem_ref, 0, num_chunks, pltpu.bitcast(scale, jnp.uint32)
   )
-  for chunk in range(packed.shape[0]):
-    layout_util.store_compact_chunk(vmem_ref, 0, chunk, packed[chunk])
+
+
+def store_quant_out_chunk(
+    vmem_ref: hijax.TransformedRef,
+    first_row: int,
+    chunk: int,
+    value: jax.Array,
+) -> None:
+  """Stores one quantized compact chunk starting at `first_row` into VMEM."""
+  layout_util.store_compact_chunk(
+      vmem_ref, first_row, chunk, pltpu.bitcast(value, jnp.uint32)
+  )
+
+
+def store_quant_out_even_chunk(
+    vmem_ref: hijax.TransformedRef,
+    chunk: int,
+    lo_q: jax.Array,
+    hi_q: jax.Array,
+) -> None:
+  """Repacks row-paired quantized 1-byte words into even and odd compact rows.
+
+  Args:
+    vmem_ref: Compact `[even_rows, stride, 4, lanes]` destination VMEM ref.
+    chunk: Logical chunk index within each compact row.
+    lo_q: Quantized bytes where word `k` holds `[c0[2k], c1[2k], c0[2k+1],
+      c1[2k+1]]`.
+    hi_q: Quantized bytes where word `k` holds `[c2[2k], c3[2k], c2[2k+1],
+      c3[2k+1]]`.
+  """
+  stride, _, lanes = map(int, vmem_ref.shape[1:])
+  lo_words = pltpu.bitcast(lo_q, jnp.uint32)
+  hi_words = pltpu.bitcast(hi_q, jnp.uint32)
+  words = vmem_ref.bitcast(jnp.uint32).reshape(-1, lanes)
+  words[chunk :: stride * 2] = pltpu.pack_elementwise(
+      [lo_words, hi_words], packed_dtype=jnp.uint16
+  )
+  words[chunk + stride :: stride * 2] = pltpu.pack_elementwise(
+      [
+          jnp.bitwise_right_shift(lo_words, 16),
+          jnp.bitwise_right_shift(hi_words, 16),
+      ],
+      packed_dtype=jnp.uint16,
+  )
+
+
+def interleave_u32_as_bf16(
+    scratch_ref: hijax.TransformedRef,
+    even: jax.Array,
+    odd: jax.Array,
+) -> jax.Array:
+  """Interleaves `even` and `odd` u32 rows in `scratch_ref` and loads bf16."""
+  scratch_ref[0::2] = even
+  scratch_ref[1::2] = odd
+  return pltpu.bitcast(scratch_ref[...], jnp.bfloat16)
 
 
 def load_weight(w_ref: data_ref.WeightRef[hijax.TransformedRef]) -> jax.Array:
@@ -201,56 +254,6 @@ def load_weight_global_scale(
       return layout_util.large_interleave_lane(g_gate, g_up)
     case _:
       raise TypeError(f"Unsupported weight ref: {type(w_ref)}")
-
-
-def store_quant_stash(
-    slot_ref: data_ref.QuantStashSlotRef,
-    value: jax.Array,
-    scale: jax.Array,
-    inv_scale: jax.Array,
-) -> None:
-  """Stashes `value` and its precomputed quantization scales in VMEM."""
-  rows, cols = value.shape
-  stash_dtype = slot_ref.stash.dtype
-  num_chunks, *chunk_shape = map(int, slot_ref.stash.shape)
-  total = num_chunks * layout_util.to_large_shape(chunk_shape)[1]
-  padded = jnp.pad(value, ((0, 0), (0, total - cols)))
-  chunks = jnp.split(padded, num_chunks, axis=-1)
-  for chunk, chunk_value in enumerate(chunks):
-    layout_util.store_large_to_compact(
-        slot_ref.stash.at[chunk, :rows], chunk_value
-    )
-  slot_ref.scale[:rows] = scale
-  packed_inv = pltpu.pack_elementwise(
-      [inv_scale, inv_scale], packed_dtype=stash_dtype
-  )
-  inv_u32_ref = slot_ref.inv_scale.bitcast(jnp.uint32)
-  for word in range(slot_ref.ratio):
-    inv_u32_ref[pl.ds(word, rows, stride=slot_ref.ratio)] = packed_inv
-
-
-def load_quant_stash_rows(
-    slot_ref: data_ref.QuantStashSlotRef,
-    *,
-    first_row: int,
-    num_rows: int,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-  """Loads `num_rows` stashed chunks, scales, and reciprocal scales."""
-  num_chunks = slot_ref.stash.shape[0]
-  lanes = slot_ref.scale.shape[-1]
-  stash_dtype = slot_ref.stash.dtype
-  stash_rows = pl.ds(slot_ref.ratio * first_row, slot_ref.ratio * num_rows)
-  out_packing = slot_ref.ratio * layout_util.get_packing(stash_dtype)
-  inv_rows = pl.ds(out_packing * first_row, out_packing * num_rows)
-  stash_u32_ref = slot_ref.stash.bitcast(jnp.uint32)
-
-  words = stash_u32_ref.reshape(num_chunks, -1, lanes)
-  stashed = pltpu.bitcast(words[:, stash_rows], stash_dtype)
-  return (
-      stashed,
-      slot_ref.scale[pl.ds(first_row, num_rows)],
-      slot_ref.inv_scale[inv_rows],
-  )
 
 
 def load_out_acc(acc_ref: hijax.TransformedRef, num_rows: int) -> jax.Array:
