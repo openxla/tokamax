@@ -38,6 +38,9 @@ def find_bounds(
 
   if arr is None:
     return None, None
+  if arr.size == 0:
+    empty = jnp.zeros((0,), dtype=jnp.int32)
+    return empty, empty
 
   bounds_start = (arr != jnp.roll(arr, shift=1, axis=-1)).astype(jnp.int32)
   bounds_end = (arr != jnp.roll(arr, shift=-1, axis=-1)).astype(jnp.int32)
@@ -824,8 +827,10 @@ def _process_mask(
   ) = zip(*all_shards_metadata)
 
   if return_dynamic_grid:
-    # Pad each slice to the largest number of active blocks in any shard.
-    max_size = max(num_active_blocks)
+    # Pad each slice to the largest number of active blocks in any shard,
+    # keeping >= 1 slot so Mosaic TPU scalar-prefetch operands are never
+    # 0-sized when every shard has 0 active blocks.
+    max_size = max(max(num_active_blocks), 1)
     pad_slice = lambda arr: np.pad(
         arr, (0, max_size - arr.shape[0]), mode='constant', constant_values=-1
     )

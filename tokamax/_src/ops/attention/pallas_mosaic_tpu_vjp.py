@@ -180,6 +180,9 @@ class PallasMosaicTpuFlashAttentionVjp(
           splash_fn_kwargs["dkv_mask_sparsity"],
           res,
           cotangents,
+          dkv_has_unvisited_kv_rows=splash_fn_kwargs[
+              "dkv_has_unvisited_kv_rows"
+          ],
       )
     mask_in_axes = 0 if len(splash_mask.shape) == 3 else None
     # vmap over batch dimension

@@ -1593,12 +1593,22 @@ def _refine_mask_info_with_segments(
     row_has_active_per_tile = jnp.broadcast_to(
         row_has_active[:, None], (num_rows, num_cols)
     ).reshape(m_size)
+    row_eq = None
     is_first_in_row = (idx % num_cols) == 0
     keep_empty = jnp.asarray(keep_empty_rows)
   else:
     rows = jnp.asarray(mask_info.active_rows, dtype=jnp.int32)
     cols = jnp.asarray(mask_info.active_cols, dtype=jnp.int32)
     m_size = rows.size
+    if m_size == 0:
+      empty_bounds = jnp.zeros((0,), dtype=jnp.int32)
+      return (
+          mask_info._replace(
+              num_active_blocks=jnp.zeros((1,), dtype=jnp.int32)
+          ),
+          empty_bounds,
+          empty_bounds,
+      )
     num_active = jnp.asarray(mask_info.num_active_blocks, dtype=jnp.int32)
     block_mask = (
         jnp.full((m_size,), 2, dtype=jnp.int8)
@@ -1633,13 +1643,42 @@ def _refine_mask_info_with_segments(
     )
     keep_empty = jnp.asarray(keep_empty_rows) & jnp.all(jnp.any(row_eq, axis=0))
 
-  # Every output row needs >= 1 scheduled step (with block_mask=0 if inactive)
-  # so `bounds_start`/`bounds_end` still zero-initialize and write that row.
-  keep = active | (
-      (is_dkv | keep_empty | jnp.any(active))
-      & ~row_has_active_per_tile
-      & is_first_in_row
-  )
+  # Forward keeps >= 1 step per output row so `bounds_start`/`bounds_end`
+  # zero-initialize and write every row (plus `keep_empty` when `sinks` or
+  # `save_residuals` are set). dKV omits empty KV rows and pads non-empty
+  # schedules with `num_rows >= 3` to >= 3 distinct KV rows for `alias_dkv`'s
+  # 2-deep DMA pipeline. Lookups avoid XLA gather.
+  if is_dkv:
+    if num_rows >= 3:
+      row_present = (
+          jnp.ones((num_rows,), dtype=bool)
+          if row_eq is None
+          else jnp.any(row_eq, axis=0)
+      )
+      num_active_rows = jnp.sum(row_has_active)
+      need_pad = jnp.maximum(0, 3 - num_active_rows)
+      pad_candidate = row_present & (~row_has_active)
+      empty_rank = jnp.cumsum(pad_candidate) - 1
+      row_needs_pad = (
+          pad_candidate & (num_active_rows > 0) & (empty_rank < need_pad)
+      )
+      if row_eq is None:
+        row_needs_pad_per_tile = jnp.broadcast_to(
+            row_needs_pad[:, None], (num_rows, num_cols)
+        ).reshape(m_size)
+      else:
+        row_needs_pad_per_tile = jnp.any(
+            row_eq & row_needs_pad[None, :], axis=1
+        )
+      keep = active | (row_needs_pad_per_tile & is_first_in_row)
+    else:
+      keep = active
+  else:
+    keep = active | (
+        (keep_empty | jnp.any(active))
+        & ~row_has_active_per_tile
+        & is_first_in_row
+    )
 
   block_mask = jnp.where(active, block_mask, 0).astype(block_mask.dtype)
   mask_next = (
@@ -2495,6 +2534,7 @@ def _splash_attention_forward_single(
         "fwd_mask_sparsity",
         "dkv_mask_sparsity",
         "local_band_skip",
+        "dkv_has_unvisited_kv_rows",
     ),
 )
 def _splash_attention_custom(
@@ -2513,6 +2553,7 @@ def _splash_attention_custom(
     fwd_mask_sparsity: float,
     dkv_mask_sparsity: float,
     local_band_skip: bool = False,
+    dkv_has_unvisited_kv_rows: bool = True,
     max_logit_value: jax.Array | None = None,
     prng_key: jax.Array | None = None,
     q_scales: jax.Array | None = None,
@@ -2534,7 +2575,8 @@ def _splash_attention_custom(
   # recomputed the backward MaskInfos in the backward function from the numpy
   # mask then we would not work with the MaskInfo slice relevant to the current
   # device.
-  del dkv_mask_info, q_dk, q_dk_scales, k_dq, k_dq_scales, v_dp, v_dp_scales
+  del dkv_mask_info, dkv_has_unvisited_kv_rows
+  del q_dk, q_dk_scales, k_dq, k_dq_scales, v_dp, v_dp_scales
 
   ret = _splash_attention_forward(
       fwd_mask_info,
@@ -2582,6 +2624,7 @@ def _splash_attention_fwd(
     fwd_mask_sparsity: float,
     dkv_mask_sparsity: float,
     local_band_skip: bool = False,
+    dkv_has_unvisited_kv_rows: bool = True,
     max_logit_value: jax.Array | None = None,
     prng_key: jax.Array | None = None,
     q_scales: jax.Array | None = None,
@@ -2594,6 +2637,7 @@ def _splash_attention_fwd(
     v_dp: jax.Array | None = None,
     v_dp_scales: jax.Array | None = None,
 ) -> tuple[base.SplashCustomReturnType, _QuantizedSplashResidualsType]:
+  del dkv_has_unvisited_kv_rows
 
   # TODO: add some higher order AD check that isn't save_residuals based.
   # if save_residuals:
@@ -3491,6 +3535,7 @@ def _splash_attention_bwd_dkv(
     mask_function: MaskFunctionType | None,
     config: SplashConfig,
     dkv_mask_sparsity: float,
+    dkv_has_unvisited_kv_rows: bool = True,
     prng_key: jax.Array | None = None,
     q_dk: jax.Array | None = None,
     k_dq: jax.Array | None = None,
@@ -3573,6 +3618,7 @@ def _splash_attention_bwd_dkv(
             mask_function=mask_function,
             config=config,
             dkv_mask_sparsity=dkv_mask_sparsity,
+            dkv_has_unvisited_kv_rows=dkv_has_unvisited_kv_rows,
             pallas_prng_key=prng_key,
             q_block_offset=qb0,
             total_q_steps=q_steps,
@@ -3615,6 +3661,7 @@ def _splash_attention_bwd_dkv(
       mask_function=mask_function,
       config=config,
       dkv_mask_sparsity=dkv_mask_sparsity,
+      dkv_has_unvisited_kv_rows=dkv_has_unvisited_kv_rows,
       pallas_prng_key=prng_key,
       q_dk=q_dk,
       k_dq=k_dq,
@@ -3647,6 +3694,7 @@ def _splash_attention_bwd_dkv_single(
     mask_function: MaskFunctionType | None,
     config: SplashConfig,
     dkv_mask_sparsity: float,
+    dkv_has_unvisited_kv_rows: bool = True,
     pallas_prng_key: jax.Array | None = None,
     q_block_offset: int = 0,
     total_q_steps: int | None = None,
@@ -4246,11 +4294,24 @@ def _splash_attention_bwd_dkv_single(
   else:
     dq_scratch = pltpu.VMEM((bq, head_dim_qk), jnp.float32)
 
+  has_unvisited_kv_rows = dynamic_grid and (
+      segment_ids is not None
+      or (
+          dkv_has_unvisited_kv_rows
+          and (
+              isinstance(mask_info.active_rows, jax.core.Tracer)
+              or isinstance(mask_info.num_active_blocks, jax.core.Tracer)
+              or mask_info_lib.dkv_has_unvisited_kv_rows(mask_info, kv_steps)
+          )
+      )
+  )
   if alias_dkv:
-    # in/out aliasing to accumulate within kv groups.
+    # in/out aliasing to accumulate within kv groups; zero-initialize when empty
+    # KV rows are omitted from the dynamic grid.
     in_specs += [dk_spec, dv_spec]
-    dk = lax.empty(k.shape, dtype=jnp.float32)
-    dv = lax.empty(v.shape, dtype=jnp.float32)
+    alloc = jnp.zeros if has_unvisited_kv_rows else lax.empty
+    dk = alloc(k.shape, dtype=jnp.float32)
+    dv = alloc(v.shape, dtype=jnp.float32)
     # Keep gradients in fp32 when accumulating over head groups.
     dk_type = dv_type = jnp.float32
   else:
@@ -4491,6 +4552,10 @@ def _splash_attention_bwd_dkv_single(
     if is_mqa:
       dk = jnp.squeeze(dk, axis=0)
       dv = jnp.squeeze(dv, axis=0)
+  if has_unvisited_kv_rows and not alias_dkv:
+    dk, dv = mask_info_lib.zero_unvisited_dkv_rows(
+        mask_info, kv_steps, bkv, dk, dv
+    )
   dq = dq.astype(_unquantized_dtype(q))
   if not keep_dkv_fp32:
     dk = dk.astype(_unquantized_dtype(k))
@@ -4508,6 +4573,8 @@ def _splash_attention_bwd(
     dkv_mask_sparsity: float,
     res: base.SplashResidualsType | _QuantizedSplashResidualsType,
     grads: jax.Array | tuple[jax.Array, dict[str, jax.Array]],
+    *,
+    dkv_has_unvisited_kv_rows: bool = True,
 ) -> tuple[
     MaskInfo | None,  # fwd_mask_info
     MaskInfo | None,  # dvk_mask_info
@@ -4627,6 +4694,7 @@ def _splash_attention_bwd(
       mask_function=mask_function,
       config=config,
       dkv_mask_sparsity=dkv_mask_sparsity,
+      dkv_has_unvisited_kv_rows=dkv_has_unvisited_kv_rows,
       prng_key=prng_key,
       q_dk=q_dk,
       k_dq=k_dq,
@@ -4682,6 +4750,7 @@ def _splash_attention_custom_bwd(
     fwd_mask_sparsity: float,
     dkv_mask_sparsity: float,
     local_band_skip: bool,
+    dkv_has_unvisited_kv_rows: bool,
     res: base.SplashResidualsType | _QuantizedSplashResidualsType,
     grads: jax.Array | tuple[jax.Array, dict[str, jax.Array]],
 ):
@@ -4696,6 +4765,7 @@ def _splash_attention_custom_bwd(
       dkv_mask_sparsity,
       res,
       grads,
+      dkv_has_unvisited_kv_rows=dkv_has_unvisited_kv_rows,
   )
 
 
@@ -4715,6 +4785,7 @@ _splash_attention_custom.defvjp(
         "fwd_mask_sparsity",
         "dkv_mask_sparsity",
         "local_band_skip",
+        "dkv_has_unvisited_kv_rows",
     ],
 )
 def _splash_attention(
@@ -4735,6 +4806,7 @@ def _splash_attention(
     fwd_mask_sparsity: float,
     dkv_mask_sparsity: float,
     local_band_skip: bool = False,
+    dkv_has_unvisited_kv_rows: bool = True,
     prng_key: jax.Array | None = None,
     q_scales: jax.Array | None = None,
     k_scales: jax.Array | None = None,
@@ -4763,6 +4835,7 @@ def _splash_attention(
       fwd_mask_sparsity=fwd_mask_sparsity,
       dkv_mask_sparsity=dkv_mask_sparsity,
       local_band_skip=local_band_skip,
+      dkv_has_unvisited_kv_rows=dkv_has_unvisited_kv_rows,
       prng_key=prng_key,
       q_scales=q_scales,
       k_scales=k_scales,
@@ -4943,10 +5016,16 @@ def _make_splash_attention(
       mask,
       (config.block_q, config.block_kv),
   )
-  fwd_mask_sparsity = float(np.mean(fwd_mask_info.block_mask != 0))
+  if fwd_mask_info.block_mask is None:
+    fwd_mask_sparsity = 1.0
+  elif fwd_mask_info.block_mask.size == 0:
+    fwd_mask_sparsity = 0.0
+  else:
+    fwd_mask_sparsity = float(np.mean(fwd_mask_info.block_mask > 0))
   fwd_mask_info = tree_util.tree_map(jnp.array, fwd_mask_info)
 
   dkv_mask_info = None
+  dkv_has_unvisited_kv_rows = True
   if config.has_backward_blocks:
     bq_dkv, bkv_dkv = config.block_q_dkv, config.block_kv_dkv
     dkv_mask_info, mask_function_dkv = process_fn(
@@ -4954,18 +5033,28 @@ def _make_splash_attention(
         (bq_dkv, bkv_dkv),
         is_dkv=True,
         return_dynamic_grid=config.dq_reduction_steps in (1, 3),
+        omit_empty_dkv_rows=True,
     )
-    assert bq_dkv is not None
+    assert bq_dkv is not None and bkv_dkv is not None
     q_blocks_per_shard = mask.shape[0] // q_seq_shards // bq_dkv
+    kv_blocks_per_shard = mask.shape[1] // bkv_dkv
     config = dataclasses.replace(
         config,
         dkv_q_blocks_are_contiguous=mask_info_lib.dkv_q_blocks_are_contiguous(
             dkv_mask_info, q_blocks_per_shard
         ),
     )
+    dkv_has_unvisited_kv_rows = mask_info_lib.dkv_has_unvisited_kv_rows(
+        dkv_mask_info, kv_blocks_per_shard
+    )
     assert (mask_function_fwd is None) == (mask_function_dkv is None)
 
-    dkv_mask_sparsity = float(np.mean(dkv_mask_info.block_mask != 0))
+    if dkv_mask_info.block_mask is None:
+      dkv_mask_sparsity = 1.0
+    elif dkv_mask_info.block_mask.size == 0:
+      dkv_mask_sparsity = 0.0
+    else:
+      dkv_mask_sparsity = float(np.mean(dkv_mask_info.block_mask > 0))
     dkv_mask_info = tree_util.tree_map(jnp.array, dkv_mask_info)
   else:
     dkv_mask_sparsity = 1.0
@@ -4981,6 +5070,7 @@ def _make_splash_attention(
       fwd_mask_sparsity=fwd_mask_sparsity,
       dkv_mask_sparsity=dkv_mask_sparsity,
       local_band_skip=local_band_skip,
+      dkv_has_unvisited_kv_rows=dkv_has_unvisited_kv_rows,
   )
 
 
@@ -5042,7 +5132,10 @@ def _make_dynamic_splash_attention(
     dkv_mask_info = None
     if config.has_backward_blocks:
       dkv_mask_info = process_mask_fn(
-          mask, (config.block_q_dkv, config.block_kv_dkv), is_dkv=True  # pyrefly: ignore[bad-argument-type]
+          mask,
+          (config.block_q_dkv, config.block_kv_dkv),  # pyrefly: ignore[bad-argument-type]
+          is_dkv=True,
+          omit_empty_dkv_rows=True,
       )
 
     return fwd_mask_info, dkv_mask_info
@@ -5055,6 +5148,7 @@ def _make_dynamic_splash_attention(
       mask_function=None,
       fwd_mask_sparsity=1.0,
       dkv_mask_sparsity=1.0,
+      dkv_has_unvisited_kv_rows=True,
   )
 
   # If the input mask is replicated we don't need to call shard_map.
