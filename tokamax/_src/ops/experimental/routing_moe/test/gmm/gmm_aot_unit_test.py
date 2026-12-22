@@ -994,13 +994,25 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
     self._assert_metadata_vmem(modules, cfg, meta_inst)
 
   @parameterized.named_parameters(
-      dict(testcase_name="live_group_walk", live_group_walk=True),
-      dict(testcase_name="sorted_walk", live_group_walk=False),
+      dict(
+          testcase_name="live_group_walk",
+          case=helper_cases.DECODE_16,
+          live_group_walk=True,
+      ),
+      dict(
+          testcase_name="sorted_walk",
+          case=helper_cases.DECODE_16,
+          live_group_walk=False,
+      ),
+      dict(
+          testcase_name="sorted_walk_ep",
+          case=helper_cases.DECODE_1_EP8,
+          live_group_walk=False,
+      ),
   )
   def test_metadata_helper_stays_in_smem_without_hbm_copy(
-      self, live_group_walk: bool
+      self, case: helper_cases.Case, live_group_walk: bool
   ):
-    case = helper_cases.DECODE_16
     helper_util.skip_unless_supported(
         self, min_devices=case.sharding.ep, topology="tpu7x=2x2x1", case=case
     )
