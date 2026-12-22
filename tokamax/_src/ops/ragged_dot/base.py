@@ -135,7 +135,7 @@ class GroupSizes:
   @classmethod
   def __get_pydantic_core_schema__(cls, source, handler):
     del handler  # Unused.
-    assert source is cls
+    assert issubclass(source, cls)
 
     def serialize(x: GroupSizes):
       if isinstance(x.repr_value_or_total_size, int):
@@ -143,14 +143,16 @@ class GroupSizes:
         return dict(num_groups=x.value.size, total_size=total_size)
       return x.representative_value
 
-    validate_ints = lambda x: cls(jax.ShapeDtypeStruct([len(x)], jnp.int32), x)
+    validate_ints = lambda x: source(
+        jax.ShapeDtypeStruct([len(x)], jnp.int32), x
+    )
     from_ints_schema = cs.chain_schema([
         cs.tuple_schema([cs.int_schema()], variadic_item_index=0),
         cs.no_info_plain_validator_function(validate_ints),
     ])
 
     def validate_dict(x: dict[str, int]) -> GroupSizes:
-      return cls(
+      return source(
           jax.ShapeDtypeStruct([x["num_groups"]], jnp.int32), x["total_size"]
       )
 
@@ -159,7 +161,7 @@ class GroupSizes:
         cs.no_info_plain_validator_function(validate_dict),
     ])
 
-    instance_schema = cs.is_instance_schema(cls)
+    instance_schema = cs.is_instance_schema(source)
     return cs.json_or_python_schema(
         json_schema=cs.union_schema([from_ints_schema, from_dict_schema]),
         python_schema=cs.union_schema(
@@ -351,7 +353,7 @@ def vjp(
     lhs: jax.Array | AsQArray,
     rhs: jax.Array | AsQArray,
     *,
-    group_sizes: jax.Array,
+    group_sizes: jax.Array | GroupSizes,
     ragged_dot_dimension_numbers: jax.lax.RaggedDotDimensionNumbers,
     precision: CanonicalPrecision,
     preferred_element_type: jnp.dtype | None,
@@ -375,6 +377,11 @@ def vjp(
     raise NotImplementedError(
         "group_offset and fuse_gateup_activation"
         " are not supported on the ragged_dot backward path for now."
+    )
+
+  if isinstance(group_sizes, GroupSizes):
+    group_sizes = GroupSizes(
+        group_sizes.value, group_sizes.repr_value_or_total_size
     )
 
   if activation is not None:

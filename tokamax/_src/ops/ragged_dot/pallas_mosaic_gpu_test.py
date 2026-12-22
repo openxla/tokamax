@@ -13,7 +13,10 @@
 # limitations under the License.
 # ==============================================================================
 
+import contextlib
+import contextvars
 import math
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -24,6 +27,7 @@ import numpy as np
 import qwix
 from tokamax._src import gpu_utils
 from tokamax._src import quantization
+from tokamax._src.ops.ragged_dot import base
 from tokamax._src.ops.ragged_dot import pallas_mosaic_gpu
 from tokamax._src.ops.ragged_dot import pallas_mosaic_gpu_common as common
 from tokamax._src.ops.ragged_dot import test_base
@@ -226,6 +230,237 @@ class PallasMosaicGpuRaggedDotTest(test_base.RaggedDotTestBase):
   @parameterized.parameters(True, False)
   def test_nested_vmap(self, collective):
     self._check_vmap((2, 2), (0, 0, 0), collective)
+
+  def test_precomputed_group_info_survives_deferred_lowering(self):
+    if gpu_utils.is_sm100():
+      config = pallas_mosaic_gpu.Config(
+          block_m=64,
+          block_n=128,
+          block_k=128,
+          num_stages=2,
+          split_k=1,
+          collective=False,
+      )
+    elif gpu_utils.is_sm90():
+      config = _CONFIG
+    else:
+      self.skipTest("Test covers SM90/SM100 Mosaic GPU kernels.")
+
+    num_groups, m, k, n = 4, 256, 256, 256
+    tile = config.block_m * (2 if config.collective else 1)
+    tid_size = math.ceil(m / tile) + num_groups - 1
+    kx, kw = jax.random.split(jax.random.key(0))
+    lhs = jax.random.normal(kx, (m, k), dtype=jnp.bfloat16)
+    rhs = jax.random.normal(kw, (num_groups, k, n), dtype=jnp.bfloat16)
+    group_sizes = jnp.array([64, 64, 64, 64], dtype=jnp.int32)
+    op = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(config=config)
+
+    expected = test_base.ref(lhs, rhs, group_sizes)
+
+    # 1. Explicit PallasMosaicGpuGroupSizes preserves cache key and skips
+    # GroupInfo.create_aligned during deferred lowering.
+    pre_gi = common.GroupInfo.create_aligned(group_sizes, tile, tid_size, 8)
+    entry = common.PrecomputedGroupInfo(
+        pre_gi, tile=tile, tid_size=tid_size, align_tile=8
+    )
+    pgs = common.PallasMosaicGpuGroupSizes(
+        group_sizes, m, precomputed_group_info=(entry,)
+    )
+    self.assertEqual(
+        op.bind(lhs, rhs, group_sizes=pgs).autotuning_cache_key,
+        op.bind(
+            lhs, rhs, group_sizes=base.GroupSizes(group_sizes, m)
+        ).autotuning_cache_key,
+    )
+
+    @jax.jit
+    def run_explicit(a, b, gs):
+      return op(a, b, group_sizes=gs)
+
+    with mock.patch.object(
+        common.GroupInfo,
+        "create_aligned",
+        side_effect=AssertionError("create_aligned should not be called"),
+    ):
+      out_explicit = run_explicit(lhs, rhs, pgs).block_until_ready()
+    chex.assert_trees_all_close(out_explicit, expected, atol=0.05, rtol=0.01)
+
+    # 2. GroupInfo.get_precomputed hook captures tracers during bind() before
+    # a caller context manager exits prior to deferred lowering.
+    active: contextvars.ContextVar[tuple[common.PrecomputedGroupInfo, ...]] = (
+        contextvars.ContextVar("test_precomputed_gi", default=())
+    )
+
+    @contextlib.contextmanager
+    def _use(entries):
+      tok = active.set(entries)
+      try:
+        yield
+      finally:
+        active.reset(tok)
+
+    @jax.jit
+    def run_via_hook(a, b, gs, gi_fields):
+      gi = common.GroupInfo(*gi_fields)
+      pre = common.PrecomputedGroupInfo(
+          gi, tile=tile, tid_size=tid_size, align_tile=8
+      )
+      with _use((pre,)):
+        return op(a, b, group_sizes=gs)
+
+    with (
+        mock.patch.object(
+            common.GroupInfo,
+            "get_precomputed",
+            classmethod(lambda cls, gs: active.get()),
+        ),
+        mock.patch.object(
+            common.GroupInfo,
+            "create_aligned",
+            side_effect=AssertionError("create_aligned should not be called"),
+        ),
+    ):
+      out_hook = run_via_hook(
+          lhs, rhs, group_sizes, (
+              pre_gi.group_id,
+              pre_gi.block_start,
+              pre_gi.actual_start,
+              pre_gi.actual_end,
+              pre_gi.start_within_block,
+              pre_gi.actual_size,
+          )
+      ).block_until_ready()
+    chex.assert_trees_all_close(out_hook, expected, atol=0.05, rtol=0.01)
+
+    # 3. Contracting-dimension ragged dots (e.g. drhs backward) must not attach
+    # unused precomputed GroupInfo operands during bind().
+    with mock.patch.object(
+        common.GroupInfo,
+        "get_precomputed",
+        side_effect=AssertionError("get_precomputed should not be called"),
+    ):
+      contracting_ba = op.bind(
+          lhs,
+          lhs,
+          group_sizes=base.GroupSizes(group_sizes, m),
+          ragged_dot_dimension_numbers=base.RAGGED_CONTRACTING_DOT_DIM_NUMS,
+      )
+    self.assertIs(
+        type(contracting_ba.arguments["group_sizes"]), base.GroupSizes
+    )
+
+    # 4. With config=None, _abstract_eval traces with heuristics while deferred
+    # lowering uses the cached autotuned config; differing tiles must not log a
+    # mismatch warning or recompute GroupInfo during deferred lowering.
+    heuristics_config = pallas_mosaic_gpu.Config(
+        block_m=128 if config.block_m == 64 else 64,
+        block_n=config.block_n,
+        block_k=config.block_k,
+        num_stages=config.num_stages,
+        split_k=config.split_k,
+        collective=config.collective,
+    )
+    op_auto = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot()
+    orig_create_aligned = common.GroupInfo.create_aligned
+    seen_tiles: list[int] = []
+
+    def tracking_create_aligned(
+        cls, group_sizes, tile, tid_size, align_tile=8
+    ):
+      del cls
+      seen_tiles.append(tile)
+      return orig_create_aligned(
+          group_sizes=group_sizes,
+          tile=tile,
+          tid_size=tid_size,
+          align_tile=align_tile,
+      )
+
+    class _FakeAutotuningData:
+
+      def items(self):
+        return [(config, None)]
+
+      @property
+      def fastest_config(self):
+        return config
+
+    @jax.jit
+    def run_cached_auto(a, b, gs):
+      return op_auto(a, b, group_sizes=gs)
+
+    bound_args_cls = type(op_auto.bind(lhs, rhs, group_sizes=pgs))
+    with (
+        mock.patch.object(
+            pallas_mosaic_gpu.PallasMosaicGpuRaggedDot,
+            "_get_heuristics_config",
+            return_value=heuristics_config,
+        ),
+        mock.patch.object(
+            bound_args_cls,
+            "cached_autotuning_data",
+            new_callable=mock.PropertyMock,
+            return_value=_FakeAutotuningData(),
+        ),
+        mock.patch.object(
+            common.GroupInfo,
+            "create_aligned",
+            classmethod(tracking_create_aligned),
+        ),
+        mock.patch.object(common.logging, "warning") as mock_warn,
+    ):
+      out_auto = run_cached_auto(lhs, rhs, pgs).block_until_ready()
+    chex.assert_trees_all_close(out_auto, expected, atol=0.05, rtol=0.01)
+    mock_warn.assert_not_called()
+    self.assertNotIn(tile, seen_tiles)
+
+    # 5. With config=None and pdl_weight_prefetch=True, _abstract_eval must
+    # still enforce sm100_quant_x8 eligibility (e.g. reject BF16) and only
+    # bypass the blocks check when precomputed entries supply valid blocks.
+    op_pdl = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(
+        pdl_weight_prefetch=True
+    )
+    entry_with_blocks = common.PrecomputedGroupInfo(
+        common.GroupInfo(
+            pre_gi.group_id,
+            pre_gi.block_start,
+            pre_gi.actual_start,
+            pre_gi.actual_end,
+            pre_gi.start_within_block,
+            pre_gi.actual_size,
+            precomputed_num_non_empty_blocks=jnp.array([4], dtype=jnp.int32),
+        ),
+        tile=tile,
+        tid_size=tid_size,
+        align_tile=8,
+    )
+    pgs_with_blocks = common.PallasMosaicGpuGroupSizes(
+        group_sizes, m, precomputed_group_info=(entry_with_blocks,)
+    )
+    with self.assertRaisesRegex(NotImplementedError, "pdl_weight_prefetch"):
+      jax.eval_shape(
+          lambda a, b, gs: op_pdl(a, b, group_sizes=gs),
+          lhs,
+          rhs,
+          pgs_with_blocks,
+      )
+
+    if gpu_utils.is_sm100():
+      a_q = qwix.quantize(lhs, jnp.float8_e4m3fn, tiled_axes={0: 1, 1: 256})
+      b_q = qwix.quantize(
+          rhs, jnp.int4, tiled_axes={0: 1, 1: 256, 2: 1}
+      )
+      with self.assertRaisesRegex(NotImplementedError, "group info"):
+        jax.eval_shape(
+            lambda a, b, gs: op_pdl(a, b, group_sizes=gs), a_q, b_q, pgs
+        )
+      out_shape = jax.eval_shape(
+          lambda a, b, gs: op_pdl(a, b, group_sizes=gs),
+          a_q,
+          b_q,
+          pgs_with_blocks,
+      )
+      self.assertEqual(out_shape.shape, (m, n))
 
 
 if __name__ == "__main__":

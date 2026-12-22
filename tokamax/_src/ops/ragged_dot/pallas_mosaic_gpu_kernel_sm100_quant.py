@@ -14,6 +14,7 @@
 # ==============================================================================
 """Ragged dot Pallas-Mosaic-GPU Quantized Kernel (Blackwell)."""
 
+from collections.abc import Sequence
 from typing import Any
 import jax
 from jax import lax
@@ -93,6 +94,8 @@ def ragged_dot_gpu_quant_blackwell_kernel(
     out_dtype: jax.typing.DTypeLike,
     config: common.Config,
     activation: base.ActivationFunction | None = None,
+    *,
+    precomputed_group_info: Sequence[common.PrecomputedGroupInfo] = (),
 ) -> Float[Array, "M N"]:
   """Pallas kernel for bf16 x int4/int8 ragged dot."""
   assert rhs.zero_point is None
@@ -158,8 +161,12 @@ def ragged_dot_gpu_quant_blackwell_kernel(
   m_iters = pl.cdiv(m, block_m) + num_groups - 1
   n_iters = pl.cdiv(n, block_n)
   align_tile = 8
-  group_info = common.GroupInfo.create_aligned(
-      group_sizes, block_m, m_iters, align_tile
+  group_info = common.resolve_group_info(
+      group_sizes,
+      block_m,
+      m_iters,
+      align_tile,
+      precomputed=precomputed_group_info,
   )
 
   main_wg = 0

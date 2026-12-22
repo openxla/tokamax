@@ -14,6 +14,7 @@
 # ==============================================================================
 """Ragged dot Pallas-Mosaic-GPU Quantized Kernel (Blackwell)."""
 
+from collections.abc import Sequence
 import dataclasses
 import functools
 from absl import logging
@@ -249,6 +250,7 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
     *,
     int4_to_fp8_offline_permute: bool = False,
     pdl_weight_prefetch: bool = False,
+    precomputed_group_info: Sequence[common.PrecomputedGroupInfo] = (),
 ) -> Float[Array, "M N"] | qwix.QArray:
   """Returns the Pallas kernel for fp8xint4 ragged dot.
 
@@ -467,11 +469,12 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
 
   n_iters = pl.cdiv(n, cluster_block_n)
   align_tile = 8
-  group_info = common.GroupInfo.create_aligned(
+  group_info = common.resolve_group_info(
       group_sizes,
       cluster_block_m,
       pl.cdiv(m, cluster_block_m) + num_groups - 1,
       align_tile,
+      precomputed=precomputed_group_info,
   )
   if pdl_weight_prefetch and group_info.cached_num_non_empty_blocks is None:
     # Group info is read before the wait as well. It is known to be complete by

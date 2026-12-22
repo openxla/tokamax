@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 """Ragged dot Pallas-Mosaic-GPU Non-Quantized Kernel."""
+from collections.abc import Sequence
 import functools
 
 import jax
@@ -40,6 +41,8 @@ def ragged_dot_kernel(
     out_dtype: jnp.dtype,
     config: common.Config,
     activation: base.ActivationFunction | None = None,
+    *,
+    precomputed_group_info: Sequence[common.PrecomputedGroupInfo] = (),
 ) -> Float[Array, "M N"]:
   """Pallas kernel for ragged dot with non-quantized inputs."""
   common.check_bf16xbf16_or_f16xf16(lhs, rhs)
@@ -141,8 +144,12 @@ def ragged_dot_kernel(
       loop_info = plgpu.NDLoopInfo((mni,), local_index=0, num_local_steps=1)
       mn_loop_body(0, m_iters, loop_info)
 
-  group_info = common.GroupInfo.create_aligned(
-      group_sizes, block_m, m_iters, align_tile
+  group_info = common.resolve_group_info(
+      group_sizes,
+      block_m,
+      m_iters,
+      align_tile,
+      precomputed=precomputed_group_info,
   )
 
   if config.persistent:

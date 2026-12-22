@@ -15,18 +15,22 @@
 
 """Common Pallas Mosaic GPU utilities."""
 
+from collections.abc import Sequence
 import dataclasses
 import enum
-from typing import Annotated, Any, Literal, TYPE_CHECKING
+from typing import Annotated, Any, Literal, Self, TYPE_CHECKING
 
+from absl import logging
 import jax
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend import backend
 import jax.numpy as jnp
+import numpy as np
 import pydantic
 from tokamax._src import mosaic_gpu as mgpu_lib
+from tokamax._src.ops.ragged_dot import base
 
 SMEM_CAPACITY_MAP = {
     "sm_120": (100 - 1) * 1024,
@@ -79,6 +83,49 @@ class Config:
     return None if v is None else jnp.dtype(v).name
 
 
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
+class PrecomputedGroupInfo:
+  """Precomputed `GroupInfo` paired with its tiling geometry."""
+
+  group_info: "GroupInfo"
+  tile: int = dataclasses.field(metadata=dict(static=True))
+  tid_size: int = dataclasses.field(metadata=dict(static=True))
+  align_tile: int = dataclasses.field(default=8, metadata=dict(static=True))
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, slots=True, init=False, eq=False)
+class PallasMosaicGpuGroupSizes(base.GroupSizes):
+  """`GroupSizes` carrying optional precomputed Mosaic GPU `GroupInfo`."""
+
+  precomputed_group_info: tuple[PrecomputedGroupInfo, ...] = ()
+
+  def __init__(
+      self,
+      value: jax.Array | np.ndarray | jax.ShapeDtypeStruct,
+      repr_value_or_total_size: Sequence[int] | int,
+      precomputed_group_info: Sequence[PrecomputedGroupInfo] = (),
+  ):
+    # When `base.GroupSizes.__init__` synthesizes representative group sizes for
+    # abstract `ShapeDtypeStruct`/`BatchedShapeDtype` inputs (such as online
+    # autotuning), drop precomputed tables so they neither mismatch the
+    # synthesized `value` nor get randomly initialized by the autotuner.
+    is_abstract_struct = not isinstance(
+        value, (jax.Array, np.ndarray, jax.core.ShapedArray)
+    )
+    # Explicit super() avoids CPython gh-90562 with slots=True on Python 3.12.
+    super(PallasMosaicGpuGroupSizes, self).__init__(
+        value, repr_value_or_total_size
+    )
+    object.__setattr__(
+        self,
+        "precomputed_group_info",
+        () if is_abstract_struct else tuple(precomputed_group_info),
+    )
+
+
+@jax.tree_util.register_pytree_node_class
 @dataclasses.dataclass(frozen=True)
 class GroupInfo:
   """Information regarding the group being processed in a block."""
@@ -106,6 +153,45 @@ class GroupInfo:
         precomputed_num_non_empty_blocks,
     )
 
+  def tree_flatten(self):
+    """Flattens fields and cached block count as PyTree leaves."""
+    # Include `_precomputed_num_non_empty_blocks` explicitly because
+    # `register_dataclass` skips `InitVar`s; avoid `dataclasses.astuple` because
+    # it deep-copies tracers.
+    children = (
+        self.group_id,
+        self.block_start,
+        self.actual_start,
+        self.actual_end,
+        self.start_within_block,
+        self.actual_size,
+        self._precomputed_num_non_empty_blocks,
+    )
+    return children, None
+
+  @classmethod
+  def tree_unflatten(cls, aux_data, children) -> Self:
+    """Reconstructs an instance from flattened PyTree leaves."""
+    del aux_data
+    (
+        group_id,
+        block_start,
+        actual_start,
+        actual_end,
+        start_within_block,
+        actual_size,
+        precomputed_num_non_empty_blocks,
+    ) = children
+    return cls(
+        group_id,
+        block_start,
+        actual_start,
+        actual_end,
+        start_within_block,
+        actual_size,
+        precomputed_num_non_empty_blocks=precomputed_num_non_empty_blocks,
+    )
+
   @property
   def cached_num_non_empty_blocks(self) -> jax.Array | None:
     return self._precomputed_num_non_empty_blocks
@@ -115,6 +201,14 @@ class GroupInfo:
     if self._precomputed_num_non_empty_blocks is not None:
       return self._precomputed_num_non_empty_blocks.reshape(())
     return (self.actual_size > 0).sum().astype(jnp.int32)
+
+  @classmethod
+  def get_precomputed(
+      cls, group_sizes: jax.Array
+  ) -> tuple[PrecomputedGroupInfo, ...]:
+    """Returns active precomputed `GroupInfo` entries matching `group_sizes`."""
+    del group_sizes
+    return ()
 
   @classmethod
   def create_aligned(
@@ -185,6 +279,57 @@ class GroupInfo:
         task_valid_starts - task_starts,
         task_valid_size,
     )
+
+
+def resolve_group_info(
+    group_sizes: jax.Array,
+    tile: int,
+    tid_size: int,
+    align_tile: int = 8,
+    precomputed: Sequence[PrecomputedGroupInfo] = (),
+) -> GroupInfo:
+  """Returns a matching precomputed `GroupInfo` or computes one."""
+  if precomputed:
+    for entry in precomputed:
+      gi = entry.group_info
+      cached_blocks = gi.cached_num_non_empty_blocks
+      if (
+          entry.tile == tile
+          and entry.tid_size == tid_size
+          and entry.align_tile == align_tile
+          and all(
+              arr.shape == (tid_size,)
+              for arr in (
+                  gi.group_id,
+                  gi.block_start,
+                  gi.actual_start,
+                  gi.actual_end,
+                  gi.start_within_block,
+                  gi.actual_size,
+              )
+          )
+          and (cached_blocks is None or cached_blocks.shape in ((), (1,)))
+      ):
+        return gi
+    active_geoms = ", ".join(
+        f"(tile={e.tile}, tid_size={e.tid_size}, align_tile={e.align_tile})"
+        for e in precomputed
+    )
+    logging.warning(
+        "Precomputed GroupInfo geometry mismatch: requested"
+        " (tile=%d, tid_size=%d, align_tile=%d), precomputed override(s) have"
+        " %s; falling back to computing GroupInfo.",
+        tile,
+        tid_size,
+        align_tile,
+        active_geoms,
+    )
+  return GroupInfo.create_aligned(
+      group_sizes=group_sizes,
+      tile=tile,
+      tid_size=tid_size,
+      align_tile=align_tile,
+  )
 
 
 def tiled_swizzled_smem(

@@ -14,6 +14,7 @@
 # ==============================================================================
 """Ragged dot Pallas-Mosaic-GPU Quantized Kernel."""
 
+from collections.abc import Sequence
 import functools
 
 import jax
@@ -50,6 +51,8 @@ def ragged_dot_quantized_kernel(
     out_dtype: jnp.dtype,
     config: common.Config,
     activation: base.ActivationFunction | None = None,
+    *,
+    precomputed_group_info: Sequence[common.PrecomputedGroupInfo] = (),
 ) -> Float[Array, "M N"]:
   """Returns the Pallas kernel for quantized ragged dot.
 
@@ -97,11 +100,12 @@ def ragged_dot_quantized_kernel(
     )
 
   align_tile = 8
-  group_info = common.GroupInfo.create_aligned(
+  group_info = common.resolve_group_info(
       group_sizes,
       config.block_m,
       pl.cdiv(m, config.block_m) + g - 1,
       align_tile,
+      precomputed=precomputed_group_info,
   )
   num_stages = min(config.num_stages, k // block_k)
 
