@@ -16,7 +16,7 @@
 
 import dataclasses
 from functools import partial  # pylint: disable=g-importing-member
-from typing import Any, cast, ClassVar, override
+from typing import Any, ClassVar, Literal, cast, override
 
 import jax
 import jax.numpy as jnp
@@ -106,8 +106,19 @@ class PallasMosaicGpuRaggedDot(base.RaggedDot[Config, None]):
   # `mosaic_gpu.apply_int4_to_fp8_offline_permute`. Only supported by the SM100
   # fp8 x int4 kernel.
   int4_to_fp8_offline_permute: bool = False
-  # See the SM100 x8 quantized kernel, the only one that supports it.
+  # See the SM100 x8 quantized kernel, the only one that supports these.
+  # When `pdl_launch_dependents=True`, the immediate successor must not read
+  # the output via `ld.global.nc` (it must be a PDL-safe custom kernel using
+  # coherent loads/TMA after `griddepcontrol.wait`, or set
+  # `xla.no_invariant_operands` / disable XLA PDL).
   pdl_weight_prefetch: bool = False
+  pdl_launch_dependents: bool = False
+  # Optional alternate tile config and `(pri_base, pri_wave, alt_base,
+  # alt_wave)` integer wave costs for in-kernel dual-tile dispatch (SM100 x8
+  # only; requires an explicit primary `config` and disables the shared
+  # single-tile on-disk autotuning cache).
+  alt_config: Config | None = None
+  alt_wave_costs_ns: tuple[int, int, int, int] | None = None
 
   def __post_init__(self):
     if self.vjp is None:
@@ -115,6 +126,11 @@ class PallasMosaicGpuRaggedDot(base.RaggedDot[Config, None]):
       fn = lambda *a, **kw: PallasMosaicGpuRaggedDot()(*a, **kw)  # pylint: disable=unnecessary-lambda
       vjp = partial(base.vjp, dlhs_ragged_dot=fn, drhs_ragged_dot=fn)
       object.__setattr__(self, "vjp", vjp)
+
+  @property
+  @override
+  def _use_on_disk_autotuning_cache(self) -> bool:
+    return self.alt_config is None and self.alt_wave_costs_ns is None
 
   @override
   def _fwd(
@@ -275,6 +291,42 @@ class PallasMosaicGpuRaggedDot(base.RaggedDot[Config, None]):
             " kernel."
         )
       fn = partial(fn, pdl_weight_prefetch=True)
+
+    if self.pdl_launch_dependents:
+      if (
+          getattr(fn, "func", fn)
+          is not sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel
+      ):
+        raise NotImplementedError(
+            "`pdl_launch_dependents` is only supported by the SM100 x8"
+            " quantized kernel."
+        )
+      if return_residuals and activation is not None:
+        raise NotImplementedError(
+            "`pdl_launch_dependents` is not supported with unfused"
+            " `activation` (`return_residuals=True`)."
+        )
+      fn = partial(fn, pdl_launch_dependents=True)
+
+    if self.alt_config is not None or self.alt_wave_costs_ns is not None:
+      if self.config is None:
+        raise ValueError(
+            "`alt_config` and `alt_wave_costs_ns` require an explicit"
+            " `config`."
+        )
+      if (
+          getattr(fn, "func", fn)
+          is not sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel
+      ):
+        raise NotImplementedError(
+            "`alt_config` and `alt_wave_costs_ns` are only supported by the"
+            " SM100 x8 quantized kernel."
+        )
+      fn = partial(
+          fn,
+          alt_config=self.alt_config,
+          alt_wave_costs_ns=self.alt_wave_costs_ns,
+      )
 
     dot_out = fn(
         lhs,  # pyrefly: ignore[bad-argument-type]
@@ -525,6 +577,9 @@ class PallasMosaicGpuRaggedDot(base.RaggedDot[Config, None]):
         split_m_choices: list[int],
         collective_choices: list[bool],
         post_scale_choices: list[bool],
+        wg_choices: tuple[
+            tuple[Literal[1, 2] | None, Literal[1, 2] | None], ...
+        ] = ((None, None),),
     ):
       epilogue_quant_qtype = None
       epilogue_quant_subchannel_size = None
@@ -541,34 +596,43 @@ class PallasMosaicGpuRaggedDot(base.RaggedDot[Config, None]):
               for grid_tile_width in grid_tile_width_choices:
                 for split_m in split_m_choices:
                   for collective in collective_choices:
+                    cluster_block_m = block_m * 2 if collective else block_m
                     for post_scale in post_scale_choices:
-                      configs.add(
-                          Config(
-                              block_m=block_m,
-                              block_n=128,
-                              block_k=block_k,
-                              num_stages=num_stages,
-                              split_k=1,
-                              persistent=False,
-                              collective=collective,
-                              post_scale=post_scale,
-                              grid_minor_dim=grid_minor_dim,
-                              grid_tile_width=grid_tile_width,
-                              split_m=split_m,
-                              epilogue_quant_qtype=epilogue_quant_qtype,
-                              epilogue_quant_subchannel_size=epilogue_quant_subchannel_size,
-                          )
-                      )
+                      for dequant_warpgroups, store_warpgroups in wg_choices:
+                        if store_warpgroups == 2 and (
+                            cluster_block_m % 16 != 0
+                            or epilogue_quant_qtype is not None
+                        ):
+                          continue
+                        configs.add(
+                            Config(
+                                block_m=block_m,
+                                block_n=128,
+                                block_k=block_k,
+                                num_stages=num_stages,
+                                split_k=1,
+                                persistent=False,
+                                collective=collective,
+                                post_scale=post_scale,
+                                grid_minor_dim=grid_minor_dim,
+                                grid_tile_width=grid_tile_width,
+                                split_m=split_m,
+                                epilogue_quant_qtype=epilogue_quant_qtype,
+                                epilogue_quant_subchannel_size=epilogue_quant_subchannel_size,
+                                dequant_warpgroups=dequant_warpgroups,
+                                store_warpgroups=store_warpgroups,
+                            )
+                        )
       return configs
 
     if _is_quantized_input(lhs):
-      if _input_qtype(lhs) in [jnp.int8, jnp.float8_e4m3fn]:
+      lhs_qtype = _input_qtype(lhs)
+      if lhs_qtype in [jnp.int8, jnp.float8_e4m3fn]:
         m = lhs.shape[0]
-        # Larger block_m improves utilization on large-M prefill shapes.
         quant_block_m_choices = (
             [16, 32, 48, 64]
-            if isinstance(m, int) and m >= 32768
-            else [8, 16, 32]
+            if isinstance(m, int) and m >= 8192
+            else [8, 16, 32, 48]
         )
         # Skip block_k values that do not divide the weight quantization tile.
         quant_block_k_choices = [
@@ -586,13 +650,15 @@ class PallasMosaicGpuRaggedDot(base.RaggedDot[Config, None]):
             split_m_choices=[1],
             collective_choices=[False, True],
             post_scale_choices=[False],
+            wg_choices=((1, None), (2, None), (1, 2)),
         )
-        # Keep cluster_block_m 64-aligned for TMA scale loads (excludes
-        # block_m=48 with collective=True).
+        # tcgen05_mma requires N (= block_m) aligned to 16 (2-CTA) / 8 (1-CTA)
+        # for fp8, and 2x that (32 / 16) for s32-accumulated int8.
+        align_scale = 2 if lhs_qtype == jnp.int8 else 1
         configs = {
             c
             for c in configs
-            if max(c.block_m * (2 if c.collective else 1), 64) % 64 == 0
+            if c.block_m % ((16 if c.collective else 8) * align_scale) == 0
         }
     else:
       # Configs for prefill
