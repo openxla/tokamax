@@ -15,6 +15,7 @@
 """Tokamax autotuning cache."""
 
 from importlib import resources
+import inspect
 import re
 from typing import Annotated
 from typing import Any, Final, Sequence
@@ -90,6 +91,15 @@ class AutotuningCache(dict[DeviceKind, DeviceAutotuningCache]):
     tokamax_files = resources.files("tokamax")
     out = {}
 
+    # Apply non-None defaults from `_fwd_signature` for keys omitted in legacy
+    # cache entries (e.g., `precision` before precision support was added) so
+    # loading does not depend on global JAX config like
+    # `jax_default_matmul_precision`.
+    fwd_defaults = {
+        name: p.default
+        for name, p in self.op._fwd_signature.parameters.items()  # pylint: disable=protected-access
+        if p.default is not inspect.Parameter.empty and p.default is not None
+    }
     for base_dir in self.cache_paths:
       if config_lib.ignore_autotuning_cache.value and base_dir == CACHE_PATH:
         logging.info("Ignoring autotuning cache.")
@@ -110,7 +120,7 @@ class AutotuningCache(dict[DeviceKind, DeviceAutotuningCache]):
         logging.exception("Failed to parse autotuning cache file: %s", path)
       else:
         out |= {
-            self.op.bind(**k).autotuning_cache_key: cache
+            self.op.bind(**{**fwd_defaults, **k}).autotuning_cache_key: cache
             for k, cache in data.items()
         }
     return out

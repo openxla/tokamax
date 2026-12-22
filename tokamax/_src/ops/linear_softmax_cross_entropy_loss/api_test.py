@@ -175,8 +175,8 @@ class ApiTest(parameterized.TestCase):
         jax.random.key(42), b_dim, h_dim, v_dim
     )
 
-    def failing_impl(x, labels, weights, *, reduction="sum"):
-      del x, labels, weights, reduction
+    def failing_impl(x, labels, weights, *, reduction="sum", precision=None):
+      del x, labels, weights, reduction, precision
       raise NotImplementedError("Not implemented on this hardware.")
 
     result = api.linear_softmax_cross_entropy_loss(
@@ -184,6 +184,82 @@ class ApiTest(parameterized.TestCase):
     )
     expected = api.linear_softmax_cross_entropy_loss(
         x_input, labels, weights, implementation="xla"
+    )
+    self.assertTrue(jnp.allclose(result, expected, atol=1e-4, rtol=1e-4))
+
+  @parameterized.product(
+      precision_and_tol=(
+          (jax.lax.Precision.DEFAULT, 3e-2),
+          (jax.lax.Precision.HIGH, 1e-3),
+          (jax.lax.Precision.HIGHEST, 1e-4),
+          (jax.lax.DotAlgorithmPreset.BF16_BF16_F32, 3e-2),
+          (jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3, 1e-3),
+          (jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X6, 1e-4),
+      ),
+      dtype=(jnp.bfloat16, jnp.float32),
+  )
+  def test_precision_matches_reference(self, precision_and_tol, dtype):
+    precision, f32_tol = precision_and_tol
+    x, labels, w = test_utils.generate_random_data(
+        jax.random.key(42), 1024, 512, 2048, dtype=dtype
+    )
+    fn = jax.jit(
+        jax.value_and_grad(
+            api.linear_softmax_cross_entropy_loss, argnums=(0, 2)
+        ),
+        static_argnames=["reduction", "precision", "implementation"],
+    )
+    if jax.default_backend() == "tpu":
+      opspecs = hlo_utils.get_opspecs(
+          fn.lower(x, labels, w, reduction="mean", precision=precision),
+          include_xla_kernels=False,
+      )
+      mosaic_tpu_impl = type(api.IMPLEMENTATIONS.get("mosaic_tpu"))
+      self.assertIsInstance(opspecs[0].op, mosaic_tpu_impl)
+    loss, (dx, dw) = fn(x, labels, w, reduction="mean", precision=precision)
+    ref_loss, (ref_dx, ref_dw) = fn(
+        x,
+        labels,
+        w,
+        reduction="mean",
+        precision=precision,
+        implementation="xla",
+    )
+    tol = f32_tol if dtype == jnp.float32 else 2e-2
+    loss_tol = f32_tol if dtype == jnp.float32 else 1e-3
+    self.assertTrue(jnp.allclose(loss, ref_loss, atol=loss_tol, rtol=loss_tol))
+    self.assertTrue(jnp.allclose(dx, ref_dx, atol=tol, rtol=tol))
+    self.assertTrue(jnp.allclose(dw, ref_dw, atol=tol, rtol=tol))
+
+  def test_invalid_precision_raises_value_error(self):
+    x, labels, w = test_utils.generate_random_data(
+        jax.random.key(42), 128, 64, 256
+    )
+    with self.assertRaisesRegex(
+        ValueError, "Unsupported enum value.*not_a_precision"
+    ):
+      api.linear_softmax_cross_entropy_loss(
+          x, labels, w, precision="not_a_precision", implementation="xla"
+      )
+
+  def test_unsupported_tpu_precision_falls_back_to_xla(self):
+    if jax.default_backend() != "tpu":
+      self.skipTest("TPU fallback test only runs on TPU.")
+    x, labels, w = test_utils.generate_random_data(
+        jax.random.key(42), 1024, 512, 2048
+    )
+    unsupported = (jax.lax.Precision.HIGH, jax.lax.Precision.DEFAULT)
+    with self.assertRaisesRegex(
+        NotImplementedError, "Mismatched operand precisions"
+    ):
+      api.linear_softmax_cross_entropy_loss(
+          x, labels, w, precision=unsupported, implementation="mosaic_tpu"
+      )
+    result = api.linear_softmax_cross_entropy_loss(
+        x, labels, w, precision=unsupported
+    )
+    expected = api.linear_softmax_cross_entropy_loss(
+        x, labels, w, precision=unsupported, implementation="xla"
     )
     self.assertTrue(jnp.allclose(result, expected, atol=1e-4, rtol=1e-4))
 

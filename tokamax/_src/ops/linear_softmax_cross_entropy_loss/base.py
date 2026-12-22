@@ -20,10 +20,19 @@ from typing import Any, ClassVar, Literal, override
 import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Integer, Real  # pylint: disable=g-importing-member,g-multiple-import
+from tokamax._src import precision as precision_lib
 from tokamax._src.ops import op
+
+type AbstractArray = jax.ShapeDtypeStruct | jax.core.ShapedArray
+CanonicalPrecision = precision_lib.CanonicalPrecision
+DEFAULT_PRECISION: CanonicalPrecision = (
+    jax.lax.Precision.DEFAULT,
+    jax.lax.Precision.DEFAULT,
+)
 
 # Residuals are (LSE,).
 type Residuals = tuple[Real[Array, "B"],]
+type AbstractResiduals = tuple[Real[Array | AbstractArray, "B"],]
 
 _DEFAULT_B_BLOCK_SIZE = 1024
 _DEFAULT_V_BLOCK_SIZE = 2048
@@ -62,6 +71,7 @@ def _linear_softmax_cross_entropy_loss_fwd_xla(
     w: Real[Array, "H V"],
     *,
     reduction: Literal["sum", "mean", "none"] = "sum",
+    precision: jax.lax.PrecisionLike = None,
     b_block_size: int = _DEFAULT_B_BLOCK_SIZE,
     v_block_size: int = _DEFAULT_V_BLOCK_SIZE,
 ) -> tuple[Real[Array, "*"], Real[Array, "B"]]:
@@ -86,7 +96,12 @@ def _linear_softmax_cross_entropy_loss_fwd_xla(
       lse_b, target_logit_b = carry
       v_start = j * v_chunk
       w_v = jax.lax.dynamic_slice_in_dim(w_padded, v_start, v_chunk, axis=1)
-      logits = jnp.dot(x_b, w_v, preferred_element_type=jnp.float32)
+      logits = jnp.dot(
+          x_b,
+          w_v,
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
 
       v_indices = v_start + jnp.arange(v_chunk)
       valid_v = v_indices < v_dim
@@ -125,6 +140,7 @@ def _linear_softmax_cross_entropy_loss_bwd_xla(
     w: Real[Array, "H V"],
     *,
     reduction: Literal["sum", "mean", "none"] = "sum",
+    precision: jax.lax.PrecisionLike = None,
     b_block_size: int = _DEFAULT_B_BLOCK_SIZE,
     v_block_size: int = _DEFAULT_V_BLOCK_SIZE,
 ) -> tuple[Real[Array, "B H"], Real[Array, "H V"]]:
@@ -150,7 +166,12 @@ def _linear_softmax_cross_entropy_loss_bwd_xla(
       dx_b, dw_acc = carry
       v_start = j * v_chunk
       w_v = jax.lax.dynamic_slice_in_dim(w_padded, v_start, v_chunk, axis=1)
-      logits = jnp.dot(x_b, w_v, preferred_element_type=jnp.float32)
+      logits = jnp.dot(
+          x_b,
+          w_v,
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
 
       v_indices = v_start + jnp.arange(v_chunk)
       valid_v = v_indices < v_dim
@@ -160,10 +181,24 @@ def _linear_softmax_cross_entropy_loss_bwd_xla(
           :, None
       ]
 
-      dx_b += s_bv @ w_v.T
+      dx_b += jnp.dot(
+          s_bv,
+          w_v.T,
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
       dw_v = jax.lax.dynamic_slice_in_dim(dw_acc, v_start, v_chunk, axis=1)
       dw_acc = jax.lax.dynamic_update_slice_in_dim(
-          dw_acc, dw_v + x_b.T @ s_bv, v_start, axis=1
+          dw_acc,
+          dw_v
+          + jnp.dot(
+              x_b.T,
+              s_bv,
+              precision=precision,
+              preferred_element_type=jnp.float32,
+          ),
+          v_start,
+          axis=1,
       )
       return dx_b, dw_acc
 
@@ -196,6 +231,26 @@ class LinearSoftmaxCrossEntropyLoss[C](
       )
 
   @override
+  def bind(
+      self,
+      x: Real[Array | AbstractArray, "B H"],
+      labels: Integer[Array | AbstractArray, "B"],
+      w: Real[Array | AbstractArray, "H V"],
+      *,
+      reduction: Literal["sum", "mean", "none"] = "sum",
+      precision: jax.lax.PrecisionLike = None,
+      return_residuals: bool = False,
+  ) -> op.BoundArguments:
+    return super().bind(
+        x=x,
+        labels=labels,
+        w=w,
+        reduction=reduction,
+        precision=precision_lib.canonicalize_precision(precision),
+        return_residuals=return_residuals,
+    )
+
+  @override
   def _fwd(
       self,
       x: Real[Array, "B H"],
@@ -203,12 +258,13 @@ class LinearSoftmaxCrossEntropyLoss[C](
       w: Real[Array, "H V"],
       *,
       reduction: Literal["sum", "mean", "none"] = "sum",
+      precision: CanonicalPrecision = DEFAULT_PRECISION,
       config: C,
       return_residuals: bool,
   ) -> tuple[jax.Array, Residuals | None]:
     del config
     loss, lse = _linear_softmax_cross_entropy_loss_fwd_xla(
-        x, labels, w, reduction=reduction
+        x, labels, w, reduction=reduction, precision=precision
     )
     return loss, (lse,) if return_residuals else None
 
@@ -218,6 +274,32 @@ class LinearSoftmaxCrossEntropyLossVjp[C](op.Op[Any, Any, None, C, None]):
   """Linear Softmax Cross-Entropy Loss VJP op using chunked XLA."""
 
   supports_symbolic_shapes: ClassVar[bool] = False
+
+  @override
+  def bind(
+      self,
+      residuals: AbstractResiduals,
+      out: Real[Array | AbstractArray, "*"],
+      dout: Real[Array | AbstractArray, "*"],
+      x: Real[Array | AbstractArray, "B H"],
+      labels: Integer[Array | AbstractArray, "B"],
+      w: Real[Array | AbstractArray, "H V"],
+      *,
+      reduction: Literal["sum", "mean", "none"] = "sum",
+      precision: jax.lax.PrecisionLike = None,
+      return_residuals: bool = False,
+  ) -> op.BoundArguments:
+    return super().bind(
+        residuals=residuals,
+        out=out,
+        dout=dout,
+        x=x,
+        labels=labels,
+        w=w,
+        reduction=reduction,
+        precision=precision_lib.canonicalize_precision(precision),
+        return_residuals=return_residuals,
+    )
 
   @override
   def _fwd(
@@ -230,6 +312,7 @@ class LinearSoftmaxCrossEntropyLossVjp[C](op.Op[Any, Any, None, C, None]):
       w: Real[Array, "H V"],
       *,
       reduction: Literal["sum", "mean", "none"] = "sum",
+      precision: CanonicalPrecision = DEFAULT_PRECISION,
       config: C,
       return_residuals: bool,
   ) -> tuple[tuple[jax.Array, jax.Array, jax.Array], None]:
@@ -242,6 +325,7 @@ class LinearSoftmaxCrossEntropyLossVjp[C](op.Op[Any, Any, None, C, None]):
         labels,
         w,
         reduction=reduction,
+        precision=precision,
     )
     labels_grad = jnp.zeros_like(labels)
     return (x_grad.astype(x.dtype), labels_grad, w_grad.astype(w.dtype)), None

@@ -106,6 +106,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
       w: Real[Array, "H V"],
       *,
       reduction: Literal["sum", "mean", "none"] = "sum",
+      precision: base.CanonicalPrecision = base.DEFAULT_PRECISION,
       config: Config,
       return_residuals: bool,
   ) -> tuple[jax.Array, base.Residuals | None]:
@@ -117,6 +118,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
         h_block_size=config.h_block_size,
         v_block_size=config.v_block_size,
         reduction=reduction,
+        precision=precision,
     )
     return loss, (lse,) if return_residuals else None
 
@@ -124,12 +126,13 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
   def _get_heuristics_config(self, ba: op.BoundArguments) -> Config:
     x = ba.arguments["x"]
     w = ba.arguments["w"]
+    precision = ba.arguments.get("precision")
 
     b_dim, h_dim = x.shape
     v_dim = w.shape[1]
 
     return kernel.get_heuristic_fwd_config(
-        b_dim, h_dim, v_dim, dtype=x.dtype, w_dtype=w.dtype
+        b_dim, h_dim, v_dim, dtype=x.dtype, w_dtype=w.dtype, precision=precision
     )
 
   @staticmethod
@@ -141,6 +144,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
       vmem_limit_bytes: int | None = None,
       *,
       w_dtype: jax.typing.DTypeLike | None = None,
+      precision: jax.lax.PrecisionLike = None,
   ) -> Config:
     return kernel.get_heuristic_fwd_config(
         b_dim,
@@ -149,6 +153,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
         dtype=dtype,
         vmem_limit_bytes=vmem_limit_bytes,
         w_dtype=w_dtype,
+        precision=precision,
     )
 
   @staticmethod
@@ -161,6 +166,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
       buffer_count: tuple[int, int] | int = (2, 2),
       *,
       w_dtype: jax.typing.DTypeLike | None = None,
+      precision: jax.lax.PrecisionLike = None,
   ) -> Config:
     return kernel.get_heuristic_bwd_config(
         b_dim,
@@ -170,12 +176,14 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
         vmem_limit_bytes=vmem_limit_bytes,
         buffer_count=buffer_count,
         w_dtype=w_dtype,
+        precision=precision,
     )
 
   @override
   def _get_autotuning_configs(self, ba: op.BoundArguments) -> set[Config]:
     x = ba.arguments["x"]
     w = ba.arguments["w"]
+    precision = ba.arguments.get("precision")
 
     b_dim, h_dim = x.shape
     v_dim = w.shape[1]
@@ -197,6 +205,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
               v_block_size,
               dtype=x.dtype,
               w_dtype=w.dtype,
+              precision=precision,
           )
           > vmem_limit_bytes
       ):
@@ -217,6 +226,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLoss(
               v_dim,
               dtype=x.dtype,
               w_dtype=w.dtype,
+              precision=precision,
           )
       )
     return configs
@@ -244,6 +254,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
       w: Real[Array, "H V"],
       *,
       reduction: Literal["sum", "mean", "none"] = "sum",
+      precision: base.CanonicalPrecision = base.DEFAULT_PRECISION,
       config: Config,
       return_residuals: bool,
   ) -> tuple[tuple[jax.Array, jax.Array, jax.Array], None]:
@@ -261,6 +272,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
             h_block_size=config.h_block_size,
             v_block_size=config.v_block_size,
             reduction=reduction,
+            precision=precision,
             buffer_count=config.buffer_count,
         )
     )
@@ -271,12 +283,13 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
   def _get_heuristics_config(self, ba: op.BoundArguments) -> Config:
     x = ba.arguments["x"]
     w = ba.arguments["w"]
+    precision = ba.arguments.get("precision")
 
     b_dim, h_dim = x.shape
     v_dim = w.shape[1]
 
     return kernel.get_heuristic_bwd_config(
-        b_dim, h_dim, v_dim, dtype=x.dtype, w_dtype=w.dtype
+        b_dim, h_dim, v_dim, dtype=x.dtype, w_dtype=w.dtype, precision=precision
     )
 
   @staticmethod
@@ -289,6 +302,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
       buffer_count: tuple[int, int] | int = (2, 2),
       *,
       w_dtype: jax.typing.DTypeLike | None = None,
+      precision: jax.lax.PrecisionLike = None,
   ) -> Config:
     return kernel.get_heuristic_bwd_config(
         b_dim,
@@ -298,12 +312,14 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
         vmem_limit_bytes=vmem_limit_bytes,
         buffer_count=buffer_count,
         w_dtype=w_dtype,
+        precision=precision,
     )
 
   @override
   def _get_autotuning_configs(self, ba: op.BoundArguments) -> set[Config]:
     x = ba.arguments["x"]
     w = ba.arguments["w"]
+    precision = ba.arguments.get("precision")
 
     b_dim, h_dim = x.shape
     v_dim = w.shape[1]
@@ -350,6 +366,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
               single_w_h1=kernel._is_single_w_h1(  # pylint: disable=protected-access
                   h_dim, h_block_size, tpu_info.generation
               ),
+              precision=precision,
           )
           > vmem_limit_bytes
       ):
@@ -372,6 +389,7 @@ class PallasMosaicTpuLinearSoftmaxCrossEntropyLossVjp(
               dtype=x.dtype,
               w_dtype=w.dtype,
               buffer_count=(2, 2),
+              precision=precision,
           )
       )
     return configs
