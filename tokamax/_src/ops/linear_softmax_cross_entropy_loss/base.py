@@ -20,10 +20,22 @@ from typing import Any, ClassVar, Literal, override
 import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Integer, Real  # pylint: disable=g-importing-member,g-multiple-import
+from tokamax._src import precision as precision_lib
 from tokamax._src.ops import op
+from tokamax._src.ops.linear_softmax_cross_entropy_loss import common
+
+AbstractArray = common.AbstractArray
+NumValidRows = common.NumValidRows
+AbstractNumValidRows = common.AbstractNumValidRows
+CanonicalPrecision = precision_lib.CanonicalPrecision
+DEFAULT_PRECISION: CanonicalPrecision = (
+    jax.lax.Precision.DEFAULT,
+    jax.lax.Precision.DEFAULT,
+)
 
 # Residuals are (LSE,).
 type Residuals = tuple[Real[Array, "B"],]
+type AbstractResiduals = tuple[Real[Array | AbstractArray, "B"],]
 
 _DEFAULT_B_BLOCK_SIZE = 1024
 _DEFAULT_V_BLOCK_SIZE = 2048
@@ -43,8 +55,24 @@ def _compute_bwd_scale(
     dout: Real[Array, "*"] | float,
     b_dim: int,
     reduction: Literal["sum", "mean", "none"],
+    nv: Integer[Array, ""] | None = None,
 ) -> Real[Array, "B"]:
+  """Computes per-row backward gradient scale for the given reduction mode."""
   dout_f32 = jnp.asarray(dout, dtype=jnp.float32)
+  if nv is not None:
+    valid_b = jnp.arange(b_dim, dtype=jnp.int32) < nv
+    match reduction:
+      case "none":
+        return jnp.where(
+            valid_b, jnp.broadcast_to(dout_f32, (b_dim,)), jnp.float32(0.0)
+        )
+      case "mean":
+        mean_scale = common.divide_by_num_valid_rows(dout_f32, nv)
+        return jnp.where(valid_b, mean_scale, jnp.float32(0.0))
+      case "sum":
+        return jnp.where(valid_b, dout_f32, jnp.float32(0.0))
+      case _:
+        raise ValueError(f"Unsupported reduction method: {reduction}")
   match reduction:
     case "none":
       return jnp.broadcast_to(dout_f32, (b_dim,))
@@ -62,6 +90,8 @@ def _linear_softmax_cross_entropy_loss_fwd_xla(
     w: Real[Array, "H V"],
     *,
     reduction: Literal["sum", "mean", "none"] = "sum",
+    precision: jax.lax.PrecisionLike = None,
+    num_valid_rows: NumValidRows = None,
     b_block_size: int = _DEFAULT_B_BLOCK_SIZE,
     v_block_size: int = _DEFAULT_V_BLOCK_SIZE,
 ) -> tuple[Real[Array, "*"], Real[Array, "B"]]:
@@ -71,6 +101,7 @@ def _linear_softmax_cross_entropy_loss_fwd_xla(
 
   b_dim, _ = x.shape
   _, v_dim = w.shape
+  nv = common.normalize_num_valid_rows(num_valid_rows, max_value=b_dim)
   b_chunk, b_pad = _chunk_dim(b_dim, b_block_size)
   v_chunk, v_pad = _chunk_dim(v_dim, v_block_size)
   num_v_blocks = (v_dim + v_pad) // v_chunk
@@ -78,15 +109,32 @@ def _linear_softmax_cross_entropy_loss_fwd_xla(
   x_blocks = _chunk_batch(x, b_pad, b_chunk)
   labels_blocks = _chunk_batch(labels, b_pad, b_chunk)
   w_padded = jnp.pad(w, ((0, 0), (0, v_pad)))
+  if nv is not None:
+    valid_b_blocks = _chunk_batch(
+        jnp.arange(b_dim, dtype=jnp.int32) < nv, b_pad, b_chunk
+    )
+    scan_inputs = (x_blocks, labels_blocks, valid_b_blocks)
+  else:
+    scan_inputs = (x_blocks, labels_blocks)
 
   def b_step(_, inputs):
-    x_b, labels_b = inputs
+    if nv is not None:
+      x_b, labels_b, valid_b = inputs
+      x_b = jnp.where(valid_b[:, None], x_b, jnp.zeros((), dtype=x_b.dtype))
+    else:
+      x_b, labels_b = inputs
+      valid_b = None
 
     def v_step(j, carry):
       lse_b, target_logit_b = carry
       v_start = j * v_chunk
       w_v = jax.lax.dynamic_slice_in_dim(w_padded, v_start, v_chunk, axis=1)
-      logits = jnp.dot(x_b, w_v, preferred_element_type=jnp.float32)
+      logits = jnp.dot(
+          x_b,
+          w_v,
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
 
       v_indices = v_start + jnp.arange(v_chunk)
       valid_v = v_indices < v_dim
@@ -102,17 +150,26 @@ def _linear_softmax_cross_entropy_loss_fwd_xla(
         jnp.zeros((b_chunk,), dtype=jnp.float32),
     )
     lse_b, target_logit_b = jax.lax.fori_loop(0, num_v_blocks, v_step, init)
-    return None, (lse_b, lse_b - target_logit_b)
+    loss_b = lse_b - target_logit_b
+    if valid_b is not None:
+      lse_b = jnp.where(valid_b, lse_b, jnp.float32(0.0))
+      loss_b = jnp.where(valid_b, loss_b, jnp.float32(0.0))
+    return None, (lse_b, loss_b)
 
-  _, (lse_blocks, loss_blocks) = jax.lax.scan(
-      b_step, None, (x_blocks, labels_blocks)
-  )
+  _, (lse_blocks, loss_blocks) = jax.lax.scan(b_step, None, scan_inputs)
   lse = lse_blocks.reshape(-1)[:b_dim]
   loss_per_sample = loss_blocks.reshape(-1)[:b_dim]
 
   if reduction == "sum":
     return jnp.sum(loss_per_sample, dtype=jnp.float32), lse
   if reduction == "mean":
+    if nv is not None:
+      return (
+          common.divide_by_num_valid_rows(
+              jnp.sum(loss_per_sample, dtype=jnp.float32), nv
+          ),
+          lse,
+      )
     return jnp.mean(loss_per_sample, dtype=jnp.float32), lse
   return loss_per_sample, lse
 
@@ -125,13 +182,16 @@ def _linear_softmax_cross_entropy_loss_bwd_xla(
     w: Real[Array, "H V"],
     *,
     reduction: Literal["sum", "mean", "none"] = "sum",
+    precision: jax.lax.PrecisionLike = None,
+    num_valid_rows: NumValidRows = None,
     b_block_size: int = _DEFAULT_B_BLOCK_SIZE,
     v_block_size: int = _DEFAULT_V_BLOCK_SIZE,
 ) -> tuple[Real[Array, "B H"], Real[Array, "H V"]]:
   """Chunked XLA backward pass for linear softmax cross-entropy loss."""
   b_dim, h_dim = x.shape
   _, v_dim = w.shape
-  scale = _compute_bwd_scale(dout, b_dim, reduction)
+  nv = common.normalize_num_valid_rows(num_valid_rows, max_value=b_dim)
+  scale = _compute_bwd_scale(dout, b_dim, reduction, nv=nv)
 
   b_chunk, b_pad = _chunk_dim(b_dim, b_block_size)
   v_chunk, v_pad = _chunk_dim(v_dim, v_block_size)
@@ -142,15 +202,39 @@ def _linear_softmax_cross_entropy_loss_bwd_xla(
   lse_blocks = _chunk_batch(lse, b_pad, b_chunk)
   scale_blocks = _chunk_batch(scale, b_pad, b_chunk)
   w_padded = jnp.pad(w, ((0, 0), (0, v_pad)))
+  if nv is not None:
+    valid_b_blocks = _chunk_batch(
+        jnp.arange(b_dim, dtype=jnp.int32) < nv, b_pad, b_chunk
+    )
+    scan_inputs = (
+        x_blocks,
+        labels_blocks,
+        lse_blocks,
+        scale_blocks,
+        valid_b_blocks,
+    )
+  else:
+    scan_inputs = (x_blocks, labels_blocks, lse_blocks, scale_blocks)
 
   def b_step(dw, inputs):
-    x_b, labels_b, lse_b, scale_b = inputs
+    if nv is not None:
+      x_b, labels_b, lse_b, scale_b, valid_b = inputs
+      x_b = jnp.where(valid_b[:, None], x_b, jnp.zeros((), dtype=x_b.dtype))
+      lse_b = jnp.where(valid_b, lse_b, jnp.float32(0.0))
+    else:
+      x_b, labels_b, lse_b, scale_b = inputs
+      valid_b = None
 
     def v_step(j, carry):
       dx_b, dw_acc = carry
       v_start = j * v_chunk
       w_v = jax.lax.dynamic_slice_in_dim(w_padded, v_start, v_chunk, axis=1)
-      logits = jnp.dot(x_b, w_v, preferred_element_type=jnp.float32)
+      logits = jnp.dot(
+          x_b,
+          w_v,
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
 
       v_indices = v_start + jnp.arange(v_chunk)
       valid_v = v_indices < v_dim
@@ -159,22 +243,38 @@ def _linear_softmax_cross_entropy_loss_bwd_xla(
       s_bv = (jnp.exp(shifted) - is_target.astype(jnp.float32)) * scale_b[
           :, None
       ]
+      if valid_b is not None:
+        s_bv = jnp.where(valid_b[:, None], s_bv, jnp.float32(0.0))
 
-      dx_b += s_bv @ w_v.T
+      dx_b += jnp.dot(
+          s_bv,
+          w_v.T,
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
       dw_v = jax.lax.dynamic_slice_in_dim(dw_acc, v_start, v_chunk, axis=1)
       dw_acc = jax.lax.dynamic_update_slice_in_dim(
-          dw_acc, dw_v + x_b.T @ s_bv, v_start, axis=1
+          dw_acc,
+          dw_v
+          + jnp.dot(
+              x_b.T,
+              s_bv,
+              precision=precision,
+              preferred_element_type=jnp.float32,
+          ),
+          v_start,
+          axis=1,
       )
       return dx_b, dw_acc
 
     dx_b_init = jnp.zeros((b_chunk, h_dim), dtype=jnp.float32)
     dx_b, dw = jax.lax.fori_loop(0, num_v_blocks, v_step, (dx_b_init, dw))
+    if valid_b is not None:
+      dx_b = jnp.where(valid_b[:, None], dx_b, jnp.float32(0.0))
     return dw, dx_b
 
   dw_init = jnp.zeros((h_dim, v_dim + v_pad), dtype=jnp.float32)
-  dw, dx_blocks = jax.lax.scan(
-      b_step, dw_init, (x_blocks, labels_blocks, lse_blocks, scale_blocks)
-  )
+  dw, dx_blocks = jax.lax.scan(b_step, dw_init, scan_inputs)
 
   dx = dx_blocks.reshape(-1, h_dim)[:b_dim]
   dw = dw[:, :v_dim]
@@ -196,6 +296,36 @@ class LinearSoftmaxCrossEntropyLoss[C](
       )
 
   @override
+  def bind(
+      self,
+      x: Real[Array | AbstractArray, "B H"],
+      labels: Integer[Array | AbstractArray, "B"],
+      w: Real[Array | AbstractArray, "H V"],
+      *,
+      reduction: Literal["sum", "mean", "none"] = "sum",
+      precision: jax.lax.PrecisionLike = None,
+      num_valid_rows: AbstractNumValidRows = None,
+      return_residuals: bool = False,
+  ) -> op.BoundArguments:
+    return super().bind(
+        x=x,
+        labels=labels,
+        w=w,
+        reduction=reduction,
+        precision=precision_lib.canonicalize_precision(precision),
+        num_valid_rows=common.validate_and_clamp_num_valid_rows(num_valid_rows),
+        return_residuals=return_residuals,
+    )
+
+  @override
+  def _get_autotuning_cache_key(self, ba: op.BoundArguments) -> Any:
+    if ba.arguments.get("num_valid_rows") is not None:
+      ba = dataclasses.replace(
+          ba, arguments=dict(ba.arguments) | dict(num_valid_rows=None)
+      )
+    return super()._get_autotuning_cache_key(ba)
+
+  @override
   def _fwd(
       self,
       x: Real[Array, "B H"],
@@ -203,12 +333,19 @@ class LinearSoftmaxCrossEntropyLoss[C](
       w: Real[Array, "H V"],
       *,
       reduction: Literal["sum", "mean", "none"] = "sum",
+      precision: CanonicalPrecision = DEFAULT_PRECISION,
+      num_valid_rows: NumValidRows = None,
       config: C,
       return_residuals: bool,
   ) -> tuple[jax.Array, Residuals | None]:
     del config
     loss, lse = _linear_softmax_cross_entropy_loss_fwd_xla(
-        x, labels, w, reduction=reduction
+        x,
+        labels,
+        w,
+        reduction=reduction,
+        precision=precision,
+        num_valid_rows=num_valid_rows,
     )
     return loss, (lse,) if return_residuals else None
 
@@ -218,6 +355,42 @@ class LinearSoftmaxCrossEntropyLossVjp[C](op.Op[Any, Any, None, C, None]):
   """Linear Softmax Cross-Entropy Loss VJP op using chunked XLA."""
 
   supports_symbolic_shapes: ClassVar[bool] = False
+
+  @override
+  def bind(
+      self,
+      residuals: AbstractResiduals,
+      out: Real[Array | AbstractArray, "*"],
+      dout: Real[Array | AbstractArray, "*"],
+      x: Real[Array | AbstractArray, "B H"],
+      labels: Integer[Array | AbstractArray, "B"],
+      w: Real[Array | AbstractArray, "H V"],
+      *,
+      reduction: Literal["sum", "mean", "none"] = "sum",
+      precision: jax.lax.PrecisionLike = None,
+      num_valid_rows: AbstractNumValidRows = None,
+      return_residuals: bool = False,
+  ) -> op.BoundArguments:
+    return super().bind(
+        residuals=residuals,
+        out=out,
+        dout=dout,
+        x=x,
+        labels=labels,
+        w=w,
+        reduction=reduction,
+        precision=precision_lib.canonicalize_precision(precision),
+        num_valid_rows=common.validate_and_clamp_num_valid_rows(num_valid_rows),
+        return_residuals=return_residuals,
+    )
+
+  @override
+  def _get_autotuning_cache_key(self, ba: op.BoundArguments) -> Any:
+    if ba.arguments.get("num_valid_rows") is not None:
+      ba = dataclasses.replace(
+          ba, arguments=dict(ba.arguments) | dict(num_valid_rows=None)
+      )
+    return super()._get_autotuning_cache_key(ba)
 
   @override
   def _fwd(
@@ -230,6 +403,8 @@ class LinearSoftmaxCrossEntropyLossVjp[C](op.Op[Any, Any, None, C, None]):
       w: Real[Array, "H V"],
       *,
       reduction: Literal["sum", "mean", "none"] = "sum",
+      precision: CanonicalPrecision = DEFAULT_PRECISION,
+      num_valid_rows: NumValidRows = None,
       config: C,
       return_residuals: bool,
   ) -> tuple[tuple[jax.Array, jax.Array, jax.Array], None]:
@@ -242,6 +417,8 @@ class LinearSoftmaxCrossEntropyLossVjp[C](op.Op[Any, Any, None, C, None]):
         labels,
         w,
         reduction=reduction,
+        precision=precision,
+        num_valid_rows=num_valid_rows,
     )
     labels_grad = jnp.zeros_like(labels)
     return (x_grad.astype(x.dtype), labels_grad, w_grad.astype(w.dtype)), None
