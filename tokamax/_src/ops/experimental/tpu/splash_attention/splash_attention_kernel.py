@@ -633,38 +633,59 @@ def flash_attention_kernel(
             else max_logit_estimate
         )
     )
+    v_dim = v_ref.shape[0]
+    # Pad only the non-reducing PV dimension; keep stored values and gradients
+    # at their original width while improving narrow-head MXU mapping.
+    pv_width = 120 if v_dim == 72 else max(v_dim, NUM_LANES)
+    fuse_pv_rowsum = (
+        v_dim % NUM_SUBLANES == 0 and pv_width - v_dim >= NUM_SUBLANES
+    )
     if bound is None:
       m_prev = m_scratch_ref[...]
       l_prev = l_scratch_ref[...]
       m_curr = jnp.max(logits, axis=0, keepdims=True)
       m_next = jnp.maximum(m_prev, jnp.broadcast_to(m_curr, m_prev.shape))
       probabilities = exp(logits - m_next[:1, :])
-      current_l = jnp.sum(probabilities, axis=0, keepdims=True)
       alpha = exp(m_prev - m_next)
-      l_next = jnp.broadcast_to(current_l, l_prev.shape) + alpha * l_prev
-      m_scratch_ref[...], l_scratch_ref[...] = m_next, l_next
+      if not fuse_pv_rowsum:
+        current_l = jnp.sum(probabilities, axis=0, keepdims=True)
+        l_next = jnp.broadcast_to(current_l, l_prev.shape) + alpha * l_prev
+        m_scratch_ref[...], l_scratch_ref[...] = m_next, l_next
+      else:
+        m_scratch_ref[...] = m_next
     else:
       probabilities = exp(logits - bound)
-      current_l = jnp.sum(probabilities, axis=0, keepdims=True)
-      l_scratch_ref[...] += jnp.broadcast_to(current_l, l_scratch_ref.shape)
+      if not fuse_pv_rowsum:
+        current_l = jnp.sum(probabilities, axis=0, keepdims=True)
+        l_scratch_ref[...] += jnp.broadcast_to(current_l, l_scratch_ref.shape)
       alpha = None
     # The reference PV consumes FP32 P; do not introduce a BF16 cast here.
     values = v_ref[:, window]
-    # Pad only the non-reducing PV dimension; keep stored values and gradients
-    # at their original width while improving narrow-head MXU mapping.
-    pv_width = (
-        120 if values.shape[0] == 72 else max(values.shape[0], NUM_LANES)
-    )
-    values = jnp.pad(values, ((0, max(0, pv_width - values.shape[0])), (0, 0)))
+    if fuse_pv_rowsum:
+      # Pack 8 all-1.0 rows into the spare PV padding sublanes so the PV MXU
+      # computes 1 @ P = sum(P, axis=0) for free, removing the VPU rowsum.
+      ones_rows = jnp.ones((NUM_SUBLANES, bkv_compute), dtype=values.dtype)
+      values = jnp.concatenate([values, ones_rows], axis=0)
+      rem_pad = pv_width - v_dim - NUM_SUBLANES
+      if rem_pad > 0:
+        values = jnp.pad(values, ((0, rem_pad), (0, 0)))
+    elif pv_width > v_dim:
+      values = jnp.pad(values, ((0, pv_width - v_dim), (0, 0)))
     output_t = lax.dot_general(
         values, probabilities, NN_DIM_NUMBERS,
         preferred_element_type=jnp.float32,
     )
-    o_curr = output_t[:v_ref.shape[0], :]
+    o_curr = output_t[:v_dim, :]
     if alpha is None:
       o_scratch_ref[...] += o_curr
+      if fuse_pv_rowsum:
+        l_scratch_ref[...] += output_t[v_dim : v_dim + NUM_SUBLANES, :]
     else:
       o_scratch_ref[...] = alpha[:1, :] * o_scratch_ref[...] + o_curr
+      if fuse_pv_rowsum:
+        l_scratch_ref[...] = (
+            output_t[v_dim : v_dim + NUM_SUBLANES, :] + alpha * l_prev
+        )
 
   def body(
       kv_compute_index,
