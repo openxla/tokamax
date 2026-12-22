@@ -18,10 +18,15 @@ import importlib
 import importlib.metadata
 import io
 import os
+import pathlib
+import shutil
+import subprocess
+import sys
 import typing
 from unittest import mock
 
 from absl import app
+from absl import flags
 from absl.testing import absltest
 from absl.testing import flagsaver
 import jax
@@ -349,6 +354,227 @@ class BenchDiffTest(absltest.TestCase):
         benchmark, device_kind='cpu', method='wallclock', iterations=2
     )
     self.assertEqual(record.percent_close, 1.0)
+
+  def _fake_diff_subprocesses(self, calls, pr_sha='prsha', base_dirty=False):
+    """Returns a fake `subprocess.run` for `diff` that records its calls."""
+
+    def fake_run(cmd, **kwargs):
+      calls.append((cmd, kwargs))
+      if cmd[:2] == ['git', 'rev-parse']:
+        stdout = {'--show-toplevel': '/repo', 'HEAD': 'prsha'}.get(
+            cmd[-1], 'basesha'
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout + '\n')
+      if '-m' in cmd:
+        output = next(a for a in cmd if a.startswith('--output='))
+        is_base = kwargs['cwd'] != pathlib.Path('/repo')
+        record = bench_diff_lib.Record(
+            device='cpu', op='normalization', impl='Normalization', spec='s'
+        )
+        bench_diff_lib.write_results(
+            output.removeprefix('--output='),
+            bench_diff_lib.Metadata(
+                git_sha='basesha' if is_base else pr_sha,
+                git_ref='HEAD',
+                git_dirty=base_dirty and is_base,
+                command='' if is_base else 'pr command',
+            ),
+            [record],
+        )
+      return subprocess.CompletedProcess(cmd, 0, stdout='')
+
+    return fake_run
+
+  def test_diff_runs_base_in_git_worktree(self):
+    output_dir = self.create_tempdir().full_path
+    calls = []
+    fake_run = self._fake_diff_subprocesses(calls)
+    with flagsaver.flagsaver(
+        op='normalization',
+        base_ref='v1',
+        output_dir=output_dir,
+        tag='primary',
+        impls=['xla', 'Normalization'],
+    ):
+      flags.FLAGS['tokamax_autotuning_cache_miss_fallback'].parse('autotune')
+      with mock.patch.object(
+          subprocess, 'run', autospec=True, side_effect=fake_run
+      ):
+        # Some test runners leave `sys.executable` unset.
+        with (
+            mock.patch.object(sys, 'executable', 'python3'),
+            mock.patch.object(sys, 'argv', ['bench_diff', 'diff']),
+        ):
+          bench_diff.main(['bench_diff', 'diff'])
+
+    worktree_add = next(c for c, _ in calls if c[1:3] == ['worktree', 'add'])
+    self.assertEqual(worktree_add[-1], 'basesha')
+    runs = [(cmd, kwargs) for cmd, kwargs in calls if '-m' in cmd]
+    self.assertLen(runs, 2)
+    (base_cmd, base_kwargs), (pr_cmd, pr_kwargs) = runs
+    for cmd, kwargs in runs:
+      self.assertIn('--op=normalization', cmd)
+      self.assertIn('--tag=primary', cmd)
+      self.assertIn('--impls=xla,Normalization', cmd)
+      self.assertIn('--tokamax_autotuning_cache_miss_fallback=autotune', cmd)
+      self.assertTrue(kwargs['check'])
+    self.assertIn(f'--output={output_dir}/base.json', base_cmd)
+    self.assertIn(f'--output={output_dir}/pr.json', pr_cmd)
+    self.assertEqual(base_kwargs['cwd'], pathlib.Path(worktree_add[-2]))
+    self.assertEqual(pr_kwargs['cwd'], pathlib.Path('/repo'))
+    self.assertStartsWith(base_kwargs['env']['PYTHONPATH'], worktree_add[-2])
+    self.assertStartsWith(pr_kwargs['env']['PYTHONPATH'], '/repo')
+    self.assertIn(['worktree', 'remove'], [c[1:3] for c, _ in calls])
+    base_metadata, _ = bench_diff_lib.read_results(f'{output_dir}/base.json')
+    self.assertEqual(base_metadata.git_ref, 'v1')
+    # The report shows the `diff` command rather than the PR run's.
+    summary = pathlib.Path(output_dir, 'summary.md').read_text()
+    self.assertIn('bench_diff diff', summary)
+    self.assertNotIn('pr command', summary)
+
+  def test_diff_checks_base_before_running_pr(self):
+    calls = []
+    fake_run = self._fake_diff_subprocesses(calls, base_dirty=True)
+    with flagsaver.flagsaver(
+        op='normalization', output_dir=self.create_tempdir().full_path
+    ):
+      with mock.patch.object(
+          subprocess, 'run', autospec=True, side_effect=fake_run
+      ):
+        with mock.patch.object(sys, 'executable', 'python3'):
+          with self.assertRaisesRegex(RuntimeError, 'base.json .*uncommitted'):
+            bench_diff.main(['bench_diff', 'diff'])
+    self.assertLen([cmd for cmd, _ in calls if '-m' in cmd], 1)
+
+  def test_diff_unknown_base_ref_raises(self):
+    calls = []
+    fake_run = self._fake_diff_subprocesses(calls)
+
+    def unknown_ref(cmd, **kwargs):
+      if cmd[:3] == ['git', 'rev-parse', '--verify']:
+        raise subprocess.CalledProcessError(128, cmd, stderr='bad ref')
+      return fake_run(cmd, **kwargs)
+
+    with flagsaver.flagsaver(op='normalization', base_ref='nope'):
+      with mock.patch.object(
+          subprocess, 'run', autospec=True, side_effect=unknown_ref
+      ):
+        with self.assertRaisesRegex(ValueError, "Unknown git ref 'nope'"):
+          bench_diff.main(['bench_diff', 'diff'])
+
+  def test_diff_raises_if_a_side_ran_the_wrong_commit(self):
+    calls = []
+    fake_run = self._fake_diff_subprocesses(calls, pr_sha='basesha')
+    with flagsaver.flagsaver(
+        op='normalization', output_dir=self.create_tempdir().full_path
+    ):
+      with mock.patch.object(
+          subprocess, 'run', autospec=True, side_effect=fake_run
+      ):
+        with mock.patch.object(sys, 'executable', 'python3'):
+          with self.assertRaisesRegex(RuntimeError, "pr.json .*'basesha'"):
+            bench_diff.main(['bench_diff', 'diff'])
+
+  def test_diff_raises_if_head_is_unresolved(self):
+    calls = []
+    fake_run = self._fake_diff_subprocesses(calls, pr_sha='')
+
+    def no_head(cmd, **kwargs):
+      if cmd[:2] == ['git', 'rev-parse'] and cmd[-1] == 'HEAD':
+        return subprocess.CompletedProcess(cmd, 0, stdout='')
+      return fake_run(cmd, **kwargs)
+
+    with flagsaver.flagsaver(
+        op='normalization', output_dir=self.create_tempdir().full_path
+    ):
+      with mock.patch.object(
+          subprocess, 'run', autospec=True, side_effect=no_head
+      ):
+        with self.assertRaisesRegex(ValueError, 'HEAD'):
+          bench_diff.main(['bench_diff', 'diff'])
+    self.assertEmpty([cmd for cmd, _ in calls if '-m' in cmd])
+
+  def test_diff_removes_worktree_when_base_run_fails(self):
+    calls = []
+    fake_run = self._fake_diff_subprocesses(calls)
+
+    def fail_base_run(cmd, **kwargs):
+      if '-m' in cmd and kwargs['cwd'] != pathlib.Path('/repo'):
+        calls.append((cmd, kwargs))
+        if kwargs.get('check'):
+          raise subprocess.CalledProcessError(1, cmd)
+      if cmd[1:3] == ['worktree', 'remove']:
+        calls.append((cmd, kwargs))
+        # A failed removal mustn't hide the error of the base run.
+        if kwargs.get('check'):
+          raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 1)
+      return fake_run(cmd, **kwargs)
+
+    with flagsaver.flagsaver(
+        op='normalization', output_dir=self.create_tempdir().full_path
+    ):
+      with mock.patch.object(
+          subprocess, 'run', autospec=True, side_effect=fail_base_run
+      ):
+        with mock.patch.object(sys, 'executable', 'python3'):
+          with self.assertRaises(subprocess.CalledProcessError) as ctx:
+            bench_diff.main(['bench_diff', 'diff'])
+    self.assertIn('-m', ctx.exception.cmd)
+    self.assertIn(['worktree', 'remove'], [cmd[1:3] for cmd, _ in calls])
+    runs = [kwargs['cwd'] for cmd, kwargs in calls if '-m' in cmd]
+    self.assertLen(runs, 1)  # Only the base ran.
+    self.assertNotEqual(runs[0], pathlib.Path('/repo'))
+
+  def test_diff_outside_git_checkout_raises(self):
+    error = subprocess.CalledProcessError(128, ['git'], stderr='not a repo')
+    with flagsaver.flagsaver(op='normalization'):
+      with mock.patch.object(
+          subprocess, 'run', autospec=True, side_effect=error
+      ):
+        with self.assertRaisesRegex(ValueError, 'git checkout'):
+          bench_diff.main(['bench_diff', 'diff'])
+
+  def test_base_and_pr_import_from_their_own_checkouts(self):
+    if not sys.executable or not shutil.which('git'):
+      self.skipTest('Needs a Python interpreter and git to run subprocesses.')
+    repo = pathlib.Path(self.create_tempdir('repo').full_path)
+    main_py = repo / 'fakepkg' / 'main.py'
+    main_py.parent.mkdir()
+    (repo / 'fakepkg' / '__init__.py').write_text('')
+
+    def git(*args):
+      return subprocess.run(
+          ['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *args],
+          cwd=repo,
+          check=True,
+          capture_output=True,
+          text=True,
+      ).stdout.strip()
+
+    marker_writer = (
+        'import pathlib, sys\npathlib.Path(sys.argv[1]).write_text({!r})\n'
+    )
+    git('init', '-q')
+    main_py.write_text(marker_writer.format('base'))
+    git('add', '-A')
+    git('commit', '-qm', 'base')
+    base_sha = git('rev-parse', 'HEAD')
+    main_py.write_text(marker_writer.format('pr'))
+    git('commit', '-qam', 'pr')
+    out_dir = pathlib.Path(self.create_tempdir('out').full_path)
+
+    # Run from the repo root, whose `fakepkg` must not shadow the base's.
+    with contextlib.chdir(repo):
+      with bench_diff._worktree(repo, base_sha) as worktree:
+        bench_diff._run_in_checkout(
+            worktree, [str(out_dir / 'base')], module='fakepkg.main'
+        )
+      bench_diff._run_in_checkout(
+          repo, [str(out_dir / 'pr')], module='fakepkg.main'
+      )
+    self.assertEqual((out_dir / 'base').read_text(), 'base')
+    self.assertEqual((out_dir / 'pr').read_text(), 'pr')
 
   def test_main_requires_a_command(self):
     with self.assertRaisesRegex(app.UsageError, 'Expected one command'):

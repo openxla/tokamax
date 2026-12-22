@@ -21,9 +21,14 @@ Run on the base commit and on your change, then compare:
   python -m tokamax.benchmarks.bench_diff run --op=ragged_dot --output=pr.json
   python -m tokamax.benchmarks.bench_diff compare --base=base.json \
       --pr=pr.json --output_dir=bench_diff
+
+Or benchmark the base in a temporary git worktree and compare in one step:
+
+  python -m tokamax.benchmarks.bench_diff diff --op=ragged_dot --base_ref=main
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+import contextlib
 import dataclasses
 import datetime
 import enum
@@ -53,11 +58,11 @@ from tokamax._src.autotuning import arg_spec as arg_spec_lib
 from tokamax._src.ops import op as op_lib
 
 _MODULE = 'tokamax.benchmarks.bench_diff'
-_COMMANDS = ('run', 'compare')
+_COMMANDS = ('run', 'compare', 'diff')
 _REPO_URL = 'https://github.com/openxla/tokamax'
 
 _OP = flags.DEFINE_string(
-    'op', '', 'Op to benchmark, e.g. `ragged_dot` (`run`).'
+    'op', '', 'Op to benchmark, e.g. `ragged_dot` (`run` and `diff`).'
 )
 _IMPLS = flags.DEFINE_list(
     'impls',
@@ -94,8 +99,11 @@ _ITERATIONS = flags.DEFINE_integer(
 _OUTPUT = flags.DEFINE_string('output', '', 'Results JSON file (`run`).')
 _BASE = flags.DEFINE_string('base', '', 'Base results JSON file (`compare`).')
 _PR = flags.DEFINE_string('pr', '', 'PR results JSON file (`compare`).')
+_BASE_REF = flags.DEFINE_string(
+    'base_ref', 'main', 'Git ref to compare the working tree to (`diff`).'
+)
 _OUTPUT_DIR = flags.DEFINE_string(
-    'output_dir', 'bench_diff', 'Report directory (`compare`).'
+    'output_dir', 'bench_diff', 'Report directory (`compare` and `diff`).'
 )
 
 
@@ -636,13 +644,16 @@ class Report:
   html: pathlib.Path
 
 
-def compare(base: str, pr: str, output_dir: str) -> Report:
+def compare(
+    base: str, pr: str, output_dir: str, *, command: str = ''
+) -> Report:
   """Compares two results files and writes the reports to `output_dir`.
 
   Args:
     base: Path of the base results JSON file.
     pr: Path of the PR results JSON file.
     output_dir: The report directory.
+    command: The command line shown in the report. Defaults to the PR run's.
 
   Returns:
     The paths of the written reports.
@@ -657,7 +668,7 @@ def compare(base: str, pr: str, output_dir: str) -> Report:
       pr_metadata,
       devices,
       target=', '.join(sorted({r.op for r in records})),
-      command=pr_metadata.command,
+      command=command or pr_metadata.command,
       repo_url=_REPO_URL,
   )
   out = pathlib.Path(output_dir)
@@ -671,6 +682,136 @@ def compare(base: str, pr: str, output_dir: str) -> Report:
   report.markdown.write_text(bench_diff_lib.render_markdown_report(info, diffs))
   report.html.write_text(bench_diff_lib.render_html(info, diffs))
   return report
+
+
+def _run_args(output: str) -> list[str]:
+  """Returns `run` arguments matching the current flags."""
+  args = ['run', f'--op={_OP.value}', f'--output={output}']
+  args += [f'--mode={_MODE.value}', f'--iterations={_ITERATIONS.value}']
+  if _IMPLS.value:
+    args.append(f'--impls={",".join(_IMPLS.value)}')
+  for flag in (_SPEC_REGEX, _TAG, _METHOD):
+    if flag.value:
+      args.append(f'--{flag.name}={flag.value}')
+  # Tokamax config flags, e.g. `--tokamax_autotuning_cache_miss_fallback`.
+  args += [
+      flags.FLAGS[name].serialize()
+      for name in sorted(flags.FLAGS)
+      if name.startswith('tokamax_') and flags.FLAGS[name].present
+  ]
+  return args
+
+
+def _run_in_checkout(
+    checkout: pathlib.Path, args: Sequence[str], *, module: str = _MODULE
+) -> None:
+  """Runs `python -m <module> <args>` with packages imported from `checkout`.
+
+  Args:
+    checkout: The checkout to import packages from.
+    args: The arguments.
+    module: The module to run. Tests run a fake module.
+  """
+  env = dict(os.environ)
+  env['PYTHONPATH'] = os.pathsep.join(
+      filter(None, (str(checkout), env.get('PYTHONPATH')))
+  )
+  cmd = [sys.executable, '-m', module, *args]
+  logging.info('Running %s in %s', shlex.join(cmd), checkout)
+  # `python -m` puts the working directory first on `sys.path`, ahead of
+  # `PYTHONPATH`, so run from `checkout` to import its packages.
+  subprocess.run(cmd, env=env, cwd=checkout, check=True)
+
+
+@contextlib.contextmanager
+def _worktree(repo: pathlib.Path, sha: str) -> Iterator[pathlib.Path]:
+  """Checks out `sha` of `repo` in a temporary, detached git worktree."""
+  with tempfile.TemporaryDirectory() as tmp_dir:
+    worktree = pathlib.Path(tmp_dir) / 'base'
+    subprocess.run(
+        ['git', 'worktree', 'add', '--detach', str(worktree), sha],
+        cwd=repo,
+        check=True,
+    )
+    try:
+      yield worktree
+    finally:
+      # Not checked, so that it doesn't hide an error from the `with` body.
+      result = subprocess.run(
+          ['git', 'worktree', 'remove', '--force', str(worktree)],
+          cwd=repo,
+          check=False,
+      )
+      if result.returncode:
+        logging.warning('Could not remove the git worktree %s.', worktree)
+
+
+def _read_checked(
+    path: pathlib.Path, sha: str, *, clean: bool = False
+) -> tuple[bench_diff_lib.Metadata, Sequence[bench_diff_lib.Record]]:
+  """Reads a results file and raises if it wasn't benchmarked at `sha`.
+
+  Args:
+    path: The results file.
+    sha: The expected commit.
+    clean: Whether to also raise if the checkout had uncommitted changes.
+  """
+  metadata, records = bench_diff_lib.read_results(str(path))
+  if not sha or metadata.git_sha != sha or (clean and metadata.git_dirty):
+    dirty = ' with uncommitted changes' if metadata.git_dirty else ''
+    raise RuntimeError(
+        f'{path.name} was benchmarked at commit {metadata.git_sha[:12]!r}'
+        f'{dirty}, not {sha[:12]!r}. Check that nothing else on `sys.path`'
+        ' provides `tokamax`.'
+    )
+  return metadata, records
+
+
+def _diff_from_flags() -> Report:
+  """Benchmarks `--base_ref` and the working tree, and compares them.
+
+  The base is checked out in a temporary `git worktree` and must include this
+  tool. Each side runs in its own process.
+
+  Returns:
+    The paths of the written reports.
+
+  Raises:
+    ValueError: If not run from a git checkout, or `--base_ref` is unknown.
+    RuntimeError: If a side didn't benchmark the expected commit.
+  """
+  _require(_OP)
+  base_ref = _BASE_REF.value
+  repo_dir = _git('rev-parse', '--show-toplevel', cwd=_tokamax_dir())
+  if not repo_dir:
+    raise ValueError(
+        '`diff` must be run from a git checkout of Tokamax (see the git error'
+        ' logged above).'
+    )
+  repo = pathlib.Path(repo_dir)
+  base_sha = _git('rev-parse', '--verify', f'{base_ref}^{{commit}}', cwd=repo)
+  if not base_sha:
+    raise ValueError(
+        f'Unknown git ref {base_ref!r} (see the git error logged above).'
+    )
+  pr_sha = _git('rev-parse', 'HEAD', cwd=repo)
+  if not pr_sha:
+    raise ValueError('Cannot resolve HEAD (see the git error logged above).')
+  out = pathlib.Path(_OUTPUT_DIR.value).resolve()
+  out.mkdir(parents=True, exist_ok=True)
+  base_json, pr_json = out / 'base.json', out / 'pr.json'
+  with _worktree(repo, base_sha) as worktree:
+    _run_in_checkout(worktree, _run_args(str(base_json)))
+  # Checked before the PR run, so that a wrong base doesn't waste it.
+  base_metadata, base_records = _read_checked(base_json, base_sha, clean=True)
+  _run_in_checkout(repo, _run_args(str(pr_json)))
+  _read_checked(pr_json, pr_sha)
+  # The worktree is detached, so record `base_ref` rather than `HEAD`.
+  base_metadata = dataclasses.replace(base_metadata, git_ref=base_ref)
+  write_results(str(base_json), base_metadata, base_records)
+  return compare(
+      str(base_json), str(pr_json), str(out), command=_command_line(sys.argv)
+  )
 
 
 def _command_line(argv: Sequence[str]) -> str:
@@ -716,8 +857,10 @@ def main(argv: Sequence[str]) -> None:
     raise app.UsageError(f'Expected one command: {", ".join(_COMMANDS)}.')
   if argv[1] == 'run':
     _run_from_flags()
-  else:
+  elif argv[1] == 'compare':
     _print_report(_compare_from_flags())
+  else:
+    _print_report(_diff_from_flags())
 
 
 if __name__ == '__main__':
