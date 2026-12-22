@@ -24,7 +24,16 @@ import jax
 import jax.numpy as jnp
 
 FP8_DTYPES = (jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e5m2))
-DTYPES = FP8_DTYPES
+FP4_DTYPES = (jnp.dtype(jnp.float4_e2m1fn),)
+DTYPES = FP8_DTYPES + FP4_DTYPES
+
+ROTATIONS = (
+    "had32",
+    "octahad32",
+    "had32_hybrid_bf16",
+    "had32_hybrid_fp8",
+    "had32_hybrid_fp8_2pass",
+)
 
 
 def is_available() -> bool:
@@ -42,7 +51,7 @@ def _layout() -> types.ModuleType:
 def check_contracting_size(
     k: int, dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn
 ) -> None:
-  """Raises `ValueError` if `k` is not a valid contracting dimension size."""
+  """Raises `ValueError` if `k` is invalid (`dtype` is the LHS/matmul dtype)."""
   _layout().check_contracting_size(k, dtype)
 
 
@@ -51,8 +60,18 @@ def check_tile_k(
     k: int,
     dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
 ) -> None:
-  """Raises `ValueError` if `tile_k` is not a valid contracting tile size."""
+  """Raises `ValueError` if `tile_k` is invalid (`dtype` is the LHS dtype)."""
   _layout().check_tile_k(tile_k, k, dtype)
+
+
+def rotation_span() -> int:
+  """Returns the required contracting-size alignment for rotations."""
+  return _layout().ROTATION_SPAN
+
+
+def check_rotation(rotation: str, k: int | None = None) -> None:
+  """Raises `ValueError` if `rotation` or contracting size `k` is invalid."""
+  _layout().check_rotation(rotation, k)
 
 
 def scale_rows(
@@ -60,7 +79,7 @@ def scale_rows(
     *,
     dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
 ) -> int:
-  """Returns the scale axis size for contracting dimension `k`."""
+  """Returns the scale axis size for `k` (`dtype` is the LHS/matmul dtype)."""
   return _layout().compact_scale_rows(k, dtype)
 
 
@@ -69,7 +88,7 @@ def kernel_scale_rows(
     *,
     dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
 ) -> int:
-  """Returns the kernel scale axis size after `prepare_scales`."""
+  """Returns kernel scale axis size after `prepare_scales` (`dtype` is LHS)."""
   return _layout().padded_rhs_scale_rows(k, dtype)
 
 
@@ -78,8 +97,13 @@ def activation_scale_vmem_bytes(
     tile_k: int,
     dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
 ) -> int:
-  """Returns scratch VMEM bytes for one activation tile's scales."""
+  """Returns scratch VMEM bytes for one LHS tile's scales (`dtype` is LHS)."""
   return _layout().lhs_scale_vmem_bytes(tile_m, tile_k, dtype)
+
+
+def rotation_vmem_bytes(tile_m: int, tile_k: int, *, rotation: str) -> int:
+  """Returns scratch VMEM bytes for one tile's in-kernel Hadamard rotation."""
+  return _layout().rotation_vmem_bytes(tile_m, tile_k, rotation=rotation)
 
 
 def prepare_scales(
@@ -88,16 +112,46 @@ def prepare_scales(
     *,
     dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
 ) -> jax.Array:
-  """Prepares `[..., rows, n]` weight scales for kernel execution."""
+  """Prepares `[..., rows, n]` weight scales (`dtype` is the LHS dtype)."""
   return _layout().prepare_rhs_scales(scale, k, dtype)
 
 
 def quantize(
     x: jax.Array,
     dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
+    *,
+    lhs_dtype: jax.typing.DTypeLike | None = None,
+    rotation: str | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-  """Quantizes `[..., k, n]` weights into quantized data and `e8m0` scales."""
-  return _layout().quantize_rhs(x, dtype)
+  """Quantizes `[..., k, n]` weights into quantized data and `e8m0` scales.
+
+  Args:
+    x: Floating-point weights of shape `[..., k, n]`.
+    dtype: Target quantized weight dtype in `DTYPES`.
+    lhs_dtype: LHS dtype selecting the block-scale layout. Required when `dtype`
+      is in `FP4_DTYPES` to disambiguate W4A4 vs W4A8; defaults to `dtype` for
+      FP8.
+    rotation: Optional named 32-way rotation in `ROTATIONS` applied along axis
+      `-2` before quantization.
+
+  Returns:
+    `(w_q, w_scale)` quantized weights and compact `e8m0` scales.
+  """
+  return _layout().quantize_rhs(
+      x, dtype, lhs_dtype=lhs_dtype, rotation=rotation
+  )
+
+
+def _pallas() -> types.ModuleType:
+  """Returns the Pallas TPU block-scaled kernel module."""
+  raise NotImplementedError(
+      "Block-scaled matmul is not available in this build."
+  )
+
+
+def rotate_activations(x: jax.Array, *, rotation: str) -> jax.Array:
+  """Applies a named 32-way Hadamard rotation to a 2D activation tile."""
+  return _pallas().rotate_activations(x, rotation=rotation)
 
 
 def matmul(
@@ -107,9 +161,14 @@ def matmul(
     *,
     matmul_dtype: jax.typing.DTypeLike,
     acc_dtype: jax.typing.DTypeLike = jnp.float32,
+    rotation: str | None = None,
 ) -> jax.Array:
   """Computes a 2D block-scaled matmul with dynamic activation quantization."""
-  del x, w, w_scale, matmul_dtype, acc_dtype
-  raise NotImplementedError(
-      "Block-scaled matmul is not available in this build."
+  return _pallas().matmul(
+      x,
+      w,
+      w_scale,
+      matmul_dtype=matmul_dtype,
+      acc_dtype=acc_dtype,
+      rotation=rotation,
   )
