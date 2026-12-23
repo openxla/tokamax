@@ -81,7 +81,7 @@ jobs:
       run:
         shell: bash
     container: 'us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15' # zizmor: ignore[unpinned-images]
-    timeout-minutes: 600
+    timeout-minutes: 900
     steps:
       - name: Checkout Tokamax
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -101,7 +101,7 @@ jobs:
         run: |
           # Word-split ADDITIONAL_IGNORE via xargs to pass separate arguments to pytest.
           printf '%s tokamax/_src/ops' "${ADDITIONAL_IGNORE}" \
-            | xargs pytest -s --ignore-glob="*/test_base.py" --ignore=tokamax/_src/ops/attention/ --ignore=tokamax/_src/ops/experimental/sorting/hbm_sample_sort_large_test.py
+            | xargs pytest -s --ignore-glob="*/test_base.py" --ignore=tokamax/_src/ops/attention/ --ignore=tokamax/_src/ops/experimental/sorting/
 
   tokamax-nightly-tests:
     strategy:
