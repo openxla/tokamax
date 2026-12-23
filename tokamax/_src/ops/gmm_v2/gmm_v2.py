@@ -2310,6 +2310,31 @@ def calculate_tiling(
       and tile_k * tile_n * fuse_act_factor > 2**22
   ):
     max_tile_m = min(max_tile_m, 256)
+  # On TPU8+, dynamic online LHS quantization with a multi-subblock inner K
+  # loop (`step_k < lhs_qbs` on `k_index >= 1`) holds both `block_acc` and
+  # `acc_n` live simultaneously. For deep K tiles (`tile_k >= 4096`), `tile_m`
+  # of 512 triggers heavy vector register spilling that capping `tile_m` at 256
+  # avoids; single-subblock shapes (e.g. `rhs_qbs % lhs_qbs == 0`), external
+  # LHS scales, and shallow-K tiles keep `tile_m=512` to amortize weight pushes.
+  if tpu_generation >= 8 and tile_k >= 4096:
+    if lhs_cfgs.quant_block_size is None:
+      lhs_qbs = _DEFAULT_LHS_QUANT_BLOCK_SIZE
+    elif lhs_cfgs.quant_block_size == 0:
+      lhs_qbs = dims.size_k
+    else:
+      lhs_qbs = lhs_cfgs.quant_block_size
+    rhs_qbs = rhs_cfgs.quant_block_size
+    effective_tile_k = min(tile_k, dims.size_k)
+    has_multi_subblock_acc = (
+        lhs_cfgs.should_quantize
+        and not lhs_cfgs.should_use_external_scale
+        and rhs_qbs is not None
+        and rhs_cfgs.should_dequantize_after_matmul
+        and math.gcd(lhs_qbs, rhs_qbs)
+        < min(lhs_qbs, effective_tile_k - lhs_qbs)
+    )
+    if has_multi_subblock_acc:
+      max_tile_m = min(max_tile_m, 256)
   for _ in range(1, max_num_buckets):
     new_tile_m = tile_m + bucket_base
     if new_tile_m > max_tile_m:
