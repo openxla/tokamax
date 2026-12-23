@@ -466,25 +466,63 @@ class RefineMaskInfoWithSegmentsTest(parameterized.TestCase):
     )
     self.assertEqual(_num_active(refined), 0)
 
-  def test_dkv_always_keeps_a_block_per_row(self):
-    bq = bkv = 128
-    seq_len = 256
-    mask_info = _causal_mask_info(
-        seq_len, seq_len, bq, bkv, is_dkv=True, dynamic=True
-    )
-    refined, _, _ = self._refine(
-        mask_info,
-        base.SegmentIds(
-            jnp.zeros((seq_len,), jnp.int32), jnp.ones((seq_len,), jnp.int32)
+  def test_dkv_omits_empty_rows(self):
+    info = _causal_mask_info(256, 256, 128, 128, is_dkv=True, dynamic=True)
+    seg = base.SegmentIds(jnp.zeros(256, jnp.int32), jnp.ones(256, jnp.int32))
+    self.assertEqual(
+        _num_active(
+            self._refine(info, seg, seq_len=256, bq=128, bkv=128, is_dkv=True)[
+                0
+            ]
         ),
+        0,
+    )
+
+  def test_dkv_compacted_with_omitted_row0_pads_from_present_rows(self):
+    # Static mask omits empty KV row 0 (retaining KV rows 1..4) and includes
+    # trailing -1 padding slots. When segment_ids prunes rows 2..4, dKV padding
+    # draws 2 empty rows from {2, 3} (omitting row 4, missing row 0, and -1s).
+    bq, seq_len = 128, 640
+    mask_np = np.zeros((seq_len, seq_len), dtype=bool)
+    mask_np[:, 128:] = True
+    dkv_info, _ = mask_info_lib.process_mask_dkv(
+        mask_lib.NumpyMask(mask_np),
+        (bq, bq),
+        return_dynamic_grid=True,
+        omit_empty_dkv_rows=True,
+    )
+    pad = (
+        lambda x: None
+        if x is None
+        else jnp.asarray(np.pad(np.asarray(x), (0, 2), constant_values=-1))
+    )
+    padded = dkv_info._replace(
+        active_rows=pad(dkv_info.active_rows),
+        active_cols=pad(dkv_info.active_cols),
+        block_mask=pad(dkv_info.block_mask),
+        mask_next=pad(dkv_info.mask_next),
+    )
+    seg = base.SegmentIds(
+        jnp.zeros(seq_len, jnp.int32),
+        jnp.array([0] * 256 + [9] * 384, jnp.int32),
+    )
+    refined, b_start, b_end = self._refine(
+        padded,
+        seg,
         seq_len=seq_len,
         bq=bq,
-        bkv=bkv,
+        bkv=bq,
         is_dkv=True,
     )
-    tiles = _scheduled_tiles(refined)
-    self.assertCountEqual({r for r, _ in tiles}, range(seq_len // bkv))
-    self.assertTrue(all(m == 0 for m in tiles.values()))
+    n = _num_active(refined)
+    rows = np.asarray(refined.active_rows)[:n]
+    bmask = np.asarray(refined.block_mask)[:n]
+    self.assertCountEqual(set(rows.tolist()), {1, 2, 3})
+    self.assertTrue((np.diff(rows) >= 0).all(), f"rows not sorted: {rows}")
+    np.testing.assert_array_equal(bmask, np.where(rows == 1, 2, 0))
+    diff = rows[1:] != rows[:-1]
+    for arr, exp in ((b_start, [True, *diff]), (b_end, [*diff, True])):
+      np.testing.assert_array_equal(np.asarray(arr)[:n].astype(bool), exp)
 
   @parameterized.named_parameters(
       ("fwd_dense", False, False),
@@ -505,7 +543,12 @@ class RefineMaskInfoWithSegmentsTest(parameterized.TestCase):
     hlo = (
         jax.jit(
             lambda s: self._refine(
-                mask_info, s, seq_len=seq_len, bq=bq, bkv=bkv, is_dkv=is_dkv
+                mask_info,
+                s,
+                seq_len=seq_len,
+                bq=bq,
+                bkv=bkv,
+                is_dkv=is_dkv,
             )
         )
         .lower(_segment_ids(lengths))
@@ -684,6 +727,63 @@ class RefineMaskInfoWithSegmentsTest(parameterized.TestCase):
         keep_empty_rows=True,
     )
     self.assertEqual(_num_active(missing_row0_refined), 0)
+
+    # All-empty static dKV schedule with `omit_empty_dkv_rows` pads to 1 slot
+    # (so Mosaic TPU never gets 0-sized SMEM operands) with 0 active blocks.
+    empty_mask = mask_lib.NumpyMask(
+        np.zeros((shard_seq_len, shard_seq_len), dtype=bool)
+    )
+    empty_dkv, _ = mask_info_lib.process_mask_dkv(
+        empty_mask,
+        (bq, bkv),
+        return_dynamic_grid=True,
+        omit_empty_dkv_rows=True,
+    )
+    assert empty_dkv.active_rows is not None
+    self.assertEqual(empty_dkv.active_rows.shape, (1,))
+    self.assertEqual(_num_active(empty_dkv), 0)
+    bs, be = mask_info_lib.find_bounds(empty_dkv.active_rows)
+    assert bs is not None and be is not None
+    self.assertEqual((bs.shape, be.shape), ((1,), (1,)))
+    empty_refined, rbs, rbe = splash._refine_mask_info_with_segments(
+        empty_dkv,
+        _segment_ids((128, 128)),
+        q_blocks=q_blocks,
+        kv_blocks=kv_blocks,
+        bq=bq,
+        bkv=bkv,
+        is_dkv=True,
+    )
+    self.assertEqual(_num_active(empty_refined), 0)
+    assert rbs is not None and rbe is not None
+    self.assertEqual((rbs.shape, rbe.shape), ((1,), (1,)))
+
+    # Defensive size-0 `MaskInfo` support in `find_bounds` and segment refiner.
+    zero_arr = jnp.zeros((0,), dtype=jnp.int32)
+    zbs, zbe = mask_info_lib.find_bounds(zero_arr)
+    assert zbs is not None and zbe is not None
+    self.assertEqual((zbs.shape, zbe.shape), ((0,), (0,)))
+    zero_info = mask_info_lib.MaskInfo(
+        mask_next=None,
+        active_rows=zero_arr,
+        active_cols=zero_arr,
+        block_mask=zero_arr,
+        num_active_blocks=jnp.zeros((1,), dtype=jnp.int32),
+        partial_mask_blocks=None,
+        q_sequence=None,
+    )
+    zero_refined, zrbs, zrbe = splash._refine_mask_info_with_segments(
+        zero_info,
+        _segment_ids((128, 128)),
+        q_blocks=q_blocks,
+        kv_blocks=kv_blocks,
+        bq=bq,
+        bkv=bkv,
+        is_dkv=True,
+    )
+    self.assertEqual(_num_active(zero_refined), 0)
+    assert zrbs is not None and zrbe is not None
+    self.assertEqual((zrbs.shape, zrbe.shape), ((0,), (0,)))
 
 
 class SplashAttentionSegmentsNumericsTest(parameterized.TestCase):

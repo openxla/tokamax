@@ -188,6 +188,7 @@ def _ring_attention_bwd(
     dkv_mask_sparsity: float,
     save_residuals: bool,
     ring_axis: str,
+    dkv_has_unvisited_kv_rows: bool,
     # Residuals and gradients
     res: Any,
     do: jax.Array,
@@ -253,6 +254,7 @@ def _ring_attention_bwd(
         mask_function=mask_function,
         fwd_mask_sparsity=fwd_mask_sparsity,
         dkv_mask_sparsity=dkv_mask_sparsity,
+        dkv_has_unvisited_kv_rows=dkv_has_unvisited_kv_rows,
     )
     _, _, dq_i, dk_i, dv_i, _, dsinks, *_ = attn_bwd(
         res=residuals_for_chunk, grads=do
@@ -311,6 +313,7 @@ def _ring_attention_fwd(
     dkv_mask_sparsity: float,  # 6
     save_residuals: bool,  # 7
     ring_axis: str,  # 8
+    dkv_has_unvisited_kv_rows: bool = True,  # 9
 ) -> tuple[jax.Array, SplashResidualsType]:
   """Forward pass for the custom VJP of ring attention.
 
@@ -339,7 +342,7 @@ def _ring_attention_fwd(
       - The output of the ring attention computation.
       - Residuals needed for the backward pass (`SplashResidualsType`).
   """
-  del dkv_mask_sparsity
+  del dkv_mask_sparsity, dkv_has_unvisited_kv_rows
   if save_residuals:
     raise NotImplementedError("Higher-order AD not supported.")
 
@@ -372,6 +375,7 @@ def _ring_attention_fwd(
         "dkv_mask_sparsity",
         "save_residuals",
         "ring_axis",
+        "dkv_has_unvisited_kv_rows",
     ),
 )
 def _ring_attention_custom(
@@ -390,6 +394,7 @@ def _ring_attention_custom(
     dkv_mask_sparsity: float,
     save_residuals: bool,
     ring_axis: str,
+    dkv_has_unvisited_kv_rows: bool = True,
 ) -> SplashCustomReturnType:
   """Performs ring attention with a custom VJP.
 
@@ -415,7 +420,7 @@ def _ring_attention_custom(
   Returns:
     The output of the ring attention computation.
   """
-  del dkv_mask_info, dkv_mask_sparsity
+  del dkv_mask_info, dkv_mask_sparsity, dkv_has_unvisited_kv_rows
   out, _ = _ring_attention_forward(
       fwd_mask_info,
       q,
@@ -458,6 +463,7 @@ def _has_axis(axis_name: str) -> bool:
         "dkv_mask_sparsity",
         "save_residuals",
         "ring_axis",
+        "dkv_has_unvisited_kv_rows",
     ],
 )
 def _ring_attention(
@@ -477,6 +483,7 @@ def _ring_attention(
     dkv_mask_sparsity: float,
     save_residuals: bool = False,
     ring_axis: str,
+    dkv_has_unvisited_kv_rows: bool = True,
 ) -> SplashCustomReturnType:
   """Performs ring attention using SplashAttention kernels.
 
@@ -525,6 +532,7 @@ def _ring_attention(
       dkv_mask_sparsity=dkv_mask_sparsity,
       save_residuals=save_residuals,
       ring_axis=ring_axis,
+      dkv_has_unvisited_kv_rows=dkv_has_unvisited_kv_rows,
   )
 
 
@@ -675,11 +683,17 @@ def make_ring_attention(
       mask,
       (config.block_q, config.block_kv),
   )
-  fwd_mask_sparsity = float(np.mean(fwd_mask_info.block_mask != 0))
+  if fwd_mask_info.block_mask is None:
+    fwd_mask_sparsity = 1.0
+  elif fwd_mask_info.block_mask.size == 0:
+    fwd_mask_sparsity = 0.0
+  else:
+    fwd_mask_sparsity = float(np.mean(fwd_mask_info.block_mask > 0))
   fwd_mask_info = tree_util.tree_map(jnp.array, fwd_mask_info)
 
   dkv_mask_info = None
   dkv_mask_sparsity = 0.0
+  dkv_has_unvisited_kv_rows = True
   if config.has_backward_blocks:
     bq_dkv, bkv_dkv = config.block_q_dkv, config.block_kv_dkv
     dkv_mask_info, mask_function_dkv = process_fn(
@@ -687,9 +701,20 @@ def make_ring_attention(
         (bq_dkv, bkv_dkv),
         is_dkv=True,
         return_dynamic_grid=config.dq_reduction_steps in (1, 3),
+        omit_empty_dkv_rows=True,
+    )
+    assert bkv_dkv is not None
+    kv_blocks_per_shard = mask.shape[1] // kv_seq_shards // bkv_dkv
+    dkv_has_unvisited_kv_rows = mask_info_lib.dkv_has_unvisited_kv_rows(
+        dkv_mask_info, kv_blocks_per_shard
     )
     assert (mask_function_fwd is None) == (mask_function_dkv is None)
-    dkv_mask_sparsity = float(np.mean(dkv_mask_info.block_mask != 0))
+    if dkv_mask_info.block_mask is None:
+      dkv_mask_sparsity = 1.0
+    elif dkv_mask_info.block_mask.size == 0:
+      dkv_mask_sparsity = 0.0
+    else:
+      dkv_mask_sparsity = float(np.mean(dkv_mask_info.block_mask > 0))
     dkv_mask_info = tree_util.tree_map(jnp.array, dkv_mask_info)
 
   return RingSplashAttentionKernel(
@@ -703,4 +728,5 @@ def make_ring_attention(
       mask_function=mask_function_fwd,
       fwd_mask_sparsity=fwd_mask_sparsity,
       dkv_mask_sparsity=dkv_mask_sparsity,
+      dkv_has_unvisited_kv_rows=dkv_has_unvisited_kv_rows,
   )

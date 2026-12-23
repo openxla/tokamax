@@ -18,6 +18,7 @@ import dataclasses
 import functools
 import math
 from typing import Any
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -32,6 +33,7 @@ import numpy as np
 from tokamax._src.ops.splash_attention import base
 from tokamax._src.ops.splash_attention import splash_attention_kernel as splash
 from tokamax._src.ops.splash_attention import splash_attention_mask as mask_lib
+from tokamax._src.ops.splash_attention import splash_attention_mask_info as mask_info_lib
 from tokamax._src.ops.splash_attention import splash_attention_test_utils as test_utils
 
 jax.config.parse_flags_with_absl()
@@ -3939,6 +3941,303 @@ class SplashAttentionDropoutTest(test_utils.SplashAttentionTestCase):
     ):
       self.assertEqual(actual.dtype, expected.dtype)
       self._assert_array_equal(actual, expected)
+
+
+_B = 128  # Block size and head dim for dKV zero-init tests.
+
+
+def _num_active_blocks(info: mask_info_lib.MaskInfo) -> int:
+  assert info.num_active_blocks is not None
+  return int(info.num_active_blocks[0])
+
+
+def _dkv_zero_init_inputs(seed, qh, kvh, is_mqa, s_q, s_kv):
+  keys = jax.random.split(jax.random.key(seed), 4)
+  kv_sh = (s_kv, _B) if is_mqa else (kvh, s_kv, _B)
+  shs = (
+      (qh, s_q, _B),
+      kv_sh,
+      kv_sh,
+      (qh, s_q, _B),
+  )
+  return tuple(
+      jax.random.normal(r, s, jnp.bfloat16) * jnp.bfloat16(c)
+      for r, s, c in zip(keys, shs, (_B**-0.5, 0.5, 0.5, 0.5))
+  )
+
+
+def _vjp_with_dirty_pool(fn, do, *primals):
+  """Runs `jax.vjp(fn, *primals)` next to dead non-zero buffers shaped like k."""
+
+  @jax.jit
+  def run(do, *primals):
+    d = [jnp.sin(p.astype(jnp.float32) * 13 + 7.5) * 25 for p in primals[1:3]]
+    d = jax.lax.optimization_barrier([*d, *(x.astype(jnp.bfloat16) for x in d)])
+    o, vjp_fn = jax.vjp(fn, *primals)
+    z = (
+        jnp.sum(jnp.stack([x.reshape(-1)[0].astype(jnp.float32) for x in d]))
+        * 0.0
+    )
+    return o, vjp_fn(do + z.astype(do.dtype))
+
+  return run(do, *primals)
+
+
+def _structured_dkv_case(kind):
+  """Returns `(s_kv, mask, segment_ids, empty KV slices)` for `s_q=256`."""
+  if kind == "local":
+    m = mask_lib.LocalMask((256, 768), (128, 0), 256)
+    return 768, m, None, (slice(0, 128), slice(512, 768))
+  if kind == "empty_seg":
+    m = mask_lib.NumpyMask(np.zeros((256, 128), dtype=bool))
+    seg = base.SegmentIds(jnp.zeros(256, jnp.int32), jnp.zeros(128, jnp.int32))
+    return 128, m, seg, (slice(0, 128),)
+  mask_np = np.zeros((256, 512), dtype=bool)
+  mask_np[:, 128:] = True
+  kv_ids = jnp.array([0] * 256 + [9] * 256, jnp.int32)
+  seg = base.SegmentIds(jnp.zeros(256, jnp.int32), kv_ids)
+  return 512, mask_lib.NumpyMask(mask_np), seg, (slice(0, 128), slice(256, 512))
+
+
+@test_utils.thread_unsafe_test_class()
+class SplashAttentionDkvZeroInitTest(test_utils.SplashAttentionTestCase):
+  """Tests active-only dKV MaskInfo schedules and zero-initialized dK/dV."""
+
+  def _make_attn(self, mask, is_mqa, is_dyn, cfg):
+    p, s = ("dynamic_", "") if is_dyn else ("", "_single_device")
+    return getattr(splash, f"make_{p}splash_{'mqa' if is_mqa else 'mha'}{s}")(
+        mask, config=cfg
+    )
+
+  def _run_and_verify(
+      self, fn, q, k, v, do, mask, slices, is_mqa, seg=None, sinks=None
+  ):
+    primals = (q, k, v) if sinks is None else (q, k, v, sinks)
+    o, grads = _vjp_with_dirty_pool(fn, do, *primals)
+    for x in (o, *grads):
+      self.assertTrue(np.isfinite(np.asarray(x)).all())
+    for sl in slices:
+      np.testing.assert_array_equal(np.asarray(grads[1][..., sl, :]), 0.0)
+      np.testing.assert_array_equal(np.asarray(grads[2][..., sl, :]), 0.0)
+    if not np.any(np.asarray(mask)):
+      np.testing.assert_array_equal(np.asarray(grads[0]), 0.0)
+      return
+    f32 = lambda x: None if x is None else x.astype(jnp.float32)
+    args = (f32(q), f32(k), f32(v), mask, seg, f32(sinks))
+    o_ref, st = base.attention_reference(
+        *args, is_mqa=is_mqa, save_residuals=True
+    )
+    grads_ref = base.attention_reference_vjp(
+        do.astype(jnp.float32), *args, o_ref, st["logsumexp"], is_mqa=is_mqa
+    )
+    np.testing.assert_allclose(o, o_ref, atol=2e-2, rtol=2e-2)
+    for g, g_ref in zip(grads, grads_ref):
+      assert g_ref is not None
+      np.testing.assert_allclose(g, g_ref, atol=8e-2, rtol=8e-2)
+
+  def test_full_kv_static_mask_skips_zeroing_unless_segmented(self):
+    mask = mask_lib.CausalMask((512, 512))
+    q, k, v, do = _dkv_zero_init_inputs(3, 4, 2, False, 512, 512)
+    orig_zeros = jnp.zeros
+
+    def forbid_dk(shape, dtype=None, **kw):
+      assert not (shape == k.shape and dtype == jnp.float32)
+      return orig_zeros(shape, dtype=dtype, **kw)
+
+    seg = base.SegmentIds(
+        jnp.zeros(512, jnp.int32), jnp.array([0] * 384 + [1] * 128, jnp.int32)
+    )
+    for dq_steps in (1, 3):
+      attn = self._make_attn(
+          mask, False, False, self._config(dq_reduction_steps=dq_steps)
+      )
+      self.assertFalse(attn.kwargs["dkv_has_unvisited_kv_rows"])
+      jax.clear_caches()
+      try:
+        with (
+            mock.patch.object(splash.jnp, "zeros", forbid_dk),
+            mock.patch.object(
+                mask_info_lib,
+                "zero_unvisited_dkv_rows",
+                side_effect=AssertionError("unexpected"),
+            ),
+        ):
+          jax.block_until_ready(jax.vjp(attn, q, k, v)[1](do))
+      finally:
+        jax.clear_caches()
+      fn = lambda q_, k_, v_, a=attn: a(q_, k_, v_, seg)
+      m_arr = jnp.asarray(mask[:, :])
+      self._run_and_verify(
+          fn, q, k, v, do, m_arr, (slice(384, None),), False, seg
+      )
+
+  @parameterized.named_parameters(
+      ("mha_dq3_zero_where", 2, 2, False, 3),
+      ("mqa_dq1_alias_zeros", 2, 1, True, 1),
+  )
+  def test_dynamic_mask_sets_dkv_has_unvisited_kv_rows(
+      self, qh, kvh, is_mqa, dq_steps
+  ):
+    cfg = self._config(dq_reduction_steps=dq_steps)
+    static_attn = self._make_attn(
+        mask_lib.FullMask((256, 256)), False, False, cfg
+    )
+    self.assertFalse(static_attn.kwargs["dkv_has_unvisited_kv_rows"])
+    mask_np = np.zeros((256, 512), dtype=bool)
+    mask_np[:, :256] = True
+    attn = self._make_attn(jnp.asarray(mask_np), is_mqa, True, cfg)
+    self.assertTrue(attn.kwargs["dkv_has_unvisited_kv_rows"])
+    q, k, v, do = _dkv_zero_init_inputs(7, qh, kvh, is_mqa, 256, 512)
+    self._run_and_verify(
+        attn, q, k, v, do, jnp.asarray(mask_np), (slice(256, None),), is_mqa
+    )
+
+  def _config(self, **kwargs):
+    if jax.default_backend() not in ("cpu", "tpu"):
+      self.skipTest("Requires CPU interpret or TPU.")
+    return splash.SplashConfig(
+        block_q=_B,
+        block_kv=_B,
+        block_q_dkv=_B,
+        block_kv_dkv=_B,
+        interpret=jax.default_backend() != "tpu",
+        **kwargs,
+    )
+
+  def _check_empty_kv_tail(self, qh, kvh, is_mqa, s_kv, is_dyn, dq_steps):
+    cfg = self._config(dq_reduction_steps=dq_steps)
+    q, k, v, do = _dkv_zero_init_inputs(0, qh, kvh, is_mqa, 256, s_kv)
+    active = 0 if s_kv == _B else (_B if s_kv >= 1024 else s_kv // 2)
+    mask_np = np.zeros((256, s_kv), dtype=bool)
+    if active:
+      mask_np[:, :active] = np.tril(np.ones((256, active), bool), active - 256)
+      mask_np[:, 0] = True
+    mask_in = jnp.asarray(mask_np) if is_dyn else mask_lib.NumpyMask(mask_np)
+    attn = self._make_attn(mask_in, is_mqa, is_dyn, cfg)
+    self.assertTrue(np.isfinite(attn.kwargs["dkv_mask_sparsity"]))
+    if not active and not is_dyn:
+      self.assertEqual(attn.kwargs["dkv_mask_sparsity"], 0.0)
+    if dq_steps is not None:
+      assert attn.dkv_mask_info is not None
+      n = _num_active_blocks(attn.dkv_mask_info)
+      rows = np.asarray(attn.dkv_mask_info.active_rows)[:n]
+      self.assertLess(np.unique(rows).size, s_kv // _B)
+    self._run_and_verify(
+        attn, q, k, v, do, jnp.asarray(mask_np), (slice(active, None),), is_mqa
+    )
+
+  @parameterized.named_parameters(
+      ("mqa_1of8_dynamic_dq1", 2, 1, True, 1024, True, 1),
+      ("gqa_static_dq3", 4, 2, False, 512, False, 3),
+      ("gqa_static_dq1", 4, 2, False, 512, False, 1),
+      ("gqa_static_dense_grid", 4, 2, False, 512, False, None),
+      ("gqa_2step_static_dq1", 4, 2, False, 256, False, 1),
+      ("mha_static_dq1", 2, 2, False, 512, False, 1),
+      ("mqa_1step_dynamic_dq1", 2, 1, True, 128, True, 1),
+      ("gqa_1step_dynamic_dq3", 4, 2, False, 128, True, 3),
+      ("mqa_1step_static_dq1", 2, 1, True, 128, False, 1),
+      ("gqa_1step_static_dq3", 4, 2, False, 128, False, 3),
+  )
+  def test_bwd_numerics_with_empty_kv_blocks(
+      self, qh, kvh, is_mqa, s_kv, is_dyn, dq_steps
+  ):
+    self._check_empty_kv_tail(qh, kvh, is_mqa, s_kv, is_dyn, dq_steps)
+
+  @parameterized.named_parameters(
+      ("local_mqa_dq3_sinks", "local", 4, 1, 3, False, True, False),
+      ("local_gqa_seq_sinks_max_logit", "local", 4, 2, 1, True, True, True),
+      ("row0_seg_gqa_dq1", "row0_seg", 4, 2, 1, False, False, False),
+      ("row0_seg_gqa_dq3", "row0_seg", 4, 2, 3, False, False, False),
+      ("empty_seg_gqa_dq1", "empty_seg", 4, 2, 1, False, False, False),
+      ("empty_seg_mqa_dq3", "empty_seg", 2, 1, 3, False, False, False),
+  )
+  def test_structured_masks_layouts_segments_sinks_and_max_logit(
+      self, kind, qh, kvh, dq_steps, seq_minor, use_sinks, use_max_logit
+  ):
+    lay = (
+        splash.QKVLayout.SEQ_MINOR
+        if seq_minor
+        else splash.QKVLayout.HEAD_DIM_MINOR
+    )
+    cfg = self._config(
+        dq_reduction_steps=dq_steps, q_layout=lay, k_layout=lay, v_layout=lay
+    )
+    is_mqa = kvh == 1
+    s_kv, mask, seg_ids, slices = _structured_dkv_case(kind)
+    q, k, v, do = _dkv_zero_init_inputs(17, qh, kvh, is_mqa, 256, s_kv)
+    sinks = jax.random.normal(jax.random.key(5), (qh,), jnp.bfloat16)
+    sinks = (sinks * jnp.bfloat16(0.5)) if use_sinks else None
+    max_l = (
+        jnp.linspace(3.5, 4.5, qh, dtype=jnp.float32) if use_max_logit else None
+    )
+    attn = self._make_attn(mask, is_mqa, False, cfg)
+    fn = lambda q_, k_, v_, *s: attn(
+        q_, k_, v_, seg_ids, *(s or (None,)), max_logit_value=max_l
+    )
+    m_arr = jnp.asarray(mask[:, :])
+    self._run_and_verify(fn, q, k, v, do, m_arr, slices, is_mqa, seg_ids, sinks)
+
+  def _assert_each_fails(self, target, name, fake, cases, expected_re):
+    jax.clear_caches()
+    try:
+      with mock.patch.object(target, name, side_effect=fake):
+        for case in cases:
+          with (
+              self.subTest(case=case),
+              self.assertRaisesRegex(AssertionError, expected_re),
+          ):
+            self._check_empty_kv_tail(*case)
+    finally:
+      jax.clear_caches()
+
+  def test_negative_control_without_jnp_zeros_fails(self):
+    orig_zeros, shapes = jnp.zeros, {
+        (512, _B),
+        (2, 512, _B),
+    }
+    unzeroed = (
+        lambda shape, dtype=None, **kw: jnp.full(shape, 7.25, dtype=dtype)
+        if (dtype == jnp.float32 and shape in shapes)
+        else orig_zeros(shape, dtype=dtype, **kw)
+    )
+    self._assert_each_fails(
+        splash.jnp,
+        "zeros",
+        unzeroed,
+        ((2, 1, True, 512, True, 1), (4, 2, False, 512, False, 1)),
+        r"7\.25",
+    )
+
+  def test_negative_control_without_jnp_where_fails(self):
+    orig_where, shapes = jnp.where, {
+        (512, _B),
+        (2, 512, _B),
+        (2, 256, _B),
+    }
+
+    def unmasked(cond, *args, **kw):
+      x = args[0] if args else kw.get("x")
+      y = args[1] if len(args) > 1 else kw.get("y")
+      if (
+          x is not None
+          and isinstance(y, int)
+          and y == 0
+          and getattr(x, "shape", None) in shapes
+      ):
+        return orig_where(cond, x, jnp.full_like(x, 2.875))
+      return orig_where(cond, *args, **kw)
+
+    self._assert_each_fails(
+        mask_info_lib.jnp,
+        "where",
+        unmasked,
+        (
+            (2, 2, False, 512, True, 3),
+            (4, 2, False, 512, True, 3),
+            (4, 2, False, 256, True, 1),
+        ),
+        r"2\.875",
+    )
 
 
 if __name__ == "__main__":

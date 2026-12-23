@@ -505,6 +505,9 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
                 dkv_mask_sparsity=splash_fn_kwargs["dkv_mask_sparsity"],
                 res=res,
                 grads=dout,
+                dkv_has_unvisited_kv_rows=splash_fn_kwargs[
+                    "dkv_has_unvisited_kv_rows"
+                ],
             )
         )
         return dq, dk, dv, dsinks
@@ -562,6 +565,9 @@ class PallasMosaicTpuSplashAttentionVjp(base.SplashAttentionVjp[Config]):
                 dkv_mask_sparsity=splash_fn_kwargs["dkv_mask_sparsity"],
                 res=res,
                 grads=dout,
+                dkv_has_unvisited_kv_rows=splash_fn_kwargs[
+                    "dkv_has_unvisited_kv_rows"
+                ],
             )
         )
         return dq, dk, dv, dsinks

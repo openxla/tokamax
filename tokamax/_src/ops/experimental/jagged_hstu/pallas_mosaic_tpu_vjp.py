@@ -33,8 +33,9 @@ from tokamax._src.ops.experimental.jagged_hstu import common
 
 type Key = immutabledict.immutabledict[str, Any]
 
-DEFAULT_BLOCK = 256
+DEFAULT_BLOCK = 512
 _AUTOTUNE_BLOCK_SIZES = (128, 256, 512)
+_HEURISTICS_BLOCKS = (640, DEFAULT_BLOCK, 256, 128)
 
 
 @pydantic.dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
@@ -138,7 +139,14 @@ class PallasMosaicTpuJaggedHstuAttentionVjp(
     # Validate TPU availability before the VMEM fallback loop so non-TPU
     # ValueErrors are not converted into NotImplementedError.
     vmem_limit_bytes = common.default_vmem_limit_bytes()
-    blocks = (128,) if max_seq_len < 256 else (DEFAULT_BLOCK, 128)
+    if max_seq_len < 256:
+      blocks = _HEURISTICS_BLOCKS[3:]
+    elif max_seq_len <= 512:
+      blocks = _HEURISTICS_BLOCKS[2:]
+    elif max_seq_len <= 640:
+      blocks = _HEURISTICS_BLOCKS
+    else:
+      blocks = _HEURISTICS_BLOCKS[1:]
     last_error: ValueError | None = None
     for block in blocks:
       try:
@@ -170,13 +178,17 @@ class PallasMosaicTpuJaggedHstuAttentionVjp(
     max_seq_len = ba.arguments["max_seq_len"]
     vmem_limit_bytes = common.default_vmem_limit_bytes()
     configs = set()
-    for block_q, block_k in itertools.product(
-        _AUTOTUNE_BLOCK_SIZES, _AUTOTUNE_BLOCK_SIZES
-    ):
-      if block_q > max_seq_len and block_q > 128:
-        continue
-      if block_k > max_seq_len and block_k > 128:
-        continue
+    max_block = max(max_seq_len, 128)
+    candidates = [
+        (block_q, block_k)
+        for block_q, block_k in itertools.product(
+            _AUTOTUNE_BLOCK_SIZES, _AUTOTUNE_BLOCK_SIZES
+        )
+        if max(block_q, block_k) <= max_block
+    ]
+    if max_seq_len > 512:
+      candidates.append((640, 640))
+    for block_q, block_k in candidates:
       try:
         chunk_rows, _ = bwd_kernel.resolve_backward_tiling(
             max_seq_len,

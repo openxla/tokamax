@@ -14,6 +14,7 @@
 # ==============================================================================
 """Ragged dot SM80 kernel using Pallas MGPU."""
 
+from collections.abc import Sequence
 import functools
 
 import jax
@@ -84,6 +85,8 @@ def ragged_dot_kernel(
     out_dtype: jnp.dtype,
     config: common.Config,
     activation: base.ActivationFunction | None = None,
+    *,
+    precomputed_group_info: Sequence[common.PrecomputedGroupInfo] = (),
 ) -> jax.Array:
   """Ragged dot for SM80."""
   common.check_bf16xbf16_or_f16xf16(lhs, rhs)
@@ -202,8 +205,12 @@ def ragged_dot_kernel(
           row = out_smem[smem_base + r]
           out_gmem[actual_start + r, n_slice] = row.astype(out_gmem.dtype)
 
-  group_info = common.GroupInfo.create_aligned(
-      group_sizes, block_m, m_iters, _ALIGN_TILE
+  group_info = common.resolve_group_info(
+      group_sizes,
+      block_m,
+      m_iters,
+      _ALIGN_TILE,
+      precomputed=precomputed_group_info,
   )
 
   out = kernel(

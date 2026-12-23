@@ -14,6 +14,7 @@
 # ==============================================================================
 """Ragged dot Pallas-Mosaic-GPU Quantized Kernel (Blackwell)."""
 
+from collections.abc import Sequence
 import dataclasses
 import functools
 from absl import logging
@@ -249,6 +250,8 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
     *,
     int4_to_fp8_offline_permute: bool = False,
     pdl_weight_prefetch: bool = False,
+    pdl_launch_dependents: bool = False,
+    precomputed_group_info: Sequence[common.PrecomputedGroupInfo] = (),
 ) -> Float[Array, "M N"] | qwix.QArray:
   """Returns the Pallas kernel for fp8xint4 ragged dot.
 
@@ -286,6 +289,8 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
       kernel. `rhs` is loaded and dequantized right away, `lhs` only once the
       previous kernel has finished. `rhs` must not come from that kernel, and
       group info must come from a custom kernel.
+    pdl_launch_dependents: Signal `griddepcontrol_launch_dependents` once all
+      TMA loads and MMAs of the CTA are issued, while the epilogue drains.
 
   Returns:
     The output of the ragged dot. shape: (m, n)
@@ -467,11 +472,12 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
 
   n_iters = pl.cdiv(n, cluster_block_n)
   align_tile = 8
-  group_info = common.GroupInfo.create_aligned(
+  group_info = common.resolve_group_info(
       group_sizes,
       cluster_block_m,
       pl.cdiv(m, cluster_block_m) + num_groups - 1,
       align_tile,
+      precomputed=precomputed_group_info,
   )
   if pdl_weight_prefetch and group_info.cached_num_non_empty_blocks is None:
     # Group info is read before the wait as well. It is known to be complete by
@@ -894,6 +900,14 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
         plgpu.nd_loop((linear_grid,), collective_axes=("sm",))(
             functools.partial(mn_loop, wg_id=wg_id)
         )
+        if pdl_launch_dependents and wg_id == _MAIN_WG:
+          # `unsafe_no_auto_barriers=True` lets `_MAIN_WG` warps exit `nd_loop`
+          # independently; sync before waiting (for empty-tile CTAs) and
+          # signaling dependents.
+          mgpu_lib.warpgroup_barrier()
+          if pdl_weight_prefetch:
+            plgpu.griddepcontrol_wait()
+          plgpu.griddepcontrol_launch_dependents()
 
     # Each warpgroup sets its register budget once and runs its own tile loop.
     # In a shared loop, warpgroups with different budgets merge at every tile.

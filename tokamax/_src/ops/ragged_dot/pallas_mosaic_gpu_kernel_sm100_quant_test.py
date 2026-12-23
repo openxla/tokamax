@@ -15,12 +15,16 @@
 
 import dataclasses
 import functools
+import os
+import re
 from typing import cast, override
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
 import jax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import mosaic_gpu as plgpu
 import jax.numpy as jnp
 import pydantic
 import qwix
@@ -37,6 +41,139 @@ from tokamax._src.ops.ragged_dot import test_base
 
 def silu(x):
   return x * jax.nn.sigmoid(x)
+
+
+def _pdl_direct_producer(
+    inp: jax.Array, *, launch_pdl: bool, block_m: int = 32, block_k: int = 128
+) -> jax.Array:
+  """Negates fp8 inputs and optionally signals PDL dependents before stores."""
+  rows, cols = inp.shape
+  iter_m = pl.cdiv(rows, block_m)
+  iter_k = pl.cdiv(cols, block_k)
+  layout = plgpu.Layout.TILED(
+      plgpu.Tiling(((4, block_k), (block_k // 32,))),
+      warp_dims=(-3,),
+      lane_dims=(-2,),
+      vector_dim=-1,
+  )
+
+  def kernel(inp_ref, out_ref):
+    if launch_pdl:
+      # Signal before stores finish so a missing consumer wait can race.
+      plgpu.griddepcontrol_launch_dependents()
+
+    @plgpu.nd_loop((iter_m, iter_k), collective_axes=("cta",))
+    def _(loop_info: plgpu.NDLoopInfo):
+      mi, ki = loop_info.index
+      tile_slice = (pl.ds(mi * block_m, block_m), pl.ds(ki * block_k, block_k))
+      loaded = plgpu.load(
+          inp_ref.at[tile_slice], layout=layout, optimized=False
+      )
+      negated = (-loaded.astype(jnp.float32)).astype(inp.dtype)
+      plgpu.store(out_ref.at[tile_slice], negated, optimized=False)
+
+  return plgpu.kernel(
+      kernel,
+      out_type=jax.ShapeDtypeStruct(inp.shape, inp.dtype),
+      grid=(max(1, min(64, iter_m * iter_k)),),
+      grid_names=("cta",),
+      kernel_name="pdl_test_producer",
+  )(inp)
+
+
+def _pdl_direct_consumer(
+    inp: jax.Array, *, wait_pdl: bool, block_m: int = 32, block_n: int = 128
+) -> jax.Array:
+  """Reads bf16 outputs directly with an optional PDL wait at entry."""
+  rows, cols = inp.shape
+  iter_m = pl.cdiv(rows, block_m)
+  iter_n = pl.cdiv(cols, block_n)
+  layout = plgpu.Layout.TILED(
+      plgpu.Tiling(((4, block_n), (block_n // 32,))),
+      warp_dims=(-3,),
+      lane_dims=(-2,),
+      vector_dim=-1,
+  )
+
+  def kernel(inp_ref, out_ref):
+    if wait_pdl:
+      plgpu.griddepcontrol_wait()
+
+    @plgpu.nd_loop((iter_m, iter_n), collective_axes=("cta",))
+    def _(loop_info: plgpu.NDLoopInfo):
+      mi, ni = loop_info.index
+      tile_slice = (pl.ds(mi * block_m, block_m), pl.ds(ni * block_n, block_n))
+      loaded = plgpu.load(
+          inp_ref.at[tile_slice], layout=layout, optimized=False
+      )
+      scaled = (loaded.astype(jnp.float32) * 1.5 + 0.125).astype(inp.dtype)
+      plgpu.store(out_ref.at[tile_slice], scaled, optimized=False)
+
+  return plgpu.kernel(
+      kernel,
+      out_type=jax.ShapeDtypeStruct(inp.shape, inp.dtype),
+      grid=(max(1, min(64, iter_m * iter_n)),),
+      grid_names=("cta",),
+      kernel_name="pdl_test_consumer",
+  )(inp)
+
+
+def _extract_entry_kernel_ops(hlo_text: str) -> list[str]:
+  """Returns kernel-launching HLO instructions in the ENTRY execution order."""
+  # Parse computations by name so we can inline any `%command_buffer` call.
+  comp_bodies: dict[str, str] = {}
+  entry_name = None
+  for block in hlo_text.split("\n\n"):
+    lines = block.strip().splitlines()
+    if not lines:
+      continue
+    header = lines[0].strip()
+    if not header.endswith("{"):
+      continue
+    if header.startswith("ENTRY "):
+      name = header[len("ENTRY ") :].split("(", 1)[0].strip().lstrip("%")
+      entry_name = name
+    else:
+      name = header.split("(", 1)[0].strip().lstrip("%")
+    comp_bodies[name] = "\n".join(lines[1:])
+
+  if entry_name is None:
+    raise AssertionError("ENTRY computation not found in HLO text.")
+
+  def collect(comp_name: str) -> list[str]:
+    ops = []
+    for line in comp_bodies.get(comp_name, "").splitlines():
+      stripped = line.strip()
+      if not stripped or stripped in ("{", "}"):
+        continue
+      if stripped.startswith("ROOT "):
+        stripped = stripped[len("ROOT ") :]
+      if " = " not in stripped:
+        continue
+      rhs = stripped.split(" = ", 1)[1]
+      if "call(" in rhs and "to_apply=%" in rhs:
+        callee = rhs.split("to_apply=%", 1)[1].split(",", 1)[0].split(" ", 1)[0]
+        ops.extend(collect(callee))
+      elif any(
+          tok in rhs
+          for tok in (
+              "custom-call(",
+              "custom-call-start(",
+              "fusion(",
+              "copy(",
+              "transpose(",
+              "reduce(",
+          )
+      ):
+        tag = ""
+        if "fusion(" in rhs and "calls=%" in rhs:
+          callee = rhs.split("calls=%", 1)[1].split(",", 1)[0].split(" ", 1)[0]
+          if "mosaic_gpu_v2" in comp_bodies.get(callee, ""):
+            tag = " [mosaic_gpu_v2]"
+        ops.append(stripped + tag)
+    return ops
+
+  return collect(entry_name)
 
 
 _CONFIG = pallas_mosaic_gpu.Config(
@@ -970,6 +1107,299 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
     chex.assert_trees_all_close(
         out[:count], expected[:count], atol=0.015, rtol=0.01
     )
+
+  @parameterized.product(
+      pdl_weight_prefetch=(False, True),
+      pdl_launch_dependents=(False, True),
+      shape_case=(
+          # num_k_iters (6) > scale_stages (4), uneven and empty groups.
+          (512, 768, 512, (0, 130, 0, 200, 0, 98, 84, 0)),
+          # Single K iteration (num_k_iters == 1).
+          (512, 128, 512, (64,) * 8),
+          # All-empty groups (CTAs skip `mn_loop`).
+          (512, 512, 512, (0,) * 8),
+          # Multi-tile persistent loop (2048 tiles >> SMs -> local_index >= 1).
+          (2048, 512, 2048, (256,) * 8),
+      ),
+  )
+  def test_pdl_modes(
+      self,
+      pdl_weight_prefetch: bool,
+      pdl_launch_dependents: bool,
+      shape_case: tuple[int, int, int, tuple[int, ...]],
+  ):
+    m, k, n, group_sizes_pattern = shape_case
+    num_groups = len(group_sizes_pattern)
+    a, b, _ = self._create_inputs(
+        num_groups,
+        m,
+        k,
+        n,
+        jnp.bfloat16,
+        use_as_qarray=False,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, 128),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, 128, 1),
+    )
+    gs = jnp.array(group_sizes_pattern, jnp.int32)
+    config = dataclasses.replace(_CONFIG, block_m=16, block_n=128, block_k=128)
+    kernel = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel
+    jit_pdl = jax.jit(
+        functools.partial(
+            kernel,
+            out_dtype=jnp.bfloat16,
+            config=config,
+            activation=None,
+            pdl_weight_prefetch=pdl_weight_prefetch,
+            pdl_launch_dependents=pdl_launch_dependents,
+        )
+    )
+    jit_ref = jax.jit(
+        functools.partial(
+            kernel,
+            out_dtype=jnp.bfloat16,
+            config=config,
+            activation=None,
+        )
+    )
+    with self._precomputed_group_info():
+      compiled_pdl = jit_pdl.lower(a, b, gs).compile()
+      hlo = compiled_pdl.as_text()
+      self.assertIsNotNone(hlo)
+      if pdl_weight_prefetch:
+        self.assertIn("griddepcontrol.wait;", hlo)
+      else:
+        self.assertNotIn("griddepcontrol.wait;", hlo)
+      if pdl_launch_dependents:
+        self.assertIn("griddepcontrol.launch_dependents;", hlo)
+      else:
+        self.assertNotIn("griddepcontrol.launch_dependents;", hlo)
+
+      actual = compiled_pdl(a, b, gs)
+      count = int(gs.sum())
+      if count > 0:
+        expected = jit_ref(a, b, gs)
+        chex.assert_trees_all_equal(actual[:count], expected[:count])
+
+  def test_pdl_wait_precedes_launch_dependents_in_ptx(self):
+    # Use a distinct shape so Mosaic GPU always compiles and dumps PTX rather
+    # than hitting an in-process kernel cache from other tests.
+    num_groups, m, k, n = 8, 512, 384, 512
+    a, b, _ = self._create_inputs(
+        num_groups,
+        m,
+        k,
+        n,
+        jnp.bfloat16,
+        use_as_qarray=False,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, 128),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, 128, 1),
+    )
+    gs = jnp.zeros((num_groups,), jnp.int32)
+    config = dataclasses.replace(_CONFIG, block_m=16, block_n=128, block_k=128)
+    jit_pdl = jax.jit(
+        functools.partial(
+            sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel,
+            out_dtype=jnp.bfloat16,
+            config=config,
+            activation=None,
+            pdl_weight_prefetch=True,
+            pdl_launch_dependents=True,
+        )
+    )
+    dump_dir = self.create_tempdir().full_path
+    with (
+        self._precomputed_group_info(),
+        mock.patch.dict(os.environ, {"MOSAIC_GPU_DUMP_TO": dump_dir}),
+    ):
+      compiled = jit_pdl.lower(a, b, gs).compile()
+      jax.block_until_ready(compiled(a, b, gs))
+
+    ptx_files = sorted(
+        f
+        for f in os.listdir(dump_dir)
+        if "ragged_dot_fp8_quant_sm100" in f and f.endswith(".ptx")
+    )
+    self.assertNotEmpty(ptx_files)
+    with open(os.path.join(dump_dir, ptx_files[-1]), encoding="utf-8") as f:
+      ptx = f.read()
+    stripped = re.sub(r"//[^\n]*", "", ptx)
+    stripped = re.sub(r"^\s*\.loc\b[^\n]*$", "", stripped, flags=re.MULTILINE)
+    # Empty-tile CTAs skip `mn_loop`, so `_MAIN_WG` must execute
+    # `griddepcontrol.wait` right before `griddepcontrol.launch_dependents`.
+    self.assertRegex(
+        stripped,
+        r"griddepcontrol\.wait;\s*griddepcontrol\.launch_dependents;",
+    )
+
+  @parameterized.parameters(False, True)
+  def test_pdl_direct_handoff_chain(self, collective: bool):
+    # m=2048, n=2048 gives >=1024 tiles (>> num SMs -> local_index >= 1), and
+    # k=768 with block_k=128 gives num_k_iters=6 > scale_stages=4.
+    num_groups, m, k, n = 8, 2048, 768, 2048
+    sub = 128
+    a, w, _ = self._create_inputs(
+        num_groups,
+        m,
+        k,
+        n,
+        jnp.bfloat16,
+        use_as_qarray=False,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, sub),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, sub, 1),
+    )
+    gs = jnp.array((0, 310, 0, 520, 0, 418, 800, 0), jnp.int32)
+    block_m = 32 if collective else 16
+    config = dataclasses.replace(
+        _CONFIG,
+        block_m=block_m,
+        block_n=128,
+        block_k=sub,
+        collective=collective,
+    )
+    kernel = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel
+
+    def pack_negated_scales(qval: jax.Array, scale: jax.Array) -> jax.Array:
+      # Pre-pack [x_scale | x_sum(-qval)] in f32 so the ragged dot does not
+      # insert an XLA row-sum reduction between producer and ragged dot.
+      neg_q = (-qval.astype(jnp.float32)).astype(jnp.float8_e4m3fn)
+      x_sum = neg_q.astype(jnp.float32).reshape(m, -1, sub).sum(-1)
+      return jnp.concatenate([scale.astype(jnp.float32), x_sum], axis=-1)
+
+    def run_chain(
+        q_in: jax.Array,
+        packed_scales_t: jax.Array,
+        w_q_t: jax.Array,
+        w_scale: jax.Array,
+        gs_in: jax.Array,
+        *,
+        enable_pdl: bool,
+    ):
+      produced_q = _pdl_direct_producer(
+          q_in, launch_pdl=enable_pdl, block_m=32, block_k=sub
+      )
+      # Pass pre-transposed scales and weights so `.mT` inside the kernel folds
+      # away and XLA schedules producer -> ragged_dot -> consumer back-to-back.
+      lhs_q = qwix.QArray(
+          qvalue=produced_q, scale=packed_scales_t.mT, qtype=jnp.float8_e4m3fn
+      )
+      w_in = qwix.QArray(qvalue=w_q_t.mT, scale=w_scale, qtype=jnp.int4)
+      dot_out = kernel(
+          lhs_q,
+          w_in,
+          gs_in,
+          jnp.bfloat16,
+          config,
+          None,
+          pdl_weight_prefetch=enable_pdl,
+          pdl_launch_dependents=enable_pdl,
+      )
+      return _pdl_direct_consumer(
+          cast(jax.Array, dot_out), wait_pdl=enable_pdl, block_m=32, block_n=128
+      )
+
+    packed_scales = pack_negated_scales(a.qvalue, a.scale)
+    packed_scales_t = packed_scales.mT
+    w_q_t = w.qvalue.mT
+    with self._precomputed_group_info():
+      jit_pdl = jax.jit(functools.partial(run_chain, enable_pdl=True))
+      jit_ref = jax.jit(functools.partial(run_chain, enable_pdl=False))
+      compiled_pdl = jit_pdl.lower(
+          a.qvalue, packed_scales_t, w_q_t, w.scale, gs
+      ).compile()
+      compiled_ref = jit_ref.lower(
+          a.qvalue, packed_scales_t, w_q_t, w.scale, gs
+      ).compile()
+
+      # Verify direct adjacency in ENTRY: producer -> ragged_dot -> consumer
+      # with zero intervening XLA kernels (transpose/reduce/fusion).
+      hlo = compiled_pdl.as_text()
+      self.assertIsNotNone(hlo)
+      kernel_ops = _extract_entry_kernel_ops(hlo)
+      mosaic_indices = [
+          i for i, op in enumerate(kernel_ops) if "mosaic_gpu_v2" in op
+      ]
+      self.assertLen(
+          mosaic_indices,
+          3,
+          msg=f"Expected 3 Mosaic GPU kernels, got {mosaic_indices} in:\n"
+          + "\n".join(kernel_ops),
+      )
+      self.assertEqual(
+          mosaic_indices,
+          [mosaic_indices[0], mosaic_indices[0] + 1, mosaic_indices[0] + 2],
+          msg=f"Expected 3 adjacent Mosaic GPU kernels, got: {kernel_ops}",
+      )
+      self.assertRegex(hlo, r"griddepcontrol\.wait;")
+      self.assertRegex(hlo, r"griddepcontrol\.launch_dependents;")
+
+      count = int(gs.sum())
+      for shift in range(4):
+        q_i = jnp.roll(a.qvalue, shift, axis=0)
+        scales_t_i = jnp.roll(packed_scales_t, shift, axis=1)
+        actual = compiled_pdl(q_i, scales_t_i, w_q_t, w.scale, gs)
+        expected = compiled_ref(q_i, scales_t_i, w_q_t, w.scale, gs)
+        chex.assert_trees_all_equal(actual[:count], expected[:count])
+
+  def test_pdl_cache_key_isolation_and_disk_cache_reuse(self):
+    base_op = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot()
+    device_kind = jax.devices()[0].device_kind
+    base_cache = base_op.get_autotuning_cache(device_kind)
+    for pdl_op in (
+        pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(pdl_weight_prefetch=True),
+        pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(pdl_launch_dependents=True),
+        pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(
+            pdl_weight_prefetch=True, pdl_launch_dependents=True
+        ),
+    ):
+      # Distinct support domains must not alias in-memory autotuning caches.
+      self.assertNotEqual(pdl_op._cache_key_op(), base_op._cache_key_op())
+      pdl_cache = pdl_op.get_autotuning_cache(device_kind)
+      self.assertIsNot(pdl_cache, base_cache)
+      # On-disk JSON caches still load by op class name.
+      self.assertEqual(set(pdl_cache.keys()), set(base_cache.keys()))
+
+  @parameterized.parameters(
+      (True, False),
+      (False, True),
+      (True, True),
+  )
+  def test_pdl_unsupported_raises(
+      self, pdl_weight_prefetch: bool, pdl_launch_dependents: bool
+  ):
+    _, b, _, group_sizes = self._offline_permute_inputs()
+    lhs = jnp.ones((512, 1024), jnp.bfloat16)  # Non-x8 lhs -> other kernel.
+    with self.assertRaisesRegex(
+        NotImplementedError, "pdl_weight_prefetch.*pdl_launch_dependents"
+    ):
+      pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(
+          pdl_weight_prefetch=pdl_weight_prefetch,
+          pdl_launch_dependents=pdl_launch_dependents,
+      )(lhs, b, group_sizes=group_sizes)
+
+  @parameterized.parameters(
+      (True, False),
+      (False, True),
+      (True, True),
+  )
+  def test_pdl_op(self, pdl_weight_prefetch: bool, pdl_launch_dependents: bool):
+    a, _, b_permuted, group_sizes = self._offline_permute_inputs()
+    with self._precomputed_group_info():
+      expected = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(
+          int4_to_fp8_offline_permute=True
+      )(a, b_permuted, group_sizes=group_sizes)
+      actual = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(
+          int4_to_fp8_offline_permute=True,
+          pdl_weight_prefetch=pdl_weight_prefetch,
+          pdl_launch_dependents=pdl_launch_dependents,
+      )(a, b_permuted, group_sizes=group_sizes)
+    count = int(group_sizes.sum())
+    chex.assert_trees_all_equal(actual[:count], expected[:count])
 
 
 class PallasMosaicGpuKernelSm100I8QuantTest(_Sm100QuantTestBase):

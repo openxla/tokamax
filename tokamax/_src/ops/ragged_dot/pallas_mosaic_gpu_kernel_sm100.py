@@ -14,6 +14,8 @@
 # ==============================================================================
 """Ragged dot Pallas-Mosaic-GPU Non-Quantized Kernel (Blackwell)."""
 
+from collections.abc import Sequence
+
 import jax
 from jax import lax
 from jax.experimental import pallas as pl
@@ -42,6 +44,8 @@ def ragged_dot_gpu_non_quant_blackwell_kernel(
     out_dtype: jnp.dtype,
     config: common.Config,
     activation: base.ActivationFunction | None = None,
+    *,
+    precomputed_group_info: Sequence[common.PrecomputedGroupInfo] = (),
 ) -> Float[Array, "M N"]:
   """Pallas kernel for ragged dot with GPU quantization."""
   common.check_bf16xbf16_or_f16xf16(lhs, rhs)
@@ -245,8 +249,12 @@ def ragged_dot_gpu_non_quant_blackwell_kernel(
           lowering_semantics=plgpu.LoweringSemantics.Warpgroup,
       ),
   )
-  group_info = common.GroupInfo.create_aligned(
-      group_sizes, cluster_block_m, m_iters, align_tile
+  group_info = common.resolve_group_info(
+      group_sizes,
+      cluster_block_m,
+      m_iters,
+      align_tile,
+      precomputed=precomputed_group_info,
   )
   return f(
       lhs,
