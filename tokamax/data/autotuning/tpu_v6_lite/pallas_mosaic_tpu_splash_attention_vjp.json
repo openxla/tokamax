@@ -748,5 +748,35 @@
       "metadata": {},
       "peak_memory_mb": 17486.637088
     }
+  },
+  "{\"residuals\":[\"f32[16,8192]\",\"f32[16,8192]\"],\"out\":\"bf16[16,8192,512]\",\"dout\":\"bf16[16,8192,512]\",\"q\":\"bf16[16,8192,512]\",\"k\":\"bf16[2,8192,512]\",\"v\":\"bf16[2,8192,512]\",\"mask\":{\"bool_mask\":null,\"is_causal\":true,\"offset\":0,\"q_seq_axis\":null,\"window_size\":null,\"chunk_size\":null},\"segment_ids\":{\"q\":\"i32[8192]\",\"kv\":\"i32[8192]\"},\"sinks\":null,\"is_mqa\":false,\"mask_value\":-2.381976426469702e+38,\"attn_logits_soft_cap\":null,\"sm_scale\":1.0,\"dropout_rate\":0.0,\"prng_key\":null,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":1024,\"block_kv_dkv\":1024,\"block_kv_dkv_compute\":1024,\"dropout_block_q\":null,\"dropout_block_kv\":null,\"use_base2_exp\":true,\"dq_reduction_steps\":3,\"qk_diag_skip\":true,\"qk_diag_grid\":4,\"diag_band_skip\":true}": {
+      "compile_time_ms": 2662.3439202085137,
+      "lower_time_ms": 4258.804924786091,
+      "evaluation_times_ms": [
+        3.367,
+        3.366,
+        3.366,
+        3.367,
+        3.367
+      ],
+      "metadata": {},
+      "peak_memory_mb": 651.79344
+    }
+  },
+  "{\"residuals\":[\"f32[16,8192]\",\"f32[16,8192]\"],\"out\":\"bf16[16,8192,256]\",\"dout\":\"bf16[16,8192,256]\",\"q\":\"bf16[16,8192,256]\",\"k\":\"bf16[8,8192,256]\",\"v\":\"bf16[8,8192,256]\",\"mask\":{\"bool_mask\":null,\"is_causal\":false,\"offset\":0,\"q_seq_axis\":null,\"window_size\":[1023,0],\"chunk_size\":null},\"segment_ids\":{\"q\":\"i32[8192]\",\"kv\":\"i32[8192]\"},\"sinks\":null,\"is_mqa\":false,\"mask_value\":-2.381976426469702e+38,\"attn_logits_soft_cap\":null,\"sm_scale\":1.0,\"dropout_rate\":0.0,\"prng_key\":null,\"return_residuals\":false}": {
+    "{\"block_q_dkv\":512,\"block_kv_dkv\":512,\"block_kv_dkv_compute\":256,\"dropout_block_q\":null,\"dropout_block_kv\":null,\"use_base2_exp\":true,\"dq_reduction_steps\":3,\"qk_diag_skip\":false,\"qk_diag_grid\":2,\"diag_band_skip\":false}": {
+      "compile_time_ms": 789.6548118442297,
+      "lower_time_ms": 1319.9957930482924,
+      "evaluation_times_ms": [
+        1.548,
+        1.548,
+        1.547,
+        1.548,
+        1.548
+      ],
+      "metadata": {},
+      "peak_memory_mb": 538.020896
+    }
   }
 }

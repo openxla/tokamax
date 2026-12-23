@@ -14,14 +14,69 @@
 # ==============================================================================
 """Splash Attention argument specifications."""
 
-from typing import Any, Final
+from collections.abc import Sequence
+from typing import Any, Final, cast
 import jax
 import jax.numpy as jnp
+import numpy as np
+from tokamax._src import numerics
 from tokamax._src.autotuning import arg_spec
 from tokamax._src.ops.splash_attention import base
 
 ShapeDtype = jax.ShapeDtypeStruct
 Mask = base.Mask
+
+
+class _PackedDocumentSegmentIds(
+    jax.ShapeDtypeStruct, numerics.ArrayInitializer
+):
+  """Segment ids of documents packed back to back, shape `(*batch, seq_len)`.
+
+  Splash Attention prunes `(q, kv)` tiles whose segment ids are disjoint
+  (`_prune_mask_info_for_segment_ids`). A plain `ShapeDtype` would fill `q` and
+  `kv` with independent random ints (pruning almost everything), whereas
+  constant segment ids never cross document boundaries and cause autotuning to
+  pick oversized block sizes relative to packed-document training data.
+
+  Document lengths are drawn from an exponential distribution with mean
+  `mean_doc_len` (at least 16 tokens); document `i` of each row gets id `i`.
+  The ids depend only on `seed`, not on the initializer's `rng`, so the same
+  object can be used for both `SegmentIds.q` and `SegmentIds.kv`.
+  """
+
+  def __init__(self, shape: Sequence[int], mean_doc_len: float, seed: int = 0):
+    """Initializes the packed-document segment ID initializer.
+
+    Args:
+      shape: Output array shape `(*batch, seq_len)`.
+      mean_doc_len: Mean document length for exponential sampling.
+      seed: Random seed controlling the generated segment IDs.
+    """
+    jax.ShapeDtypeStruct.__init__(self, shape, jnp.int32)
+    self.mean_doc_len = mean_doc_len
+    self.seed = seed
+
+  def __call__(self, rng: np.random.Generator) -> np.ndarray:
+    del rng  # Unused: q and kv must get the same ids.
+    *batch_shape, seq_len = self.shape
+    rows = np.random.default_rng(self.seed).spawn(int(np.prod(batch_shape)))
+    ids = []
+    for row in rows:
+      lengths = np.clip(row.exponential(self.mean_doc_len, seq_len), 16, None)
+      ends = np.cumsum(lengths.astype(np.int64))
+      ids.append(np.searchsorted(ends, np.arange(seq_len), side="right"))
+    return np.asarray(ids, np.int32).reshape(self.shape)
+
+
+def _packed_document_segment_ids(
+    seq_len: int, mean_doc_len: float, seed: int = 0
+) -> base.SegmentIds:
+  """Creates shared packed-document `SegmentIds` for self-attention."""
+  ids = cast(
+      jax.Array,
+      _PackedDocumentSegmentIds((seq_len,), mean_doc_len, seed=seed),
+  )
+  return base.SegmentIds(q=ids, kv=ids)
 
 
 def _create_spec(
@@ -34,7 +89,8 @@ def _create_spec(
     head_dim_qk: int,
     head_dim_v: int,
     dtype: jax.typing.DTypeLike = jnp.bfloat16,
-    is_causal: bool = True,
+    mask: base.Mask = base.CAUSAL_MASK,
+    segment_ids: base.SegmentIds | None = None,
     is_mqa: bool = False,
     attn_logits_soft_cap: float | None = None,
     dropout_rate: float = 0.0,
@@ -51,8 +107,6 @@ def _create_spec(
     k = ShapeDtype((num_kv_heads, kv_seq_len, head_dim_qk), dtype)
     v = ShapeDtype((num_kv_heads, kv_seq_len, head_dim_v), dtype)
 
-  mask = base.CAUSAL_MASK if is_causal else base.FULL_MASK
-
   args: dict[str, Any] = {
       "q": q,
       "k": k,
@@ -65,6 +119,9 @@ def _create_spec(
 
   if attn_logits_soft_cap is not None:
     args["attn_logits_soft_cap"] = attn_logits_soft_cap
+
+  if segment_ids is not None:
+    args["segment_ids"] = segment_ids
 
   if dropout_rate > 0.0 and prng_key is None:
     args["prng_key"] = ShapeDtype((2,), jnp.uint32)
@@ -103,7 +160,7 @@ def _splash_attention_arg_specs() -> tuple[arg_spec.ArgSpec, ...]:
             head_dim_qk=head_dim_qk,
             head_dim_v=head_dim_v,
             dtype=jnp.bfloat16,
-            is_causal=True,
+            mask=base.CAUSAL_MASK,
             is_mqa=False,
             dropout_rate=dropout_rate,
             prng_key=prng_key,
@@ -160,7 +217,7 @@ ARG_SPECS: Final[tuple[arg_spec.ArgSpec, ...]] = (
             head_dim_qk=128,
             head_dim_v=128,
             dtype=jnp.bfloat16,
-            is_causal=True,
+            mask=base.CAUSAL_MASK,
             is_mqa=False,
             tags=("primary",),
         ),
@@ -173,7 +230,7 @@ ARG_SPECS: Final[tuple[arg_spec.ArgSpec, ...]] = (
             head_dim_qk=128,
             head_dim_v=128,
             dtype=jnp.bfloat16,
-            is_causal=True,
+            mask=base.CAUSAL_MASK,
             is_mqa=False,
             tags=("primary",),
         ),
@@ -186,7 +243,7 @@ ARG_SPECS: Final[tuple[arg_spec.ArgSpec, ...]] = (
             head_dim_qk=128,
             head_dim_v=128,
             dtype=jnp.bfloat16,
-            is_causal=True,
+            mask=base.CAUSAL_MASK,
             is_mqa=False,
             tags=("primary",),
         ),
@@ -199,11 +256,40 @@ ARG_SPECS: Final[tuple[arg_spec.ArgSpec, ...]] = (
             head_dim_qk=192,
             head_dim_v=128,
             dtype=jnp.bfloat16,
-            is_causal=True,
+            mask=base.CAUSAL_MASK,
             is_mqa=False,
             tags=("primary",),
         ),
     )
     + _additional_arg_specs()
     + _splash_attention_arg_specs()
+    + (
+        # Gemma 4 26B training shapes: 8192 tokens of packed documents (mean
+        # length 2000), 16 q heads. Global layers are causal; local layers use
+        # a 1024-token causal sliding window (`Mask(window_size=(1023, 0))`,
+        # matching `base._canonicalize_mask(CausalMask & LocalMask)`).
+        _create_spec(
+            name="gemma4_26b_global_q16_kv2_s8192_dqk512_dv512",
+            num_q_heads=16,
+            num_kv_heads=2,
+            q_seq_len=8192,
+            kv_seq_len=8192,
+            head_dim_qk=512,
+            head_dim_v=512,
+            segment_ids=_packed_document_segment_ids(8192, mean_doc_len=2000),
+            tags=("primary",),
+        ),
+        _create_spec(
+            name="gemma4_26b_local_q16_kv8_s8192_dqk256_dv256",
+            num_q_heads=16,
+            num_kv_heads=8,
+            q_seq_len=8192,
+            kv_seq_len=8192,
+            head_dim_qk=256,
+            head_dim_v=256,
+            mask=base.Mask(window_size=(1023, 0)),
+            segment_ids=_packed_document_segment_ids(8192, mean_doc_len=2000),
+            tags=("primary",),
+        ),
+    )
 )
