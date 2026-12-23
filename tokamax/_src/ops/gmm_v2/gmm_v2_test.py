@@ -55,6 +55,7 @@ def reference_gmm(
     partial_sum: jax.Array | None = None,  # [m, n]
     group_offset: jax.Array | None = None,  # int32[1]
     lhs_scale: jax.Array | None = None,
+    rhs_contract_scale: jax.Array | None = None,  # [num_groups, 1, k]
 ):
   num_tokens = lhs.shape[0]
   num_groups, in_size, out_size = rhs.shape
@@ -91,6 +92,11 @@ def reference_gmm(
         block_start = block * block_size
         block_end = block_start + block_size
         lhs_block = lhs_slice[:, block_start:block_end].astype(jnp.float32)
+        if rhs_contract_scale is not None:
+          cs = rhs_contract_scale.reshape(num_groups, 1, in_size)
+          lhs_block = lhs_block * cs[group, :, block_start:block_end].astype(
+              jnp.float32
+          )
         rhs_block = rhs_slice[block_start:block_end, :].astype(jnp.float32)
 
         acc = jnp.einsum("bd,dh->bh", lhs_block, rhs_block)
@@ -4449,12 +4455,75 @@ class GmmV2CalculateTilingTest(parameterized.TestCase):
           rhs_cfgs=rhs_cfgs,
           vmem_limit_bytes=vmem_limit_bytes,
           rhs_dequant_dtype=jnp.dtype(jnp.bfloat16),
-          has_rhs_contract_scale=True,
+          contract_scale_mode=gmm_v2.ContractScaleMode.RHS_DEQUANT,
       )
     self.assertEqual(tiles.tile_k, want_tile_k)
     self.assertEqual(tiles.tile_n, want_tile_n)
     self.assertEqual(size_k % tiles.tile_k, 0)
     self.assertEqual(size_n % tiles.tile_n, 0)
+
+  def test_calculate_tiling_lhs_contract_scale_uses_f32_acc_vmem(self) -> None:
+    tm, tk, tn = 128, 512, 1024
+    dims = _make_dims(size_m=tm, size_k=tk, size_n=tn)
+    lhs_cfgs = gmm_v2.InputConfigs(
+        dtype=jnp.dtype(jnp.bfloat16),
+        quant_dtype=jnp.dtype(jnp.float8_e5m2),
+        quant_block_size=tk,
+    )
+    rhs_cfgs = gmm_v2.InputConfigs(
+        dtype=jnp.dtype(jnp.float8_e5m2),
+        quant_dtype=None,
+        quant_block_size=tk,
+        is_transposed=False,
+    )
+    # Exact VMEM estimate for (tm=128, tn=1024, tk=512) with lhs_buffer_count=2.
+    lhs_vmem = 2 * tm * tk * 2 + tm * tk * 1
+    rhs_weight_vmem = 3 * tk * tn * 1
+    rhs_scale_vmem = 2 * (8 * tk * 4)
+    out_vmem = 2 * tm * tn * 2
+    vmem_with_bf16_acc = (
+        lhs_vmem + rhs_weight_vmem + rhs_scale_vmem + tm * tn * 2 + out_vmem
+    )
+    vmem_with_f32_acc = vmem_with_bf16_acc + tm * tn * 2
+    # Strictly above the 2-byte-acc + scale budget so only the 4-byte acc
+    # surcharge forces tile_n to shrink.
+    tight_limit = vmem_with_f32_acc - 1
+    self.assertGreater(tight_limit, vmem_with_bf16_acc)
+
+    with mock.patch.object(
+        gmm_v2.pltpu,
+        "get_tpu_info",
+        return_value=_mock_tpu_info(num_cores=1, generation=7),
+    ):
+      tiles_none = gmm_v2.calculate_tiling(
+          dims=dims,
+          lhs_cfgs=lhs_cfgs,
+          rhs_cfgs=rhs_cfgs,
+          vmem_limit_bytes=tight_limit,
+          contract_scale_mode=gmm_v2.ContractScaleMode.NONE,
+      )
+      tiles_lhs_scale_tight = gmm_v2.calculate_tiling(
+          dims=dims,
+          lhs_cfgs=lhs_cfgs,
+          rhs_cfgs=rhs_cfgs,
+          vmem_limit_bytes=tight_limit,
+          contract_scale_mode=gmm_v2.ContractScaleMode.LHS_SCALE,
+      )
+      tiles_lhs_scale_exact = gmm_v2.calculate_tiling(
+          dims=dims,
+          lhs_cfgs=lhs_cfgs,
+          rhs_cfgs=rhs_cfgs,
+          vmem_limit_bytes=vmem_with_f32_acc,
+          contract_scale_mode=gmm_v2.ContractScaleMode.LHS_SCALE,
+      )
+    self.assertEqual((tiles_none.tile_k, tiles_none.tile_n), (tk, tn))
+    self.assertEqual(
+        (tiles_lhs_scale_tight.tile_k, tiles_lhs_scale_tight.tile_n),
+        (tk, tn // 2),
+    )
+    self.assertEqual(
+        (tiles_lhs_scale_exact.tile_k, tiles_lhs_scale_exact.tile_n), (tk, tn)
+    )
 
   @parameterized.product(
       size_m=(512, 4096, 16384),
@@ -6418,7 +6487,13 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
           dequant_rhs_in_vmem=True,
       )
     with self.assertRaisesRegex(NotImplementedError, "transpose_rhs=True"):
-      gmm_v2.gmm_v2(lhs, rhs_fp8, gs, rhs_contract_scale=contract_scale)
+      gmm_v2.gmm_v2(
+          lhs,
+          rhs_fp8,
+          gs,
+          rhs_contract_scale=contract_scale,
+          rhs_dequant_dtype=jnp.bfloat16,
+      )
     with self.assertRaisesRegex(
         NotImplementedError, "unscaled, unquantized lhs"
     ):
@@ -6429,6 +6504,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
           lhs_quant_dtype=jnp.float8_e5m2,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           transpose_rhs=True,
           rhs_contract_scale=contract_scale,
+          rhs_dequant_dtype=jnp.bfloat16,
       )
     with self.assertRaisesRegex(
         NotImplementedError, "unscaled, unquantized lhs"
@@ -6459,6 +6535,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
           gs,
           transpose_rhs=True,
           rhs_contract_scale=contract_scale,
+          rhs_dequant_dtype=jnp.bfloat16,
       )
     with self.assertRaisesRegex(ValueError, "rhs_contract_scale must have"):
       gmm_v2.gmm_v2(
@@ -6510,6 +6587,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
     )
     default_meta = gmm_v2.get_metadata(default_cfgs)
     self.assertNotIn("dequant_rhs_in_vmem", default_meta)
+    self.assertNotIn("contract_scale_mode", default_meta)
     self.assertNotIn("rhs_contract_dequant", default_meta)
     self.assertNotIn("rhs_dequant_dtype", default_meta)
     self.assertNotIn("rhs_cfgs.dequant_in_vmem", default_meta)
@@ -6531,14 +6609,17 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         transpose_rhs=True,
         rhs_contract_scale=contract_scale,
     )
-    self.assertTrue(cdq_cfgs.rhs_contract_dequant)
+    self.assertIs(
+        cdq_cfgs.contract_scale_mode, gmm_v2.ContractScaleMode.RHS_DEQUANT
+    )
     self.assertTrue(cdq_cfgs.rhs_dequant_cache)
     self.assertIn("-rhs_cdq", gmm_v2.get_scope_name(cdq_cfgs))
     cdq_meta = gmm_v2.get_metadata(cdq_cfgs)
+    self.assertEqual(cdq_meta["contract_scale_mode"], "rhs_dequant")
     self.assertTrue(cdq_meta["rhs_contract_dequant"])
     self.assertEqual(cdq_meta["rhs_dequant_dtype"], "bfloat16")
 
-    # Under tight VMEM, `has_rhs_contract_scale=True` accounts for the VMEM
+    # Under tight VMEM, `ContractScaleMode.RHS_DEQUANT` accounts for the VMEM
     # cache tile and shrinks `tile_n` relative to plain 1-byte FP8 weights.
     dims_large = gmm_v2.Dimensions(
         size_m=512,
@@ -6566,7 +6647,7 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         rhs_c,
         vmem_limit_bytes=36 * 1024 * 1024,
         rhs_dequant_dtype=jnp.dtype(jnp.bfloat16),
-        has_rhs_contract_scale=True,
+        contract_scale_mode=gmm_v2.ContractScaleMode.RHS_DEQUANT,
     )
     self.assertLess(tiles_with_cache.tile_n, tiles_no_cache.tile_n)
 
@@ -6825,6 +6906,698 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
         preferred_element_type=out_dtype,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
     )
     chex.assert_trees_all_equal(actual, expected)
+
+
+class GmmV2ContractScaleTest(parameterized.TestCase):
+  """Tests for LHS-side contracting-axis `rhs_contract_scale` in `gmm_v2`."""
+
+  @staticmethod
+  def _supported_fp8_dtype() -> jnp.dtype | None:
+    tpu_info = pltpu.get_tpu_info()
+    if tpu_info.fp8_ops_per_second == 0:
+      return None
+    return jnp.dtype(
+        jnp.float8_e4m3fn
+        if tpu_info.is_matmul_supported(jnp.float8_e4m3fn, jnp.float8_e4m3fn)
+        else jnp.float8_e5m2
+    )
+
+  def _require_fp8_dtype(
+      self, lhs_quant_dtype: jax.typing.DTypeLike | None = None
+  ) -> jnp.dtype:
+    rhs_dtype = self._supported_fp8_dtype()
+    if rhs_dtype is None:
+      self.skipTest("FP8 contract_scale test requires an FP8-capable TPU.")
+    if (
+        lhs_quant_dtype is not None
+        and not pltpu.get_tpu_info().is_matmul_supported(
+            lhs_quant_dtype, rhs_dtype
+        )
+    ):
+      self.skipTest(
+          f"Unsupported fp8 matmul dtypes on this TPU: {lhs_quant_dtype},"
+          f" {rhs_dtype}"
+      )
+    return rhs_dtype
+
+  @parameterized.product(
+      shape=[(8, 512, 2048), (8, 2048, 512)],
+      quant_cfg=[
+          ("bf16_unquant", False, None),
+          ("default_w8a16", True, None),
+          ("fp8_e4m3", True, jnp.float8_e4m3fn),
+          ("fp8_e5m2", True, jnp.float8_e5m2),
+      ],
+      transpose_rhs=[False, True],
+  )
+  def test_contract_scale_parity_and_mutation(
+      self, shape, quant_cfg, transpose_rhs
+  ):
+    _, maybe_quantize_lhs, lhs_quant_dtype = quant_cfg
+    rhs_dtype = self._require_fp8_dtype(lhs_quant_dtype)
+
+    num_groups, size_k, size_n = shape
+    batch_size = 512
+    k0, k1, k2 = jax.random.split(jax.random.key(17), 3)
+    lhs = (
+        jax.random.normal(k0, (batch_size, size_k), jnp.float32) * 0.25
+    ).astype(jnp.bfloat16)
+    rhs_f = (
+        jax.random.normal(k1, (num_groups, size_n, size_k), jnp.float32) * 0.5
+    )
+    rhs_q = rhs_f.astype(rhs_dtype)
+    rhs_in = rhs_q if transpose_rhs else rhs_q.swapaxes(1, 2)
+    rhs_ref = rhs_q.swapaxes(1, 2)
+    c_scale = jnp.exp(
+        jnp.clip(
+            2.0 * jax.random.normal(k2, (num_groups, 1, size_k)), -3.0, 3.0
+        )
+    ).astype(jnp.float32)
+    group_sizes = jnp.array([64, 0, 128, 37, 91, 64, 80, 48], dtype=jnp.int32)
+
+    expected = reference_gmm(
+        lhs, rhs_ref, group_sizes, rhs_contract_scale=c_scale
+    ).astype(jnp.float32)
+
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_in,
+        group_sizes,
+        rhs_contract_scale=c_scale,
+        maybe_quantize_lhs=maybe_quantize_lhs,
+        lhs_quant_dtype=(
+            None if lhs_quant_dtype is None else jnp.dtype(lhs_quant_dtype)
+        ),
+        transpose_rhs=transpose_rhs,
+        preferred_element_type=jnp.dtype(jnp.bfloat16),
+    ).astype(jnp.float32)
+
+    self.assertTrue(bool(jnp.all(jnp.isfinite(actual))))
+    diff = jnp.abs(actual - expected)
+    max_ref = float(jnp.max(jnp.abs(expected)))
+    rel_l2 = float(jnp.linalg.norm(diff) / (jnp.linalg.norm(expected) + 1e-8))
+    if lhs_quant_dtype is None:
+      self.assertLess(rel_l2, 1e-2)
+      self.assertLess(float(jnp.max(diff)), 2e-2 * max_ref)
+    elif lhs_quant_dtype == jnp.float8_e5m2:
+      self.assertLess(rel_l2, 1.5e-1)
+    else:
+      self.assertLess(rel_l2, 8e-2)
+
+    c_scale_swap_expert = jnp.roll(c_scale, shift=1, axis=0)
+    ref_bad_expert = reference_gmm(
+        lhs, rhs_ref, group_sizes, rhs_contract_scale=c_scale_swap_expert
+    ).astype(jnp.float32)
+    self.assertGreater(
+        float(
+            jnp.linalg.norm(actual - ref_bad_expert)
+            / (jnp.linalg.norm(expected) + 1e-8)
+        ),
+        0.5,
+    )
+    c_scale_swap_chan = jnp.roll(c_scale, shift=1, axis=2)
+    ref_bad_chan = reference_gmm(
+        lhs, rhs_ref, group_sizes, rhs_contract_scale=c_scale_swap_chan
+    ).astype(jnp.float32)
+    self.assertGreater(
+        float(
+            jnp.linalg.norm(actual - ref_bad_chan)
+            / (jnp.linalg.norm(expected) + 1e-8)
+        ),
+        0.5,
+    )
+
+  def test_validation_errors(self):
+    lhs = jnp.ones((128, 256), dtype=jnp.bfloat16)
+    rhs = jnp.ones((4, 256, 256), dtype=jnp.bfloat16)
+    group_sizes = jnp.array([32, 32, 32, 32], dtype=jnp.int32)
+    c_scale = jnp.ones((4, 1, 256), dtype=jnp.float32)
+    r_scale = jnp.ones((4, 1, 1, 256), dtype=jnp.float32)
+    r_bias = jnp.ones((4, 1, 256), dtype=jnp.float32)
+    lhs_scale = jnp.ones((1, 1), dtype=jnp.float32)
+
+    with self.assertRaisesRegex(NotImplementedError, "rhs_scale"):
+      gmm_v2.gmm_v2(
+          lhs, rhs, group_sizes, rhs_scale=r_scale, rhs_contract_scale=c_scale
+      )
+    with self.assertRaisesRegex(NotImplementedError, "rhs_bias"):
+      gmm_v2.gmm_v2(
+          lhs, rhs, group_sizes, rhs_bias=r_bias, rhs_contract_scale=c_scale
+      )
+    with self.assertRaisesRegex(NotImplementedError, "fuse_act"):
+      gmm_v2.gmm_v2(
+          lhs, rhs, group_sizes, rhs_contract_scale=c_scale, fuse_act="silu"
+      )
+    for maybe_quantize_lhs in (True, False):
+      with self.subTest(maybe_quantize_lhs=maybe_quantize_lhs):
+        with self.assertRaisesRegex(
+            NotImplementedError, "does not support lhs_scale"
+        ):
+          gmm_v2.gmm_v2(
+              lhs,
+              rhs,
+              group_sizes,
+              lhs_scale=lhs_scale,
+              maybe_quantize_lhs=maybe_quantize_lhs,
+              rhs_contract_scale=c_scale,
+          )
+    fp8_dtype = self._supported_fp8_dtype()
+    if fp8_dtype is not None:
+      with self.assertRaisesRegex(
+          NotImplementedError, "does not support lhs_scale"
+      ):
+        gmm_v2.gmm_v2(
+            lhs,
+            jnp.ones((4, 256, 256), dtype=fp8_dtype),
+            group_sizes,
+            lhs_scale=lhs_scale,
+            lhs_quant_dtype=fp8_dtype,
+            rhs_contract_scale=c_scale,
+        )
+    for bad_shape in ((4, 256), (3, 1, 256), (4, 1, 128), (4, 2, 256)):
+      with self.subTest(bad_shape=bad_shape):
+        with self.assertRaisesRegex(ValueError, "rhs_contract_scale must have"):
+          gmm_v2.gmm_v2(
+              lhs,
+              rhs,
+              group_sizes,
+              rhs_contract_scale=jnp.ones(bad_shape, dtype=jnp.float32),
+          )
+    for bad_dtype in (jnp.float8_e4m3fn, jnp.int8, jnp.int32):
+      with self.subTest(bad_dtype=bad_dtype):
+        with self.assertRaisesRegex(NotImplementedError, "at least 16 bits"):
+          gmm_v2.gmm_v2(
+              jnp.ones((128, 256), dtype=bad_dtype),
+              rhs,
+              group_sizes,
+              rhs_contract_scale=c_scale,
+          )
+
+  def test_dispatch_config_cost_scope_and_metadata(self):
+    lhs = jnp.ones((256, 512), dtype=jnp.bfloat16)
+    rhs_bf16 = jnp.ones((8, 512, 256), dtype=jnp.bfloat16)
+    group_sizes = jnp.full((8,), 32, dtype=jnp.int32)
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    c_scale = jnp.ones((8, 1, 512), dtype=jnp.float32)
+    tile_info = gmm_v2.TileSizes(
+        tile_m=128, tile_k=512, tile_n=256, bucket_base=128
+    )
+
+    cfgs_bf16 = gmm_v2.make_gmm_configs(
+        lhs,
+        rhs_bf16,
+        None,
+        None,
+        None,
+        group_sizes,
+        group_offset,
+        tile_info=tile_info,
+        vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+        out_dtype=None,
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+        rhs_contract_scale=c_scale,
+    )
+    self.assertIs(
+        cfgs_bf16.contract_scale_mode, gmm_v2.ContractScaleMode.LHS_SCALE
+    )
+    self.assertIsNone(cfgs_bf16.lhs_cfgs.quant_dtype)
+    self.assertFalse(cfgs_bf16.lhs_f32_scale)
+    self.assertEqual(cfgs_bf16.acc_dtype, jnp.dtype(jnp.float32))
+    self.assertIn("-rhs_cs", gmm_v2.get_scope_name(cfgs_bf16))
+    self.assertNotIn("-lf32s", gmm_v2.get_scope_name(cfgs_bf16))
+    bf16_meta = gmm_v2.get_metadata(cfgs_bf16)
+    self.assertEqual(bf16_meta["contract_scale_mode"], "lhs_scale")
+    self.assertNotIn("rhs_contract_dequant", bf16_meta)
+    self.assertNotIn("lhs_f32_scale", bf16_meta)
+
+    cfgs_bf16_t = gmm_v2.make_gmm_configs(
+        lhs,
+        rhs_bf16.swapaxes(1, 2),
+        None,
+        None,
+        None,
+        group_sizes,
+        group_offset,
+        tile_info=tile_info,
+        vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+        out_dtype=None,
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        lhs_quant_dtype=None,
+        zero_initialize=True,
+        transpose_rhs=True,
+        rhs_contract_scale=c_scale,
+        rhs_dequant_dtype=None,
+    )
+    self.assertIs(
+        cfgs_bf16_t.contract_scale_mode, gmm_v2.ContractScaleMode.LHS_SCALE
+    )
+    self.assertFalse(cfgs_bf16_t.lhs_f32_scale)
+
+    cfgs_plain = gmm_v2.make_gmm_configs(
+        lhs,
+        rhs_bf16,
+        None,
+        None,
+        None,
+        group_sizes,
+        group_offset,
+        tile_info=tile_info,
+        vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+        out_dtype=None,
+        acc_dtype=None,
+        maybe_quantize_lhs=False,
+        zero_initialize=True,
+    )
+    self.assertIs(cfgs_plain.contract_scale_mode, gmm_v2.ContractScaleMode.NONE)
+    self.assertNotIn("-rhs_cs", gmm_v2.get_scope_name(cfgs_plain))
+    plain_meta = gmm_v2.get_metadata(cfgs_plain)
+    self.assertNotIn("contract_scale_mode", plain_meta)
+    self.assertNotIn("rhs_contract_dequant", plain_meta)
+    self.assertEqual(
+        gmm_v2.get_cost_estimate(cfgs_bf16).bytes_accessed
+        - gmm_v2.get_cost_estimate(cfgs_plain).bytes_accessed,
+        8 * 512 * 4,
+    )
+
+    cfgs_int8 = gmm_v2.make_gmm_configs(
+        lhs,
+        jnp.ones((8, 256, 512), dtype=jnp.int8),
+        None,
+        None,
+        None,
+        group_sizes,
+        group_offset,
+        tile_info=tile_info,
+        vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+        out_dtype=None,
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        lhs_quant_dtype=None,
+        zero_initialize=True,
+        transpose_rhs=True,
+        rhs_contract_scale=c_scale,
+    )
+    self.assertIs(
+        cfgs_int8.contract_scale_mode, gmm_v2.ContractScaleMode.LHS_SCALE
+    )
+
+    fp8_dtype = self._supported_fp8_dtype()
+    if fp8_dtype is not None:
+      rhs_fp8_t = jnp.ones((8, 256, 512), dtype=fp8_dtype)
+      rhs_fp8 = jnp.ones((8, 512, 256), dtype=fp8_dtype)
+      # Aligned transposed FP8 with no lhs_quant_dtype uses VMEM RHS dequant.
+      cfgs_cdq = gmm_v2.make_gmm_configs(
+          lhs,
+          rhs_fp8_t,
+          None,
+          None,
+          None,
+          group_sizes,
+          group_offset,
+          tile_info=tile_info,
+          vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+          out_dtype=None,
+          acc_dtype=None,
+          maybe_quantize_lhs=True,
+          zero_initialize=True,
+          transpose_rhs=True,
+          rhs_contract_scale=c_scale,
+      )
+      self.assertIs(
+          cfgs_cdq.contract_scale_mode, gmm_v2.ContractScaleMode.RHS_DEQUANT
+      )
+      self.assertIsNone(cfgs_cdq.lhs_cfgs.quant_dtype)
+      self.assertFalse(cfgs_cdq.lhs_f32_scale)
+      self.assertIn("-rhs_cdq", gmm_v2.get_scope_name(cfgs_cdq))
+
+      # Explicit lhs_quant_dtype routes to LHS-side contract scaling (W8A8).
+      cfgs_w8a8 = gmm_v2.make_gmm_configs(
+          lhs,
+          rhs_fp8_t,
+          None,
+          None,
+          None,
+          group_sizes,
+          group_offset,
+          tile_info=tile_info,
+          vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+          out_dtype=None,
+          acc_dtype=None,
+          maybe_quantize_lhs=True,
+          lhs_quant_dtype=jnp.dtype(fp8_dtype),
+          zero_initialize=True,
+          transpose_rhs=True,
+          rhs_contract_scale=c_scale,
+      )
+      self.assertIs(
+          cfgs_w8a8.contract_scale_mode, gmm_v2.ContractScaleMode.LHS_SCALE
+      )
+      self.assertEqual(cfgs_w8a8.lhs_cfgs.quant_dtype, fp8_dtype)
+      self.assertTrue(cfgs_w8a8.lhs_f32_scale)
+      self.assertEqual(cfgs_w8a8.acc_dtype, jnp.dtype(jnp.float32))
+      w8a8_scope = gmm_v2.get_scope_name(cfgs_w8a8)
+      self.assertIn("-rhs_cs", w8a8_scope)
+      self.assertIn("-lf32s", w8a8_scope)
+      self.assertTrue(gmm_v2.get_metadata(cfgs_w8a8)["lhs_f32_scale"])
+
+      # transpose_rhs=False routes to LHS-side contract scaling without
+      # unexpectedly quantizing lhs when lhs_quant_dtype is omitted.
+      cfgs_nt = gmm_v2.make_gmm_configs(
+          lhs,
+          rhs_fp8,
+          None,
+          None,
+          None,
+          group_sizes,
+          group_offset,
+          tile_info=tile_info,
+          vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+          out_dtype=None,
+          acc_dtype=None,
+          maybe_quantize_lhs=True,
+          zero_initialize=True,
+          transpose_rhs=False,
+          rhs_contract_scale=c_scale,
+      )
+      self.assertIs(
+          cfgs_nt.contract_scale_mode, gmm_v2.ContractScaleMode.LHS_SCALE
+      )
+      self.assertIsNone(cfgs_nt.lhs_cfgs.quant_dtype)
+      self.assertFalse(cfgs_nt.lhs_f32_scale)
+
+      # Unaligned K routes to LHS-side contract scaling.
+      cfgs_unaligned = gmm_v2.make_gmm_configs(
+          jnp.ones((256, 300), dtype=jnp.bfloat16),
+          jnp.ones((8, 256, 300), dtype=fp8_dtype),
+          None,
+          None,
+          None,
+          group_sizes,
+          group_offset,
+          tile_info=gmm_v2.calculate_tiling_from_request,
+          vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+          out_dtype=None,
+          acc_dtype=None,
+          maybe_quantize_lhs=True,
+          zero_initialize=True,
+          transpose_rhs=True,
+          rhs_contract_scale=jnp.ones((8, 1, 300), dtype=jnp.float32),
+      )
+      self.assertIs(
+          cfgs_unaligned.contract_scale_mode,
+          gmm_v2.ContractScaleMode.LHS_SCALE,
+      )
+
+      # Unaligned N (multiple of 32, not num_lanes) routes to LHS-side
+      # contract scaling.
+      cfgs_unaligned_n = gmm_v2.make_gmm_configs(
+          lhs,
+          jnp.ones((8, 160, 512), dtype=fp8_dtype),
+          None,
+          None,
+          None,
+          group_sizes,
+          group_offset,
+          tile_info=gmm_v2.calculate_tiling_from_request,
+          vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+          out_dtype=None,
+          acc_dtype=None,
+          maybe_quantize_lhs=True,
+          lhs_quant_dtype=None,
+          zero_initialize=True,
+          transpose_rhs=True,
+          rhs_contract_scale=c_scale,
+      )
+      self.assertIs(
+          cfgs_unaligned_n.contract_scale_mode,
+          gmm_v2.ContractScaleMode.LHS_SCALE,
+      )
+
+  def test_contract_scale_bf16_rhs_and_4d_scale(self):
+    num_groups, batch_size, size_k, size_n = 4, 256, 512, 256
+    k0, k1, k2 = jax.random.split(jax.random.key(23), 3)
+    lhs = jax.random.normal(k0, (batch_size, size_k), jnp.bfloat16) * 0.25
+    rhs = (
+        jax.random.normal(k1, (num_groups, size_n, size_k), jnp.bfloat16) * 0.25
+    )
+    c_scale = jnp.exp(
+        jax.random.normal(k2, (num_groups, 1, size_k), jnp.float32)
+    )
+    group_sizes = jnp.array([50, 0, 110, 96], dtype=jnp.int32)
+    expected = reference_gmm(
+        lhs, rhs.swapaxes(1, 2), group_sizes, rhs_contract_scale=c_scale
+    )
+    for scale_in in (c_scale, c_scale.reshape(num_groups, 1, 1, size_k)):
+      with self.subTest(scale_shape=scale_in.shape):
+        actual = gmm_v2.gmm_v2(
+            lhs,
+            rhs,
+            group_sizes,
+            rhs_contract_scale=scale_in,
+            transpose_rhs=True,
+            maybe_quantize_lhs=True,
+            preferred_element_type=jnp.dtype(jnp.bfloat16),
+        )
+        rel_l2 = float(
+            jnp.linalg.norm(
+                actual.astype(jnp.float32) - expected.astype(jnp.float32)
+            )
+            / jnp.linalg.norm(expected.astype(jnp.float32))
+        )
+        self.assertLess(rel_l2, 1e-2)
+
+  @parameterized.parameters(False, True)
+  def test_contract_scale_int8_rhs_fallback_cast(self, transpose_rhs):
+    num_groups, batch_size, size_k, size_n = 4, 256, 512, 256
+    k0, k1, k2 = jax.random.split(jax.random.key(29), 3)
+    lhs = jax.random.normal(k0, (batch_size, size_k), jnp.bfloat16) * 0.25
+    rhs = jax.random.randint(
+        k1, (num_groups, size_n, size_k), -8, 8, dtype=jnp.int8
+    )
+    rhs_in = rhs if transpose_rhs else rhs.swapaxes(1, 2)
+    c_scale = jnp.exp(
+        jax.random.normal(k2, (num_groups, 1, size_k), jnp.float32)
+    )
+    group_sizes = jnp.array([50, 0, 110, 96], dtype=jnp.int32)
+    expected = reference_gmm(
+        lhs, rhs.swapaxes(1, 2), group_sizes, rhs_contract_scale=c_scale
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_in,
+        group_sizes,
+        rhs_contract_scale=c_scale,
+        transpose_rhs=transpose_rhs,
+        preferred_element_type=jnp.dtype(jnp.bfloat16),
+    )
+    self.assertTrue(bool(jnp.all(jnp.isfinite(actual))))
+    rel_l2 = float(
+        jnp.linalg.norm(
+            actual.astype(jnp.float32) - expected.astype(jnp.float32)
+        )
+        / jnp.linalg.norm(expected.astype(jnp.float32))
+    )
+    self.assertLess(rel_l2, 1e-2)
+
+  @parameterized.product(
+      lhs_quant_dtype=[None, jnp.float8_e5m2, jnp.float8_e4m3fn],
+      transpose_rhs=[False, True],
+  )
+  def test_contract_scale_group_offset_and_partial_sum(
+      self, lhs_quant_dtype, transpose_rhs
+  ):
+    rhs_dtype = self._require_fp8_dtype(lhs_quant_dtype)
+    local_groups = 8
+    group_offset = jnp.array([4], dtype=jnp.int32)
+    batch_size, size_k, size_n = 512, 512, 512
+    k0, k1, k2, k3 = jax.random.split(jax.random.key(31), 4)
+    lhs = (
+        jax.random.normal(k0, (batch_size, size_k), jnp.float32) * 0.25
+    ).astype(jnp.bfloat16)
+    rhs_q = (
+        jax.random.normal(k1, (local_groups, size_n, size_k), jnp.float32) * 0.5
+    ).astype(rhs_dtype)
+    rhs_in = rhs_q if transpose_rhs else rhs_q.swapaxes(1, 2)
+    c_scale = jnp.exp(
+        jnp.clip(
+            1.5 * jax.random.normal(k2, (local_groups, 1, size_k)), -2.5, 2.5
+        )
+    ).astype(jnp.float32)
+    partial_sum = (
+        jax.random.normal(k3, (batch_size, size_n), jnp.float32) * 0.5
+    ).astype(jnp.bfloat16)
+    group_sizes = jnp.array(
+        [32, 16, 48, 24, 40, 0, 55, 19, 36, 44, 28, 34, 40, 32, 32, 32],
+        dtype=jnp.int32,
+    )
+    expected = reference_gmm(
+        lhs,
+        rhs_q.swapaxes(1, 2),
+        group_sizes,
+        partial_sum=partial_sum,
+        group_offset=group_offset,
+        rhs_contract_scale=c_scale,
+    ).astype(jnp.float32)
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_in,
+        group_sizes,
+        group_offset=group_offset,
+        partial_sum=partial_sum,
+        rhs_contract_scale=c_scale,
+        maybe_quantize_lhs=lhs_quant_dtype is not None,
+        lhs_quant_dtype=(
+            None if lhs_quant_dtype is None else jnp.dtype(lhs_quant_dtype)
+        ),
+        transpose_rhs=transpose_rhs,
+        preferred_element_type=jnp.dtype(jnp.bfloat16),
+    ).astype(jnp.float32)
+    local_start = int(jnp.sum(group_sizes[:4]))
+    local_end = int(jnp.sum(group_sizes[: 4 + local_groups]))
+    np.testing.assert_array_equal(actual[:local_start], 0.0)
+    np.testing.assert_array_equal(actual[local_end:], 0.0)
+    loc_act = actual[local_start:local_end]
+    loc_exp = expected[local_start:local_end]
+    rel_l2 = float(
+        jnp.linalg.norm(loc_act - loc_exp) / jnp.linalg.norm(loc_exp)
+    )
+    self.assertLess(rel_l2, 1.5e-1 if lhs_quant_dtype is not None else 1e-2)
+
+  @parameterized.parameters(jnp.float8_e4m3fn, jnp.float8_e5m2)
+  def test_contract_scale_edge_rows_zero_tiny_and_tail_k(self, lhs_quant_dtype):
+    rhs_dtype = self._require_fp8_dtype(lhs_quant_dtype)
+    _poison_vmem_all_cores()
+    num_groups, batch_size, size_k, size_n = 4, 128, 384, 256
+    k0, k1, k2 = jax.random.split(jax.random.key(41), 3)
+    lhs = (
+        jax.random.normal(k0, (batch_size, size_k), jnp.float32) * 0.25
+    ).astype(jnp.bfloat16)
+    lhs = lhs.at[0].set(0.0).at[1].set(jnp.bfloat16(1e-35))
+    rhs_q = (
+        jax.random.normal(k1, (num_groups, size_n, size_k), jnp.float32) * 0.5
+    ).astype(rhs_dtype)
+    c_scale = jnp.exp(
+        jax.random.uniform(k2, (num_groups, 1, size_k), jnp.float32, -1.0, 1.0)
+    )
+    group_sizes = jnp.array([32, 0, 48, 48], dtype=jnp.int32)
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=256, bucket_base=128
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_q,
+        group_sizes,
+        rhs_contract_scale=c_scale,
+        tile_info=tiles,
+        maybe_quantize_lhs=True,
+        lhs_quant_dtype=jnp.dtype(lhs_quant_dtype),
+        transpose_rhs=True,
+        preferred_element_type=jnp.dtype(jnp.bfloat16),
+    ).astype(jnp.float32)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(actual))))
+    np.testing.assert_array_equal(actual[0], 0.0)
+    np.testing.assert_allclose(actual[1], 0.0, atol=1e-30)
+
+    expected = reference_gmm(
+        lhs, rhs_q.swapaxes(1, 2), group_sizes, rhs_contract_scale=c_scale
+    ).astype(jnp.float32)
+    rel_l2 = float(
+        jnp.linalg.norm(actual[2:] - expected[2:])
+        / jnp.linalg.norm(expected[2:])
+    )
+    self.assertLess(rel_l2, 1.5e-1)
+
+  def test_contract_scale_unaligned_k_with_nans(self):
+    rhs_dtype = self._require_fp8_dtype(jnp.float8_e5m2)
+    num_lanes = pltpu.get_tpu_info().num_lanes
+    size_k = 2 * num_lanes + 44
+    num_groups, batch_size, size_n = 4, 128, 256
+    k0, k1, k2 = jax.random.split(jax.random.key(53), 3)
+
+    lhs = jax.random.normal(k0, (batch_size, size_k), jnp.bfloat16) * 0.25
+    c_scale = jnp.exp(
+        jax.random.uniform(k2, (num_groups, 1, size_k), jnp.float32, -1.0, 1.0)
+    )
+    rhs_q = (
+        jax.random.normal(k1, (num_groups, size_n, size_k), jnp.float32) * 0.5
+    ).astype(rhs_dtype)
+    group_sizes = jnp.array([32, 32, 32, 32], dtype=jnp.int32)
+    expected = reference_gmm(
+        lhs, rhs_q.swapaxes(1, 2), group_sizes, rhs_contract_scale=c_scale
+    ).astype(jnp.float32)
+    for lhs_q_dtype in (None, jnp.float8_e5m2):
+      with self.subTest(lhs_quant_dtype=lhs_q_dtype):
+        _poison_vmem_all_cores()
+        actual = gmm_v2.gmm_v2(
+            lhs,
+            rhs_q,
+            group_sizes,
+            rhs_contract_scale=c_scale,
+            maybe_quantize_lhs=lhs_q_dtype is not None,
+            lhs_quant_dtype=(
+                None if lhs_q_dtype is None else jnp.dtype(lhs_q_dtype)
+            ),
+            transpose_rhs=True,
+            preferred_element_type=jnp.dtype(jnp.bfloat16),
+        ).astype(jnp.float32)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(actual))))
+        rel_l2 = float(
+            jnp.linalg.norm(actual - expected) / jnp.linalg.norm(expected)
+        )
+        self.assertLess(rel_l2, 1.5e-1 if lhs_q_dtype is not None else 1e-2)
+
+  @parameterized.product(
+      scales=[(1e3, 2e2), (1e-2, 1e-6)],
+      lhs_hoist_quant=[False, True],
+  )
+  def test_contract_scale_float16_lhs_w8a8_range(
+      self, scales, lhs_hoist_quant
+  ):
+    if jax.__version_info__ <= (0, 12, 1):
+      self.skipTest("TPU float16 lhs loads require JAX > 0.12.1.")
+    fp8_dtype = self._require_fp8_dtype()
+    lhs_mag, scale_mag = scales
+    num_groups, batch_size, size_k, size_n = 4, 128, 512, 256
+    k0, k1, k2 = jax.random.split(jax.random.key(57), 3)
+    lhs = (
+        jax.random.uniform(k0, (batch_size, size_k), jnp.float32, -1.0, 1.0)
+        * lhs_mag
+    ).astype(jnp.float16)
+    rhs_q = (
+        jax.random.normal(k1, (num_groups, size_n, size_k), jnp.float32) * 0.5
+    ).astype(fp8_dtype)
+    c_scale = (
+        jax.random.uniform(k2, (num_groups, 1, size_k), jnp.float32, 0.5, 1.5)
+        * scale_mag
+    )
+    group_sizes = jnp.array([32, 0, 48, 48], dtype=jnp.int32)
+    # Pass float32 lhs so reference_gmm does not downcast its output to float16.
+    expected = reference_gmm(
+        lhs.astype(jnp.float32),
+        rhs_q.swapaxes(1, 2),
+        group_sizes,
+        rhs_contract_scale=c_scale,
+    )
+    actual = gmm_v2.gmm_v2(
+        lhs,
+        rhs_q,
+        group_sizes,
+        rhs_contract_scale=c_scale,
+        maybe_quantize_lhs=True,
+        lhs_quant_dtype=fp8_dtype,
+        lhs_quant_block_size=256,
+        lhs_hoist_quant=lhs_hoist_quant,
+        transpose_rhs=True,
+        preferred_element_type=jnp.dtype(jnp.float32),
+    )
+    self.assertTrue(bool(jnp.all(jnp.isfinite(actual))))
+    rel_l2 = float(
+        jnp.linalg.norm(actual - expected) / jnp.linalg.norm(expected)
+    )
+    self.assertLess(rel_l2, 1.5e-1 if fp8_dtype == jnp.float8_e5m2 else 8e-2)
 
 
 if __name__ == "__main__":

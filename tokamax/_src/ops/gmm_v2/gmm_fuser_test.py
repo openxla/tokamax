@@ -830,11 +830,14 @@ class GmmFuserTest(parameterized.TestCase):
       )
       chex.assert_trees_all_close(actual_dq, expected_dq, atol=2e-2, rtol=2e-2)
 
-  def test_fusible_rhs_contract_dequant_unsupported_with_fused_rhs(self):
+  @parameterized.product(transpose_rhs=[True, False])
+  def test_fusible_rhs_contract_dequant_unsupported_with_fused_rhs(
+      self, transpose_rhs
+  ):
     if pltpu.get_tpu_info().generation <= 5:
       self.skipTest("FP8 tests require TPU gen 6+.")
     lhs = jnp.zeros((128, 256), dtype=jnp.bfloat16)
-    rhs_bf16_t = jnp.zeros((4, 256, 256), dtype=jnp.bfloat16)
+    rhs_bf16 = jnp.zeros((4, 256, 256), dtype=jnp.bfloat16)
     contract_scale = jnp.ones((4, 1, 256), dtype=jnp.float32)
     gs = jnp.array([32, 32, 32, 32], dtype=jnp.int32)
 
@@ -845,12 +848,12 @@ class GmmFuserTest(parameterized.TestCase):
           x,
           r.astype(jnp.float8_e4m3fn),
           group_sizes,
-          transpose_rhs=True,
+          transpose_rhs=transpose_rhs,
           rhs_contract_scale=cs,
       )
 
     with self.assertRaisesRegex(NotImplementedError, "rhs_contract_scale"):
-      fused_rhs_cdq(lhs, rhs_bf16_t, contract_scale, gs)
+      fused_rhs_cdq(lhs, rhs_bf16, contract_scale, gs)
 
   @parameterized.product(transpose_rhs=[False, True])
   def test_fusible_vmem_rhs_dequant_prologue_rhs(self, transpose_rhs):

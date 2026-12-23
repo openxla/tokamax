@@ -140,7 +140,7 @@ class GmmFusionSpec:
     if self.is_rhs_fused and (
         cfgs.fuse_act is not None
         or cfgs.rhs_cfgs.should_unpack
-        or cfgs.rhs_contract_dequant
+        or cfgs.contract_scale_mode is not gmm_v2.ContractScaleMode.NONE
     ):
       raise NotImplementedError(
           "Fused rhs in gmm_v2 is not supported with fuse_act, packed"
@@ -750,8 +750,9 @@ def gmm_v2_fusible(
     dequant_rhs_in_vmem: Whether to dequantize `rhs` in VMEM before MXU matmul,
       feeding the MXU the same weights as HBM pre-dequantization; slower than
       post-matmul scaling (`maybe_quantize_lhs=False`). See `gmm_v2`.
-    rhs_contract_scale: Optional `[size_group, 1, size_k]` contraction scale; if
-      `None`, contraction-axis VMEM dequantization is disabled.
+    rhs_contract_scale: Optional `[size_group, 1, size_k]` (or
+      `[size_group, 1, 1, size_k]`) contraction-axis scale applied via VMEM
+      weight dequantization or LHS-side contract scaling (see `gmm_v2`).
     rhs_dequant_dtype: Optional target dtype for VMEM weight dequantization; if
       `None`, defaults to `lhs.dtype` when VMEM weight dequantization is active.
     out_fusions: Optional output epilogue fusion from `pallas.fuser`, or None.
