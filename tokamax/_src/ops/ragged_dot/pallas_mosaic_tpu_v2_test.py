@@ -14,6 +14,7 @@
 # ==============================================================================
 """Tests for Pallas Mosaic TPU v2 Ragged Dot (GMM v2)."""
 
+import functools
 from unittest import mock
 
 from absl.testing import absltest
@@ -1086,6 +1087,122 @@ class PallasMosaicTpuV2VjpConfigTest(parameterized.TestCase):
     chex.assert_trees_all_close(dlhs, expected_dlhs, atol=2e-2, rtol=2e-2)
     chex.assert_trees_all_close(drhs, expected_drhs, atol=2e-2, rtol=2e-2)
     chex.assert_trees_all_equal(dlhs[128:], jnp.zeros_like(dlhs[128:]))
+
+
+class PairedRaggedDotTest(parameterized.TestCase):
+
+  def setUp(self) -> None:
+    if jax.default_backend() != "tpu":
+      self.skipTest("Only supported on TPUs.")
+    if pltpu.get_tpu_info().generation < 5:
+      self.skipTest("Only supported on TPU gen 5+.")
+    super().setUp()
+
+  @parameterized.parameters(
+      # (k, n, configs): heuristic tiles; explicit tiles with M-buckets and a
+      # single dlhs K step; explicit tiles with a multi-K dlhs and n = 704.
+      (512, 768, None),
+      (
+          512,
+          768,
+          (
+              pallas_mosaic_tpu_v2.Config(
+                  tile_m=512, tile_k=512, tile_n=768, bucket_base=128
+              ),
+              pallas_mosaic_tpu_v2.Config(
+                  tile_m=512, tile_k=768, tile_n=512, bucket_base=256
+              ),
+              pallas_mosaic_tpu_v2.Config(tile_m=256, tile_k=512, tile_n=768),
+          ),
+      ),
+      (
+          1024,
+          704,
+          (
+              pallas_mosaic_tpu_v2.Config(tile_m=256, tile_k=1024, tile_n=768),
+              pallas_mosaic_tpu_v2.Config(
+                  tile_m=256, tile_k=256, tile_n=1024, bucket_base=128
+              ),
+              None,
+          ),
+      ),
+  )
+  def test_paired_ragged_dot(self, k, n, configs) -> None:
+    config, dlhs_config, drhs_config = configs or (None, None, None)
+    m, num_groups = 2048, 6
+    ks = jax.random.split(jax.random.key(7), 5)
+    lhs = jax.random.normal(ks[0], (m, k), jnp.bfloat16)
+    rhs0 = jax.random.normal(ks[1], (num_groups, k, n), jnp.bfloat16)
+    rhs1 = jax.random.normal(ks[2], (num_groups, k, n), jnp.bfloat16)
+    dout0 = jax.random.normal(ks[3], (m, n), jnp.bfloat16)
+    dout1 = jax.random.normal(ks[4], (m, n), jnp.bfloat16)
+    group_sizes = jnp.array([300, 0, 512, 77, 600, 211], jnp.int32)
+    end = int(group_sizes.sum())
+
+    def paired(x, w0, w1):
+      return pallas_mosaic_tpu_v2.paired_ragged_dot(
+          x,
+          w0,
+          w1,
+          group_sizes,
+          preferred_element_type=jnp.bfloat16,
+          config=config,
+          dlhs_config=dlhs_config,
+          drhs_config=drhs_config,
+          zero_initialize=True,
+      )
+
+    op = pallas_mosaic_tpu_v2.PallasMosaicTpuV2RaggedDot(
+        config=config or pallas_mosaic_tpu_v2.Config(),
+        dlhs_config=dlhs_config,
+        drhs_config=drhs_config,
+    )
+
+    def unpaired(x, w0, w1):
+      f = functools.partial(
+          op,
+          group_sizes=group_sizes,
+          preferred_element_type=jnp.bfloat16,
+          zero_initialize=True,
+      )
+      return f(x, w0), f(x, w1)
+
+    outs, paired_vjp = jax.vjp(paired, lhs, rhs0, rhs1)
+    dlhs, drhs0, drhs1 = jax.jit(paired_vjp)((dout0, dout1))
+    ref_outs, unpaired_vjp = jax.vjp(unpaired, lhs, rhs0, rhs1)
+    ref_dlhs, ref_drhs0, ref_drhs1 = jax.jit(unpaired_vjp)((dout0, dout1))
+
+    # Forward and weight gradients run the op's kernels.
+    chex.assert_trees_all_equal(outs, ref_outs)
+    chex.assert_trees_all_equal((drhs0, drhs1), (ref_drhs0, ref_drhs1))
+
+    # The input gradient is one f32 accumulation of both contractions.
+    def ref_dlhs_f32(dout, w):
+      return jax.lax.ragged_dot(
+          dout.astype(jnp.float32),
+          jnp.swapaxes(w, 1, 2).astype(jnp.float32),
+          group_sizes,
+          precision=jax.lax.Precision.HIGHEST,
+      )
+
+    want = ref_dlhs_f32(dout0, rhs0) + ref_dlhs_f32(dout1, rhs1)
+    err = jnp.abs(dlhs[:end].astype(jnp.float32) - want[:end])
+    ref_err = jnp.abs(ref_dlhs[:end].astype(jnp.float32) - want[:end])
+    # At most half a bf16 ulp (one rounding), and no worse than two rounded
+    # GMMs plus a rounded add.
+    self.assertLessEqual(
+        float(jnp.max(err / jnp.maximum(jnp.abs(want[:end]), 1.0))), 2**-8
+    )
+    self.assertLessEqual(float(jnp.mean(err)), float(jnp.mean(ref_err)))
+    chex.assert_trees_all_equal(dlhs[end:], jnp.zeros_like(dlhs[end:]))
+
+  def test_paired_ragged_dot_rejects_mismatched_rhs(self) -> None:
+    lhs = jnp.zeros((128, 256), jnp.bfloat16)
+    rhs = jnp.zeros((2, 256, 256), jnp.bfloat16)
+    with self.assertRaisesRegex(ValueError, "must match"):
+      pallas_mosaic_tpu_v2.paired_ragged_dot(
+          lhs, rhs, rhs[:, :, :128], jnp.array([64, 64], jnp.int32)
+      )
 
 
 if __name__ == "__main__":

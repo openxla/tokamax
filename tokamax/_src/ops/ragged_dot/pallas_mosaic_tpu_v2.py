@@ -67,6 +67,28 @@ UNSUPPORTED_DIMENSIONS_MSG = (
 )
 
 
+def _explicit_tiles(config: Config | None) -> gmm_backend.TileSizes | None:
+  """Returns `config`'s explicit `TileSizes`, or None to use a heuristic."""
+  if (
+      config is None
+      or config.tile_m is None
+      or config.tile_k is None
+      or config.tile_n is None
+  ):
+    return None
+  return gmm_backend.TileSizes(
+      tile_m=config.tile_m,
+      tile_k=config.tile_k,
+      tile_n=config.tile_n,
+      bucket_base=config.bucket_base
+      if config.bucket_base is not None
+      else config.tile_m,
+      lhs_buffer_count=config.lhs_buffer_count
+      if config.lhs_buffer_count is not None
+      else gmm_backend.TileSizes.lhs_buffer_count,
+  )
+
+
 def _has_manual_axes(manual_axis_type) -> bool:
   """Returns whether `manual_axis_type` names any manual axes.
 
@@ -262,25 +284,7 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
     # An explicit `config` tiling overrides the kernel's VMEM-aware heuristic;
     # `None` tiles (the default) fall back to the per-path `calculate_*`
     # heuristic below.
-    explicit_tiles = (
-        None
-        if (
-            config.tile_m is None
-            or config.tile_k is None
-            or config.tile_n is None
-        )
-        else gmm_backend.TileSizes(
-            tile_m=config.tile_m,
-            tile_k=config.tile_k,
-            tile_n=config.tile_n,
-            bucket_base=config.bucket_base
-            if config.bucket_base is not None
-            else config.tile_m,
-            lhs_buffer_count=config.lhs_buffer_count
-            if config.lhs_buffer_count is not None
-            else gmm_backend.TileSizes.lhs_buffer_count,
-        )
-    )
+    explicit_tiles = _explicit_tiles(config)
     if ragged_dot_dimension_numbers == DEFAULT_RAGGED_DOT_DIM_NUMS:  # gmm fwd
       if isinstance(rhs, AsQArray):
         rhs = rhs.as_qarray()
@@ -609,3 +613,167 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
       return False
     with jax.default_device(device):
       return pltpu.get_tpu_info().generation >= 5
+
+
+def paired_ragged_dot(
+    lhs: jax.Array,  # [m, k]
+    rhs0: jax.Array,  # [num_groups, k, n]
+    rhs1: jax.Array,  # [num_groups, k, n]
+    group_sizes: jax.Array,  # int32[num_groups]
+    *,
+    preferred_element_type: jax.typing.DTypeLike | None = None,
+    config: Config | None = None,
+    dlhs_config: Config | None = None,
+    drhs_config: Config | None = None,
+    zero_initialize: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+  """Returns `(ragged_dot(lhs, rhs0), ragged_dot(lhs, rhs1))` on GMM v2.
+
+  For two grouped matmuls that share `lhs` (e.g. the gate and up projections
+  of an MoE MLP). The forward and the weight gradients run the same kernels as
+  two `PallasMosaicTpuV2RaggedDot` calls with the same configs, so they are
+  bit-identical to those. The input gradient `dout0 @ rhs0^T + dout1 @ rhs1^T`
+  runs as one paired-K GMM (`gmm_v2(paired_lhs=..., paired_rhs=...)`) instead
+  of two GMMs and an add: it accumulates both contractions in f32 and rounds
+  once, so it differs from (and is closer to f32 than) the sum of two rounded
+  GMMs.
+
+  Only unquantized inputs without `group_offset` are supported.
+
+  Args:
+    lhs: The shared lhs.
+    rhs0: The first weight.
+    rhs1: The second weight, with the shape and dtype of `rhs0`.
+    group_sizes: The group sizes of `lhs` rows.
+    preferred_element_type: The output dtype (default: `lhs.dtype`).
+    config: Forward tiling (default: heuristic), as for the op.
+    dlhs_config: Tiling of the paired input-gradient GMM (default: heuristic).
+    drhs_config: Weight-gradient tiling (default: `config`), as for the op.
+    zero_initialize: Whether to zero output rows past the groups.
+  """
+  if rhs0.shape != rhs1.shape or rhs0.dtype != rhs1.dtype:
+    raise ValueError(
+        f"rhs0 {jax.typeof(rhs0)} and rhs1 {jax.typeof(rhs1)} must match."
+    )
+  for x in (lhs, rhs0, rhs1):
+    if not isinstance(x, jax.Array) or isinstance(x, (QArray, AsQArray)):
+      raise NotImplementedError("paired_ragged_dot supports only jax.Array.")
+  if drhs_config is None:
+    drhs_config = config
+  return _paired_ragged_dot(
+      lhs,
+      rhs0,
+      rhs1,
+      group_sizes.astype(jnp.int32),
+      None
+      if preferred_element_type is None
+      else jnp.dtype(preferred_element_type),
+      config,
+      dlhs_config,
+      drhs_config,
+      zero_initialize,
+  )
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(4, 5, 6, 7, 8))
+def _paired_ragged_dot(
+    lhs,
+    rhs0,
+    rhs1,
+    group_sizes,
+    preferred_element_type,
+    config,
+    dlhs_config,
+    drhs_config,
+    zero_initialize,
+):
+  return _paired_ragged_dot_fwd(
+      lhs,
+      rhs0,
+      rhs1,
+      group_sizes,
+      preferred_element_type,
+      config,
+      dlhs_config,
+      drhs_config,
+      zero_initialize,
+  )[0]
+
+
+def _paired_ragged_dot_fwd(
+    lhs,
+    rhs0,
+    rhs1,
+    group_sizes,
+    preferred_element_type,
+    config,
+    dlhs_config,
+    drhs_config,
+    zero_initialize,
+):
+  del dlhs_config, drhs_config  # Backward only.
+  tiles = _explicit_tiles(config)
+  outs = tuple(
+      gmm_backend.gmm_v2(
+          lhs,
+          rhs,
+          group_sizes,
+          tile_info=tiles
+          if tiles is not None
+          else gmm_backend.calculate_tiling_from_request,
+          preferred_element_type=preferred_element_type,
+          maybe_quantize_lhs=False,
+          zero_initialize=zero_initialize,
+      )
+      for rhs in (rhs0, rhs1)
+  )
+  return outs, (lhs, rhs0, rhs1, group_sizes)
+
+
+def _paired_ragged_dot_bwd(
+    preferred_element_type,
+    config,
+    dlhs_config,
+    drhs_config,
+    zero_initialize,
+    residuals,
+    douts,
+):
+  del config  # Forward only.
+  lhs, rhs0, rhs1, group_sizes = residuals
+  dout0, dout1 = douts
+  dlhs_tiles = _explicit_tiles(dlhs_config)
+  dlhs = gmm_backend.gmm_v2(
+      dout0,
+      rhs0,
+      group_sizes,
+      tile_info=dlhs_tiles
+      if dlhs_tiles is not None
+      else gmm_backend.calculate_tiling_from_request,
+      preferred_element_type=lhs.dtype,
+      maybe_quantize_lhs=False,
+      zero_initialize=zero_initialize,
+      transpose_rhs=True,
+      paired_lhs=dout1,
+      paired_rhs=rhs1,
+  )
+  drhs_tiles = _explicit_tiles(drhs_config)
+  drhs0, drhs1 = (
+      tgmm_backend.tgmm_v2(
+          lhs,
+          dout,
+          group_sizes,
+          rhs.shape[0],
+          tile_info=drhs_tiles
+          if drhs_tiles is not None
+          else tgmm_backend.calculate_tgmm_tiling_from_request,
+          preferred_element_type=preferred_element_type
+          if preferred_element_type is not None
+          else lhs.dtype,
+      ).astype(rhs.dtype)
+      for dout, rhs in ((dout0, rhs0), (dout1, rhs1))
+  )
+  return dlhs, drhs0, drhs1, None
+
+
+_paired_ragged_dot.defvjp(_paired_ragged_dot_fwd, _paired_ragged_dot_bwd)

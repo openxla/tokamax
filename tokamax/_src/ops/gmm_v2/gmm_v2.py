@@ -297,11 +297,17 @@ class WeightsRef(RhsRef):
   weight: Any
   scale: Any | None
   bias: Any | None
+  # Second weight of a paired-K GMM (see `gmm_v2(paired_rhs=...)`).
+  paired_weight: Any | None = None
 
   def get_weight(self, transpose_rhs: bool = False) -> jax.Array:
     """See base class."""
     del transpose_rhs
     return self.weight[...]
+
+  def get_paired_weight(self) -> jax.Array:
+    assert self.paired_weight is not None
+    return self.paired_weight[...]
 
   def get_scale(self, replicate_size: int | None = None) -> jax.Array:
     assert self.scale is not None
@@ -381,9 +387,15 @@ class LhsRef[T]:
 
   value: T
   scale: T | None = None
+  # Second lhs of a paired-K GMM (see `gmm_v2(paired_lhs=...)`).
+  paired_value: T | None = None
 
   def get_value(self: "LhsRef[jax.Array]") -> jax.Array:
     return self.value[...]
+
+  def get_paired_value(self: "LhsRef[jax.Array]") -> jax.Array:
+    assert self.paired_value is not None
+    return self.paired_value[...]
 
   def get_scale(self: "LhsRef[jax.Array]") -> jax.Array:
     assert self.scale is not None
@@ -577,11 +589,27 @@ class GmmConfigs:
   dequant_rhs_in_vmem: bool = False
   rhs_contract_dequant: bool = False
   rhs_dequant_dtype: jnp.dtype | None = None
+  # Accumulate a second (lhs, rhs) pair into the same output (see
+  # `gmm_v2(paired_lhs=..., paired_rhs=...)`).
+  paired_k: bool = False
 
   @property
   def rhs_dequant_cache(self) -> bool:
     """Whether `rhs_contract_dequant` caches the dequantized weight tile."""
     return self.rhs_contract_dequant and self.tiles.tile_k == self.dims.size_k
+
+  @property
+  def num_k(self) -> int:
+    return pl.cdiv(self.dims.size_k, self.tiles.tile_k)
+
+  @property
+  def has_acc_scratch(self) -> bool:
+    """Whether the kernel needs the `[tile_m, tile_n]` accumulator scratch.
+
+    The paired-K kernel keeps a single-K-step tile in registers and skips the
+    scratch to leave VMEM for its second operand pair.
+    """
+    return not (self.paired_k and self.num_k == 1)
 
   @property
   def num_quant_blocks_per_tile_k(self) -> int:
@@ -614,6 +642,7 @@ class TilingRequest:
   is_out_fused: bool = False
   rhs_dequant_dtype: jnp.dtype | None = None
   has_rhs_contract_scale: bool = False
+  is_paired_k: bool = False
 
 
 TileFn = Callable[[TilingRequest], TileSizes]
@@ -829,7 +858,11 @@ def generate_block_specs(
           (1, 1),
           index_map.lhs_scale_index_map,
       )
-  lhs_block_spec = LhsRef(value=lhs_value_spec, scale=lhs_scale_spec)
+  lhs_block_spec = LhsRef(
+      value=lhs_value_spec,
+      scale=lhs_scale_spec,
+      paired_value=lhs_value_spec if cfgs.paired_k else None,
+  )
 
   if cfgs.transpose_rhs:
     rhs_weight_spec = pl.BlockSpec(
@@ -870,6 +903,7 @@ def generate_block_specs(
       weight=rhs_weight_spec,
       scale=rhs_scale_block_spec,
       bias=rhs_bias_block_spec,
+      paired_weight=rhs_weight_spec if cfgs.paired_k else None,
   )
 
   out_block_spec = pl.BlockSpec(
@@ -971,7 +1005,7 @@ def inner_kernel(
     # Scratch
     partial_out_ref: jax.Array | FusedOutRefs[jax.Array],
     # [size_lhs_sublane, tile_n]
-    acc_ref: jax.Array,  # [tile_m, tile_n]
+    acc_ref: jax.Array | None,  # [tile_m, tile_n]; None if no acc scratch.
     metadata_ref: MetadataRef,
     rhs_cache_refs: tuple[jax.Array, jax.Array] | None = None,
     *,
@@ -1001,7 +1035,8 @@ def inner_kernel(
     tiled_out_ref: Contains value out[m_start:m_end, n_start:n_end]
     partial_out_ref: Contains last size_lhs_sublane rows of the previous output.
       Will be initialized to zero if this is first tile for grid[n_id, :, :].
-    acc_ref: Reference to the accumulator.
+    acc_ref: Reference to the accumulator, or None when `cfgs.has_acc_scratch`
+      is False.
     metadata_ref: Reference to the metadata.
     rhs_cache_refs: Optional `(rhs_cache_vmem_ref, rhs_cache_key_smem_ref)` pair
       when `cfgs.rhs_dequant_cache` is enabled.
@@ -1047,6 +1082,9 @@ def inner_kernel(
     # Refs, `lhs_fn(pids, (), lhs_vals)` runs at `pids = step.index` (`() = no
     # scalar prefetch`) to yield a 2D `(tile_m, tile_k)` tile, and `[:bucket_m]`
     # trims to the active M-bucket.
+    # A paired-K GMM loads the second (lhs, rhs) tile pair into
+    # `tiled_lhs1` / `tiled_rhs1`; both pairs are masked and contracted alike.
+    tiled_lhs1 = tiled_rhs1 = None
     if isinstance(tiled_lhs_ref, FusedLhsRef):
       assert lhs_fn is not None
       tiled_lhs = lhs_fn(pids, (), tiled_lhs_ref.get_values())[:bucket_m]
@@ -1054,6 +1092,10 @@ def inner_kernel(
       tiled_lhs = tiled_lhs_ref.get_value().reshape(-1, cfgs.tiles.tile_k)[
           :bucket_m
       ]
+      if cfgs.paired_k:
+        tiled_lhs1 = tiled_lhs_ref.get_paired_value().reshape(
+            -1, cfgs.tiles.tile_k
+        )[:bucket_m]
     # `dequant_from_codes` applies only to `rhs_contract_dequant`: True
     # dequantizes this step's strips from codes (writing through to the VMEM
     # cache when enabled); False reads the cached tile.
@@ -1091,6 +1133,9 @@ def inner_kernel(
         tiled_rhs = rhs_fn(pids, (), tiled_rhs_ref.get_weights())
       else:
         tiled_rhs = tiled_rhs_ref.get_weight(transpose_rhs=cfgs.transpose_rhs)
+        if cfgs.paired_k:
+          assert isinstance(tiled_rhs_ref, WeightsRef)
+          tiled_rhs1 = tiled_rhs_ref.get_paired_weight()
 
       # This should only be taken in the case where we don't requantize
       # the scales and thus we need to dequantize inside VMEM to avoid small
@@ -1147,6 +1192,10 @@ def inner_kernel(
             lax.broadcasted_iota(jnp.int32, tiled_rhs.shape, k_axis) < valid_k
         )
         tiled_rhs = jnp.where(mask_rhs, tiled_rhs, 0)
+        if cfgs.paired_k:
+          assert tiled_lhs1 is not None and tiled_rhs1 is not None
+          tiled_lhs1 = jnp.where(mask_lhs, tiled_lhs1, 0)
+          tiled_rhs1 = jnp.where(mask_rhs, tiled_rhs1, 0)
 
     def _dequant_rhs_strip(start_n: int, end_n: int) -> jax.Array:
       assert tiled_rhs is not None and rhs_dequant_scale is not None
@@ -1207,30 +1256,36 @@ def inner_kernel(
       return deq
 
     def rhs_block(
-        start_k: int, end_k: int, start_n: int, end_n: int
+        start_k: int,
+        end_k: int,
+        start_n: int,
+        end_n: int,
+        rhs: jax.Array | None = None,
     ) -> jax.Array:
-      if dequant_codes_refs is not None:
-        codes_ref, scale_ref, cache_ref = dequant_codes_refs
-        assert cfgs.rhs_dequant_dtype is not None
-        end_k_bounded = min(end_k, cfgs.tiles.tile_k)
-        block = dequantize_fp8_codes(
-            codes_ref[start_n:end_n, start_k:end_k_bounded],
-            scale_ref[:, start_k:end_k_bounded],
-            cfgs.rhs_dequant_dtype,
-        )
-        if cache_ref is not None:
-          cache_ref[start_n:end_n, start_k:end_k_bounded] = block
-        return block
-      if rhs_cached_ref is not None:
-        end_k_bounded = min(end_k, cfgs.tiles.tile_k)
-        return rhs_cached_ref[start_n:end_n, start_k:end_k_bounded]
-      if cfgs.dequant_rhs_in_vmem:
-        assert start_k == 0 and end_k == cfgs.tiles.tile_k
-        return _dequant_rhs_strip(start_n, end_n)
-      assert tiled_rhs is not None
+      if rhs is None:
+        if dequant_codes_refs is not None:
+          codes_ref, scale_ref, cache_ref = dequant_codes_refs
+          assert cfgs.rhs_dequant_dtype is not None
+          end_k_bounded = min(end_k, cfgs.tiles.tile_k)
+          block = dequantize_fp8_codes(
+              codes_ref[start_n:end_n, start_k:end_k_bounded],
+              scale_ref[:, start_k:end_k_bounded],
+              cfgs.rhs_dequant_dtype,
+          )
+          if cache_ref is not None:
+            cache_ref[start_n:end_n, start_k:end_k_bounded] = block
+          return block
+        if rhs_cached_ref is not None:
+          end_k_bounded = min(end_k, cfgs.tiles.tile_k)
+          return rhs_cached_ref[start_n:end_n, start_k:end_k_bounded]
+        if cfgs.dequant_rhs_in_vmem:
+          assert start_k == 0 and end_k == cfgs.tiles.tile_k
+          return _dequant_rhs_strip(start_n, end_n)
+        assert tiled_rhs is not None
+        rhs = tiled_rhs
       if cfgs.transpose_rhs:
-        return tiled_rhs[start_n:end_n, start_k:end_k]
-      return tiled_rhs[start_k:end_k, start_n:end_n]
+        return rhs[start_n:end_n, start_k:end_k]
+      return rhs[start_k:end_k, start_n:end_n]
 
     def dot_rhs(
         lhs_b: jax.Array,
@@ -1266,32 +1321,43 @@ def inner_kernel(
         end_n = min(rhs_tile_n, start_n + mxu_size)
         col_size = end_n - start_n
 
-        acc_n = jnp.zeros((bucket_m, col_size), dtype=acc_ref.dtype)
+        acc_n = jnp.zeros((bucket_m, col_size), dtype=cfgs.acc_dtype)
         for start_k in range(0, tile_k_end, rhs_qbs):  # pyrefly: ignore[bad-argument-type]
           end_k = min(cfgs.tiles.tile_k, start_k + rhs_qbs)  # pyrefly: ignore[unsupported-operation]
 
           rhs_b = rhs_block(start_k, end_k, start_n, end_n)
-          if (
+          needs_rhs_cast = (
               jax.dtypes.itemsize_bits(rhs_b.dtype)
               < jax.dtypes.itemsize_bits(tiled_lhs.dtype)
               and not tpu_info.is_matmul_supported(tiled_lhs.dtype, rhs_b.dtype)
               and is_manually_cast_matmul_dtype_combo(
                   tiled_lhs.dtype, rhs_b.dtype
               )
-          ):
+          )
+          if needs_rhs_cast:
             rhs_b = rhs_b.astype(tiled_lhs.dtype)
           block_acc = dot_rhs(
               tiled_lhs[:, start_k:end_k],
               rhs_b,
               pref_dtype,
-          ).astype(acc_ref.dtype)
+          ).astype(cfgs.acc_dtype)
+          if cfgs.paired_k:
+            assert tiled_lhs1 is not None
+            rhs_b1 = rhs_block(start_k, end_k, start_n, end_n, rhs=tiled_rhs1)
+            if needs_rhs_cast:
+              rhs_b1 = rhs_b1.astype(tiled_lhs1.dtype)
+            block_acc += dot_rhs(
+                tiled_lhs1[:, start_k:end_k],
+                rhs_b1,
+                pref_dtype,
+            ).astype(cfgs.acc_dtype)
 
           if cfgs.rhs_cfgs.should_dequantize_after_matmul:
             b_id = start_k // rhs_qbs  # pyrefly: ignore[unsupported-operation]
             rhs_scale_replicated = tiled_rhs_ref.get_scale(
                 replicate_size=bucket_m
             )[b_id, :, start_n : start_n + col_size]
-            block_acc *= rhs_scale_replicated.astype(acc_ref.dtype)
+            block_acc *= rhs_scale_replicated.astype(cfgs.acc_dtype)
 
           acc_n += block_acc
         acc_list.append(acc_n)
@@ -1312,7 +1378,7 @@ def inner_kernel(
       lhs_scale = lhs_scale_inv = None
       should_use_external_scale = cfgs.lhs_cfgs.should_use_external_scale
       if should_use_external_scale:
-        lhs_scale = _get_lhs_scale_tile(acc_ref.dtype)
+        lhs_scale = _get_lhs_scale_tile(cfgs.acc_dtype)
         lhs_scale_inv = jnp.where(lhs_scale == 0, 0, 1.0 / lhs_scale)
       # With a k-invariant lhs scale, sub-block results accumulate directly
       # into acc_n and the scale is applied once after the k loop.
@@ -1374,7 +1440,7 @@ def inner_kernel(
         end_n = min(rhs_tile_n, start_n + mxu_size)
         col_size = end_n - start_n
 
-        acc_n = jnp.zeros((bucket_m, col_size), dtype=acc_ref.dtype)
+        acc_n = jnp.zeros((bucket_m, col_size), dtype=cfgs.acc_dtype)
         for k_index, (start_k, end_k) in enumerate(k_ranges):
           block_rhs = rhs_block(start_k, end_k, start_n, end_n)
           if hoisted_lhs_blocks is not None:
@@ -1409,7 +1475,7 @@ def inner_kernel(
                 block_lhs_q[:, sub_k:sub_end_k],
                 sub_rhs,
                 preferred_element_type,
-            ).astype(acc_ref.dtype)
+            ).astype(cfgs.acc_dtype)
 
             # Apply rhs subchannel scale per quant block.
             if cfgs.rhs_cfgs.should_dequantize_after_matmul:
@@ -1417,7 +1483,7 @@ def inner_kernel(
               rhs_scale_replicated = tiled_rhs_ref.get_scale(
                   replicate_size=bucket_m
               )[b_id, :, start_n : start_n + col_size]
-              sub_acc *= rhs_scale_replicated.astype(acc_ref.dtype)
+              sub_acc *= rhs_scale_replicated.astype(cfgs.acc_dtype)
 
             block_acc = sub_acc if block_acc is None else block_acc + sub_acc
 
@@ -1425,7 +1491,7 @@ def inner_kernel(
           if ext_lhs_scale_const_k:
             acc_n = block_acc
           else:
-            block_acc *= block_scale.astype(acc_ref.dtype)
+            block_acc *= block_scale.astype(cfgs.acc_dtype)
             acc_n += block_acc
         if ext_lhs_scale_const_k:
           assert lhs_scale is not None
@@ -1436,6 +1502,7 @@ def inner_kernel(
 
     # Step 3: Output post-processing.
     if not is_first_k_step:
+      assert acc_ref is not None
       acc += acc_ref[:bucket_m]
     acc_m = acc.shape[0]
 
@@ -1537,6 +1604,7 @@ def inner_kernel(
             tiled_out_ref[last_row],
         )
     else:
+      assert acc_ref is not None
       acc_ref[:acc_m] = acc
 
   def run_matmul_step(bucket_idx: int):
@@ -1558,7 +1626,7 @@ def inner_kernel(
     def matmul_last():
       _matmul(is_first_k_step=False, is_last_k_step=True, bucket_m=bucket_m)
 
-    num_k = pl.cdiv(cfgs.dims.size_k, cfgs.tiles.tile_k)
+    num_k = cfgs.num_k
     if cfgs.rhs_contract_dequant:
       if cfgs.rhs_dequant_cache:
         miss = _rhs_cache_miss(rhs_cache_refs, step, metadata_ref, cfgs)
@@ -1629,7 +1697,10 @@ def inner_kernel(
           lambda: lax.cond(k_id == (num_k - 1), matmul_last, matmul_mid),
       )
       return
-
+    if not cfgs.has_acc_scratch:
+      # Single K step without an accumulator scratch.
+      matmul_first_last()
+      return
     k_id = step.index[2]
     is_first_k_step = k_id == 0
     is_last_k_step = k_id == (num_k - 1)
@@ -1865,7 +1936,7 @@ def kernel_main(
     # Scratch memory
     partial_out_ref: jax.Array | FusedOutRefs[jax.Array],
     # [size_lhs_sublane, tile_n]
-    acc_ref: jax.Array,  # [tile_m, tile_n]
+    acc_ref: jax.Array | None,  # [tile_m, tile_n]
     metadata_ref: MetadataRef,
     zero_ref: jax.Array | FusedOutRefs[jax.Array] | None,
     # [tile_zero_m, num_lanes]
@@ -1965,10 +2036,16 @@ def kernel_main(
     out_fusion_input_specs: OutFusionInputSpecs = ()
     # Bounded slice requires second last dim to be aligned to the sublane size.
     # rhs_ref uses static tiling thus reshape is not needed.
-    lhs_value_in = lhs_ref.value.reshape(
-        -1, cfgs.dims.size_lhs_sublane, lhs_ref.value.shape[-1]
+    sublane_view = lambda x: x.reshape(
+        -1, cfgs.dims.size_lhs_sublane, x.shape[-1]
     )
-    lhs_in = LhsRef(value=lhs_value_in, scale=lhs_ref.scale)
+    lhs_in = LhsRef(
+        value=sublane_view(lhs_ref.value),
+        scale=lhs_ref.scale,
+        paired_value=None
+        if lhs_ref.paired_value is None
+        else sublane_view(lhs_ref.paired_value),
+    )
     out_in = out_ref.reshape(-1, cfgs.dims.size_lhs_sublane, out_ref.shape[-1])
 
   if cfgs.lhs_cfgs.is_row_scale:
@@ -2064,6 +2141,99 @@ def kernel_main(
       zero_out_end(ref, sem, z_size, dims=cfgs.dims)
 
 
+_PAIRED_K_VMEM_HEADROOM_BYTES = 4 * 1024 * 1024
+
+
+def gmm_vmem_estimate(
+    tm: int,
+    tn: int,
+    tk: int,
+    *,
+    dims: Dimensions,
+    lhs_cfgs: InputConfigs,
+    rhs_cfgs: InputConfigs,
+    fuse_act_factor: int = 1,
+    has_partial_sum: bool = False,
+    rhs_dequant_dtype: jnp.dtype | None = None,
+    has_rhs_contract_scale: bool = False,
+    is_paired_k: bool = False,
+    lhs_buffer_count: int = 2,
+    rhs_buffer_count: int = 3,
+) -> int:
+  """Estimates the VMEM bytes of the GMM pipeline buffers for one tiling."""
+  lhs_dtype = lhs_cfgs.dtype
+  lhs_bits = jax.dtypes.itemsize_bits(lhs_dtype)
+  rhs_bits = jax.dtypes.itemsize_bits(rhs_cfgs.quant_dtype or rhs_cfgs.dtype)
+  # A paired-K GMM streams two lhs and two rhs tiles per step.
+  pair_factor = 2 if is_paired_k else 1
+
+  # 1. LHS tile (double- or triple-buffered HBM load)
+  lhs_tile_bytes = lhs_bits // 8
+  lhs_vmem = pair_factor * lhs_buffer_count * tm * tk * lhs_tile_bytes
+  if lhs_cfgs.has_scale and lhs_cfgs.is_row_scale:
+    lhs_vmem += 2 * tm * pltpu.get_tpu_info().num_lanes * 4
+  # If LHS is quantized on-the-fly, we need an extra single-buffered cast
+  # buffer in VMEM.
+  if lhs_cfgs.should_quantize:
+    lhs_quant_bits = jax.dtypes.itemsize_bits(lhs_cfgs.quant_dtype)  # pyrefly: ignore[bad-argument-type]
+    lhs_vmem += tm * tk * (lhs_quant_bits // 8)
+
+  # 2. RHS tile (triple-buffered, includes scale and bias if present)
+  # If fuse_act is enabled, we have both gate and up weights,
+  # so RHS memory is doubled.
+  rhs_weight_vmem = tk * tn * rhs_bits // 8
+  rhs_scale_vmem = 0
+  if rhs_cfgs.has_scale and rhs_cfgs.quant_block_size is not None:
+    num_quant_blocks_per_tile_k = (
+        1
+        if rhs_cfgs.quant_block_size == dims.size_k
+        else pl.cdiv(tk, rhs_cfgs.quant_block_size)
+    )
+    rhs_scale_vmem = num_quant_blocks_per_tile_k * tn * 4
+  elif has_rhs_contract_scale:
+    # Mosaic pads the 1-sublane `(None, 1, tk)` f32 scale block to 8 sublanes.
+    rhs_scale_vmem = 8 * tk * 4
+  rhs_bias_vmem = 0
+  if rhs_cfgs.has_bias:
+    rhs_bias_vmem = tn * 4
+  rhs_vmem = fuse_act_factor * (
+      pair_factor * rhs_buffer_count * rhs_weight_vmem
+      + 2 * rhs_scale_vmem
+      + 2 * rhs_bias_vmem
+  )
+  if rhs_cfgs.dequant_in_vmem:
+    # One in-flight N-strip: f32 `codes * scale` plus its dequant-dtype cast.
+    dequant_dt = rhs_dequant_dtype or lhs_dtype
+    strip_n = min(pltpu.get_tpu_info().mxu_column_size, fuse_act_factor * tn)
+    rhs_vmem += tk * strip_n * (4 + jax.dtypes.itemsize_bits(dequant_dt) // 8)
+  elif has_rhs_contract_scale and tk == dims.size_k:
+    dequant_dt = rhs_dequant_dtype or lhs_dtype
+    dequant_bytes = jax.dtypes.itemsize_bits(dequant_dt) // 8
+    rhs_vmem += tk * tn * dequant_bytes
+
+  # 3. Accumulator (a single-K-step paired-K GMM has none; see
+  # `GmmConfigs.has_acc_scratch`).
+  acc_cols = fuse_act_factor * tn
+  acc_dtype_bytes = 2 if lhs_cfgs.quant_dtype is not None else 4
+  acc_vmem = tm * acc_cols * acc_dtype_bytes
+  if is_paired_k and pl.cdiv(dims.size_k, tk) == 1:
+    acc_vmem = 0
+
+  # 4. Output tile (double-buffered) and partial sum tile (double-buffered)
+  # TODO: Account for multiple fused outputs (and their dtypes /
+  # epilogue side inputs) when estimating output VMEM.
+  out_dtype_bytes = jax.dtypes.itemsize_bits(lhs_cfgs.dtype) // 8
+  out_vmem = 2 * tm * tn * out_dtype_bytes
+  partial_sum_vmem = 2 * tm * tn * out_dtype_bytes if has_partial_sum else 0
+
+  # The second operand pair leaves less slack for what this estimate omits
+  # (the zero-init buffer, partial output rows and Mosaic's internal scratch),
+  # so reserve it explicitly.
+  headroom = _PAIRED_K_VMEM_HEADROOM_BYTES if is_paired_k else 0
+
+  return lhs_vmem + rhs_vmem + acc_vmem + out_vmem + partial_sum_vmem + headroom
+
+
 def calculate_tiling_from_request(req: TilingRequest) -> TileSizes:
   """Default `TileFn` for `gmm_v2`: calls `calculate_tiling` with `req`."""
   return calculate_tiling(
@@ -2076,6 +2246,7 @@ def calculate_tiling_from_request(req: TilingRequest) -> TileSizes:
       req.is_out_fused,
       req.rhs_dequant_dtype,
       req.has_rhs_contract_scale,
+      req.is_paired_k,
   )
 
 
@@ -2089,6 +2260,7 @@ def calculate_tiling(
     is_out_fused: bool = False,
     rhs_dequant_dtype: jnp.dtype | None = None,
     has_rhs_contract_scale: bool = False,
+    is_paired_k: bool = False,
 ) -> TileSizes:
   """Calculate optimal tile sizes for GMM kernel."""
 
@@ -2154,66 +2326,17 @@ def calculate_tiling(
   tile_k = align_to(dims.size_k, num_lanes)
   tile_n = align_to(size_n_per_rhs, num_lanes)
 
-  def _gmm_vmem_estimate(
-      tm: int, tn: int, tk: int, lhs_buffer_count: int = 2
-  ) -> int:
-    # 1. LHS tile (double- or triple-buffered HBM load)
-    lhs_tile_bytes = lhs_bits // 8
-    lhs_vmem = lhs_buffer_count * tm * tk * lhs_tile_bytes
-    if lhs_cfgs.has_scale and lhs_cfgs.is_row_scale:
-      lhs_vmem += 2 * tm * num_lanes * 4
-    # If LHS is quantized on-the-fly, we need an extra single-buffered cast
-    # buffer in VMEM.
-    if lhs_cfgs.should_quantize:
-      lhs_quant_bits = jax.dtypes.itemsize_bits(lhs_cfgs.quant_dtype)  # pyrefly: ignore[bad-argument-type]
-      lhs_vmem += tm * tk * (lhs_quant_bits // 8)
-
-    # 2. RHS tile (triple-buffered, includes scale and bias if present)
-    # If fuse_act is enabled, we have both gate and up weights,
-    # so RHS memory is doubled.
-    rhs_weight_vmem = tk * tn * rhs_bits // 8
-    rhs_scale_vmem = 0
-    if rhs_cfgs.has_scale and rhs_cfgs.quant_block_size is not None:
-      num_quant_blocks_per_tile_k = (
-          1
-          if rhs_cfgs.quant_block_size == dims.size_k
-          else pl.cdiv(tk, rhs_cfgs.quant_block_size)
-      )
-      rhs_scale_vmem = num_quant_blocks_per_tile_k * tn * 4
-    elif has_rhs_contract_scale:
-      # Mosaic pads the 1-sublane `(None, 1, tk)` f32 scale block to 8 sublanes.
-      rhs_scale_vmem = 8 * tk * 4
-    rhs_bias_vmem = 0
-    if rhs_cfgs.has_bias:
-      rhs_bias_vmem = tn * 4
-    rhs_vmem = fuse_act_factor * (
-        3 * rhs_weight_vmem + 2 * rhs_scale_vmem + 2 * rhs_bias_vmem
-    )
-    if rhs_cfgs.dequant_in_vmem:
-      # One in-flight N-strip: f32 `codes * scale` plus its dequant-dtype cast.
-      dequant_dt = rhs_dequant_dtype or lhs_dtype
-      strip_n = min(tpu_info.mxu_column_size, fuse_act_factor * tn)
-      rhs_vmem += (
-          tk * strip_n * (4 + jax.dtypes.itemsize_bits(dequant_dt) // 8)
-      )
-    elif has_rhs_contract_scale and tk == dims.size_k:
-      dequant_dt = rhs_dequant_dtype or lhs_dtype
-      dequant_bytes = jax.dtypes.itemsize_bits(dequant_dt) // 8
-      rhs_vmem += tk * tn * dequant_bytes
-
-    # 3. Accumulator
-    acc_cols = fuse_act_factor * tn
-    acc_dtype_bytes = 2 if lhs_cfgs.quant_dtype is not None else 4
-    acc_vmem = tm * acc_cols * acc_dtype_bytes
-
-    # 4. Output tile (double-buffered) and partial sum tile (double-buffered)
-    # TODO: Account for multiple fused outputs (and their dtypes /
-    # epilogue side inputs) when estimating output VMEM.
-    out_dtype_bytes = jax.dtypes.itemsize_bits(lhs_cfgs.dtype) // 8
-    out_vmem = 2 * tm * tn * out_dtype_bytes
-    partial_sum_vmem = 2 * tm * tn * out_dtype_bytes if has_partial_sum else 0
-
-    return lhs_vmem + rhs_vmem + acc_vmem + out_vmem + partial_sum_vmem
+  _gmm_vmem_estimate = functools.partial(
+      gmm_vmem_estimate,
+      dims=dims,
+      lhs_cfgs=lhs_cfgs,
+      rhs_cfgs=rhs_cfgs,
+      fuse_act_factor=fuse_act_factor,
+      has_partial_sum=has_partial_sum,
+      rhs_dequant_dtype=rhs_dequant_dtype,
+      has_rhs_contract_scale=has_rhs_contract_scale,
+      is_paired_k=is_paired_k,
+  )
 
   # Multiple k tiles will introduce accumulation overhead. Thus, we first try
   # to fit the tensors into vmem by only adjusting tile_n.
@@ -2488,14 +2611,17 @@ def get_cost_estimate(cfgs: GmmConfigs):
   rhs_bits = jax.dtypes.itemsize_bits(rhs_dtype)
   fp32_bytes = jnp.dtype(jnp.float32).itemsize
 
+  pair_factor = 2 if cfgs.paired_k else 1
   # TODO: Add compute flops for quant, dequant, and bias.
-  flops = 2 * dims.size_m * dims.size_k * dims.size_n
+  flops = 2 * pair_factor * dims.size_m * dims.size_k * dims.size_n
 
-  lhs_bytes = dims.size_m * dims.size_k * jnp.dtype(lhs_dtype).itemsize
+  lhs_bytes = (
+      pair_factor * dims.size_m * dims.size_k * jnp.dtype(lhs_dtype).itemsize
+  )
   if cfgs.lhs_cfgs.has_scale and cfgs.lhs_cfgs.is_row_scale:
     lhs_bytes += dims.size_m * fp32_bytes
 
-  rhs_size = dims.size_group * dims.size_k * dims.size_n
+  rhs_size = pair_factor * dims.size_group * dims.size_k * dims.size_n
   rhs_bytes = rhs_size * rhs_bits // 8
   if cfgs.rhs_cfgs.has_scale:
     num_quant_blocks = pl.cdiv(dims.size_k, cfgs.rhs_cfgs.quant_block_size)  # pyrefly: ignore[no-matching-overload]
@@ -2541,7 +2667,101 @@ def get_scope_name(cfgs: GmmConfigs) -> str:
     scope_name += "-rhs_vmem_dq"
   if cfgs.rhs_contract_dequant:
     scope_name += "-rhs_cdq"
+  if cfgs.paired_k:
+    scope_name += "-paired_k"
   return scope_name
+
+
+def _fit_paired_tiles(
+    tiles: TileSizes,
+    *,
+    dims: Dimensions,
+    lhs_cfgs: InputConfigs,
+    rhs_cfgs: InputConfigs,
+    has_partial_sum: bool,
+    vmem_limit_bytes: int,
+) -> TileSizes:
+  """Returns paired-K `TileSizes` fitted within `vmem_limit_bytes`."""
+  estimate = functools.partial(
+      gmm_vmem_estimate,
+      dims=dims,
+      lhs_cfgs=lhs_cfgs,
+      rhs_cfgs=rhs_cfgs,
+      has_partial_sum=has_partial_sum,
+      is_paired_k=True,
+  )
+  tm, tk, tn, bucket_base = (
+      tiles.tile_m,
+      tiles.tile_k,
+      tiles.tile_n,
+      tiles.bucket_base,
+  )
+  min_lhs_buf = min(tiles.lhs_buffer_count, 2)
+  for rhs_buffer_count in range(tiles.rhs_buffer_count, 1, -1):
+    for lhs_buffer_count in range(tiles.lhs_buffer_count, min_lhs_buf - 1, -1):
+      if (
+          estimate(
+              tm,
+              tn,
+              tk,
+              lhs_buffer_count=lhs_buffer_count,
+              rhs_buffer_count=rhs_buffer_count,
+          )
+          <= vmem_limit_bytes
+      ):
+        if (
+            lhs_buffer_count == tiles.lhs_buffer_count
+            and rhs_buffer_count == tiles.rhs_buffer_count
+        ):
+          return tiles
+        return dataclasses.replace(
+            tiles,
+            lhs_buffer_count=lhs_buffer_count,
+            rhs_buffer_count=rhs_buffer_count,
+        )
+
+  def _fits(m: int, n: int, k: int) -> bool:
+    return (
+        estimate(m, n, k, lhs_buffer_count=min_lhs_buf, rhs_buffer_count=2)
+        <= vmem_limit_bytes
+    )
+
+  num_lanes = pltpu.get_tpu_info().num_lanes
+  num_k_tiles = pl.cdiv(dims.size_k, tk)
+  while tk > num_lanes and not _fits(tm, tn, tk):
+    num_k_tiles += 1
+    tk = align_to(dims.size_k, num_k_tiles * num_lanes) // num_k_tiles
+
+  num_n_tiles = pl.cdiv(dims.size_n, tn)
+  while tn > num_lanes and not _fits(tm, tn, tk):
+    num_n_tiles += 1
+    tn = align_to(dims.size_n, num_n_tiles * num_lanes) // num_n_tiles
+
+  while tm > bucket_base and not _fits(tm, tn, tk):
+    tm = max(bucket_base, tm - bucket_base)
+
+  sublane = dims.size_lhs_sublane
+  while tm > sublane and not _fits(tm, tn, tk):
+    tm = max(sublane, (tm // 2 // sublane) * sublane)
+    bucket_base = tm
+
+  if not _fits(tm, tn, tk):
+    needed = estimate(
+        tm, tn, tk, lhs_buffer_count=min_lhs_buf, rhs_buffer_count=2
+    )
+    raise ValueError(
+        f"Paired-K GMM tiles cannot fit in {vmem_limit_bytes=} bytes;"
+        f" smallest candidate ({tm=}, {tk=}, {tn=}) requires {needed} bytes."
+    )
+  return dataclasses.replace(
+      tiles,
+      tile_m=tm,
+      tile_k=tk,
+      tile_n=tn,
+      bucket_base=bucket_base,
+      lhs_buffer_count=min_lhs_buf,
+      rhs_buffer_count=2,
+  )
 
 
 def make_gmm_configs(
@@ -2571,6 +2791,8 @@ def make_gmm_configs(
     dequant_rhs_in_vmem: bool = False,
     rhs_contract_scale: jax.Array | None = None,
     rhs_dequant_dtype: jax.typing.DTypeLike | None = None,
+    paired_lhs: jax.Array | None = None,
+    paired_rhs: jax.Array | None = None,
 ):
   """Fills the GMM config for the GMM kernel."""
   _validate_lhs_quant_block_size(
@@ -2583,6 +2805,35 @@ def make_gmm_configs(
   if dequant_rhs_in_vmem and rhs_scale is None:
     raise ValueError("dequant_rhs_in_vmem=True requires rhs_scale.")
   packing_factor = get_packing_factor(rhs.dtype, rhs_quant_dtype)
+  paired_k = paired_lhs is not None or paired_rhs is not None
+  if paired_k:
+    if paired_lhs is None or paired_rhs is None:
+      raise ValueError("paired_lhs and paired_rhs must be passed together.")
+    if paired_lhs.shape != lhs.shape or paired_lhs.dtype != lhs.dtype:
+      raise ValueError(
+          f"paired_lhs {jax.typeof(paired_lhs)} must match lhs"
+          f" {jax.typeof(lhs)}."
+      )
+    if paired_rhs.shape != rhs.shape or paired_rhs.dtype != rhs.dtype:
+      raise ValueError(
+          f"paired_rhs {jax.typeof(paired_rhs)} must match rhs"
+          f" {jax.typeof(rhs)}."
+      )
+    if (
+        rhs_scale is not None
+        or rhs_bias is not None
+        or lhs_scale is not None
+        or fuse_act is not None
+        or rhs_quant_dtype is not None
+        or lhs_quant_dtype is not None
+        or rhs_contract_scale is not None
+        or dequant_rhs_in_vmem
+        or is_out_fused
+    ):
+      raise NotImplementedError(
+          "A paired-K GMM supports only unquantized inputs without scales,"
+          " bias, fuse_act or fusions."
+      )
 
   dims = validate_inputs(
       lhs,
@@ -2769,6 +3020,17 @@ def make_gmm_configs(
 
   if isinstance(tile_info, TileSizes):
     tiles = tile_info
+    if paired_k:
+      # Explicit tiles were usually picked for a single operand pair; shrink
+      # buffer counts or tile dimensions if the paired buffers exceed VMEM.
+      tiles = _fit_paired_tiles(
+          tiles,
+          dims=dims,
+          lhs_cfgs=lhs_cfgs,
+          rhs_cfgs=rhs_cfgs,
+          has_partial_sum=partial_sum is not None,
+          vmem_limit_bytes=vmem_limit_bytes,  # pyrefly: ignore[bad-argument-type]
+      )
   else:
     tiles = tile_info(
         TilingRequest(
@@ -2782,6 +3044,7 @@ def make_gmm_configs(
             is_out_fused=is_out_fused,
             rhs_dequant_dtype=resolved_rhs_dequant_dtype,
             has_rhs_contract_scale=rhs_contract_dequant,
+            is_paired_k=paired_k,
         )
     )
 
@@ -2848,6 +3111,7 @@ def make_gmm_configs(
       dequant_rhs_in_vmem=bool(dequant_rhs_in_vmem),
       rhs_contract_dequant=rhs_contract_dequant,
       rhs_dequant_dtype=resolved_rhs_dequant_dtype,
+      paired_k=paired_k,
   )
 
 
@@ -2866,6 +3130,8 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
     if key == "rhs_contract_dequant" and not cfgs.rhs_contract_dequant:
       continue
     if key == "rhs_dequant_dtype" and cfgs.rhs_dequant_dtype is None:
+      continue
+    if key == "paired_k" and not cfgs.paired_k:
       continue
     if key in ("lhs_cfgs.is_row_scale", "rhs_cfgs.is_row_scale") and not val:
       continue
@@ -2928,6 +3194,8 @@ def gmm_v2(
     rhs_contract_scale: jax.Array | None = None,  # [size_group, 1, size_k]
     rhs_dequant_dtype: jax.typing.DTypeLike | None = None,
     fusion_spec: GmmFusionSpecProtocol | None = None,
+    paired_lhs: jax.Array | None = None,  # [size_m, size_k]
+    paired_rhs: jax.Array | None = None,  # same shape as rhs
 ) -> jax.Array:
   """GMM kernel implemented with emit_pipeline.
 
@@ -2944,11 +3212,11 @@ def gmm_v2(
     rhs_scale: The rhs scale of shape [size_group, num_blocks, 1, out_size].
     rhs_bias: The rhs bias of shape [size_group, 1, out_size].
     group_offset: Optional. The group offset of shape [1,].
-    lhs_scale: Optional per-tensor `[1, 1]` or per-row (`[size_m]` or
-      `[size_m, 1]`) scale. When `maybe_quantize_lhs` quantizes an unquantized
-      `lhs`, `lhs_scale` calibrates `lhs` and scales the matmul output back.
-      When `lhs` is already 8-bit or `maybe_quantize_lhs=False`, `lhs_scale`
-      scales the matmul output directly before `rhs_bias` / `partial_sum`.
+    lhs_scale: Optional per-tensor `[1, 1]` or per-row (`[size_m]` or `[size_m,
+      1]`) scale. When `maybe_quantize_lhs` quantizes an unquantized `lhs`,
+      `lhs_scale` calibrates `lhs` and scales the matmul output back. When `lhs`
+      is already 8-bit or `maybe_quantize_lhs=False`, `lhs_scale` scales the
+      matmul output directly before `rhs_bias` / `partial_sum`.
     partial_sum: Optional. Partial sums of shape [size_m, size_n], added to the
       matmul result inside the kernel (after rhs_bias). This avoids a separate
       HBM round-trip when a GMM is accumulated in chunks, e.g. along k. Must
@@ -2977,13 +3245,13 @@ def gmm_v2(
     dequant_rhs_in_vmem: If True, stream quantized `rhs` and `rhs_scale` into
       VMEM and dequantize to `rhs_dequant_dtype` (default `lhs.dtype`) before
       performing an unquantized MXU matmul. The MXU sees exactly the weights of
-      dequantizing in HBM,
-      `(rhs.astype(float32) * rhs_scale).astype(rhs_dequant_dtype)` (e.g. for
-      fake-quant training), and the output matches a `gmm_v2` call on those
-      weights bit-for-bit at the same tiling when `tile_k <= size_k`. Slower
-      than post-matmul scaling (`maybe_quantize_lhs=False`), which applies
-      `rhs_scale` in `float32` after the matmul without rounding the
-      dequantized weights; prefer that unless bit-exact parity is needed.
+      dequantizing in HBM, `(rhs.astype(float32) *
+      rhs_scale).astype(rhs_dequant_dtype)` (e.g. for fake-quant training), and
+      the output matches a `gmm_v2` call on those weights bit-for-bit at the
+      same tiling when `tile_k <= size_k`. Slower than post-matmul scaling
+      (`maybe_quantize_lhs=False`), which applies `rhs_scale` in `float32` after
+      the matmul without rounding the dequantized weights; prefer that unless
+      bit-exact parity is needed.
     rhs_contract_scale: Optional `[size_group, 1, size_k]` contraction-axis
       scale for float8 `rhs` codes `[size_group, size_n, size_k]` with
       `transpose_rhs=True`. Dequantizes `[mxu_size, tile_k]` strips in VMEM
@@ -2994,6 +3262,14 @@ def gmm_v2(
       (`None` defaults to `lhs.dtype`).
     fusion_spec: Optional `GmmFusionSpec` describing fused prologue/epilogue
       functions when invoked via `@op.fuse`.
+    paired_lhs: Optional second lhs, with the shape and dtype of `lhs`. Given
+      together with `paired_rhs`, the kernel computes `lhs @ rhs + paired_lhs @
+      paired_rhs` per group, accumulating both contractions in `acc_dtype` and
+      rounding once to the output dtype. Both pairs are read from HBM in the
+      same pipeline steps, so no concatenation or separate add is needed (e.g.
+      the input gradient of two GMMs sharing one lhs). Only unquantized inputs
+      without scales, bias, `fuse_act` or fusions.
+    paired_rhs: Optional second rhs, with the shape and dtype of `rhs`.
 
   Returns:
     Output of shape [size_m, size_n].
@@ -3025,6 +3301,8 @@ def gmm_v2(
           f" to size_lhs_sublane ({size_lhs_sublane})."
       )
     lhs = jnp.pad(lhs, ((0, padded_size_m - size_m), (0, 0)))
+    if paired_lhs is not None:
+      paired_lhs = jnp.pad(paired_lhs, ((0, padded_size_m - size_m), (0, 0)))
     if partial_sum is not None:
       partial_sum = jnp.pad(
           partial_sum, ((0, padded_size_m - size_m), (0, 0))
@@ -3067,7 +3345,11 @@ def gmm_v2(
       dequant_rhs_in_vmem=dequant_rhs_in_vmem,
       rhs_contract_scale=rhs_contract_scale,
       rhs_dequant_dtype=rhs_dequant_dtype,
+      paired_lhs=paired_lhs,
+      paired_rhs=paired_rhs,
   )
+  if cfgs.paired_k and fusion_spec is not None:
+    raise NotImplementedError("A paired-K GMM does not support fusions.")
   dims = cfgs.dims
   tiles = cfgs.tiles
 
@@ -3119,8 +3401,10 @@ def gmm_v2(
         raw_out_type=raw_out_type,
     )
   else:
-    lhs_in = LhsRef(value=lhs, scale=lhs_scale)
-    rhs_weights = WeightsRef(weight=rhs, scale=rhs_scale, bias=rhs_bias)
+    lhs_in = LhsRef(value=lhs, scale=lhs_scale, paired_value=paired_lhs)
+    rhs_weights = WeightsRef(
+        weight=rhs, scale=rhs_scale, bias=rhs_bias, paired_weight=paired_rhs
+    )
     out_fusion_input_values: OutFusionInputRefs = ()
     out_init = raw_out_type
     partial_out_shape = pltpu.VMEM(
@@ -3135,7 +3419,9 @@ def gmm_v2(
       # partial_out_ref
       partial_out_shape,
       # acc_ref
-      pltpu.VMEM((tiles.tile_m, acc_cols), cfgs.acc_dtype),
+      pltpu.VMEM((tiles.tile_m, acc_cols), cfgs.acc_dtype)
+      if cfgs.has_acc_scratch
+      else None,
       # metadata_ref
       MetadataRef(
           gm_id_to_group_id=pltpu.SMEM((max_num_gm,), jnp.int32),
