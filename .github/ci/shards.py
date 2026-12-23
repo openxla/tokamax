@@ -370,6 +370,13 @@ SHARDS: ShardMap = {
         compat_minutes=1,
     ),
     # -- experimental ------------------------------------------------------
+    'experimental-bf16x6': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/bf16x6_attention/api_test.py',
+            'tokamax/_src/ops/experimental/bf16x6_linear/api_test.py',
+        ),
+        minutes=5,
+    ),
     'experimental-kda-megakernel-inference': Spec(
         paths=(
             'tokamax/_src/ops/kda/inference_test.py',
