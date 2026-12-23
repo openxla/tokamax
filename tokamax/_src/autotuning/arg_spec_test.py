@@ -150,7 +150,7 @@ class ArgSpecTest(absltest.TestCase):
     wrapped = arg_spec.wrap_shard_map(op, sm)
     fn, arrays = benchmarking.standardize_function(wrapped, kwargs=lifted)
     out = jax.jit(fn)(arrays)
-    self.assertEqual(out.shape, (4, 8))
+    self.assertEqual(out.shape, (4, 8))  # pyrefly: ignore[missing-attribute]
     np.testing.assert_allclose(
         np.asarray(out), (np.asarray(arrays[0]) + np.asarray(arrays[1])) * 2.0
     )
