@@ -979,6 +979,389 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
 
     self.assertIsNone(epi_qtype_disabled(x_fp8, w_i4, jnp.float8_e4m3fn))
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="prefill_sub512",
+          g=1024,
+          m=65536,
+          k=2048,
+          n=8192,
+          active_rows=65536,
+          lhs_sub=512,
+          rhs_sub=512,
+          packed_f32_scale=False,
+          want_bm=32,
+          want_bk=512,
+          want_collective=True,
+      ),
+      dict(
+          testcase_name="prefill_sub512_packed_f32_scale",
+          g=1024,
+          m=65536,
+          k=2048,
+          n=8192,
+          active_rows=65536,
+          lhs_sub=512,
+          rhs_sub=512,
+          packed_f32_scale=True,
+          want_bm=32,
+          want_bk=512,
+          want_collective=True,
+      ),
+      dict(
+          testcase_name="mid_decode_sub512",
+          g=64,
+          m=16384,
+          k=2048,
+          n=8192,
+          active_rows=1024,
+          lhs_sub=512,
+          rhs_sub=512,
+          packed_f32_scale=False,
+          want_bm=32,
+          want_bk=512,
+          want_collective=False,
+      ),
+      dict(
+          testcase_name="small_decode_sub512",
+          g=128,
+          m=16384,
+          k=2048,
+          n=8192,
+          active_rows=1024,
+          lhs_sub=512,
+          rhs_sub=512,
+          packed_f32_scale=False,
+          want_bm=16,
+          want_bk=512,
+          want_collective=False,
+      ),
+      dict(
+          testcase_name="sub256",
+          g=32,
+          m=2048,
+          k=1024,
+          n=4096,
+          active_rows=2048,
+          lhs_sub=256,
+          rhs_sub=256,
+          packed_f32_scale=False,
+          want_bm=32,
+          want_bk=256,
+          want_collective=True,
+      ),
+      dict(
+          testcase_name="finer_lhs_sub128",
+          g=32,
+          m=2048,
+          k=1024,
+          n=4096,
+          active_rows=2048,
+          lhs_sub=128,
+          rhs_sub=512,
+          packed_f32_scale=False,
+          want_bm=32,
+          want_bk=128,
+          want_collective=True,
+      ),
+      dict(
+          testcase_name="narrow_n_disables_collective",
+          g=16,
+          m=1024,
+          k=1024,
+          n=128,
+          active_rows=1024,
+          lhs_sub=512,
+          rhs_sub=512,
+          packed_f32_scale=False,
+          want_bm=32,
+          want_bk=512,
+          want_collective=False,
+      ),
+      dict(
+          testcase_name="odd_multiple_of_128_n_disables_collective",
+          g=16,
+          m=1024,
+          k=1024,
+          n=384,
+          active_rows=1024,
+          lhs_sub=512,
+          rhs_sub=512,
+          packed_f32_scale=False,
+          want_bm=32,
+          want_bk=512,
+          want_collective=False,
+      ),
+      dict(
+          testcase_name="non_power_of_two_subchannel",
+          g=16,
+          m=1024,
+          k=768,
+          n=1024,
+          active_rows=1024,
+          lhs_sub=384,
+          rhs_sub=384,
+          packed_f32_scale=False,
+          want_bm=32,
+          want_bk=128,
+          want_collective=True,
+      ),
+      dict(
+          testcase_name="non_128_aligned_subchannel_fallback",
+          g=16,
+          m=1024,
+          k=640,
+          n=1024,
+          active_rows=1024,
+          lhs_sub=320,
+          rhs_sub=320,
+          packed_f32_scale=False,
+          want_bm=32,
+          want_bk=128,
+          want_collective=True,
+      ),
+  )
+  def test_fp8_heuristics_config(
+      self,
+      g,
+      m,
+      k,
+      n,
+      active_rows,
+      lhs_sub,
+      rhs_sub,
+      packed_f32_scale,
+      want_bm,
+      want_bk,
+      want_collective,
+  ):
+    if packed_f32_scale:
+      lhs_scale = jax.ShapeDtypeStruct((m, 2 * (k // lhs_sub)), jnp.float32)
+    else:
+      lhs_scale = jax.ShapeDtypeStruct((m, k // lhs_sub), jnp.bfloat16)
+    lhs = qwix.QArray(
+        cast(jax.Array, jax.ShapeDtypeStruct((m, k), jnp.float8_e4m3fn)),
+        cast(jax.Array, lhs_scale),
+        qtype=jnp.float8_e4m3fn,
+    )
+    rhs = qwix.QArray(
+        cast(jax.Array, jax.ShapeDtypeStruct((g, k, n), jnp.int4)),
+        cast(
+            jax.Array, jax.ShapeDtypeStruct((g, k // rhs_sub, n), jnp.bfloat16)
+        ),
+        qtype=jnp.int4,
+    )
+    gs = base.GroupSizes(jax.ShapeDtypeStruct((g,), jnp.int32), active_rows)
+    op = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot()
+    ba = op.bind(lhs, rhs, group_sizes=gs)
+    cfg = op._get_heuristics_config(ba)
+    self.assertEqual(cfg.block_m, want_bm)
+    self.assertEqual(cfg.block_n, 128)
+    self.assertEqual(cfg.block_k, want_bk)
+    self.assertEqual(cfg.collective, want_collective)
+
+  def test_fp8_heuristics_config_non_default_dims_and_tuple_group_sizes(self):
+    g, m, k, sub = 16, 1024, 1024, 512
+    lhs = qwix.QArray(
+        cast(jax.Array, jax.ShapeDtypeStruct((m, k), jnp.float8_e4m3fn)),
+        cast(jax.Array, jax.ShapeDtypeStruct((m, k // sub), jnp.bfloat16)),
+        qtype=jnp.float8_e4m3fn,
+    )
+    op = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot()
+    gs_tuple = base.GroupSizes(jax.ShapeDtypeStruct((g,), jnp.int32), (32,) * g)
+    for n, want_collective in ((1024, True), (384, False)):
+      rhs_t = qwix.QArray(
+          cast(jax.Array, jax.ShapeDtypeStruct((g, n, k), jnp.int4)),
+          cast(
+              jax.Array,
+              jax.ShapeDtypeStruct((g, n, k // sub), jnp.bfloat16),
+          ),
+          qtype=jnp.int4,
+      )
+      ba = op.bind(
+          lhs,
+          rhs_t,
+          group_sizes=gs_tuple,
+          ragged_dot_dimension_numbers=base.TRANS_RHS_RAGGED_DOT_DIM_NUMS,
+      )
+      cfg = op._get_heuristics_config(ba)
+      self.assertEqual(
+          (cfg.block_m, cfg.block_k, cfg.collective), (32, 512, want_collective)
+      )
+
+    # 2D rhs (`drhs` contracting along M) must not raise IndexError before
+    # `_fwd` raises `NotImplementedError` for XLA fallback.
+    rhs_2d = qwix.QArray(
+        cast(jax.Array, jax.ShapeDtypeStruct((m, 1024), jnp.int4)),
+        cast(jax.Array, jax.ShapeDtypeStruct((m // sub, 1024), jnp.bfloat16)),
+        qtype=jnp.int4,
+    )
+    ba_drhs = op.bind(
+        lhs,
+        rhs_2d,
+        group_sizes=gs_tuple,
+        ragged_dot_dimension_numbers=base.RAGGED_CONTRACTING_DOT_DIM_NUMS,
+    )
+    cfg_drhs = op._get_heuristics_config(ba_drhs)
+    self.assertFalse(cfg_drhs.collective)
+
+    # PreQuantizedInputFusionGPU duck-types `.shape`, `.buffer`, and
+    # `.subchannel_size` without defining `.ndim`.
+    class PreQuantizedInputFusionGPU:
+
+      def __init__(self, shape, dtype, subchannel_size):
+        self.shape = shape
+        self.buffer = jax.ShapeDtypeStruct(shape, dtype)
+        self.subchannel_size = subchannel_size
+
+    fusion_lhs = PreQuantizedInputFusionGPU((m, k), jnp.float8_e4m3fn, sub)
+    fusion_rhs = PreQuantizedInputFusionGPU((g, k, 1024), jnp.int4, sub)
+    ba_fusion = pallas_mosaic_gpu.op.BoundArguments(
+        op=op,
+        arguments={
+            "lhs": fusion_lhs,
+            "rhs": fusion_rhs,
+            "group_sizes": jax.ShapeDtypeStruct((g,), jnp.int32),
+            "ragged_dot_dimension_numbers": base.DEFAULT_RAGGED_DOT_DIM_NUMS,
+            "preferred_element_type": None,
+        },
+    )
+    cfg_fusion = op._get_heuristics_config(ba_fusion)
+    self.assertEqual(
+        (cfg_fusion.block_m, cfg_fusion.block_k, cfg_fusion.collective),
+        (32, 512, True),
+    )
+
+    # Zero rhs_subchannel falls back to 128 without ZeroDivisionError, and
+    # non-positive lhs_subchannel is ignored in favor of rhs_subchannel.
+    zero_rhs_ba = pallas_mosaic_gpu.op.BoundArguments(
+        op=op,
+        arguments={
+            "lhs": qwix.QArray(
+                cast(
+                    jax.Array,
+                    jax.ShapeDtypeStruct((m, 0), jnp.float8_e4m3fn),
+                ),
+                cast(jax.Array, jax.ShapeDtypeStruct((m, 1), jnp.float32)),
+                qtype=jnp.float8_e4m3fn,
+            ),
+            "rhs": qwix.QArray(
+                cast(jax.Array, jax.ShapeDtypeStruct((g, 0, 1024), jnp.int4)),
+                cast(
+                    jax.Array, jax.ShapeDtypeStruct((g, 1, 1024), jnp.bfloat16)
+                ),
+                qtype=jnp.int4,
+            ),
+            "group_sizes": jax.ShapeDtypeStruct((g,), jnp.int32),
+            "ragged_dot_dimension_numbers": base.DEFAULT_RAGGED_DOT_DIM_NUMS,
+            "preferred_element_type": None,
+        },
+    )
+    self.assertEqual(op._get_heuristics_config(zero_rhs_ba).block_k, 128)
+
+    zero_lhs_ba = pallas_mosaic_gpu.op.BoundArguments(
+        op=op,
+        arguments={
+            "lhs": PreQuantizedInputFusionGPU((m, k), jnp.float8_e4m3fn, 0),
+            "rhs": PreQuantizedInputFusionGPU((g, k, 1024), jnp.int4, sub),
+            "group_sizes": jax.ShapeDtypeStruct((g,), jnp.int32),
+            "ragged_dot_dimension_numbers": base.DEFAULT_RAGGED_DOT_DIM_NUMS,
+            "preferred_element_type": None,
+        },
+    )
+    self.assertEqual(op._get_heuristics_config(zero_lhs_ba).block_k, 512)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="decode_unpacked",
+          m=2048,
+          n=1024,
+          packed_f32_scale=False,
+          fused_epilogue_quant=False,
+          want_collective=True,
+      ),
+      dict(
+          testcase_name="decode_packed_f32_scale",
+          m=2048,
+          n=1024,
+          packed_f32_scale=True,
+          fused_epilogue_quant=False,
+          want_collective=True,
+      ),
+      dict(
+          testcase_name="prefill_m8192",
+          m=8192,
+          n=1024,
+          packed_f32_scale=False,
+          fused_epilogue_quant=False,
+          want_collective=True,
+      ),
+      dict(
+          testcase_name="fused_epilogue_collective",
+          m=2048,
+          n=1024,
+          packed_f32_scale=False,
+          fused_epilogue_quant=True,
+          want_collective=True,
+      ),
+      dict(
+          testcase_name="fused_epilogue_odd_n384",
+          m=2048,
+          n=384,
+          packed_f32_scale=False,
+          fused_epilogue_quant=True,
+          want_collective=False,
+      ),
+  )
+  def test_fp8_heuristics_config_runs(
+      self, m, n, packed_f32_scale, fused_epilogue_quant, want_collective
+  ):
+    g, k, sub = 16, 1024, 512
+    a, b, group_sizes = self._create_inputs(
+        g,
+        m,
+        k,
+        n,
+        jnp.bfloat16,
+        random_groups=True,
+        use_as_qarray=False,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, sub),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, sub, 1),
+    )
+    expected = test_base.ref(a, b, group_sizes, None)
+    if packed_f32_scale:
+      rowsum = a.qvalue.astype(jnp.float32).reshape(m, -1, sub).sum(-1)
+      a_scales = jnp.concatenate([a.scale.astype(jnp.float32), rowsum], axis=1)
+      a = qwix.QArray(a.qvalue, a_scales, None, jnp.float8_e4m3fn)
+
+    op = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(
+        enable_fused_epilogue_quant=fused_epilogue_quant
+    )
+    gs = jnp.asarray(group_sizes)
+    pet = jnp.float8_e4m3fn if fused_epilogue_quant else None
+    cfg = op._get_heuristics_config(
+        op.bind(a, b, group_sizes=gs, preferred_element_type=pet)
+    )
+    self.assertEqual(
+        (cfg.block_m, cfg.block_k, cfg.collective), (32, 512, want_collective)
+    )
+    out = op.replace(config=cfg)(
+        a, b, group_sizes=gs, preferred_element_type=pet
+    )
+    count = int(sum(group_sizes))
+    if fused_epilogue_quant:
+      self.assertIsInstance(out, qwix.QArray)
+      actual = self._dequant(out, 128)
+      chex.assert_trees_all_close(
+          actual[:count], expected[:count], atol=0.06, rtol=0.1
+      )
+    else:
+      chex.assert_trees_all_close(
+          out[:count], expected[:count], atol=0.015, rtol=0.01
+      )
+
   @parameterized.product(
       use_as_qarray=(True, False),
       task=(
