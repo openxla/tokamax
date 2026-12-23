@@ -647,6 +647,35 @@ class CiBuildWorkflowTest(unittest.TestCase):
     )
 
 
+class CiNightlyWorkflowTest(unittest.TestCase):
+  """Verifies `.github/workflows/ci-nightly.yml` invariants."""
+
+  def _workflow_text(self) -> str:
+    root = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), os.pardir, os.pardir)
+    )
+    path = os.path.join(root, '.github', 'workflows', 'ci-nightly.yml')
+    with open(path, encoding='utf-8') as f:
+      return f.read()
+
+  def test_ci_nightly_uses_shards_nightly_and_fails_loud_on_empty_matrix(self):
+    text = self._workflow_text()
+    self.assertRegex(text, r'(?m)^  workflow_call:\s*$')
+    self.assertRegex(text, r'python3 \.github/ci/shards\.py nightly\b')
+    self.assertNotIn('-m "not long"', text)
+    self.assertNotIn("-m 'not long'", text)
+
+    match = re.search(
+        r'^  nightly-tests:\n(?P<body>(?:(?:    .*)?\n)*)',
+        text,
+        re.M,
+    )
+    self.assertIsNotNone(match, 'nightly-tests job missing from ci-nightly.yml')
+    # Never skip nightly-tests on an empty matrix, or publish.yml would treat
+    # the run as green and publish an untested wheel.
+    self.assertNotRegex(match.group('body'), r'(?m)^    if:')
+
+
 class LoaderAgreementTest(unittest.TestCase):
 
   @classmethod

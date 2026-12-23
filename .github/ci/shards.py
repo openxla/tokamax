@@ -12,17 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Test shard definitions for `.github/workflows/ci-build.yml`.
+"""Test shard definitions for `ci-build.yml` and `ci-nightly.yml`.
 
 Splits the test suite into parallel shards, one GitHub Actions job per
-(shard, runner). Stdlib only so CI can run this before installing packages.
+(shard, runner) in PR CI and duration-packed bins in nightly CI. Stdlib only so
+CI can run this before installing packages.
 
 Every test file is named individually with no directory targets or shared
 prefixes. Tests too slow for one job can be split by pytest node ID
 (`path/to/test.py::SomeTest`) at the class boundary.
 
 Usage:
-  python3 .github/ci/shards.py matrix   # emit GitHub Actions matrix outputs
+  python3 .github/ci/shards.py matrix   # emit GitHub Actions PR matrix outputs
+  python3 .github/ci/shards.py nightly  # emit GitHub Actions nightly matrix
   python3 .github/ci/shards.py check    # check all test files are claimed
   python3 .github/ci/shards.py list     # print human-readable summary
   python3 .github/ci/shards.py explain  # explain test selection for changes
@@ -44,7 +46,7 @@ import subprocess
 import sys
 import tomllib
 import types
-from typing import Any, TypedDict
+from typing import Any, TextIO, TypedDict
 
 # Sibling module, same directory, stdlib-only: computes affected test files.
 import deps
@@ -65,11 +67,8 @@ RUNNER_PLATFORMS = {
 # pytest default `python_files` patterns.
 PYTEST_FILE_PATTERNS = ('test_*.py', '*_test.py')
 
-# Flags emitted as the pytest_flags workflow output to select tests.
-PYTEST_SELECT_FLAGS = (
-    # Skip tests marked `long` (marker declared in pyproject.toml).
-    '-m',
-    'not long',
+# Ignore globs shared by PR and nightly CI (nightly still runs `long` tests).
+PYTEST_IGNORE_FLAGS = (
     # Abstract base classes only; direct instantiation raises TypeError.
     '--ignore-glob=*/test_base.py',
     # Helper functions only; contains no test classes or functions.
@@ -78,10 +77,18 @@ PYTEST_SELECT_FLAGS = (
     '--ignore-glob=*/torch_tpu/*',
 )
 
-# Patterns extracted from PYTEST_SELECT_FLAGS so checks ignore the same files.
+# Flags emitted as the pytest_flags workflow output to select PR tests.
+PYTEST_SELECT_FLAGS = (
+    # Skip tests marked `long` (marker declared in pyproject.toml).
+    '-m',
+    'not long',
+    *PYTEST_IGNORE_FLAGS,
+)
+
+# Patterns extracted from PYTEST_IGNORE_FLAGS so checks ignore the same files.
 IGNORED_GLOBS = tuple(
     flag.removeprefix('--ignore-glob=')
-    for flag in PYTEST_SELECT_FLAGS
+    for flag in PYTEST_IGNORE_FLAGS
     if flag.startswith('--ignore-glob=')
 )
 
@@ -123,6 +130,9 @@ COMPAT_RUNNERS = ('linux-x86-tpu7x-56-1tpu',)
 
 # Target size in minutes for packing compat smoke tests into jobs.
 COMPAT_BIN_MINUTES = 20
+
+# Target size in minutes for packing nightly tests into jobs.
+NIGHTLY_BIN_MINUTES = 90
 
 # Repo-relative path of this module.
 SHARDS_PATH = '.github/ci/shards.py'
@@ -1789,6 +1799,24 @@ def build_matrix(
   return jobs
 
 
+def _pack_bins(
+    sizes: Mapping[str, float], bin_minutes: float
+) -> list[list[str]]:
+  """Packs shards into bins of `bin_minutes` using first-fit decreasing."""
+  bins: list[list[str]] = []
+  loads: list[float] = []
+  for name in sorted(sizes, key=lambda n: (-sizes[n], n)):
+    for i, load in enumerate(loads):
+      if load + sizes[name] <= bin_minutes:
+        loads[i] += sizes[name]
+        bins[i].append(name)
+        break
+    else:
+      bins.append([name])
+      loads.append(sizes[name])
+  return [bins[i] for i in sorted(range(len(bins)), key=lambda i: -loads[i])]
+
+
 def compat_size(spec: Spec) -> float:
   """Estimated runtime in minutes for a shard in a compat bin.
 
@@ -1799,6 +1827,18 @@ def compat_size(spec: Spec) -> float:
     Estimated runtime in minutes, or `COMPAT_BIN_MINUTES` if unmeasured.
   """
   return spec.get('compat_minutes') or spec.get('minutes') or COMPAT_BIN_MINUTES
+
+
+def nightly_size(spec: Spec) -> float:
+  """Estimated runtime in minutes for a shard in a nightly bin.
+
+  Args:
+    spec: Shard specification.
+
+  Returns:
+    Estimated runtime in minutes, or `NIGHTLY_BIN_MINUTES` if unmeasured.
+  """
+  return spec.get('minutes') or NIGHTLY_BIN_MINUTES
 
 
 def compat_bins(
@@ -1840,18 +1880,37 @@ def compat_bins(
       and (only is None or name in only)
       and (eligible.get(name, set()) & target_platforms)
   }
-  bins: list[list[str]] = []
-  loads: list[float] = []
-  for name in sorted(sizes, key=lambda n: (-sizes[n], n)):
-    for i, load in enumerate(loads):
-      if load + sizes[name] <= COMPAT_BIN_MINUTES:
-        loads[i] += sizes[name]
-        bins[i].append(name)
-        break
-    else:
-      bins.append([name])
-      loads.append(sizes[name])
-  return [bins[i] for i in sorted(range(len(bins)), key=lambda i: -loads[i])]
+  return _pack_bins(sizes, COMPAT_BIN_MINUTES)
+
+
+def nightly_bins(
+    shards: ShardMap,
+    *,
+    platforms: AbstractSet[str] | None = None,
+    eligible: Mapping[str, AbstractSet[str]] | None = None,
+) -> list[list[str]]:
+  """Packs shards into bins of `NIGHTLY_BIN_MINUTES` using first-fit decreasing.
+
+  Args:
+    shards: Resolved shard mapping.
+    platforms: Accelerator platforms to pack bins for; defaults to all
+      accelerator platforms.
+    eligible: Precomputed mapping from shard name to eligible accelerator
+      platforms; computed from static shard platforms when None.
+
+  Returns:
+    List of bins, each containing shard names packed together, ordered by
+    descending bin load.
+  """
+  target_platforms = _ACCELERATORS if platforms is None else platforms
+  if eligible is None:
+    eligible = _eligible_shard_platforms(shards, None)
+  sizes = {
+      name: nightly_size(spec)
+      for name, spec in shards.items()
+      if spec['paths'] and (eligible.get(name, set()) & target_platforms)
+  }
+  return _pack_bins(sizes, NIGHTLY_BIN_MINUTES)
 
 
 def build_compat_matrix(
@@ -1899,6 +1958,48 @@ def build_compat_matrix(
             'test_paths': shlex.join(paths),
             'jax_pin': version,
         })
+  return jobs
+
+
+def build_nightly_matrix(
+    shards: ShardMap,
+    *,
+    eligible: Mapping[str, AbstractSet[str]] | None = None,
+) -> list[MatrixEntry]:
+  """Builds strategy.matrix.include entries for nightly bin-packed jobs.
+
+  Args:
+    shards: Resolved shard mapping.
+    eligible: Precomputed mapping from shard name to eligible accelerator
+      platforms; computed from static shard platforms when None.
+
+  Returns:
+    Matrix entries for each eligible nightly bin across `RUNNERS` on
+    `latest_jax()`.
+  """
+  if eligible is None:
+    eligible = _eligible_shard_platforms(shards, None)
+  version = latest_jax()
+  jobs = []
+  for runner, (device, short) in RUNNERS.items():
+    bins = nightly_bins(
+        shards,
+        platforms={RUNNER_PLATFORMS[runner]},
+        eligible=eligible,
+    )
+    for index, names in enumerate(bins, start=1):
+      paths: list[str] = []
+      for name in names:
+        paths.extend(shards[name]['paths'] or ())
+      jobs.append({
+          'runner': runner,
+          'runner_short': f'{short}-jax{version}',
+          'device': device,
+          'shard_name': f'nightly-{index}',
+          'shards': ' '.join(names),
+          'test_paths': shlex.join(paths),
+          'jax_pin': version,
+      })
   return jobs
 
 
@@ -2357,6 +2458,47 @@ def _print_compat_bins(
         print(f'compat-{index}{runner_suffix}: {" ".join(names)}', file=file)
 
 
+def _print_nightly_bins(
+    shards: ShardMap,
+    *,
+    eligible: Mapping[str, AbstractSet[str]] | None = None,
+    show_load: bool = False,
+    file: TextIO | None = None,
+) -> None:
+  """Logs nightly bin assignments per platform."""
+  for platform in sorted(_ACCELERATORS):
+    bins = nightly_bins(shards, platforms={platform}, eligible=eligible)
+    for index, names in enumerate(bins, start=1):
+      if show_load:
+        load = sum(nightly_size(shards[n]) for n in names)
+        print(
+            f'  nightly-{index:<3d} ({platform}) {load:5.1f}m'
+            f'  {" ".join(names)}',
+            file=file,
+        )
+      else:
+        print(f'nightly-{index} ({platform}): {" ".join(names)}', file=file)
+
+
+def _emit_nightly(
+    shards: ShardMap,
+    excluded: Collection[str],
+) -> int:
+  """Emits GitHub Actions matrix outputs for nightly bin-packed jobs."""
+  eligible = _eligible_shard_platforms(shards, None)
+  jobs = build_nightly_matrix(shards, eligible=eligible)
+  if not jobs:
+    raise SystemExit('nightly matrix is empty')
+  flags = shlex.join(PYTEST_IGNORE_FLAGS)
+  print(f'{len(shards)} shards, {len(jobs)} nightly jobs', file=sys.stderr)
+  _print_nightly_bins(shards, eligible=eligible, file=sys.stderr)
+  print(f'not run by design: {sorted(excluded)}', file=sys.stderr)
+  print(f'pytest flags: {flags}', file=sys.stderr)
+  print(f'include={json.dumps(jobs)}')
+  print(f'pytest_flags={flags}')
+  return 0
+
+
 def _emit_matrix(
     shards: ShardMap,
     test_files: Collection[str],
@@ -2401,7 +2543,7 @@ def _emit_matrix(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-  """Runs the matrix, check, list, or explain CLI subcommand.
+  """Runs the matrix, nightly, check, list, or explain CLI subcommand.
 
   Args:
     argv: Command-line arguments, or None to use sys.argv[1:].
@@ -2413,7 +2555,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     SystemExit: If consistency checks find configuration errors.
   """
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument('command', choices=('matrix', 'check', 'list', 'explain'))
+  parser.add_argument(
+      'command', choices=('matrix', 'nightly', 'check', 'list', 'explain')
+  )
   parser.add_argument(
       '--changed-from',
       metavar='FILE',
@@ -2462,10 +2606,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         shards, test_files, catch_all, excluded, args.changed_from, args.dry_run
     )
 
+  if args.command == 'nightly':
+    return _emit_nightly(shards, excluded)
+
   combos = build_matrix(shards)
   compat = build_compat_matrix(shards)
+  nightly = build_nightly_matrix(shards)
   per_shard = collections.Counter(c['shard_name'] for c in combos)
-  print(f'{len(shards)} shards, {len(combos)} jobs, {len(compat)} compat jobs')
+  print(
+      f'{len(shards)} shards, {len(combos)} jobs, {len(compat)} compat jobs,'
+      f' {len(nightly)} nightly jobs'
+  )
   order = sorted(shards.items(), key=shard_order)
   for name, spec in order:
     print(f'  {name:32s} x{per_shard[name]}')
@@ -2491,6 +2642,12 @@ def main(argv: Sequence[str] | None = None) -> int:
       f' {", ".join(RUNNERS[r][1] for r in COMPAT_RUNNERS)}:'
   )
   _print_compat_bins(shards, show_load=True)
+  print()
+  print(
+      f'  nightly bins ({NIGHTLY_BIN_MINUTES}m target), each run on'
+      f' {latest_jax()}:'
+  )
+  _print_nightly_bins(shards, show_load=True)
   return 0
 
 

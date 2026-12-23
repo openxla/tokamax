@@ -1,5 +1,6 @@
 name: CI-Nightly
 
+# Nightly test bins and platform routing are defined in .github/ci/shards.py.
 on:
   schedule:
     # Scheduled to run at 05:00 UTC every day.
@@ -17,6 +18,7 @@ on:
 env:
   JAX_ENABLE_X64: 0
   JAX_TRACEBACK_FILTERING: off
+  UV_HTTP_TIMEOUT: 300
 
 permissions:
   contents: read
@@ -25,26 +27,40 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
-# nightly tests for Tokamax use 2 TPUs and 2 GPUs but run for a very long time.
-jobs: 
-  tokamax-nightly-attention-tests:
+jobs:
+  nightly-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      include: ${{ steps.compute.outputs.include }}
+      pytest_flags: ${{ steps.compute.outputs.pytest_flags }}
+    steps:
+      - name: Checkout Tokamax
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the CI scripts
+        run: python3 -m unittest discover -s .github/ci -p '*_test.py'
+
+      - name: Build nightly test matrix
+        id: compute
+        run: python3 .github/ci/shards.py nightly >> "$GITHUB_OUTPUT"
+
+  nightly-tests:
+    name: ${{ format('nightly-tests ({0}, {1})', matrix.runner_short, matrix.shard_name) }}
+    needs: nightly-matrix
     strategy:
+      fail-fast: false
       matrix:
-      # TODO: Re-enable B200 once it is supported.
-        runner: ['linux-x86-a3-8g-h100-1gpu', 'linux-x86-ct6e-44-1tpu', 'linux-x86-tpu7x-56-1tpu']
-        include:
-          - runner: 'linux-x86-a3-8g-h100-1gpu'
-            device: 'cuda'
-          - runner: 'linux-x86-ct6e-44-1tpu'
-            device: 'tpu'
-          - runner: 'linux-x86-tpu7x-56-1tpu'
-            device: 'tpu'
+        include: ${{ fromJson(needs.nightly-matrix.outputs.include) }}
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
         shell: bash
-    container: 'us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15' # zizmor: ignore[unpinned-images]
-    timeout-minutes: 600
+    container:
+      image: 'us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15' # zizmor: ignore[unpinned-images]
+    timeout-minutes: 360
     steps:
       - name: Checkout Tokamax
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -54,85 +70,16 @@ jobs:
       - name: Install dependencies
         env:
           DEVICE: ${{ matrix.device }}
+          JAX_PIN: ${{ matrix.jax_pin }}
         run: |
-          JAX_PIN=$(python3.12 -c 'import sys; sys.path.insert(0, ".github/ci"); import shards; print(shards.latest_jax())')
           bash .github/ci/install_deps.sh "${DEVICE}" "${JAX_PIN}"
-      - name: Test Tokamax ops with pytest
-        run: |
-          pytest -s --ignore-glob="*/test_base.py" tokamax/_src/ops/attention
-  # TODO: Re-enable ragged dot on b200 once it is supported.
-  # TODO: Re-enable B200 once it is supported.
-  tokamax-nightly-ops-tests:
-    strategy:
-      matrix:
-        runner: ['linux-x86-a3-8g-h100-1gpu', 'linux-x86-ct6e-44-1tpu', 'linux-x86-tpu7x-56-1tpu']
-        include:
-          - runner: 'linux-x86-a3-8g-h100-1gpu'
-            device: 'cuda'
-            additional_ignore: ''
-          - runner: 'linux-x86-ct6e-44-1tpu'
-            device: 'tpu'
-            additional_ignore: ''
-          - runner: 'linux-x86-tpu7x-56-1tpu'
-            device: 'tpu'
-            additional_ignore: ''
-    runs-on: ${{ matrix.runner }}
-    defaults:
-      run:
-        shell: bash
-    container: 'us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15' # zizmor: ignore[unpinned-images]
-    timeout-minutes: 900
-    steps:
-      - name: Checkout Tokamax
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
 
-      - name: Install dependencies
+      - name: Run nightly bin
         env:
-          DEVICE: ${{ matrix.device }}
+          PYTEST_FLAGS: ${{ needs.nightly-matrix.outputs.pytest_flags }}
+          TEST_PATHS: ${{ matrix.test_paths }}
+          SHARDS: ${{ matrix.shards }}
         run: |
-          JAX_PIN=$(python3.12 -c 'import sys; sys.path.insert(0, ".github/ci"); import shards; print(shards.latest_jax())')
-          bash .github/ci/install_deps.sh "${DEVICE}" "${JAX_PIN}"
-      - name: Test Tokamax ops with pytest
-        env:
-          # Passed via env rather than interpolated into the run script.
-          ADDITIONAL_IGNORE: ${{ matrix.additional_ignore }}
-        run: |
-          # Word-split ADDITIONAL_IGNORE via xargs to pass separate arguments to pytest.
-          printf '%s tokamax/_src/ops' "${ADDITIONAL_IGNORE}" \
-            | xargs pytest -s --ignore-glob="*/test_base.py" --ignore=tokamax/_src/ops/attention/ --ignore=tokamax/_src/ops/experimental/sorting/
-
-  tokamax-nightly-tests:
-    strategy:
-      matrix:
-        # TODO: Re-enable ragged dot on b200 once it is supported.
-        runner: ['linux-x86-a3-8g-h100-1gpu', 'linux-x86-ct6e-44-1tpu', 'linux-x86-tpu7x-56-1tpu']
-        include:
-          - runner: 'linux-x86-a3-8g-h100-1gpu'
-            device: 'cuda'
-          - runner: 'linux-x86-ct6e-44-1tpu'
-            device: 'tpu'
-          - runner: 'linux-x86-tpu7x-56-1tpu'
-            device: 'tpu'
-    runs-on: ${{ matrix.runner }}
-    defaults:
-      run:
-        shell: bash
-    container: 'us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15' # zizmor: ignore[unpinned-images]
-    timeout-minutes: 600
-    steps:
-      - name: Checkout Tokamax
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install dependencies
-        env:
-          DEVICE: ${{ matrix.device }}
-        run: |
-          JAX_PIN=$(python3.12 -c 'import sys; sys.path.insert(0, ".github/ci"); import shards; print(shards.latest_jax())')
-          bash .github/ci/install_deps.sh "${DEVICE}" "${JAX_PIN}"
-      - name: Test Tokamax ops with pytest
-        run: |
-          pytest -s --ignore-glob="*/test_base.py" --ignore-glob="*/torch_tpu/*" --ignore=tokamax/_src/ops/ tokamax
+          echo "Shards in this bin: ${SHARDS}"
+          printf '%s %s' "${PYTEST_FLAGS}" "${TEST_PATHS}" \
+            | xargs -r pytest -s --durations=25
