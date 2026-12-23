@@ -42,7 +42,7 @@ class TuningConfig:
 
   Attributes:
     max_q_chunk_qk_vregs: Max VREGs in one query chunk's `qk` tile, sized to fit
-      the MXU accumulators.
+      the MXU accumulators and keep per-chunk softmax working set bounded.
     vmem_bw_bytes_per_second: Modeled VMEM <-> VREG bandwidth.
     batch_sizes: Candidate `batch_size` values.
     prefill_bq_sizes: Candidate prefill `bq_sz` values.
@@ -73,7 +73,13 @@ class TuningConfig:
     # Pre-v7 `TpuInfo` leaves `num_accumulators` unset (0); default to 128/MXU.
     accum_per_mxu = tpu_info.num_accumulators or 128
     vregs_per_accum = max(1, tpu_info.mxu_column_size // tpu_info.num_lanes)
-    max_q_chunk_qk_vregs = tpu_info.num_mxus * accum_per_mxu * vregs_per_accum
+    # Normalize by `num_sublanes / 8` so wider VREGs (e.g., 16x128) keep the
+    # same per-chunk score/probability footprint and leave accumulator headroom.
+    sublane_scale = max(1, tpu_info.num_sublanes // 8)
+    max_q_chunk_qk_vregs = max(
+        1,
+        (tpu_info.num_mxus * accum_per_mxu * vregs_per_accum) // sublane_scale,
+    )
 
     # `TpuInfo` omits VMEM bandwidth; approximate it at 5x HBM bandwidth.
     vmem_bw = 5.0 * tpu_info.mem_bw_bytes_per_second
@@ -282,6 +288,15 @@ def _select_block_sizes(
   )
 
 
+def _min_bq_c_sz(layout: configs.LayoutConfig) -> int:
+  """Returns min power-of-2 query chunk (>= min(8, sublanes)) filling Q tile."""
+  tile_rows = layout.num_sublanes * layout.packing_q
+  row_aligned_bqc = tile_rows // math.gcd(
+      tile_rows, layout.aligned_num_q_heads_per_kv_head
+  )
+  return max(min(8, layout.num_sublanes), row_aligned_bqc)
+
+
 def _make_candidate(
     layout: configs.LayoutConfig,
     serve_cfgs: configs.ServingConfigs,
@@ -294,7 +309,7 @@ def _make_candidate(
     cfg: TuningConfig,
 ) -> configs.BlockSizes:
   """Splits `bq_sz` into >= 2 query chunks fitting MXU accumulators and VMEM."""
-  min_bqc = layout.num_sublanes
+  min_bqc = _min_bq_c_sz(layout)
   if is_decode or bq_sz <= min_bqc:
     return configs.BlockSizes(
         bq_sz=bq_sz, bq_c_sz=bq_sz, bkv_sz=bkv_sz, batch_size=batch_size
