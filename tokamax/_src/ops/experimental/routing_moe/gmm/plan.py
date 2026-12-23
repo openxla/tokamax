@@ -733,6 +733,15 @@ def dequantizes_w_before_matmul(
   )
 
 
+def check_block_scaled_matmul_dtype(dtype: jnp.dtype, name: str) -> None:
+  """Raises `ValueError` if `dtype` is not a supported block-scaled LHS."""
+  if dtype not in block_scaled.FP8_DTYPES:
+    raise ValueError(
+        f"Block-scaled {name} must be in {block_scaled.FP8_DTYPES}."
+        f" Got {dtype}."
+    )
+
+
 def preferred_matmul_x_dtype(
     plan: RoutingGmmPlan | None,
     *,
@@ -770,7 +779,9 @@ def preferred_matmul_x_dtype(
     return resolved_x_dtype
   match w.quant:
     case tensor_spec.BlockScaledQuantSpec():
-      return w.dtype
+      if w.dtype in block_scaled.FP8_DTYPES:
+        return w.dtype
+      return jnp.dtype(jnp.float8_e4m3fn)
     case tensor_spec.SubchannelQuantSpec():
       if _w_has_small_quant_block(w, tpu_info):
         return resolved_x_dtype
@@ -887,6 +898,8 @@ def _resolve_dtypes(
   matmul_dtype = preferred_matmul_x_dtype(
       plan, x_dtype=x.dtype, w=w, tpu_info=tpu_info, x_quant=x.quant
   )
+  if isinstance(w.quant, tensor_spec.BlockScaledQuantSpec):
+    check_block_scaled_matmul_dtype(matmul_dtype, "matmul_dtype")
   x_quant_block_size = _default_x_quant_block_size(
       x_quant_block_size,
       enabled=x.quant is None,
@@ -973,7 +986,10 @@ def _resolve_w2_matmul_dtype(
   if w2 is None:
     return None
   if plan.w2_matmul_dtype is not None:
-    return jnp.dtype(plan.w2_matmul_dtype)
+    resolved_w2 = jnp.dtype(plan.w2_matmul_dtype)
+    if isinstance(w2.quant, tensor_spec.BlockScaledQuantSpec):
+      check_block_scaled_matmul_dtype(resolved_w2, "w2_matmul_dtype")
+    return resolved_w2
   if plan.matmul_dtype is not None:
     return matmul_dtype
   # On small tiles, dynamically quantizing the intermediate activation costs
@@ -1385,7 +1401,7 @@ def _matmul_vmem_bytes(
       scale_vmem = (
           num_w_refs
           * num_w_buffers
-          * block_scaled.kernel_scale_rows(k_tile, dtype=weight.dtype)
+          * block_scaled.kernel_scale_rows(k_tile, dtype=lhs_dtype)
           * n_tile
       )
   bias_vmem = 0
@@ -1397,7 +1413,7 @@ def _matmul_vmem_bytes(
     acc_vmem += tile_m * k_tile * lhs_bits // 8
     if isinstance(weight.quant, tensor_spec.BlockScaledQuantSpec):
       acc_vmem += block_scaled.activation_scale_vmem_bytes(
-          tile_m, k_tile, weight.dtype
+          tile_m, k_tile, lhs_dtype
       )
   elif dequantizes_w_before_matmul(
       x_dtype=x_dtype,

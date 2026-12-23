@@ -194,9 +194,28 @@ class BlockScaledWeightSpecTest(absltest.TestCase):
       with self.assertRaisesRegex(ValueError, "scale_rows must be positive"):
         spec.BlockScaledQuantSpec(scale_rows=bad_rows)
 
-  def test_rejects_non_fp8_dtype(self):
-    with self.assertRaisesRegex(ValueError, "requires dtype in"):
-      _block_scaled_weight_spec(dtype=jnp.bfloat16)
+  def test_rejects_unsupported_dtype(self):
+    for bad_dtype in (jnp.bfloat16, jnp.int4, jnp.int8):
+      with self.assertRaisesRegex(ValueError, "requires dtype in"):
+        _block_scaled_weight_spec(dtype=bad_dtype)
+
+  def test_accepts_float4_e2m1fn_and_carrier(self):
+    w = _block_scaled_weight_spec(scale_rows=32, dtype=jnp.float4_e2m1fn)
+    self.assertEqual(w.scale_dtype, jnp.dtype(jnp.float8_e8m0fnu))
+    self.assertEqual(w.scale_shape, (4, 32, 64))
+    scale = _e8m0((4, 32, 64))
+    native = arg.SingleWeightWrapper.create(
+        jnp.zeros((4, 512, 64), dtype=jnp.float4_e2m1fn), scale
+    )
+    self.assertEqual(native.spec.dtype, jnp.dtype(jnp.float4_e2m1fn))
+    self.assertEqual(native.spec.in_size, 512)
+    packed = arg.SingleWeightWrapper.create(
+        jnp.zeros((4, 256, 64), dtype=jnp.uint8),
+        scale,
+        logical_weight_dtype=jnp.float4_e2m1fn,
+    )
+    self.assertEqual(packed.spec.dtype, jnp.dtype(jnp.float4_e2m1fn))
+    self.assertEqual(packed.spec.in_size, 512)
 
   def test_wrapper_infers_spec_from_3d_scales(self):
     weight = jnp.zeros((4, 512, 64), dtype=jnp.float8_e4m3fn)

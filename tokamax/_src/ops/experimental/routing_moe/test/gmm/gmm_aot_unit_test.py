@@ -771,6 +771,18 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
               256,
               helper_cases.MoESharding(ep=4),
           ),
+          helper_cases.Case(
+              "basic_block_scaled_fp4_256_ep4",
+              dataclasses.replace(
+                  helper_shapes.BASIC,
+                  name="basic_block_scaled_fp4",
+                  hidden_size=2048,
+                  w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+                  w_block_scaled=True,
+              ),
+              256,
+              helper_cases.MoESharding(ep=4),
+          ),
       ],
       out_format=[
           None,
@@ -816,6 +828,18 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
                   w_dtype=jnp.dtype(jnp.float8_e4m3fn),
                   w_block_scaled=True,
                   has_bias=True,
+              ),
+              256,
+              helper_cases.MoESharding(ep=4),
+          ),
+          helper_cases.Case(
+              "basic_block_scaled_fp4_256_ep4",
+              dataclasses.replace(
+                  helper_shapes.BASIC,
+                  name="basic_block_scaled_fp4",
+                  hidden_size=2048,
+                  w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+                  w_block_scaled=True,
               ),
               256,
               helper_cases.MoESharding(ep=4),

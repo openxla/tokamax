@@ -1555,6 +1555,66 @@ class SmemIndicesTest(parameterized.TestCase):
         gmm_plan.smem_estimate(cfg.spec, cfg.plan), _kernel_smem(cfg)
     )
 
+  def test_block_scaled_fp4_plan_defaults_validation_and_vmem(self):
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
+    bs_spec, resolved_fmt = self._block_scaled_spec_and_fmt()
+    assert bs_spec.w2 is not None
+    fp4 = jnp.dtype(jnp.float4_e2m1fn)
+    fp4_spec = dataclasses.replace(
+        bs_spec,
+        w=dataclasses.replace(bs_spec.w, dtype=fp4),
+        w2=dataclasses.replace(bs_spec.w2, dtype=fp4),
+    )
+    resolved = gmm_plan.ResolvedGmmPlan.create(
+        None, spec=fp4_spec, out_format=resolved_fmt, tpu_info=tpu_8t
+    )
+    self.assertEqual(resolved.matmul_dtype, jnp.dtype(jnp.float8_e4m3fn))
+    self.assertEqual(resolved.w2_matmul_dtype, jnp.dtype(jnp.float8_e4m3fn))
+    for bad_dtype in (jnp.bfloat16, jnp.float4_e2m1fn):
+      with self.assertRaisesRegex(ValueError, "Block-scaled matmul_dtype"):
+        gmm_plan.ResolvedGmmPlan.create(
+            gmm_plan.RoutingGmmPlan(matmul_dtype=bad_dtype),
+            spec=fp4_spec,
+            out_format=resolved_fmt,
+            tpu_info=tpu_8t,
+        )
+      with self.assertRaisesRegex(ValueError, "Block-scaled w2_matmul_dtype"):
+        gmm_plan.ResolvedGmmPlan.create(
+            gmm_plan.RoutingGmmPlan(w2_matmul_dtype=bad_dtype),
+            spec=fp4_spec,
+            out_format=resolved_fmt,
+            tpu_info=tpu_8t,
+        )
+    common = dict(
+        x=fp4_spec.x,
+        is_fused_act=fp4_spec.is_fused_act,
+        matmul_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        acc_dtype=jnp.dtype(jnp.bfloat16),
+        out_dtype=fp4_spec.x.dtype,
+        tile_m=64,
+        tile_k=fp4_spec.size_k,
+        tile_k2=fp4_spec.size_k2,
+        tile_n=fp4_spec.size_out_n,
+        num_xo_buffers=2,
+        num_w_buffers=3,
+        tpu_info=tpu_8t,
+    )
+    fp8_vmem = gmm_plan._vmem_estimate(w=bs_spec.w, w2=bs_spec.w2, **common)
+    fp4_vmem = gmm_plan._vmem_estimate(w=fp4_spec.w, w2=fp4_spec.w2, **common)
+    # FP4 uses the same FP8 scale VMEM and saves 4 bits per weight element.
+    expected_saved = (
+        3
+        * (
+            bs_spec.w.in_size * bs_spec.w.out_size
+            + bs_spec.w2.in_size * bs_spec.w2.out_size
+        )
+        * 4
+        // 8
+    )
+    self.assertEqual(fp8_vmem - fp4_vmem, expected_saved)
+
   def test_block_scaled_mixed_w2_quant_disables_fusion(self):
     if not block_scaled.is_available():
       self.skipTest("Block-scaled matmul is not available in this build.")
@@ -2557,6 +2617,13 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
           w_dtype=jnp.float8_e5m2,
           w_quant=_BLOCK_SCALED,
           expected=jnp.float8_e5m2,
+      ),
+      dict(
+          testcase_name="block_scaled_fp4_defaults_to_fp8_e4m3fn",
+          w_dtype=jnp.float4_e2m1fn,
+          w_quant=_BLOCK_SCALED,
+          chip=pltpu.ChipVersion.TPU_8T,
+          expected=jnp.float8_e4m3fn,
       ),
       dict(
           testcase_name="small_block_keeps_x_dtype",

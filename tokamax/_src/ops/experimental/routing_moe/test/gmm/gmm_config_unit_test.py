@@ -549,24 +549,37 @@ class OutSpecAndValidationTest(parameterized.TestCase):
   @parameterized.named_parameters(
       dict(
           testcase_name="x_quant_block_size_set",
-          custom_plan=gmm_plan.RoutingGmmPlan(x_quant_block_size=512),
+          overrides=dict(x_quant_block_size=512),
           exc=ValueError,
           err="not supported with BlockScaledQuantSpec",
       ),
       dict(
           testcase_name="invalid_matmul_dtype",
-          custom_plan=gmm_plan.RoutingGmmPlan(matmul_dtype=jnp.bfloat16),
+          overrides=dict(matmul_dtype=jnp.dtype(jnp.bfloat16)),
+          exc=ValueError,
+          err="Block-scaled matmul_dtype must be in",
+      ),
+      dict(
+          testcase_name="invalid_matmul_dtype_fp4",
+          overrides=dict(matmul_dtype=jnp.dtype(jnp.float4_e2m1fn)),
+          w_dtype=jnp.dtype(jnp.float4_e2m1fn),
           exc=ValueError,
           err="Block-scaled matmul_dtype must be in",
       ),
   )
   def test_block_scaled_config_rejects_invalid_plan_options(
-      self, custom_plan: gmm_plan.RoutingGmmPlan, exc: type[Exception], err: str
+      self,
+      overrides: dict[str, Any],
+      exc: type[Exception],
+      err: str,
+      w_dtype: jnp.dtype | None = None,
   ):
-    gmm_spec, resolved_fmt, _, tpu_8t = self._block_scaled_fixture()
-    bad_plan = gmm_plan.ResolvedGmmPlan.create(
-        custom_plan, spec=gmm_spec, out_format=resolved_fmt, tpu_info=tpu_8t
-    )
+    gmm_spec, resolved_fmt, plan_8t, tpu_8t = self._block_scaled_fixture()
+    if w_dtype is not None:
+      gmm_spec = dataclasses.replace(
+          gmm_spec, w=dataclasses.replace(gmm_spec.w, dtype=w_dtype)
+      )
+    bad_plan = dataclasses.replace(plan_8t, **overrides)
     with self.assertRaisesRegex(exc, err):
       gmm_config.RoutingGmmConfig.create(
           spec=gmm_spec, out_format=resolved_fmt, plan=bad_plan, tpu_info=tpu_8t
@@ -840,6 +853,56 @@ class OutSpecAndValidationTest(parameterized.TestCase):
       block_specs.get_scale_spec(w_spec, tile_k=1, tile_n=256)
     with self.assertRaisesRegex(NotImplementedError, "sub-K tiling"):
       block_specs.get_scale_spec(w_spec, tile_k=1024, tile_n=256)
+
+  def test_block_scaled_fp4_config_and_scale_block_spec(self):
+    gmm_spec, resolved_fmt, _, tpu_8t = self._block_scaled_fixture()
+    fp4 = jnp.dtype(jnp.float4_e2m1fn)
+    w1 = dataclasses.replace(gmm_spec.w, dtype=fp4, fused_gate_up=True)
+    w2 = spec.WeightSpec(
+        group_size=8,
+        in_size=512,
+        out_size=1024,
+        dtype=fp4,
+        quant=spec.BlockScaledQuantSpec(scale_rows=32),
+        has_bias=False,
+        has_global_scale=False,
+        fused_gate_up=False,
+    )
+    cur_spec = dataclasses.replace(gmm_spec, w=w1, w2=w2, fuse_act="silu")
+    cur_plan = gmm_plan.ResolvedGmmPlan.create(
+        gmm_plan.RoutingGmmPlan(w2_matmul_dtype=jnp.float8_e5m2),
+        spec=cur_spec,
+        out_format=resolved_fmt,
+        tpu_info=tpu_8t,
+    )
+    cfg = gmm_config.RoutingGmmConfig.create(
+        spec=cur_spec, out_format=resolved_fmt, plan=cur_plan, tpu_info=tpu_8t
+    )
+    self.assertEqual(cfg.compute.matmul_dtype, jnp.dtype(jnp.float8_e4m3fn))
+    assert cfg.compute2 is not None
+    self.assertEqual(cfg.compute2.matmul_dtype, jnp.dtype(jnp.float8_e5m2))
+    index_maps = sram_io.PipelineIndexMaps(cast(Any, None), cfg)
+    block_specs = sram_io.PipelineBlockSpecs(cfg, index_maps)
+    self.assertEqual(
+        block_specs.get_scale_spec(w1, tile_k=1024, tile_n=256).block_shape,
+        (None, 64, 256),
+    )
+    self.assertEqual(
+        block_specs.get_scale_spec(
+            w2, tile_k=512, tile_n=256, is_w2=True
+        ).block_shape,
+        (None, 32, 256),
+    )
+    for bad_w2_dtype in (jnp.dtype(jnp.bfloat16), fp4):
+      with self.assertRaisesRegex(
+          ValueError, "Block-scaled w2_matmul_dtype must be in"
+      ):
+        gmm_config.RoutingGmmConfig.create(
+            spec=cur_spec,
+            out_format=resolved_fmt,
+            plan=dataclasses.replace(cur_plan, w2_matmul_dtype=bad_w2_dtype),
+            tpu_info=tpu_8t,
+        )
 
 
 class PrefetchedXConfigTest(parameterized.TestCase):

@@ -20,6 +20,7 @@ defined by the tensor's producer.
 
 import dataclasses
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
 
@@ -271,11 +272,10 @@ class WeightSpec:
               f" scale packing ({self.scale_packing})."
           )
       case BlockScaledQuantSpec():
-        fp8_dtypes = (jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e5m2))
-        if self.dtype not in fp8_dtypes:
+        if self.dtype not in block_scaled.DTYPES:
           raise ValueError(
-              f"BlockScaledQuantSpec requires dtype in {fp8_dtypes}. Got"
-              f" {self.dtype}."
+              f"BlockScaledQuantSpec requires dtype in {block_scaled.DTYPES}."
+              f" Got {self.dtype}."
           )
     if self.fused_gate_up and self.out_size % 2 != 0:
       raise ValueError(

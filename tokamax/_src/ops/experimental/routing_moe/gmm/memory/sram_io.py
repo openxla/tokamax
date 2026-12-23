@@ -1041,7 +1041,13 @@ class PipelineBlockSpecs:
             self.index_map_provider.scale_index, is_w2=is_w2
         )
       case spec_lib.BlockScaledQuantSpec(scale_rows=scale_rows):
-        block_scaled.check_tile_k(tile_k, w_spec.in_size, w_spec.dtype)
+        lhs_dtype = (
+            self.cfg.plan.w2_matmul_dtype
+            if is_w2
+            else self.cfg.plan.matmul_dtype
+        )
+        assert lhs_dtype is not None
+        block_scaled.check_tile_k(tile_k, w_spec.in_size, lhs_dtype)
         if tile_k != w_spec.in_size:
           raise NotImplementedError(
               "Block-scaled sub-K tiling is not supported yet. Got"

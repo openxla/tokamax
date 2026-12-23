@@ -244,6 +244,42 @@ class HelperReferenceBlockScaledTest(absltest.TestCase):
     self.assertEqual(quantized.w1_shared_scale.shape, (1, rows_512, 1024))
     self.assertEqual(quantized.w2_shared_scale.shape, (1, 2 * rows_256, 512))
 
+  def test_block_scaled_fp4_quantize_and_reference(self):
+    k1, k2 = jax.random.split(jax.random.key(3), 2)
+    x_sorted = helper_reference.reference_input_pack(
+        jax.random.normal(k1, (12, 512), dtype=jnp.bfloat16)
+    )
+    group_sizes = jnp.array([5, 7], dtype=jnp.int32)
+    w_f32 = jax.random.normal(k2, (2, 512, 256), dtype=jnp.float32) / 10
+    with self.assertRaisesRegex(
+        ValueError, "lhs_dtype is required when quantizing FP4 weights"
+    ):
+      helper_inputs.block_scaled_quantize(w_f32, jnp.float4_e2m1fn)
+    w_q, s_compact = helper_inputs.block_scaled_quantize(
+        w_f32, jnp.float4_e2m1fn, k_shards=2, lhs_dtype=jnp.float8_e4m3fn
+    )
+    self.assertEqual(w_q.dtype, jnp.dtype(jnp.float4_e2m1fn))
+    self.assertEqual(
+        s_compact.shape, (2, 2 * block_scaled.scale_rows(256), 256)
+    )
+    w_q1, s1 = helper_inputs.block_scaled_quantize(
+        w_f32, jnp.float4_e2m1fn, lhs_dtype=jnp.float8_e4m3fn
+    )
+    s1_pad = block_scaled.prepare_scales(s1, 512, dtype=jnp.float8_e4m3fn)
+    out_compact = helper_reference.reference_routing_gmm(
+        x_sorted,
+        arg.SingleWeightWrapper.create(w_q1, s1, fused_gate_up=True),
+        group_sizes,
+        fuse_act="silu",
+    ).data
+    out_padded = helper_reference.reference_routing_gmm(
+        x_sorted,
+        arg.SingleWeightWrapper.create(w_q1, s1_pad, fused_gate_up=True),
+        group_sizes,
+        fuse_act="silu",
+    ).data
+    helper_assert.assert_bit_exact(out_compact, out_padded)
+
 
 class MoEInputsQuantizeTest(parameterized.TestCase):
 
@@ -489,6 +525,17 @@ class AbstractInputsParityTest(parameterized.TestCase):
       ("int4_derived_w2", jnp.int4, 512, 768, 2, 2, False, False, True),
       ("int4_derived_shared_w2", jnp.int4, 512, 640, 1, 2, False, False, True),
       ("block_scaled", jnp.float8_e4m3fn, None, 512, 2, 2, True, True, True),
+      (
+          "block_scaled_fp4",
+          jnp.float4_e2m1fn,
+          None,
+          512,
+          2,
+          2,
+          True,
+          True,
+          True,
+      ),
   )
   def test_moe_inputs_abstract_matches_concrete(
       self,
@@ -528,12 +575,16 @@ class AbstractInputsParityTest(parameterized.TestCase):
           w2_k_shards=w2_k_shards,
           shared_w2_k_shards=shared_w2_k_shards,
       )
+      lhs_dtype = None
+      if is_block_scaled:
+        lhs_dtype = helper_inputs.default_block_scaled_lhs_dtype(w_dtype)
       concrete_q = concrete.quantize(
           w_dtype,
           block_size,
           block_scaled=is_block_scaled,
           w2_k_shards=w2_k_shards,
           shared_w2_k_shards=shared_w2_k_shards,
+          block_scaled_lhs_dtype=lhs_dtype,
       )
       self._assert_trees_match(abstract_q, concrete_q)
 

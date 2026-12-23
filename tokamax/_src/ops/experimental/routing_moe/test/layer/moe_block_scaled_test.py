@@ -83,7 +83,7 @@ class MoEBlockScaledTest(parameterized.TestCase):
 
   @parameterized.product(
       mode=["modular", "monolithic"],
-      w_dtype=[jnp.float8_e4m3fn, jnp.float8_e5m2],
+      w_dtype=[jnp.float8_e4m3fn, jnp.float8_e5m2, jnp.float4_e2m1fn],
       renormalize=[True, False],
   )
   def test_single_device(
@@ -154,6 +154,15 @@ class MoEBlockScaledTest(parameterized.TestCase):
           mode="monolithic",
           shape=_BLOCK_SCALED_QWEN_38,
           num_tokens=8,
+      ),
+      dict(
+          testcase_name="fp4_shared_expert_modular",
+          mode="modular",
+          shape=dataclasses.replace(
+              _BLOCK_SCALED_BASIC,
+              w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+              has_shared_expert=True,
+          ),
       ),
   )
   def test_single_device_features(

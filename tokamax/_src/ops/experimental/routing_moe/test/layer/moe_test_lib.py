@@ -266,7 +266,10 @@ def _make_case_inputs(
     )
     return quantized, quantized
 
-  raw = base.quantize(shape.w_dtype, block_scaled=True)
+  lhs_dtype = helper_inputs.default_block_scaled_lhs_dtype(shape.w_dtype)
+  raw = base.quantize(
+      shape.w_dtype, block_scaled=True, block_scaled_lhs_dtype=lhs_dtype
+  )
   # Each TP shard of w2 quantizes and pads its K-dimension scale rows locally.
   if w2_shards == 1 and shared_shards == 1:
     return raw, raw
@@ -275,6 +278,7 @@ def _make_case_inputs(
       block_scaled=True,
       w2_k_shards=w2_shards,
       shared_w2_k_shards=shared_shards,
+      block_scaled_lhs_dtype=lhs_dtype,
   )
   return raw, for_shard
 
@@ -623,8 +627,9 @@ class MoECase:
         and plan.scatter_format.quant is not None
     )
     is_quant = self.shape.w_dtype is not None or is_scatter_quant
-    if self.shape.w_block_scaled and self.shape.w_dtype == jnp.dtype(
-        jnp.float8_e5m2
+    if self.shape.w_block_scaled and self.shape.w_dtype in (
+        jnp.dtype(jnp.float8_e5m2),
+        jnp.dtype(jnp.float4_e2m1fn),
     ):
       rtol = 1.2e-1
     elif self.shape.w_block_scaled:

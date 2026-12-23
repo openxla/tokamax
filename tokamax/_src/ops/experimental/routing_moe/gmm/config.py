@@ -514,18 +514,12 @@ class RoutingGmmConfig:
           "Block-scaled dynamic quantization requires bfloat16 x. Got"
           f" {self.x.spec.dtype}."
       )
-    if self.plan.matmul_dtype not in block_scaled.FP8_DTYPES:
-      raise ValueError(
-          f"Block-scaled matmul_dtype must be in {block_scaled.FP8_DTYPES}."
-          f" Got {self.plan.matmul_dtype}."
-      )
-    if (
-        self.plan.w2_matmul_dtype is not None
-        and self.plan.w2_matmul_dtype not in block_scaled.FP8_DTYPES
-    ):
-      raise ValueError(
-          "Block-scaled w2_matmul_dtype must be in"
-          f" {block_scaled.FP8_DTYPES}. Got {self.plan.w2_matmul_dtype}."
+    plan_lib.check_block_scaled_matmul_dtype(
+        self.plan.matmul_dtype, "matmul_dtype"
+    )
+    if self.plan.w2_matmul_dtype is not None:
+      plan_lib.check_block_scaled_matmul_dtype(
+          self.plan.w2_matmul_dtype, "w2_matmul_dtype"
       )
     _validate_block_scaled_weight(self.spec.w, self.plan.matmul_dtype)
     if self.spec.w2 is not None:

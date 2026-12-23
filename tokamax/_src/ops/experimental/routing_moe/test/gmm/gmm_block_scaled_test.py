@@ -53,9 +53,10 @@ def _block_scaled_weight(
     fused_gate_up: bool = False,
     prepare_scales: bool = False,
 ) -> arg.SingleWeightWrapper[jax.Array]:
-  w_q, w_scale = block_scaled.quantize(w, dtype)
+  lhs_dtype = helper_inputs.default_block_scaled_lhs_dtype(dtype)
+  w_q, w_scale = block_scaled.quantize(w, dtype, lhs_dtype=lhs_dtype)
   if prepare_scales:
-    w_scale = block_scaled.prepare_scales(w_scale, w.shape[1], dtype=dtype)
+    w_scale = block_scaled.prepare_scales(w_scale, w.shape[1], dtype=lhs_dtype)
   return arg.SingleWeightWrapper.create(
       w_q, w_scale, bias, fused_gate_up=fused_gate_up
   )
@@ -109,7 +110,11 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
 
   @parameterized.product(
       num_tokens=[1, 16, 64],
-      dtype_and_tol=[(jnp.float8_e4m3fn, 0.06), (jnp.float8_e5m2, 0.12)],
+      dtype_and_tol=[
+          (jnp.float8_e4m3fn, 0.06),
+          (jnp.float8_e5m2, 0.12),
+          (jnp.float4_e2m1fn, 0.08),
+      ],
   )
   def test_gather_gmm_fused_act(
       self, num_tokens: int, dtype_and_tol: tuple[jax.typing.DTypeLike, float]
@@ -288,20 +293,51 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
           prepare_scales=False,
           custom_plan=None,
       ),
+      dict(
+          testcase_name="fp4_fused_512",
+          hidden_size=512,
+          w_dtype=jnp.float4_e2m1fn,
+          custom_plan=gmm_plan.RoutingGmmPlan(fuse_up_and_down=True),
+      ),
+      dict(
+          testcase_name="fp4_unfused_512",
+          hidden_size=512,
+          w_dtype=jnp.float4_e2m1fn,
+          custom_plan=gmm_plan.RoutingGmmPlan(fuse_up_and_down=False),
+      ),
+      dict(
+          testcase_name="fp4_large_hidden_prepared_scales",
+          hidden_size=1536,
+          w_dtype=jnp.float4_e2m1fn,
+          prepare_scales=True,
+          custom_plan=None,
+      ),
+      dict(
+          testcase_name="fp4_e5m2_lhs",
+          hidden_size=512,
+          w_dtype=jnp.float4_e2m1fn,
+          custom_plan=gmm_plan.RoutingGmmPlan(
+              matmul_dtype=jnp.float8_e5m2, w2_matmul_dtype=jnp.float8_e5m2
+          ),
+          tol=0.14,
+      ),
   )
   def test_gather_gmm_gmm_scatter(
       self,
       *,
       hidden_size: int,
       intermediate_size: int = 256,
+      w_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
       has_bias: bool = False,
       prepare_scales: bool = False,
       custom_plan: gmm_plan.RoutingGmmPlan | None,
+      tol: float = 0.08,
   ):
     x, w1, w2, routing = _make_block_scaled_inputs(
         16,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
+        w_dtype=w_dtype,
         has_bias=has_bias,
         prepare_scales=prepare_scales,
     )
@@ -328,7 +364,58 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
     actual = np.asarray(gmm_test_lib.to_large_layout(out))
     expected = np.asarray(gmm_test_lib.to_large_layout(ref))
     rows = routing.scattered_rows
-    _assert_close(actual[rows], expected[rows], 0.08)
+    _assert_close(actual[rows], expected[rows], tol)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="int4", carrier_dtype=jnp.int4),
+      dict(testcase_name="uint8", carrier_dtype=jnp.uint8),
+  )
+  def test_gather_gmm_fp4_carrier_matches_native(
+      self, carrier_dtype: jax.typing.DTypeLike
+  ):
+    def _pack(w: jax.Array) -> jax.Array:
+      packing = jax.dtypes.itemsize_bits(carrier_dtype) // (
+          jax.dtypes.itemsize_bits(w.dtype)
+      )
+      if packing > 1:
+        w = w.reshape(w.shape[0], w.shape[1] // packing, packing, w.shape[2])
+        w = w.swapaxes(-1, -2)
+      return jax.lax.bitcast_convert_type(w, carrier_dtype)
+
+    x, w1, w2, routing = _make_block_scaled_inputs(
+        16, hidden_size=512, intermediate_size=256, w_dtype=jnp.float4_e2m1fn
+    )
+    w1_carrier = arg.SingleWeightWrapper.create(
+        _pack(w1.weight),
+        w1.scale,
+        fused_gate_up=True,
+        logical_weight_dtype=jnp.float4_e2m1fn,
+    )
+    w2_carrier = arg.SingleWeightWrapper.create(
+        _pack(w2.weight),
+        w2.scale,
+        logical_weight_dtype=jnp.float4_e2m1fn,
+    )
+    x_compact = helper_reference.reference_input_pack(x)
+    native = kernel.routing_gmm(
+        x_compact,
+        w1,
+        w2=w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+    )
+    carrier = kernel.routing_gmm(
+        x_compact,
+        w1_carrier,
+        w2=w2_carrier,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+    )
+    helper_assert.assert_bit_exact(native.data, carrier.data)
 
 
 if __name__ == "__main__":

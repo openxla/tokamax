@@ -318,23 +318,45 @@ def nvfp4_quantize(
   return q, scale.reshape(group, -1, packing, n), global_scale
 
 
-@jax.jit(static_argnames=("quant_dtype", "k_shards"))
+def default_block_scaled_lhs_dtype(
+    w_dtype: jax.typing.DTypeLike,
+) -> jnp.dtype:
+  """Returns the default FP8 LHS dtype for a block-scaled weight dtype."""
+  resolved = jnp.dtype(w_dtype)
+  if resolved in block_scaled_lib.FP4_DTYPES:
+    return jnp.dtype(jnp.float8_e4m3fn)
+  return resolved
+
+
+@jax.jit(static_argnames=("quant_dtype", "k_shards", "lhs_dtype"))
 def block_scaled_quantize(
     x: jax.Array,
     quant_dtype: jax.typing.DTypeLike,
     *,
     k_shards: int = 1,
+    lhs_dtype: jax.typing.DTypeLike | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-  """Quantizes `x` into strided block-scaled FP8 data and `e8m0` scales."""
+  """Quantizes `x` into strided block-scaled data and `e8m0` scales.
+
+  Args:
+    x: Weight tensor of shape `[..., k, n]`.
+    quant_dtype: Quantized weight dtype in `block_scaled.DTYPES`.
+    k_shards: Number of shards along `k` to quantize independently.
+    lhs_dtype: Optional FP8 LHS dtype selecting the block-scale layout. When
+      `None`, defaults to `quant_dtype` (required when `quant_dtype` is FP4).
+
+  Returns:
+    A `(weights, scales)` tuple of quantized weights and `e8m0` scales.
+  """
   if k_shards < 1 or x.shape[-2] % k_shards != 0:
     raise ValueError(
         f"k_shards={k_shards} must be >= 1 and divide k={x.shape[-2]}."
     )
   if k_shards == 1:
-    return block_scaled_lib.quantize(x, quant_dtype)
+    return block_scaled_lib.quantize(x, quant_dtype, lhs_dtype=lhs_dtype)
   q_parts, scale_parts = zip(
       *(
-          block_scaled_lib.quantize(part, quant_dtype)
+          block_scaled_lib.quantize(part, quant_dtype, lhs_dtype=lhs_dtype)
           for part in jnp.split(x, k_shards, axis=-2)
       ),
       strict=True,
@@ -457,12 +479,16 @@ class MoEInputs:
       if fold_shared:
         inputs = inputs.fold_shared_expert()
       if quantize and shape.w_dtype is not None:
+        lhs_dtype = None
+        if shape.w_block_scaled:
+          lhs_dtype = default_block_scaled_lhs_dtype(shape.w_dtype)
         inputs = inputs.quantize(
             shape.w_dtype,
             shape.w_quant_block_size,
             block_scaled=shape.w_block_scaled,
             w2_k_shards=w2_k_shards,
             shared_w2_k_shards=shared_w2_k_shards,
+            block_scaled_lhs_dtype=lhs_dtype,
         )
       return inputs
 
@@ -487,6 +513,7 @@ class MoEInputs:
       block_scaled: bool = False,
       w2_k_shards: int = 1,
       shared_w2_k_shards: int = 1,
+      block_scaled_lhs_dtype: jax.typing.DTypeLike | None = None,
   ) -> Self:
     """Quantizes every weight to `w_dtype` with attached scales.
 
@@ -502,6 +529,8 @@ class MoEInputs:
         sub-channel quantization.
       w2_k_shards: Number of K-dimension shards for `w2`.
       shared_w2_k_shards: Number of K-dimension shards for `w2_shared`.
+      block_scaled_lhs_dtype: Optional FP8 LHS dtype for block-scaled layout.
+        When `None`, defaults to `w_dtype` (required for FP4 `w_dtype`).
 
     Returns:
       A copy of `self` with weights quantized to `w_dtype` and scales attached.
@@ -519,7 +548,9 @@ class MoEInputs:
         derive_block_size: bool = False,
     ) -> tuple[jax.Array, jax.Array]:
       if block_scaled:
-        return block_scaled_quantize(w, w_dtype, k_shards=k_shards)
+        return block_scaled_quantize(
+            w, w_dtype, k_shards=k_shards, lhs_dtype=block_scaled_lhs_dtype
+        )
       quant_block_size = block_size
       if derive_block_size:
         quant_block_size = resolve_quant_block_size(
