@@ -179,6 +179,25 @@ class FusedMoeDecodeBaseTest(parameterized.TestCase):
     got = op(*inputs, n_ranks=1)
     self.assertEqual(got.shape, inputs[1].shape)
 
+  def test_autotuning_cache_key_canonicalizes_routed_scale_and_axis_name(self):
+    op = base.FusedMoeDecode()
+    ungated = _make_inputs(shared_gated=False)
+    gated = _make_inputs(shared_gated=True)
+
+    ba_scaled = op.bind(*ungated, routed_scale=2.5, axis_name="d")
+    ba_default = op.bind(*ungated, routed_scale=base.ROUTED_SCALE)
+    ba_other_axis = op.bind(*ungated, routed_scale=0.5, axis_name="tp")
+    ba_gated = op.bind(*gated, routed_scale=2.5, axis_name="d")
+
+    key = ba_scaled.autotuning_cache_key
+    self.assertEqual(key, ba_default.autotuning_cache_key)
+    self.assertEqual(key, ba_other_axis.autotuning_cache_key)
+    self.assertEqual(key["routed_scale"], base.ROUTED_SCALE)
+    self.assertIsNone(key["axis_name"])
+    self.assertEqual(ba_scaled.arguments["routed_scale"], 2.5)
+    self.assertEqual(ba_scaled.arguments["axis_name"], "d")
+    self.assertNotEqual(key, ba_gated.autotuning_cache_key)
+
 
 if __name__ == "__main__":
   absltest.main()
