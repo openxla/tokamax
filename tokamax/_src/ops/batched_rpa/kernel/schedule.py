@@ -257,10 +257,13 @@ class RpaSchedule:
   Attributes:
     DMA_STEP_ALIGN: Step-offset alignment of HBM <-> SMEM chunk DMAs.
     READ_WORD_ALIGN: `int32` word padding of SMEM chunk reads.
+    ACTUAL_STEPS_WORDS: Length of `actual_steps` in `int32` words (> 1 keeps the
+      SMEM operand out of XLA's effective-scalar caller stub).
     SMEM_RESERVED_BYTES: Per-core SMEM held back from the schedule budget for
       compiler-managed scalars.
     data: Flat `int32[steps * words_per_step]` buffer of all per-step tables.
-    actual_steps: `int32[1]` number of populated steps.
+    actual_steps: `int32[ACTUAL_STEPS_WORDS]` where `[0]` holds the number of
+      populated steps.
     cfgs: Static kernel configuration that sizes every table.
     tile_meta: `[steps, batch]` view of `TileMeta` (`SeqAlongLaneTileMeta` for
       `SEQ_ALONG_LANE`).
@@ -272,13 +275,15 @@ class RpaSchedule:
   """
 
   # HBM <-> SMEM schedule chunk DMAs align step offsets to 128 and pad SMEM
-  # chunk reads to 1024 int32 words.
+  # chunk reads to 256 int32 words. `ACTUAL_STEPS_WORDS > 1` keeps the SMEM
+  # operand out of XLA's effective-scalar caller stub.
   DMA_STEP_ALIGN: ClassVar[int] = 128
-  READ_WORD_ALIGN: ClassVar[int] = 1024
+  READ_WORD_ALIGN: ClassVar[int] = 256
+  ACTUAL_STEPS_WORDS: ClassVar[int] = 2
   SMEM_RESERVED_BYTES: ClassVar[int] = 32 * 1024
 
   data: Any  # int32[steps * words_per_step]
-  actual_steps: Any  # int32[1]
+  actual_steps: Any  # int32[ACTUAL_STEPS_WORDS]; [0] holds step count
   cfgs: configs.RpaConfigs
   tile_meta: SmemStructArray  # [steps, batch] -> _tile_meta_cls(cfgs)
   dma_q: SmemStructArray  # [steps, batch] -> QFetchDma
@@ -370,7 +375,7 @@ class RpaSchedule:
         + 2 * cfgs.page_window_slot_len  # page_indices windows
         + 3  # distribution
         + cfgs.batch_size  # lane_lengths
-        + 1  # actual_steps
+        + cls.ACTUAL_STEPS_WORDS  # actual_steps
     )
     return fixed_words * 4
 
@@ -415,7 +420,7 @@ class RpaSchedule:
     words_per_step = cls.bytes_per_step(cfgs) // 4
     return cls.from_buffers(
         jax.ShapeDtypeStruct((steps * words_per_step,), jnp.int32),
-        jax.ShapeDtypeStruct((1,), jnp.int32),
+        jax.ShapeDtypeStruct((cls.ACTUAL_STEPS_WORDS,), jnp.int32),
         cfgs,
     )
 
@@ -470,20 +475,40 @@ class RpaSchedule:
         num_steps * self.words_per_step, self.DMA_STEP_ALIGN
     )
     output_offset = hbm_offset_aligned * self.words_per_step
-    copies = (
-        pltpu.make_async_copy(
-            self.data.at[pl.ds(0, write_size)],
-            schedule_hbm_ref.data.at[pl.ds(output_offset, write_size)],
-            dma_sem.at[0],
-        ),
-        pltpu.make_async_copy(
-            self.actual_steps.at[pl.ds(0, 1)],
-            schedule_hbm_ref.actual_steps.at[pl.ds(0, 1)],
-            dma_sem.at[0],
-        ),
+
+    def _make_data_copy():
+      return pltpu.make_async_copy(
+          self.data.at[pl.ds(0, write_size)],
+          schedule_hbm_ref.data.at[pl.ds(output_offset, write_size)],
+          dma_sem.at[0],
+      )
+
+    actual_steps_copy = pltpu.make_async_copy(
+        self.actual_steps,
+        schedule_hbm_ref.actual_steps,
+        dma_sem.at[0],
     )
-    jax.tree.map(lambda x: x.start(), copies)
-    jax.tree.map(lambda x: x.wait(), copies)
+    if isinstance(num_steps, int):
+      data_copy = _make_data_copy() if num_steps > 0 else None
+      if data_copy is not None:
+        data_copy.start()
+      actual_steps_copy.start()
+      if data_copy is not None:
+        data_copy.wait()
+      actual_steps_copy.wait()
+      return
+
+    @pl.when(num_steps > 0)
+    def _start_data():
+      _make_data_copy().start()
+
+    actual_steps_copy.start()
+
+    @pl.when(num_steps > 0)
+    def _wait_data():
+      _make_data_copy().wait()
+
+    actual_steps_copy.wait()
 
   def chunk_copies(
       self,
@@ -631,6 +656,8 @@ def smem_prefetch_start(
   def _kernel(schedule_hbm_ref, schedule_smem_ref, sem):
     actual_steps = schedule_hbm_ref.actual_steps[0]
     schedule_smem_ref.actual_steps[0] = actual_steps
+    for i in range(1, RpaSchedule.ACTUAL_STEPS_WORDS):
+      schedule_smem_ref.actual_steps[i] = 0
 
     @pl.when(actual_steps > 0)
     def _():

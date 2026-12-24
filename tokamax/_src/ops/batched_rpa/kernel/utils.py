@@ -14,6 +14,8 @@
 # ==============================================================================
 """Utility functions for Ragged Paged Attention."""
 
+import math
+
 import jax
 import jax.experimental.pallas as pl
 import jax.experimental.pallas.tpu as pltpu
@@ -131,7 +133,6 @@ def convert_to_target_bitwidth(val, target_bitwidth: int, kv_dtype: jnp.dtype):
   next_dtype = jnp.dtype(f"uint{next_bitwidth}")
 
   left = val.astype(next_dtype)
-
   # Bitwise shift is only supported in uint32.
   val_u32 = pltpu.bitcast(val, jnp.uint32)
   val_u32_shifted = val_u32 >> next_bitwidth
@@ -140,9 +141,7 @@ def convert_to_target_bitwidth(val, target_bitwidth: int, kv_dtype: jnp.dtype):
   right = val_shifted.astype(next_dtype)
 
   if next_bitwidth == target_bitwidth:
-    k = pltpu.bitcast(left, kv_dtype)
-    v = pltpu.bitcast(right, kv_dtype)
-    return [(k, v)]
+    return [(pltpu.bitcast(left, kv_dtype), pltpu.bitcast(right, kv_dtype))]
   else:
     left_out = convert_to_target_bitwidth(
         left, target_bitwidth=target_bitwidth, kv_dtype=kv_dtype
@@ -151,6 +150,56 @@ def convert_to_target_bitwidth(val, target_bitwidth: int, kv_dtype: jnp.dtype):
         right, target_bitwidth=target_bitwidth, kv_dtype=kv_dtype
     )
     return left_out + right_out
+
+
+# Target vector registers written per iteration by rolled VMEM fills.
+_FILL_VREGS_PER_ITER = 64
+
+
+def _fill_chunk_rows(
+    num_rows: int, sublanes: int, max_rows: int
+) -> int | None:
+  """Returns largest power-of-two divisor in `[sublanes, max_rows]`."""
+  if sublanes <= 0 or max_rows < sublanes:
+    return None
+  chunk = 1 << (max_rows.bit_length() - 1)
+  while chunk >= sublanes:
+    if num_rows % chunk == 0:
+      return chunk
+    chunk //= 2
+  return None
+
+
+def fill_rows(ref: jax.Ref, value, *, row_axis: int) -> None:
+  """Fills `ref` with `value` along `row_axis` in a rolled loop."""
+  ndim = len(ref.shape)
+  axis = row_axis % ndim
+  total_rows = ref.shape[axis]
+  tpu_info = pltpu.get_tpu_info()
+  packing = max(1, get_dtype_packing(ref.dtype))
+  sublanes = tpu_info.num_sublanes * packing
+  leading_elems = math.prod(
+      d for ax, d in enumerate(ref.shape[:-1]) if ax != axis
+  )
+  minor_tiles = (
+      1 if axis == ndim - 1 else pl.cdiv(ref.shape[-1], tpu_info.num_lanes)
+  )
+  other_tiles = max(1, leading_elems * minor_tiles)
+  max_rows = max(sublanes, (_FILL_VREGS_PER_ITER * sublanes) // other_tiles)
+  chunk = _fill_chunk_rows(total_rows, sublanes=sublanes, max_rows=max_rows)
+  if chunk is None or chunk == total_rows:
+    ref[...] = jnp.full(ref.shape, value, dtype=ref.dtype)
+    return
+  block_shape = list(ref.shape)
+  block_shape[axis] = chunk
+  block = jnp.full(block_shape, value, dtype=ref.dtype)
+
+  @pl.loop(0, total_rows // chunk)
+  def _(i):
+    start = pl.multiple_of(i * chunk, chunk)
+    idx: list[object] = [slice(None)] * ndim
+    idx[axis] = pl.ds(start, chunk)
+    ref[tuple(idx)] = block
 
 
 def has_bank_conflicts(stride: int, distance=24, num_banks=32) -> bool:

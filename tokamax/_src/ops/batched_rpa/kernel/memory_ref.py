@@ -22,6 +22,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src.ops.batched_rpa.kernel import configs
+from tokamax._src.ops.batched_rpa.kernel import utils
 
 
 def _step_guard(
@@ -807,8 +808,8 @@ def zero_initialize_buffers(
   kv_ref_flat = kv_cache_alloc.window_ref.bitcast(jnp.uint32).reshape(
       -1, num_lanes
   )
-  q_ref_flat[...] = jnp.zeros_like(q_ref_flat)
-  kv_ref_flat[...] = jnp.zeros_like(kv_ref_flat)
+  utils.fill_rows(q_ref_flat, 0, row_axis=0)
+  utils.fill_rows(kv_ref_flat, 0, row_axis=0)
 
 
 def zero_initialize_slot(
@@ -823,4 +824,4 @@ def zero_initialize_slot(
     slot_flat = (
         alloc.window_ref.at[slot].bitcast(jnp.uint32).reshape(-1, num_lanes)
     )
-    slot_flat[...] = jnp.zeros_like(slot_flat)
+    utils.fill_rows(slot_flat, 0, row_axis=0)

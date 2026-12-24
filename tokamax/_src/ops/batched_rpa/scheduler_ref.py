@@ -447,9 +447,11 @@ def _allocate_schedule(
   actual_steps = _cdiv(num_tiles, cfgs.batch_size)
   words_per_step = schedule.RpaSchedule.bytes_per_step(cfgs) // 4
   data = np.zeros((actual_steps * words_per_step,), dtype=np.int32)
-  sched = schedule.RpaSchedule.from_buffers(
-      data, np.array([actual_steps], dtype=np.int32), cfgs
+  actual_steps_arr = np.zeros(
+      (schedule.RpaSchedule.ACTUAL_STEPS_WORDS,), dtype=np.int32
   )
+  actual_steps_arr[0] = actual_steps
+  sched = schedule.RpaSchedule.from_buffers(data, actual_steps_arr, cfgs)
   if actual_steps > 0 and (used := num_tiles % cfgs.batch_size) != 0:
     for lane in range(used, cfgs.batch_size):
       sched.clear_slot(actual_steps - 1, lane)
