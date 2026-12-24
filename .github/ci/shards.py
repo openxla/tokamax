@@ -413,6 +413,7 @@ SHARDS: ShardMap = {
     # MoE GMM unit tests, split from the layer tests to run in parallel.
     'experimental-routing-moe-gmm-unit': Spec(
         paths=(
+            'tokamax/_src/ops/experimental/routing_moe/test/ast/control_flow_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/ast/dataclass_create_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/ast/module_scope_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/common/dataclass_util_unit_test.py',
