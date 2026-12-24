@@ -24,12 +24,29 @@ from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
+class PhasedActivationSync[T]:
+  """TC-resident phased receive semaphores for async activation all-to-all.
+
+  Attributes:
+    recv_sems: Per-phase DMA receive semaphores [num_phases] on tc_mesh.
+    remote_sems: Per-phase bitpacked count semaphores [num_phases] on tc_mesh.
+    spec: Static phase layout and semaphore bitpacking metadata.
+  """
+
+  recv_sems: T  # [P] DMA
+  remote_sems: T  # [P]
+  spec: spec_lib.PhasedSyncSpec = dataclasses.field(metadata=dict(static=True))
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
 class ActivationWrapper[T]:
   """Activation data in compact layout together with its spec."""
 
   data: T
   scale: T | None
   spec: spec_lib.ActivationSpec = dataclasses.field(metadata=dict(static=True))
+  phased_sync: PhasedActivationSync[T] | None = None
 
   def __post_init__(self) -> None:
     # Skip validation for non jax.Array.

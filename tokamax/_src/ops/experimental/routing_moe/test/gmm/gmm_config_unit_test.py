@@ -1381,6 +1381,35 @@ class PrequantizedXConfigTest(parameterized.TestCase):
           x, w, jnp.zeros((good_spec.num_global_groups,), jnp.int32)
       )
 
+  def test_phased_sync_x_raises(self):
+    good_spec = self._make_prequant_spec(16)
+    sync = arg.PhasedActivationSync(
+        recv_sems=jnp.zeros((2,), jnp.int32),
+        remote_sems=jnp.zeros((2,), jnp.int32),
+        spec=spec.PhasedSyncSpec(
+            num_phases=2,
+            experts_per_phase=4,
+            num_senders=4,
+            remote_sem_shift=20,
+        ),
+    )
+    x = arg.ActivationWrapper(
+        data=jnp.zeros(good_spec.x.physical_compact_shape, good_spec.x.dtype),
+        scale=None,
+        spec=good_spec.x,
+        phased_sync=sync,
+    )
+    w = arg.SingleWeightWrapper(
+        weight=jnp.zeros(good_spec.w.shape, good_spec.w.dtype),
+        scale=jnp.ones(good_spec.w.scale_shape, jnp.float32),
+        bias=None,
+        spec=good_spec.w,
+    )
+    with self.assertRaisesRegex(NotImplementedError, "Phased activation sync"):
+      kernel.routing_gmm(
+          x, w, jnp.zeros((good_spec.num_global_groups,), jnp.int32)
+      )
+
   def test_mismatched_and_unsupported_prequant_dtypes(self):
     tpu_7x = _tpu_info()
     tpu_v6e = extended_tpu_info.ExtendedTpuInfo.from_chip(

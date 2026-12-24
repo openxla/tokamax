@@ -24,6 +24,7 @@ import dataclasses
 from typing import Self
 
 import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.collective import plan as collective_plan_lib
 from tokamax._src.ops.experimental.routing_moe.combine import plan as combine_plan_lib
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
@@ -77,6 +78,7 @@ class RoutingMoEPlan:
   gmm_plan: gmm_plan_lib.RoutingGmmPlan | None = None
   pack_plan: pack_plan_lib.InputPackPlan | None = None
   combine_plan: combine_plan_lib.OutputReducePlan | None = None
+  collective_plan: collective_plan_lib.InputCollectivePlan | None = None
   # Minimum global tokens to auto-enable quantized activation all-gather.
   quant_gather_min_global_tokens: int | None = None
 
@@ -151,6 +153,7 @@ class ResolvedMoEPlan:
   gmm_plan: gmm_plan_lib.RoutingGmmPlan | None
   pack_plan: pack_plan_lib.InputPackPlan | None
   combine_plan: combine_plan_lib.OutputReducePlan | None
+  collective_plan: collective_plan_lib.InputCollectivePlan | None
 
   @classmethod
   def create(
@@ -173,6 +176,14 @@ class ResolvedMoEPlan:
     """
     if plan is None:
       plan = RoutingMoEPlan()
+    if (
+        plan.collective_plan is not None
+        and plan.collective_plan.num_phases is not None
+    ):
+      raise NotImplementedError(
+          "Phased input collective (num_phases) is not yet supported in"
+          " routing_moe."
+      )
 
     remote_scatter = plan.remote_scatter
     if remote_scatter is None:
@@ -226,4 +237,5 @@ class ResolvedMoEPlan:
         gmm_plan=plan.gmm_plan,
         pack_plan=plan.pack_plan,
         combine_plan=plan.combine_plan,
+        collective_plan=plan.collective_plan,
     )

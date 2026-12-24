@@ -19,7 +19,7 @@ import functools
 import jax
 from jax import numpy as jnp
 from jax import sharding
-from tokamax._src.ops.experimental.routing_moe.collective import packed_gather
+from tokamax._src.ops.experimental.routing_moe.collective import kernel as collective
 from tokamax._src.ops.experimental.routing_moe.combine import kernel as combine
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
@@ -106,19 +106,18 @@ def _routing_moe_local(
   x_compact = pack.input_pack(x, cfg.gmm_in_format, plan=cfg.plan.pack_plan)
 
   if cfg.spec.use_sp and cfg.spec.reduction_axis:
-    # Step 3: If input is not replicated (SP), perform all-gather.
-    if cfg.plan.remote_scatter:
-      x_compact, (topk_indices,) = packed_gather.all_gather_data(
-          x_compact,
-          (topk_indices,),
-          axis_name=cfg.spec.reduction_axis,
-      )
-    else:
-      x_compact, (topk_indices, topk_weights) = packed_gather.all_gather_data(
-          x_compact,
-          (topk_indices, topk_weights),
-          axis_name=cfg.spec.reduction_axis,
-      )
+    # Step 3: If input is not replicated (SP), perform input collective.
+    x_compact, topk_indices, gathered_weights = collective.collect_inputs(
+        x_compact,
+        topk_indices,
+        None if cfg.plan.remote_scatter else topk_weights,
+        ep_axis=cfg.spec.ep_axis,
+        tp_axis=cfg.spec.tp_axis,
+        num_local_experts=local_num_experts,
+        plan=cfg.plan.collective_plan,
+    )
+    if gathered_weights is not None:
+      topk_weights = gathered_weights
 
   # Step 4: Sort indices and compute expert group sizes.
   # NOTE: Unlike topk, index sorting has to be done after all-gather to ensure
@@ -302,10 +301,11 @@ def routing_moe(
       use_sp=use_sp,
       reduce_output=reduce_output,
   )
+  tpu_info = extended_tpu_info.get_extended_tpu_info(mesh=mesh)
   resolved_plan = moe_plan_lib.ResolvedMoEPlan.create(
       plan,
       spec=moe_spec,
-      tpu_info=extended_tpu_info.get_extended_tpu_info(mesh=mesh),
+      tpu_info=tpu_info,
   )
   cfg = config.RoutingMoEConfig(spec=moe_spec, plan=resolved_plan)
 

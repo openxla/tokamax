@@ -20,6 +20,7 @@ import jax
 from jax import sharding
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.collective import plan as collective_plan
 from tokamax._src.ops.experimental.routing_moe.combine import plan as combine_plan
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
@@ -586,6 +587,16 @@ class MoEPlanTest(parameterized.TestCase):
     self.assertIs(resolved.gmm_plan, user_gmm_plan)
     self.assertIs(resolved.pack_plan, user_pack_plan)
     self.assertIs(resolved.combine_plan, user_combine_plan)
+
+  def test_phased_collective_plan_raises(self):
+    spec = _make_spec(x_dtype=jnp.bfloat16)
+    plan = moe_plan.RoutingMoEPlan(
+        collective_plan=collective_plan.InputCollectivePlan(
+            mode=collective_plan.InputCollectiveMode.ALL2ALL, num_phases=2
+        )
+    )
+    with self.assertRaisesRegex(NotImplementedError, "Phased input collective"):
+      moe_plan.ResolvedMoEPlan.create(plan, spec=spec)
 
 
 if __name__ == "__main__":

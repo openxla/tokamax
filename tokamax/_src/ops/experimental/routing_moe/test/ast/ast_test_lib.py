@@ -22,6 +22,8 @@ from absl.testing import absltest
 
 PACKAGES = (
     "collective",
+    "collective/sc",
+    "collective/tc",
     "combine",
     "common",
     "gmm",

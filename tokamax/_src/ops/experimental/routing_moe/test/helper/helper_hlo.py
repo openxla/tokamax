@@ -15,6 +15,7 @@
 """HLO inspection helpers shared across routing_moe AOT tests."""
 
 from collections.abc import Sequence
+import itertools
 import json
 import re
 from typing import Any
@@ -42,6 +43,42 @@ def hlo_modules(compiled: jax.stages.Compiled) -> list[Any]:
   if executable is None:
     raise ValueError("Expected compiled runtime executable.")
   return list(executable.hlo_modules())
+
+
+def entry_lines(compiled: jax.stages.Compiled) -> list[str]:
+  """Returns the ENTRY computation lines from a compiled executable."""
+  hlo_text = compiled.as_text()
+  if hlo_text is None:
+    raise ValueError("Expected compiled HLO text.")
+  start = hlo_text.rfind("ENTRY ")
+  if start < 0:
+    raise ValueError("Missing ENTRY computation in compiled HLO text.")
+  return hlo_text[start:].splitlines()
+
+
+def _format_entry_summary(lines: Sequence[str]) -> str:
+  return "\n".join(f"{i}: {line[:160]}" for i, line in enumerate(lines))
+
+
+def find_line(lines: Sequence[str], pattern: str, *, last: bool = False) -> int:
+  """Returns the first or last index in lines matching regex pattern."""
+  matches = [i for i, line in enumerate(lines) if re.search(pattern, line)]
+  if not matches:
+    raise AssertionError(
+        f"Missing {pattern} in ENTRY HLO:\n{_format_entry_summary(lines)}"
+    )
+  return matches[-1] if last else matches[0]
+
+
+def assert_order(lines: Sequence[str], patterns: Sequence[str]) -> None:
+  """Asserts that lines match each regex in patterns in increasing order."""
+  indices = [find_line(lines, pattern) for pattern in patterns]
+  for prev, curr in itertools.pairwise(indices):
+    if prev >= curr:
+      raise AssertionError(
+          f"Expected {prev} < {curr} for {patterns} in ENTRY HLO:\n"
+          f"{_format_entry_summary(lines)}"
+      )
 
 
 def instructions(modules: Sequence[Any]) -> list[tuple[Any, bool]]:

@@ -358,6 +358,92 @@ def normalize_axis(axis: AxisSpec) -> tuple[str, ...]:
 
 
 @dataclass_util.require_no_default
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PhasedSyncSpec:
+  """Static metadata for phased async activation receive semaphores.
+
+  Attributes:
+    num_phases: Number of ordered local-expert send phases.
+    experts_per_phase: Local experts grouped into each phase.
+    num_senders: Total remote workers signaling each phase (ep_size *
+      num_workers).
+    remote_sem_shift: Bit offset reserving upper semaphore bits for num_senders.
+  """
+
+  # Consider the following example
+  # Num devices = 2
+  # Num experts = 8 (num local experts = 4)
+  # Num rows = 4 (num local rows = 2)
+  # Topk = 4
+  # Num phases = 2 (num local experts per phase = 2)
+  #
+  # Assume rows are sharded like below with following topk values.
+  # - device 0:
+  #   - row 0: [5, 0, 2, 7]
+  #   - row 1: [6, 1, 2, 7]
+  # - device 1:
+  #   - row 2: [3, 0, 2, 1]
+  #   - row 3: [2, 6, 3, 7]
+  #
+  # Step 1: Extract which device & which phase each topk maps to - which can
+  # be calculated as follows
+  # dev = expert // num_local_experts
+  # local_expert = expert % num_local_experts
+  # phase = local_expert // num_local_experts_per_phase
+  #
+  # using (dev, phase) annotation
+  # - device 0:
+  #   - row 0: [5, 0, 2, 7] -> (1, 0) & (0, 0) & (0, 1) & (1, 1)
+  #   - row 1: [6, 1, 2, 7] -> (1, 1) & (0, 0) & (0, 1) & (1, 1)
+  # - device 1:
+  #   - row 2: [3, 0, 2, 1] -> (0, 1) & (0, 0) & (0, 1) & (0, 0)
+  #   - row 3: [2, 6, 3, 7] -> (0, 1) & (1, 1) & (0, 1) & (1, 1)
+  #
+  # Step 2: Merge values with same destination. Only leave earliest phase value.
+  # - device 0:
+  #   - row 0: (1, 0) & (0, 0)  # Removed (0, 1) & (1, 1).
+  #   - row 1: (1, 1) & (0, 0)  # Removed (0, 1) & (1, 1).
+  # - device 1:
+  #   - row 2: (0, 0)  # Removed (0, 1), (0, 1) & (0, 0).
+  #   - row 3: (0, 1) & (1, 1)  # Removed (0, 1) & (1, 1).
+  #
+  # Step 3: Start phased DMA
+  # - phase 0:
+  #   - device 0:
+  #     - row 0: (1, 0) & (0, 0)
+  #     - row 1: (0, 0)
+  #   - device 1:
+  #     - row 2: (0, 0)
+  # - phase 1:
+  #   - device 0:
+  #     - row 1: (1, 1)
+  #   - device 1:
+  #     - row 3: (0, 1) & (1, 1)
+
+  num_phases: int
+  experts_per_phase: int
+  num_senders: int
+  remote_sem_shift: int
+
+  def __post_init__(self) -> None:
+    if self.num_phases <= 0:
+      raise ValueError(f"num_phases ({self.num_phases}) must be positive.")
+    if self.experts_per_phase <= 0:
+      raise ValueError(
+          f"experts_per_phase ({self.experts_per_phase}) must be positive."
+      )
+    if self.num_senders <= 0:
+      raise ValueError(f"num_senders ({self.num_senders}) must be positive.")
+    if self.remote_sem_shift <= 0 or self.num_senders >= (
+        1 << (31 - self.remote_sem_shift)
+    ):
+      raise ValueError(
+          f"remote_sem_shift ({self.remote_sem_shift}) cannot pack"
+          f" num_senders={self.num_senders}."
+      )
+
+
+@dataclass_util.require_no_default
 @dataclasses.dataclass(frozen=True)
 class RoutingSpec:
   """Static description of a row-index map."""

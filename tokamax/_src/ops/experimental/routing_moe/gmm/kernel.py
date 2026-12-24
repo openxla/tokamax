@@ -152,6 +152,11 @@ def routing_gmm(
     raise NotImplementedError(
         "Separate x.scale is not supported; pass scales inline in x.data."
     )
+  if x.phased_sync is not None:
+    raise NotImplementedError(
+        "Phased activation sync (x.phased_sync) is not yet supported in"
+        " routing_gmm."
+    )
   gather_spec = None if gather is None else gather.spec
   scatter_spec = None if scatter is None else scatter.spec
   w2_spec = None if w2 is None else w2.spec

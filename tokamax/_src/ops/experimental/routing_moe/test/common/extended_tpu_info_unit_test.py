@@ -25,7 +25,6 @@ from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 
-
 _ExpectedDtypePairs = tuple[
     tuple[jax.typing.DTypeLike, jax.typing.DTypeLike | None], ...
 ]
@@ -350,6 +349,28 @@ class ExtendedTpuInfoTest(parameterized.TestCase):
     concrete_mesh = mock.Mock(spec=sharding.Mesh, abstract_mesh=mesh_7x)
     concrete_info = extended_tpu_info.get_extended_tpu_info(mesh=concrete_mesh)
     self.assertEqual(concrete_info.chip_version, pltpu.ChipVersion.TPU_7X)
+
+  @parameterized.named_parameters(
+      ("v5e", pltpu.ChipVersion.TPU_V5E, None, None),
+      ("v6e", pltpu.ChipVersion.TPU_V6E, None, 256 * 1024),
+      ("tpu_7x", pltpu.ChipVersion.TPU_7X, 2, 512 * 1024),
+      ("tpu_8t", pltpu.ChipVersion.TPU_8T, 2, 256 * 1024),
+      ("tpu_8i", pltpu.ChipVersion.TPU_8I, None, None),
+  )
+  def test_sc_capabilities(
+      self,
+      chip: pltpu.ChipVersion,
+      expected_sc_cores: int | None,
+      expected_sc_vmem: int | None,
+  ):
+    info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    if expected_sc_vmem is None:
+      self.assertIsNone(info.sparse_core)
+    else:
+      assert info.sparse_core is not None
+      self.assertEqual(info.sparse_core.vmem_capacity_bytes, expected_sc_vmem)
+      if expected_sc_cores is not None:
+        self.assertEqual(info.sparse_core.num_cores, expected_sc_cores)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.collective import plan as collective_plan_lib
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
@@ -92,6 +94,62 @@ class ModularMoEUnitTest(moe_test_base.MoEUnitTest):
         "fold_shared_expert requires has_shared_expert and sharding.ep == 1",
     ):
       self.check_matches_reference(shape, layout, reduce_output=False)
+
+  def _skip_unless_all2all_supported(self):
+    # TODO: Remove once minimum JAX >= 0.12.1.
+    if jax.__version_info__ < (0, 12, 1):
+      self.skipTest(f"ALL2ALL requires JAX >= 0.12.1 (got {jax.__version__}).")
+    if extended_tpu_info.get_extended_tpu_info().sparse_core is None:
+      self.skipTest("ALL2ALL requires SparseCore.")
+
+  @parameterized.product(
+      remote_scatter=[False, True],
+      fp8=[False, True],
+  )
+  def test_input_collective_all2all(self, remote_scatter: bool, fp8: bool):
+    """Non-phased ALL2ALL input collective matches reference MoE."""
+    self._skip_unless_all2all_supported()
+    shape = helper_shapes.BASIC
+    if fp8:
+      shape = dataclasses.replace(shape, w_dtype=jnp.dtype(jnp.float8_e4m3fn))
+    layout = moe_test_lib.WeightLayout(
+        helper_cases.MoESharding(ep=4), use_sp=True
+    )
+    plan = moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=remote_scatter,
+        gather_format=_FP8_FORMAT if fp8 else None,
+        scatter_format=_FP8_FORMAT if fp8 else None,
+        collective_plan=collective_plan_lib.InputCollectivePlan(
+            mode=collective_plan_lib.InputCollectiveMode.ALL2ALL
+        ),
+    )
+    self.check_matches_reference(
+        shape,
+        layout,
+        num_tokens=256,
+        reduce_output=remote_scatter,
+        plan=plan,
+    )
+
+  def test_input_collective_all2all_small_batch(self):
+    """Small-batch ALL2ALL (<= 16 rows, prefetched_x=True) matches reference."""
+    self._skip_unless_all2all_supported()
+    layout = moe_test_lib.WeightLayout(
+        helper_cases.MoESharding(ep=4), use_sp=True
+    )
+    plan = moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=True,
+        collective_plan=collective_plan_lib.InputCollectivePlan(
+            mode=collective_plan_lib.InputCollectiveMode.ALL2ALL
+        ),
+    )
+    self.check_matches_reference(
+        helper_shapes.BASIC,
+        layout,
+        num_tokens=8,
+        reduce_output=True,
+        plan=plan,
+    )
 
 
 if __name__ == "__main__":

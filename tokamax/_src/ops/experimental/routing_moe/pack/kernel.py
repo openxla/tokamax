@@ -245,7 +245,8 @@ def input_pack(
   # XLA's default layout and lets producers in the same jit match the kernel.
   out = pl.kernel(
       functools.partial(_input_pack_kernel, cfg=cfg),
-      out_type=jax.ShapeDtypeStruct(
+      # TODO: Make this configurable based on VMEM limit.
+      out_type=pltpu.HBM(
           cfg.spec.out_spec.physical_compact_shape, cfg.spec.out_dtype
       ),
       mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=1),

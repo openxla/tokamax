@@ -403,6 +403,7 @@ SHARDS: ShardMap = {
             'tokamax/_src/ops/experimental/routing_moe/test/adaptor/api_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/adaptor/base_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/adaptor/pallas_mosaic_tpu_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/collective/collective_prod_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_prod_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/moe_prod_test.py',
         ),
@@ -459,8 +460,10 @@ SHARDS: ShardMap = {
     ),
     'experimental-routing-moe-layer-unit': Spec(
         paths=(
-            'tokamax/_src/ops/experimental/routing_moe/test/collective/packed_gather_aot_unit_test.py',
-            'tokamax/_src/ops/experimental/routing_moe/test/collective/packed_gather_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/collective/collective_all2all_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/collective/collective_aot_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/collective/collective_plan_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/collective/collective_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/modular_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/moe_aot_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/layer/moe_block_scaled_test.py',

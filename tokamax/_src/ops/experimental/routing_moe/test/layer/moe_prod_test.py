@@ -21,6 +21,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
+from tokamax._src.ops.experimental.routing_moe.collective import plan as collective_plan_lib
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
@@ -279,6 +280,58 @@ class MoEProdTest(moe_test_base.MoETestCase):
         case.name,
         "remote" if remote_scatter else "local",
         latency_us,
+    )
+
+  @parameterized.named_parameters(
+      ("basic_256_ep4", helper_shapes.BASIC, 256, 4),
+      ("qwen35_64_ep8", helper_shapes.QWEN_35_397B, 64, 8),
+      ("qwen35_2048_ep8", helper_shapes.QWEN_35_397B, 2048, 8),
+  )
+  def test_input_collective_all2all(
+      self, shape: helper_shapes.MoEShape, num_tokens: int, ep: int
+  ):
+    """Checks non-phased ALL2ALL MoE numerics and captures an XProf trace."""
+    # TODO: Remove once minimum JAX >= 0.12.1.
+    if jax.__version_info__ < (0, 12, 1):
+      self.skipTest(f"ALL2ALL requires JAX >= 0.12.1 (got {jax.__version__}).")
+    case = helper_cases.Case(
+        f"{shape.name}_{num_tokens}_ep{ep}_a2a",
+        shape,
+        num_tokens,
+        helper_cases.MoESharding(ep=ep),
+    )
+    layout = moe_test_lib.WeightLayout(case.sharding, use_sp=True)
+    a2a_plan = moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=True,
+        collective_plan=collective_plan_lib.InputCollectivePlan(
+            mode=collective_plan_lib.InputCollectiveMode.ALL2ALL
+        ),
+    )
+    ag_plan = moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=True,
+        collective_plan=collective_plan_lib.InputCollectivePlan(
+            mode=collective_plan_lib.InputCollectiveMode.XLA_ALL_GATHER
+        ),
+    )
+    moe_case = self.check_case(
+        case,
+        layout,
+        reduce_output=True,
+        capture_xprof=True,
+        plan=a2a_plan,
+    )
+    _, a2a_us = moe_case.profile(
+        self.mode, reduce_output=True, plan=a2a_plan, trace=False
+    )
+    _, ag_us = moe_case.profile(
+        self.mode, reduce_output=True, plan=ag_plan, trace=False
+    )
+    logging.info(
+        "ALL2ALL_MOE %s: ag=%.2f us | a2a=%.2f us (%+.1f%%)",
+        case.name,
+        ag_us,
+        a2a_us,
+        100.0 * (a2a_us - ag_us) / ag_us,
     )
 
 

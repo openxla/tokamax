@@ -16,7 +16,9 @@
   - Fuses gate/up, activation, and down projections when tiled weights fit in VMEM.
 - `pack/kernel.py`: Performs layout conversion for efficient per-row DMA.
   - Supports optional subchannel-quantization.
-- `collective/packed_gather`: When SP is enabled, performs async input collective.
+- `collective/kernel.py`: Overlaps SC and TC collectives for SP inputs.
+  - Defaults to XLA all-gather and supports explicit SC async all-to-all.
+  - Overlaps async TC RDMA all-gather for top-k routing metadata.
 - `combine/kernel.py`: Performs top-k reduction and layout unpacking.
   - Supports ragged reduction and optional per-lane dequantization.
 - All kernels provide heuristics to find optimal tiling configurations at compile time.
@@ -38,7 +40,19 @@ routing_moe/
 │   ├── pallas_mosaic_tpu.py: Mosaic TPU op implementation and autotuning config.
 │   └── reference.py: Unsharded XLA reference implementation.
 ├── collective/
-│   └── packed_gather.py: SP input activation and topk async collectives.
+│   ├── all2all_util.py: Shared helpers for SC async all-to-all.
+│   ├── config.py: Compile-time static configuration object.
+│   ├── kernel.py: Overlapping SC and TC input collective dispatcher.
+│   ├── plan.py: Tunable mode overrides for the input collective.
+│   ├── spec.py: Validated problem specification of the input collective.
+│   ├── xla_allgather.py: XLA activation all-gather.
+│   ├── sc/
+│   │   ├── async_all2all.py: SC MPMD async ragged activation all-to-all entry point.
+│   │   ├── sc_memory.py: Shared SCV/SCS buffer containers and load/store primitives.
+│   │   ├── scs_rdma.py: ScalarSubcore remote DMA kernels.
+│   │   └── scv_schedule.py: VectorSubcore phased RDMA scheduling kernel.
+│   └── tc/
+│       └── async_allgather.py: TC split async RDMA routing all-gather.
 ├── {combine, pack}/
 │   ├── config.py: Compile-time static configuration object.
 │   ├── kernel.py: Relayout kernels (large <-> compact) and top-k reduction.
@@ -51,7 +65,7 @@ routing_moe/
 │   ├── layout_util.py: Utility for compact and large layout transformation.
 │   ├── out_format.py: Target representation formats for kernel outputs.
 │   ├── quant_util.py: Dynamic activation quantization helpers.
-│   └── spec.py: Static specs of materialized kernel inputs and outputs.
+│   ├── spec.py: Static specs of materialized kernel inputs and outputs.
 ├── gmm/
 │   ├── compute.py: Stateless matrix multiplication logic.
 │   ├── config.py: Compile-time static configuration object.
@@ -110,7 +124,7 @@ routing_moe/
 │   └── quantized:      [bit] vs xla    unit, prod
 │                       [tol] vs gt     dequantized output
 ├── collective/
-│   └── packed_gather:  [bit] vs gt     multi-axis all-gather, embedded scales
+│   └── collective:     [bit] vs gt     multi-axis all-gather, SC all2all, embedded scales
 ├── combine/
 │   ├── unit & prod:    [bit] vs xla    unquantized, quantized reduce-unpack
 │   └── ragged sum:     [tol] vs xla    sharded sum vs dense

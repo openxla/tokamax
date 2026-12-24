@@ -177,6 +177,15 @@ class ExtendedTpuInfo:
     """Whether this chip supports hardware block-scaled matmul."""
     return self.chip_version == pltpu.ChipVersion.TPU_8T or self.generation > 8
 
+  @property
+  def sparse_core(self):
+    """SparseCore hardware info for this chip, or None if absent."""
+    # JAX exposes TPU 8i's non-SC collective engine through
+    # TpuInfo.sparse_core.
+    if self.chip_version == pltpu.ChipVersion.TPU_8I:
+      return None
+    return self.tpu_info.sparse_core
+
   def is_dtype_supported(self, dtype: jax.typing.DTypeLike) -> bool:
     """Returns whether this chip has hardware support for `dtype`."""
     if jnp.dtype(dtype) == jnp.float4_e2m1fn:
