@@ -1217,6 +1217,70 @@ def fused_conv1d_gdn(
   hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
   weights_spec = jax.tree.map(lambda _: vmem_spec, weights)
 
+  def _make_cfg(mode: config.GDNMode) -> tuple[config.GDNConfig, int]:
+    if mode == config.GDNMode.PER_SEQ:
+      tile_size = mixed_tile_size
+      # Prefill / mixed sequences keep a single state checkpoint.
+      mode_window_size = 1
+      vmem_limit_bytes = mixed_vmem_limit_bytes
+    else:
+      tile_size = decode_tile_size
+      mode_window_size = window_size
+      vmem_limit_bytes = decode_vmem_limit_bytes
+
+    return (
+        config.GDNConfig(
+            mode=mode,
+            batch_size=padded_batch_size,
+            kernel_size=kernel_size,
+            tile_size=tile_size,
+            window_size=mode_window_size,
+            is_shared=is_shared,
+            dim_size=dim,
+            num_kq_heads=n_kq,
+            num_v_heads=n_v,
+            kq_head_dim=d_k,
+            v_head_dim=d_v,
+            attention_mode=attention_mode,
+            gate_lower_bound=gate_lower_bound,
+            dtypes=config.Dtypes(
+                act_in=qkv.dtype,
+                act_out=act_out_dtype,
+                compute=compute_precision,
+                recurrent_state=recurrent_dtype,
+                conv_state=conv_dtype,
+            ),
+        ),
+        vmem_limit_bytes,
+    )
+
+  # Step 6: Metadata preprocessing. Hoisted outside `call_kernel` /
+  # `jax.lax.cond` so XLA can CSE it across layers instead of recomputing it
+  # inside conditional branches.
+  batched_cfg, batched_vmem_limit = _make_cfg(config.GDNMode.BATCHED)
+  per_seq_cfg, per_seq_vmem_limit = _make_cfg(config.GDNMode.PER_SEQ)
+  batched_metadata_obj = metadata.compute_batched_seq_metadata(
+      cfg=batched_cfg,
+      seq_lens=seq_lens,
+      query_start_loc=query_start_loc,
+      state_indices=state_indices,
+      read_offsets=read_offsets,
+      end_seq=distribution[0],
+      read_indices=read_state_indices,
+      ckpt_indices=ckpt_indices,
+  )
+  per_seq_metadata_obj = metadata.compute_per_seq_metadata(
+      cfg=per_seq_cfg,
+      seq_lens=seq_lens,
+      query_start_loc=query_start_loc,
+      state_indices=state_indices,
+      start_seq=distribution[0],
+      end_seq=distribution[-1],
+      read_indices=read_state_indices,
+      read_offsets=read_offsets,
+      ckpt_indices=ckpt_indices,
+  )
+
   def call_kernel(
       in_states: jax.Array | tuple[jax.Array, jax.Array],
       in_act: jax.Array | None,
@@ -1225,63 +1289,13 @@ def fused_conv1d_gdn(
       use_2d_out: bool = False,
   ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
     if mode == config.GDNMode.PER_SEQ:
-      tile_size = mixed_tile_size
-      # Prefill / mixed sequences keep a single state checkpoint.
-      window_size = 1
-      vmem_limit_bytes = mixed_vmem_limit_bytes
+      cfg = per_seq_cfg
+      metadata_obj = per_seq_metadata_obj
+      vmem_limit_bytes = per_seq_vmem_limit
     else:
-      tile_size = decode_tile_size
-      window_size = num_spec_tokens + 1
-      vmem_limit_bytes = decode_vmem_limit_bytes
-
-    cfg = config.GDNConfig(
-        mode=mode,
-        batch_size=padded_batch_size,
-        kernel_size=kernel_size,
-        tile_size=tile_size,
-        window_size=window_size,
-        is_shared=is_shared,
-        dim_size=dim,
-        num_kq_heads=n_kq,
-        num_v_heads=n_v,
-        kq_head_dim=d_k,
-        v_head_dim=d_v,
-        attention_mode=attention_mode,
-        gate_lower_bound=gate_lower_bound,
-        dtypes=config.Dtypes(
-            act_in=qkv.dtype,
-            act_out=act_out_dtype,
-            compute=compute_precision,
-            recurrent_state=recurrent_dtype,
-            conv_state=conv_dtype,
-        ),
-    )
-
-    # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
-    # but will be CSEed by compiler.
-    if mode != config.GDNMode.PER_SEQ:
-      metadata_obj = metadata.compute_batched_seq_metadata(
-          cfg=cfg,
-          seq_lens=seq_lens,
-          query_start_loc=query_start_loc,
-          state_indices=state_indices,
-          read_offsets=read_offsets,
-          end_seq=distribution[0],
-          read_indices=read_state_indices,
-          ckpt_indices=ckpt_indices,
-      )
-    else:
-      metadata_obj = metadata.compute_per_seq_metadata(
-          cfg=cfg,
-          seq_lens=seq_lens,
-          query_start_loc=query_start_loc,
-          state_indices=state_indices,
-          start_seq=distribution[0],
-          end_seq=distribution[-1],
-          read_indices=read_state_indices,
-          read_offsets=read_offsets,
-          ckpt_indices=ckpt_indices,
-      )
+      cfg = batched_cfg
+      metadata_obj = batched_metadata_obj
+      vmem_limit_bytes = batched_vmem_limit
 
     metadata_spec = jax.tree.map(lambda _: smem_spec, metadata_obj)
     states_spec = jax.tree.map(lambda _: hbm_spec, in_states)

@@ -4682,6 +4682,55 @@ class HeadTiledGDNPrefillTest(parameterized.TestCase):
           self.assertLen(out_shape, expected_out_ndim)
         self.assertEqual(pallas_calls[0][1], expected_first_zero_init)
 
+  def test_2d_bf16_hoists_metadata_outside_cond(self):
+    sub_align = pltpu.get_tpu_info().num_sublanes * 2
+    batch_size = max(32, sub_align)
+    init_conv, init_rec, base_kwargs = self._make_base_inputs(
+        batch_size=batch_size, num_seqs=1
+    )
+    events = []
+    orig_batched = wrapper.metadata.compute_batched_seq_metadata
+    orig_per_seq = wrapper.metadata.compute_per_seq_metadata
+
+    def _trace_batched(*args, **kwargs):
+      events.append("batched_meta")
+      return orig_batched(*args, **kwargs)
+
+    def _trace_per_seq(*args, **kwargs):
+      events.append("per_seq_meta")
+      return orig_per_seq(*args, **kwargs)
+
+    def _trace_cond(pred, true_fun, false_fun, *operands):
+      events.append("cond_enter")
+      out = (true_fun if bool(pred) else false_fun)(*operands)
+      events.append("cond_exit")
+      return out
+
+    observed = {}
+    fake_pallas = functools.partial(self._record_pallas_call, observed)
+    with (
+        jax.disable_jit(),
+        mock.patch.object(wrapper.pl, "pallas_call", fake_pallas),
+        mock.patch.object(jax.lax, "cond", _trace_cond),
+        mock.patch.object(
+            wrapper.metadata, "compute_batched_seq_metadata", _trace_batched
+        ),
+        mock.patch.object(
+            wrapper.metadata, "compute_per_seq_metadata", _trace_per_seq
+        ),
+    ):
+      wrapper.fused_conv1d_gdn(
+          states=(init_conv.copy(), init_rec.copy()),
+          query_start_loc=jnp.array((0, batch_size), dtype=jnp.int32),
+          distribution=jnp.array((0, 0, 1), dtype=jnp.int32),
+          seq_lens=jnp.array((batch_size,), dtype=jnp.int32),
+          **base_kwargs,
+      )
+
+    self.assertEqual(
+        events, ["batched_meta", "per_seq_meta", "cond_enter", "cond_exit"]
+    )
+
   @parameterized.named_parameters(
       dict(
           testcase_name="pure_prefill_2d_out",
