@@ -896,6 +896,62 @@ class GmmFuserTest(parameterized.TestCase):
     )
     chex.assert_trees_all_equal(actual, expected)
 
+  @parameterized.parameters(fuser.fuse, op_fusion.fuse)
+  def test_fusible_out_scale(self, fuse_decorator):
+    if pltpu.get_tpu_info().generation < 7:
+      self.skipTest("FP8 e5m2 out_scale test requires TPU gen 7+.")
+    m, k, n, num_groups = 256, 256, 256, 4
+    k0, k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(13), 6)
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16)
+    rms_weight = jax.random.normal(k1, (1, k), jnp.bfloat16)
+    rhs_codes_t = jax.random.normal(
+        k2, (num_groups, n, k), jnp.float32
+    ).astype(jnp.float8_e4m3fn)
+    contract_scale = (
+        jnp.abs(jax.random.normal(k3, (num_groups, 1, k), jnp.float32)) + 0.2
+    )
+    out_scale = jax.random.uniform(k4, (m, 1), jnp.float32, 0.5, 10.0)
+    out_bias = jax.random.normal(k5, (1, n), jnp.bfloat16)
+    gs = jnp.array([19, 0, 145, 92], dtype=jnp.int32)
+    q_dtype = jnp.dtype(jnp.float8_e5m2)
+
+    @jax.jit
+    @fuse_decorator
+    def fused_out_scale(x, w, rc, cs, os, b, group_sizes):
+      out = gmm_fuser.gmm_v2_fusible(
+          _rms_norm(x, w),
+          rc,
+          group_sizes,
+          lhs_quant_dtype=q_dtype,
+          transpose_rhs=True,
+          out_scale=os,
+          rhs_contract_scale=cs,
+          preferred_element_type=jnp.dtype(jnp.bfloat16),
+      )
+      return out + b
+
+    lowered = fused_out_scale.lower(
+        lhs, rms_weight, rhs_codes_t, contract_scale, out_scale, out_bias, gs
+    ).as_text()
+    self.assertIn("-os", lowered)
+    actual = fused_out_scale(
+        lhs, rms_weight, rhs_codes_t, contract_scale, out_scale, out_bias, gs
+    )
+    expected = (
+        gmm_v2.gmm_v2(
+            _rms_norm(lhs, rms_weight),
+            rhs_codes_t,
+            gs,
+            lhs_quant_dtype=q_dtype,
+            transpose_rhs=True,
+            out_scale=out_scale,
+            rhs_contract_scale=contract_scale,
+            preferred_element_type=jnp.dtype(jnp.bfloat16),
+        )
+        + out_bias
+    )
+    chex.assert_trees_all_close(actual, expected, atol=5e-2, rtol=5e-2)
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -448,19 +448,58 @@ def _validate_lhs_quant_block_size(
     )
 
 
-def _validate_lhs_scale_shape(lhs_scale: jax.Array, size_m: int) -> None:
-  """Validates `lhs_scale` for `(1, 1)` or per-row `size_m` shapes."""
+def _validate_row_or_scalar_scale_shape(
+    scale: jax.Array, size_m: int, name: str
+) -> None:
+  """Validates `scale` for `(1, 1)` or per-row `size_m` shapes."""
   valid_shapes = (
       (1, 1),
       (size_m,),
       (size_m, 1),
   )
-  if lhs_scale.shape not in valid_shapes:
+  if scale.shape not in valid_shapes:
     raise ValueError(
-        "lhs_scale must have shape (1, 1), (size_m,), or (size_m, 1) with"
+        f"{name} must have shape (1, 1), (size_m,), or (size_m, 1) with"
         f" size_m={size_m} (which may be sublane-padded); got"
-        f" {lhs_scale.shape}."
+        f" {scale.shape}."
     )
+
+
+def _is_row_scale(scale: jax.Array | None) -> bool:
+  """Returns whether `scale` is a non-empty per-row scale (not `(1, 1)`)."""
+  return (
+      scale is not None
+      and scale.ndim >= 1
+      and scale.shape[0] > 0
+      and scale.shape != (1, 1)
+  )
+
+
+def _pad_row_scale(scale: jax.Array | None, pad_rows: int) -> jax.Array | None:
+  """Pads a per-row `scale` along axis 0 with `1.0`."""
+  if not _is_row_scale(scale):
+    return scale
+  assert scale is not None
+  scale_pad = ((0, pad_rows),) + ((0, 0),) * (scale.ndim - 1)
+  return jnp.pad(scale, scale_pad, constant_values=1.0)
+
+
+def _prepare_row_or_scalar_scale(
+    scale: jax.Array | None,
+    *,
+    has_scale: bool,
+    is_row_scale: bool,
+    size_m: int,
+    num_lanes: int,
+) -> jax.Array | None:
+  """Casts an active scale to `float32` and broadcasts row scales to lanes."""
+  if not has_scale:
+    return None
+  assert scale is not None
+  scale = scale.astype(jnp.float32)
+  if is_row_scale:
+    scale = jnp.broadcast_to(scale.reshape(size_m, -1), (size_m, num_lanes))
+  return scale
 
 
 @dataclasses.dataclass(frozen=True)
@@ -586,6 +625,8 @@ class GmmConfigs:
   dequant_rhs_in_vmem: bool = False
   contract_scale_mode: ContractScaleMode = ContractScaleMode.NONE
   rhs_dequant_dtype: jnp.dtype | None = None
+  has_out_scale: bool = False
+  is_row_out_scale: bool = False
 
   @property
   def rhs_dequant_cache(self) -> bool:
@@ -626,6 +667,7 @@ class TilingRequest:
   is_out_fused: bool = False
   rhs_dequant_dtype: jnp.dtype | None = None
   contract_scale_mode: ContractScaleMode = ContractScaleMode.NONE
+  has_row_out_scale: bool = False
 
 
 TileFn = Callable[[TilingRequest], TileSizes]
@@ -735,12 +777,11 @@ class IndexMaps:
 
     return (pl.ds(row_start, row_size), 0, k_id)
 
-  def lhs_scale_index_map(
-      self, _: jax.Array, gm_id: jax.Array, k_id: jax.Array
+  def _row_or_scalar_scale_index_map(
+      self, gm_id: jax.Array, is_row_scale: bool
   ):
-    """Returns the block index for per-row or per-tensor `lhs_scale`."""
-    del k_id
-    if self.cfgs.lhs_cfgs.is_row_scale:
+    """Returns the block index for a per-row or per-tensor scale array."""
+    if is_row_scale:
       m_start = self.metadata_ref.gm_id_to_m_offset[gm_id]
       m_end = self.metadata_ref.gm_id_to_m_offset[gm_id + 1]
       row_start = m_start // self.cfgs.dims.size_lhs_sublane
@@ -751,6 +792,24 @@ class IndexMaps:
     # block always reads index 0.
     del gm_id
     return (0, 0)
+
+  def lhs_scale_index_map(
+      self, _: jax.Array, gm_id: jax.Array, k_id: jax.Array
+  ):
+    """Returns the block index for per-row or per-tensor `lhs_scale`."""
+    del k_id
+    return self._row_or_scalar_scale_index_map(
+        gm_id, self.cfgs.lhs_cfgs.is_row_scale
+    )
+
+  def out_scale_index_map(
+      self, _: jax.Array, gm_id: jax.Array, k_id: jax.Array
+  ):
+    """Returns the block index for per-row or per-tensor `out_scale`."""
+    del k_id
+    return self._row_or_scalar_scale_index_map(
+        gm_id, self.cfgs.is_row_out_scale
+    )
 
   def rhs_weight_index_map(
       self, n_id: jax.Array, gm_id: jax.Array, k_id: jax.Array
@@ -815,7 +874,10 @@ def generate_block_specs(
     cfgs: GmmConfigs,
     *,
     num_gm: jax.Array,
-) -> Tuple[Tuple[LhsSpec, WeightsRef, pl.BlockSpec | None], pl.BlockSpec]:
+) -> Tuple[
+    Tuple[LhsSpec, WeightsRef, pl.BlockSpec | None, pl.BlockSpec | None],
+    pl.BlockSpec,
+]:
   """Generates block specs for the given lhs, rhs, and out refs."""
 
   index_map = IndexMaps(metadata_ref, cfgs, num_gm=num_gm)
@@ -828,19 +890,26 @@ def generate_block_specs(
       index_map.lhs_index_map,
       pipeline_mode=pl.Buffered(buffer_count=cfgs.tiles.lhs_buffer_count),
   )
-  lhs_scale_spec = None
-  if cfgs.lhs_cfgs.has_scale:
-    if cfgs.lhs_cfgs.is_row_scale:
+  def _make_row_or_scalar_scale_spec(
+      has_scale: bool,
+      is_row_scale: bool,
+      scale_index_map: Callable[..., Any],
+  ) -> pl.BlockSpec | None:
+    if not has_scale:
+      return None
+    if is_row_scale:
       num_lanes = pltpu.get_tpu_info().num_lanes
-      lhs_scale_spec = pl.BlockSpec(
+      return pl.BlockSpec(
           (bounded_slice_gm, cfgs.dims.size_lhs_sublane, num_lanes),
-          index_map.lhs_scale_index_map,
+          scale_index_map,
       )
-    else:
-      lhs_scale_spec = pl.BlockSpec(
-          (1, 1),
-          index_map.lhs_scale_index_map,
-      )
+    return pl.BlockSpec((1, 1), scale_index_map)
+
+  lhs_scale_spec = _make_row_or_scalar_scale_spec(
+      cfgs.lhs_cfgs.has_scale,
+      cfgs.lhs_cfgs.is_row_scale,
+      index_map.lhs_scale_index_map,
+  )
   lhs_block_spec = LhsRef(value=lhs_value_spec, scale=lhs_scale_spec)
 
   if cfgs.transpose_rhs:
@@ -878,6 +947,12 @@ def generate_block_specs(
         index_map.partial_sum_index_map,
     )
 
+  out_scale_spec = _make_row_or_scalar_scale_spec(
+      cfgs.has_out_scale,
+      cfgs.is_row_out_scale,
+      index_map.out_scale_index_map,
+  )
+
   rhs_block_spec = WeightsRef(
       weight=rhs_weight_spec,
       scale=rhs_scale_block_spec,
@@ -890,7 +965,7 @@ def generate_block_specs(
   )
 
   return (
-      (lhs_block_spec, rhs_block_spec, partial_sum_block_spec),
+      (lhs_block_spec, rhs_block_spec, partial_sum_block_spec, out_scale_spec),
       out_block_spec,
   )
 
@@ -976,6 +1051,7 @@ def inner_kernel(
     # Partial Sum
     tiled_partial_sum_ref: jax.Array | None,
     # [tile_m // size_lhs_sublane, size_lhs_sublane, tile_n]
+    tiled_out_scale_ref: jax.Array | None,
     tiled_out_fusion_input_refs: OutFusionInputRefs,
     # Out
     tiled_out_ref: jax.Array | FusedOutRefs[jax.Array],
@@ -1008,6 +1084,8 @@ def inner_kernel(
       g_id is the group associated with lhs[m_start:m_end, :]
     tiled_partial_sum_ref: Contains value partial_sum[m_start:m_end,
       n_start:n_end], or None if there is no partial sum.
+    tiled_out_scale_ref: Optional post-matmul scale tile (`[1, 1]` or
+      `[tile_m // size_lhs_sublane, size_lhs_sublane, num_lanes]`), or None.
     tiled_out_fusion_input_refs: Tiled VMEM refs for arrays closed over by the
       output fusion, or `()` when unfused.
     tiled_out_ref: Contains value out[m_start:m_end, n_start:n_end]
@@ -1041,13 +1119,45 @@ def inner_kernel(
     num_lanes = tpu_info.num_lanes
     pids = step.index
 
+    def _get_row_or_scalar_scale_tile(
+        scale: jax.Array,
+        is_row_scale: bool,
+        target_dtype: jax.typing.DTypeLike,
+        *,
+        target_width: int | None = None,
+    ) -> jax.Array:
+      if is_row_scale:
+        rows = scale.reshape(-1, num_lanes)[:bucket_m]
+        if (
+            target_width is not None
+            and target_width > 0
+            and target_width % num_lanes == 0
+        ):
+          # Row scales are already broadcast to num_lanes; tiling avoids slicing
+          # [:, :1] and re-broadcasting through the XLU.
+          return jnp.tile(
+              rows.astype(target_dtype), (1, target_width // num_lanes)
+          )
+        scale = rows[:, :1]
+      return scale.astype(target_dtype)
+
     def _get_lhs_scale_tile(target_dtype: jax.typing.DTypeLike) -> jax.Array:
-      if not cfgs.lhs_cfgs.is_row_scale:
-        return tiled_lhs_ref.get_scale().astype(target_dtype)
-      scale_rows = tiled_lhs_ref.get_scale().reshape(-1, num_lanes)[
-          :bucket_m, :1
-      ]
-      return scale_rows.astype(target_dtype)
+      return _get_row_or_scalar_scale_tile(
+          tiled_lhs_ref.get_scale(), cfgs.lhs_cfgs.is_row_scale, target_dtype
+      )
+
+    def _get_out_scale_tile(
+        target_dtype: jax.typing.DTypeLike,
+        *,
+        target_width: int | None = None,
+    ) -> jax.Array:
+      assert tiled_out_scale_ref is not None
+      return _get_row_or_scalar_scale_tile(
+          tiled_out_scale_ref[...],
+          cfgs.is_row_out_scale,
+          target_dtype,
+          target_width=target_width,
+      )
 
     # Step 1: Input pre-processing.
     # Unfused `lhs` is reshaped to 3D `(M // sublane, sublane, K)` outside
@@ -1479,6 +1589,8 @@ def inner_kernel(
     if is_last_k_step:
       if cfgs.lhs_cfgs.has_scale and not cfgs.lhs_cfgs.should_quantize:
         acc *= _get_lhs_scale_tile(acc.dtype)
+      if cfgs.has_out_scale:
+        acc *= _get_out_scale_tile(acc.dtype, target_width=acc.shape[1])
       if cfgs.rhs_cfgs.has_bias:
         tiled_rhs_bias = tiled_rhs_ref.get_bias()
         acc += tiled_rhs_bias.astype(acc.dtype)
@@ -1896,6 +2008,7 @@ def kernel_main(
     # In
     lhs_ref: LhsRef[jax.Array] | FusedLhsRef[jax.Array],
     rhs_ref: WeightsRef | PrologueWeightsRef[jax.Array],
+    out_scale_ref: jax.Array | None,
     out_fusion_input_refs: OutFusionInputRefs,
     # Out
     out_ref: jax.Array | FusedOutRefs[jax.Array],  # [size_m, size_n]
@@ -1930,6 +2043,7 @@ def kernel_main(
     group_offset_ref: Reference to the group offset.
     lhs_ref: Reference to the lhs (or prologue-fused lhs refs).
     rhs_ref: Reference to the rhs (or prologue-fused rhs refs).
+    out_scale_ref: Optional reference to the post-matmul `out_scale` HBM array.
     out_fusion_input_refs: References to HBM arrays closed over by the output
       fusion, or `()` when unfused.
     out_ref: Reference to the out.
@@ -1973,8 +2087,8 @@ def kernel_main(
         )
     ]
 
-  (lhs_spec, rhs_spec, partial_sum_spec), out_spec = generate_block_specs(
-      metadata_ref, cfgs, num_gm=num_gm
+  (lhs_spec, rhs_spec, partial_sum_spec, out_scale_spec), out_spec = (
+      generate_block_specs(metadata_ref, cfgs, num_gm=num_gm)
   )
   if spec_transform_fn is not None:
     (
@@ -2016,6 +2130,13 @@ def kernel_main(
         scale=lhs_in.scale.reshape(
             -1, cfgs.dims.size_lhs_sublane, lhs_in.scale.shape[-1]
         ),
+    )
+
+  out_scale_in = out_scale_ref
+  if cfgs.is_row_out_scale:
+    assert out_scale_in is not None
+    out_scale_in = out_scale_in.reshape(
+        -1, cfgs.dims.size_lhs_sublane, out_scale_in.shape[-1]
     )
 
   if cfgs.fuse_act is not None:
@@ -2066,7 +2187,13 @@ def kernel_main(
           out_fn=pulled_out_fn,
       ),
       grid=(num_n, num_gm, num_k),
-      in_specs=(lhs_spec, rhs_spec, partial_sum_spec, out_fusion_input_specs),
+      in_specs=(
+          lhs_spec,
+          rhs_spec,
+          partial_sum_spec,
+          out_scale_spec,
+          out_fusion_input_specs,
+      ),
       out_specs=out_spec,
       core_axis_name=core_axis_name,
       dimension_semantics=dimension_semantics,
@@ -2085,6 +2212,7 @@ def kernel_main(
       lhs_in,
       rhs_ref,
       partial_sum_in,
+      out_scale_in,
       out_fusion_input_refs,
       out_in,
       scratches=scratches,
@@ -2113,6 +2241,7 @@ def calculate_tiling_from_request(req: TilingRequest) -> TileSizes:
       req.is_out_fused,
       req.rhs_dequant_dtype,
       req.contract_scale_mode,
+      req.has_row_out_scale,
   )
 
 
@@ -2126,6 +2255,7 @@ def calculate_tiling(
     is_out_fused: bool = False,
     rhs_dequant_dtype: jnp.dtype | None = None,
     contract_scale_mode: ContractScaleMode = ContractScaleMode.NONE,
+    has_row_out_scale: bool = False,
 ) -> TileSizes:
   """Calculate optimal tile sizes for GMM kernel."""
   is_rhs_contract_dequant = (
@@ -2257,6 +2387,8 @@ def calculate_tiling(
     # epilogue side inputs) when estimating output VMEM.
     out_dtype_bytes = jax.dtypes.itemsize_bits(lhs_cfgs.dtype) // 8
     out_vmem = 2 * tm * tn * out_dtype_bytes
+    if has_row_out_scale:
+      out_vmem += 2 * tm * num_lanes * 4
     partial_sum_vmem = 2 * tm * tn * out_dtype_bytes if has_partial_sum else 0
 
     return lhs_vmem + rhs_vmem + acc_vmem + out_vmem + partial_sum_vmem
@@ -2428,6 +2560,7 @@ def validate_inputs(
     lhs_quant_dtype: jnp.dtype | None = None,
     packing_factor: int = 1,
     out_dtype: jnp.dtype | None = None,
+    out_scale: jax.Array | None = None,
 ) -> Dimensions:
   """Validates the inputs for the GMM kernel."""
 
@@ -2486,7 +2619,9 @@ def validate_inputs(
     assert size_k % num_quant_blocks == 0
 
   if lhs_scale is not None:
-    _validate_lhs_scale_shape(lhs_scale, size_m)
+    _validate_row_or_scalar_scale_shape(lhs_scale, size_m, "lhs_scale")
+  if out_scale is not None:
+    _validate_row_or_scalar_scale_shape(out_scale, size_m, "out_scale")
 
   assert group_offset.shape == (1,)
 
@@ -2552,6 +2687,8 @@ def get_cost_estimate(cfgs: GmmConfigs):
     rhs_bytes += dims.size_group * dims.size_n * fp32_bytes
 
   out_bytes = dims.size_m * cfgs.out_size_n * cfgs.out_dtype.itemsize
+  if cfgs.has_out_scale and cfgs.is_row_out_scale:
+    out_bytes += dims.size_m * fp32_bytes
 
   total_bytes = lhs_bytes + rhs_bytes + out_bytes
 
@@ -2583,6 +2720,8 @@ def get_scope_name(cfgs: GmmConfigs) -> str:
     scope_name += "-lf32s"
   if cfgs.lhs_hoist_quant:
     scope_name += "-lhoist"
+  if cfgs.has_out_scale:
+    scope_name += "-os"
   if cfgs.dequant_rhs_in_vmem:
     scope_name += "-rhs_vmem_dq"
   if cfgs.contract_scale_mode is ContractScaleMode.RHS_DEQUANT:
@@ -2616,6 +2755,7 @@ def make_gmm_configs(
     lhs_quant_block_size: int | None = None,
     lhs_f32_scale: bool = False,
     lhs_hoist_quant: bool = False,
+    out_scale: jax.Array | None = None,
     dequant_rhs_in_vmem: bool = False,
     rhs_contract_scale: jax.Array | None = None,
     rhs_dequant_dtype: jax.typing.DTypeLike | None = None,
@@ -2646,6 +2786,7 @@ def make_gmm_configs(
       lhs_quant_dtype=lhs_quant_dtype,
       packing_factor=packing_factor,
       out_dtype=out_dtype,
+      out_scale=out_scale,
   )
 
   is_fp8_rhs = (
@@ -2744,6 +2885,8 @@ def make_gmm_configs(
     )
   has_lhs_scale = lhs_scale is not None
   is_row_lhs_scale = lhs_scale is not None and lhs_scale.shape != (1, 1)
+  has_out_scale = out_scale is not None
+  is_row_out_scale = out_scale is not None and out_scale.shape != (1, 1)
   if lhs_quant_block_size is None:
     resolved_lhs_qbs = _DEFAULT_LHS_QUANT_BLOCK_SIZE
   elif lhs_quant_block_size == 0:
@@ -2869,6 +3012,7 @@ def make_gmm_configs(
             is_out_fused=is_out_fused,
             rhs_dequant_dtype=resolved_rhs_dequant_dtype,
             contract_scale_mode=contract_scale_mode,
+            has_row_out_scale=is_row_out_scale,
         )
     )
 
@@ -2938,6 +3082,8 @@ def make_gmm_configs(
       dequant_rhs_in_vmem=bool(dequant_rhs_in_vmem),
       contract_scale_mode=contract_scale_mode,
       rhs_dequant_dtype=resolved_rhs_dequant_dtype,
+      has_out_scale=has_out_scale,
+      is_row_out_scale=is_row_out_scale,
   )
 
 
@@ -2962,6 +3108,8 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         ret["rhs_contract_dequant"] = True
       continue
     if key == "rhs_dequant_dtype" and cfgs.rhs_dequant_dtype is None:
+      continue
+    if key in ("has_out_scale", "is_row_out_scale") and not val:
       continue
     if key in ("lhs_cfgs.is_row_scale", "rhs_cfgs.is_row_scale") and not val:
       continue
@@ -3020,6 +3168,7 @@ def gmm_v2(
     lhs_quant_block_size: int | None = None,
     lhs_f32_scale: bool = False,
     lhs_hoist_quant: bool = False,
+    out_scale: jax.Array | None = None,  # [1, 1] or [size_m, 1]
     dequant_rhs_in_vmem: bool = False,
     rhs_contract_scale: jax.Array | None = None,  # [size_group, 1, size_k]
     rhs_dequant_dtype: jax.typing.DTypeLike | None = None,
@@ -3071,6 +3220,11 @@ def gmm_v2(
       enabled for LHS-side `rhs_contract_scale` with online `lhs` quantization.
     lhs_hoist_quant: If True, quantize each lhs K block once per tile outside
       the N strip loop.
+    out_scale: Optional per-tensor `[1, 1]` or per-row (`[size_m]` or
+      `[size_m, 1]`) post-matmul scale applied to the accumulator
+      `(lhs @ rhs) * out_scale` before `rhs_bias`, `partial_sum`, `fuse_act`,
+      and fused epilogues. Orthogonal to `lhs_scale`, dynamic online `lhs`
+      quantization, and `rhs_contract_scale`.
     dequant_rhs_in_vmem: If True, stream quantized `rhs` and `rhs_scale` into
       VMEM and dequantize to `rhs_dequant_dtype` (default `lhs.dtype`) before
       performing an unquantized MXU matmul. The MXU sees exactly the weights of
@@ -3111,12 +3265,6 @@ def gmm_v2(
   size_m = lhs.shape[0]
   tpu_info = pltpu.get_tpu_info()
   num_lanes = tpu_info.num_lanes
-  is_row_lhs_scale = (
-      lhs_scale is not None
-      and lhs_scale.ndim >= 1
-      and lhs_scale.shape[0] > 0
-      and lhs_scale.shape != (1, 1)
-  )
 
   size_lhs_sublane = _get_lhs_sublane_size(lhs.dtype, size_m)
   padded_size_m = align_to(size_m, size_lhs_sublane) if size_m > 0 else size_m
@@ -3128,17 +3276,12 @@ def gmm_v2(
           f"Fused lhs/out in gmm_v2 requires size_m ({size_m}) to be aligned"
           f" to size_lhs_sublane ({size_lhs_sublane})."
       )
-    lhs = jnp.pad(lhs, ((0, padded_size_m - size_m), (0, 0)))
+    pad_rows = padded_size_m - size_m
+    lhs = jnp.pad(lhs, ((0, pad_rows), (0, 0)))
     if partial_sum is not None:
-      partial_sum = jnp.pad(
-          partial_sum, ((0, padded_size_m - size_m), (0, 0))
-      )
-    if is_row_lhs_scale:
-      assert lhs_scale is not None
-      scale_pad = ((0, padded_size_m - size_m),) + ((0, 0),) * (
-          lhs_scale.ndim - 1
-      )
-      lhs_scale = jnp.pad(lhs_scale, scale_pad, constant_values=1.0)
+      partial_sum = jnp.pad(partial_sum, ((0, pad_rows), (0, 0)))
+    lhs_scale = _pad_row_scale(lhs_scale, pad_rows)
+    out_scale = _pad_row_scale(out_scale, pad_rows)
 
   group_offset = normalize_group_offset(group_offset)
 
@@ -3168,6 +3311,7 @@ def gmm_v2(
       lhs_quant_block_size=lhs_quant_block_size,
       lhs_f32_scale=lhs_f32_scale,
       lhs_hoist_quant=lhs_hoist_quant,
+      out_scale=out_scale,
       dequant_rhs_in_vmem=dequant_rhs_in_vmem,
       rhs_contract_scale=rhs_contract_scale,
       rhs_dequant_dtype=rhs_dequant_dtype,
@@ -3176,15 +3320,20 @@ def gmm_v2(
   tiles = cfgs.tiles
 
   # Prepare block specs.
-  if cfgs.lhs_cfgs.has_scale:
-    assert lhs_scale is not None
-    lhs_scale = lhs_scale.astype(jnp.float32)
-    if cfgs.lhs_cfgs.is_row_scale:
-      lhs_scale = jnp.broadcast_to(
-          lhs_scale.reshape(dims.size_m, -1), (dims.size_m, num_lanes)
-      )
-  else:
-    lhs_scale = None
+  lhs_scale = _prepare_row_or_scalar_scale(
+      lhs_scale,
+      has_scale=cfgs.lhs_cfgs.has_scale,
+      is_row_scale=cfgs.lhs_cfgs.is_row_scale,
+      size_m=dims.size_m,
+      num_lanes=num_lanes,
+  )
+  out_scale = _prepare_row_or_scalar_scale(
+      out_scale,
+      has_scale=cfgs.has_out_scale,
+      is_row_scale=cfgs.is_row_out_scale,
+      size_m=dims.size_m,
+      num_lanes=num_lanes,
+  )
 
   if cfgs.contract_scale_mode is not ContractScaleMode.NONE:
     assert rhs_contract_scale is not None and rhs_scale is None
@@ -3325,6 +3474,7 @@ def gmm_v2(
             in_specs=[
                 jax.tree.map(lambda _: hbm_spec, lhs_in),
                 jax.tree.map(lambda _: hbm_spec, rhs_weights),
+                jax.tree.map(lambda _: hbm_spec, out_scale),
                 jax.tree.map(lambda _: hbm_spec, out_fusion_input_values),
             ],
             out_specs=jax.tree.map(lambda _: hbm_spec, out_init),
@@ -3343,6 +3493,7 @@ def gmm_v2(
         group_offset,
         lhs_in,
         rhs_weights,
+        out_scale,
         out_fusion_input_values,
     )
     # When output is fused, the epilogue already ran inside the kernel on
@@ -3376,6 +3527,7 @@ def gmm_v2(
         group_offset,
         lhs_in,
         rhs_weights,
+        out_scale,
         out_fusion_input_values,
     )
   else:
@@ -3388,6 +3540,7 @@ def gmm_v2(
         group_offset,
         lhs_in,
         rhs_weights,
+        out_scale,
         out_fusion_input_values,
         out_ref,
     )
