@@ -409,7 +409,7 @@ class MoEAotUnitTest(parameterized.TestCase):
           intermediate=4096,
           remote_scatter=True,
           gmm_plan=gmm_plan_lib.RoutingGmmPlan(
-              tile_m=256, vmem_limit_bytes=16 * 1024 * 1024
+              tile_m=256, vmem_limit_bytes=18 * 1024 * 1024
           ),
           min_scale_blocks=2,
       ),

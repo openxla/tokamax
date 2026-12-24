@@ -269,15 +269,26 @@ def _scale_before_matmul(
     The product of shape (tile_m, tile_n) in `cfg.acc_dtype`.
   """
   assert cfg.dynamic_quant is None
+  mxu_size = cfg.tpu_info.mxu_column_size
   tile_k, tile_n = w.shape
   num_w_blocks = w_scale.shape[0]
   assert tile_k % num_w_blocks == 0, f"{num_w_blocks=} must divide {tile_k=}."
-  w_q_block_size = tile_k // num_w_blocks
-  w = w.astype(cfg.matmul_dtype).reshape(num_w_blocks, w_q_block_size, tile_n)
-  w = (w * w_scale.astype(cfg.matmul_dtype)).reshape(tile_k, tile_n)
-  return jnp.matmul(x, w, preferred_element_type=jnp.float32).astype(
-      cfg.acc_dtype
-  )
+  list_acc = []
+  # Tile along N dimension to minimize register spill.
+  for start_n in range(0, tile_n, mxu_size):
+    end_n = min(tile_n, start_n + mxu_size)
+    slice_n = end_n - start_n
+
+    w_q_slice_n = w[:, start_n:end_n].astype(cfg.matmul_dtype)
+    w_q_slice_n = w_q_slice_n.reshape(num_w_blocks, -1, slice_n)
+
+    scale_slice_n = w_scale[:, :, start_n:end_n].astype(cfg.matmul_dtype)
+    w_slice_n = (w_q_slice_n * scale_slice_n).reshape(tile_k, slice_n)
+    acc_slice_n = jnp.matmul(
+        x, w_slice_n, preferred_element_type=jnp.float32
+    ).astype(cfg.acc_dtype)
+    list_acc.append(acc_slice_n)
+  return jnp.concat(list_acc, axis=1)
 
 
 def matmul(

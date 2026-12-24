@@ -255,19 +255,5 @@ def split_along_lane(
     num_chunks = (broadcast_size + lanesize - 1) // lanesize
     return [jnp.concatenate([chunk] * num_chunks, axis=1)[:, :broadcast_size]]
 
-  uint_dtype = get_uint_dtype(vreg.dtype.itemsize)
-  lane_iota = jax.lax.broadcasted_iota(uint_dtype, (rows, lanesize), 1)
-  zero = jnp.zeros((), dtype=vreg.dtype)
-  chunks = jnp.split(vreg, cols // lanesize, axis=-1)
-  splits = [
-      jnp.sum(
-          jnp.where(lane_iota == (b % lanesize), chunks[b // lanesize], zero),
-          axis=1,
-          keepdims=True,
-      )
-      for b in range(num_split)
-  ]
-  if broadcast_size == 1:
-    return splits
+  splits = jnp.split(vreg, cols, axis=1)[:num_split]
   return [jnp.broadcast_to(s, (rows, broadcast_size)) for s in splits]
-

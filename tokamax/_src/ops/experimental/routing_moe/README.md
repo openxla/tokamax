@@ -77,7 +77,8 @@ routing_moe/
 │   ├── metadata.py: Per-step metadata for pipeline and memory modules.
 │   ├── pipeline.py: Main orchestrator for stateful DMA and stateless compute.
 │   ├── plan.py: Tunable execution parameters with no impact on outputs.
-│   └── spec.py: Validated problem specification of the routing GMM kernel.
+│   ├── spec.py: Validated problem specification of the routing GMM kernel.
+│   └── sram_estimate.py: Static VMEM and SMEM footprint estimators.
 ├── layer/
 │   ├── config.py: Compile-time static configuration object for the MoE layer.
 │   ├── modular.py: Modular MoE entry point for pre-computed top-k routing.

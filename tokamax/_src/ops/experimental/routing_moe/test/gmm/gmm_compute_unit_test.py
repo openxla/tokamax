@@ -147,6 +147,27 @@ class MatmulTest(parameterized.TestCase):
         atol=5e-2,
     )
 
+  def test_weight_only_scale_before_partial_mxu_strip(self):
+    kx, kw = jax.random.split(jax.random.key(2), 2)
+    tile_n = 384  # One full 256-column strip plus one 128-column tail on 7x.
+    x = jax.random.normal(kx, (_TILE_M, _TILE_K), jnp.bfloat16)
+    w = jax.random.normal(kw, (_TILE_K, tile_n), jnp.float32) / _TILE_K**0.5
+    w_q, w_scale = _quantize_w(w, jnp.float8_e4m3fn, 128)
+    cfg = _compute_config(
+        config.MatmulMode.WEIGHT_ONLY_SCALE_BEFORE,
+        jnp.bfloat16,
+        jnp.float8_e4m3fn,
+    )
+
+    actual = compute.matmul(cfg, x, w_q, w_scale, None)
+
+    helper_assert.assert_close(
+        actual.astype(jnp.float32),
+        _reference(x, w_q, w_scale, None),
+        rtol=5e-2,
+        atol=5e-2,
+    )
+
   @parameterized.product(
       w_dtype=[jnp.float8_e4m3fn, jnp.int8],
       w_q_block_size=[128, 512, 1024],

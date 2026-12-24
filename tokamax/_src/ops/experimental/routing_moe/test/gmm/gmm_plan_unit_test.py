@@ -508,9 +508,10 @@ class TileMTest(parameterized.TestCase):
 
   def test_forced_fusion_steps_tile_m_down_to_fit_vmem(self):
     # At 16,384 tokens, unquantized bf16 fused weights need tile_m stepped down
-    # under a 32 MiB budget when fusion is forced, while default plan unfuses.
+    # under a 30 MiB budget (tile_m=256 is 31.88 MiB, tile_m=128 is 27.19 MiB)
+    # when fusion is forced, while default plan unfuses.
     tight_budget = dict(
-        vmem_limit_bytes=32 * 1024 * 1024, vmem_usage_fraction=1.0
+        vmem_limit_bytes=30 * 1024 * 1024, vmem_usage_fraction=1.0
     )
     default_plan = _resolve(
         16384,
@@ -938,10 +939,10 @@ class QuantStashPlanTest(parameterized.TestCase):
     fmt = out_format_lib.ActivationFormat(
         dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
     )
-    # 13.5 MB fits tile_m=256 with 2 bf16 stash buffers (13,377,536 bytes), but
-    # overflows to tile_m=128 with 3 buffers or f32 stash dtype. 512 tokens with
-    # 16 experts give 320 expected rows per group so target >= 256.
-    single_budget = dict(vmem_limit_bytes=13_500_000, vmem_usage_fraction=1.0)
+    # 13.8 MB fits tile_m=256 with 2 bf16 stash buffers (13,639,680 bytes), but
+    # overflows to tile_m=128 with 3 buffers (14,557,184) or f32 stash dtype
+    # (15,212,544). 512 tokens with 16 experts give 320 expected rows per group.
+    single_budget = dict(vmem_limit_bytes=13_800_000, vmem_usage_fraction=1.0)
     default_single = _resolve(
         512,
         gmm_plan.RoutingGmmPlan(**single_budget),
@@ -959,9 +960,10 @@ class QuantStashPlanTest(parameterized.TestCase):
     self.assertEqual(default_single.tile_m, 256)
     self.assertEqual(larger_stash_single.tile_m, 128)
 
-    # 13.55 MB fits fused up/down with 2 bf16 stash buffers (13,459,456 bytes),
-    # but unfuses with 3 buffers or f32 stash dtype. 32 tokens give tile_m=32.
-    fused_budget = dict(vmem_limit_bytes=13_550_000, vmem_usage_fraction=1.0)
+    # 13.4 MB fits fused up/down with 2 bf16 stash buffers (13,287,424 bytes),
+    # but unfuses with 3 buffers (13,500,416) or f32 stash dtype (13,680,640).
+    # 32 tokens give tile_m=32.
+    fused_budget = dict(vmem_limit_bytes=13_400_000, vmem_usage_fraction=1.0)
     default_two_stage = _resolve(
         32,
         gmm_plan.RoutingGmmPlan(**fused_budget),
@@ -1741,15 +1743,80 @@ class VmemEstimateTest(parameterized.TestCase):
           tpu_info=_tpu_info(),
       )
 
-    # 128-wide blocks are below the MXU width, so the estimate adds a bf16
-    # copy of the dequantized w tile on top of the extra scale rows.
+    # 128-wide blocks are below the MXU width, so `w` is dequantized per
+    # `mxu_column_size` strip inside the matmul loop. Only the extra f32 scale
+    # rows count toward VMEM because dequantized weights do not spill across N.
     gmm_spec = _make_spec(8)
-    size_k, size_n = gmm_spec.size_k, gmm_spec.size_out_n
-    bytes_per_f32, bytes_per_bf16 = 4, 2
+    size_n = gmm_spec.size_out_n
+    bytes_per_f32 = 4
     self.assertEqual(
         estimate(20) - estimate(1),
-        num_w_buffers * 19 * size_n * bytes_per_f32
-        + size_k * size_n * bytes_per_bf16,
+        num_w_buffers * 19 * size_n * bytes_per_f32,
+    )
+
+  @parameterized.parameters(False, True)
+  def test_vmem_estimate_caps_acc_to_mxu_width(self, quantized: bool):
+    tpu_info = _tpu_info()
+    gmm_spec = _make_spec(8, quantized=quantized, size_n=1024)
+    tile_m = 128
+    matmul_dtype = jnp.float8_e4m3fn if quantized else jnp.bfloat16
+
+    def estimate(acc_dtype: jax.typing.DTypeLike) -> int:
+      return gmm_plan._vmem_estimate(
+          x=gmm_spec.x,
+          w=gmm_spec.w,
+          matmul_dtype=jnp.dtype(matmul_dtype),
+          acc_dtype=jnp.dtype(acc_dtype),
+          out_dtype=jnp.dtype(jnp.bfloat16),
+          tile_m=tile_m,
+          tile_k=gmm_spec.size_k,
+          tile_n=gmm_spec.size_out_n,
+          num_xo_buffers=2,
+          num_w_buffers=2,
+          tpu_info=tpu_info,
+      )
+
+    # Widening acc_dtype from bf16 to f32 grows only one mxu_column_size strip.
+    self.assertEqual(
+        estimate(jnp.float32) - estimate(jnp.bfloat16),
+        tile_m * tpu_info.mxu_column_size * 2,
+    )
+
+  def test_vmem_estimate_prequantized_x_scale_spills(self):
+    tpu_info = _tpu_info()
+    tile_m, tile_k, tile_n = 128, 2048, 1024
+    acc_dtype = jnp.dtype(jnp.bfloat16)
+    w = _make_spec(8, size_k=tile_k, size_n=tile_n).w
+
+    def estimate(x_block_size: int) -> int:
+      x = spec.ActivationSpec(
+          row_size=8,
+          col_size=tile_k,
+          dtype=jnp.dtype(jnp.float8_e4m3fn),
+          quant=spec.SubchannelQuantSpec(
+              block_size=x_block_size,
+              is_replicated_scale=False,
+              scale_dtype=jnp.dtype(jnp.float32),
+          ),
+      )
+      return gmm_plan._vmem_estimate(
+          x=x,
+          w=w,
+          matmul_dtype=jnp.dtype(jnp.float8_e4m3fn),
+          acc_dtype=acc_dtype,
+          out_dtype=jnp.dtype(jnp.bfloat16),
+          tile_m=tile_m,
+          tile_k=tile_k,
+          tile_n=tile_n,
+          num_xo_buffers=2,
+          num_w_buffers=2,
+          tpu_info=tpu_info,
+      )
+
+    extra_blocks = tile_k // 256 - tile_k // 512
+    self.assertEqual(
+        estimate(256) - estimate(512),
+        extra_blocks * tile_m * tpu_info.num_lanes * acc_dtype.itemsize,
     )
 
   def test_vmem_estimate_prequantized_x_skips_w_dequant(self):
@@ -2207,7 +2274,7 @@ class BufferingAndLookaheadTest(parameterized.TestCase):
         tpu_info=tpu_8i,
         remote_scatter=True,
     )
-    self.assertEqual(max_bf16.num_xo_buffers, 7)
+    self.assertEqual(max_bf16.num_xo_buffers, 8)
     self.assertEqual(max_bf16.tile_m, max_bf16_base.tile_m)
     self.assertEqual(max_bf16.tile_k2, max_bf16_base.tile_k2)
     self.assertEqual(max_bf16.num_w_buffers, max_bf16_base.num_w_buffers)

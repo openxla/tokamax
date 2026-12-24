@@ -426,6 +426,7 @@ SHARDS: ShardMap = {
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_memory_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_metadata_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_plan_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_sram_estimate_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_spec_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/gmm/gmm_unit_test.py',
             'tokamax/_src/ops/experimental/routing_moe/test/helper/helper_assert_unit_test.py',

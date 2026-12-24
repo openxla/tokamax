@@ -21,26 +21,31 @@ decisions already resolved in cold code.
 
 import ast
 import collections
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import dataclasses
 import enum
-import pathlib
+import textwrap
 import typing
+from typing import Any
 
 from absl.testing import absltest
 from absl.testing import parameterized
 from tokamax._src.ops.experimental.routing_moe.test.ast import ast_test_lib
+from tokamax._src.ops.experimental.routing_moe.test.ast import control_flow_policy
 
 type _Violation = tuple[int, str, str, str]  # (lineno, qualname, cat, line)
 type _RatchetKey = tuple[str, str, str]  # (rel_path, qualname, category)
 type _FullViolation = tuple[str, int, str, str, str]
+type _SymbolKey = tuple[str, str]  # (rel_path, qualname)
+type _EntryKey = tuple[str, str, str | None]  # (rel_path, name, attr)
+type _ModuleImports = dict[str, tuple[str, str | None]]
 
-_COLD_BASENAMES = frozenset({"plan.py", "spec.py"})
+_ROUTING_MOE_PREFIX = "tokamax._src.ops.experimental.routing_moe."
 _TRIVIAL_LITERALS = frozenset({0, 1})
 
 
 class _Category(enum.StrEnum):
-  """All control-flow and config-literal violation categories."""
+  """All hot-path control-flow violation categories."""
 
   IF_COMPARE = "if_compare"
   IF_COMPARE_VAR = "if_compare_var"
@@ -61,9 +66,7 @@ class _Category(enum.StrEnum):
   PYTHON_WHILE = "python_while"
   COMP_IF = "comp_if"
   TRY_EXCEPT = "try_except"
-  CONFIG_COMPARE_LITERAL = "config_compare_literal"
-  CONFIG_MATCH_LITERAL = "config_match_literal"
-  CONFIG_MINMAX_LITERAL = "config_minmax_literal"
+  COLD_METHOD_CALL = "cold_method_call"
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -98,8 +101,9 @@ Hot-path control-flow violations. Who owns this decision?
   - Invalid input or unsupported case -> __post_init__ / _validate_* (cold)"""
 
 _HOT_FOOTER = """\
-Do not raise _HOT_BASELINE for new code (only lower or remove legacy entries).
-Genuine XLA/HW workarounds require an inline comment and review."""
+Circumventing this check is forbidden. Raising HOT_BASELINE or extending
+COLD_ENTRIES in test/ast/control_flow_policy.py requires an inline rationale
+and reviewer approval. If none of the fixes above apply, consult a reviewer."""
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -108,7 +112,6 @@ class _HelpCard:
 
   why: str
   fix: tuple[str, ...]
-  avoid: tuple[str, ...]
 
 
 _HELP_COMPARE = _HelpCard(
@@ -119,10 +122,6 @@ _HELP_COMPARE = _HelpCard(
         "Enum check (`mode == Mode.A`): use an exhaustive `match`.",
         "Runtime (`k == 0`): `lax.cond`, `jnp.where`, or `jnp.logical_*`.",
     ),
-    avoid=(
-        "Moving a tuning threshold into `config.py` or `common/`.",
-        "Wrapping a static decision in `jnp.where` or a local helper.",
-    ),
 )
 
 _HELP_ASSIGN_LITERAL = _HelpCard(
@@ -130,10 +129,6 @@ _HELP_ASSIGN_LITERAL = _HelpCard(
     fix=(
         "Tuning threshold (`tile_m >= 64`): add a field in `plan.py`.",
         "Fixed HW constant: put it on `Config` or `tpu_info`.",
-    ),
-    avoid=(
-        "Copying the threshold into `config.py` or `common/`.",
-        "Obfuscating it (e.g. `8 * 8`) or returning it from a local helper.",
     ),
 )
 
@@ -145,10 +140,6 @@ _HELP_CALL = _HelpCard(
         "`isinstance(x, ...)`: use exhaustive `match` + `assert_never`.",
         "Dtype or HW check: precompute a `bool` in `config.py` or `plan.py`.",
     ),
-    avoid=(
-        "Wrapping a check in a local helper (e.g. `if _should_delay(cfg):`).",
-        "Moving the decision into `common/`.",
-    ),
 )
 
 _HELP_MATCH_EXHAUSTIVE = _HelpCard(
@@ -157,7 +148,6 @@ _HELP_MATCH_EXHAUSTIVE = _HelpCard(
         "Handle every variant and end with `case _: typing.assert_never(x)`.",
         "Tuple match `(a, b)`: end with `case _: raise NotImplementedError`.",
     ),
-    avoid=("`case _: pass` or `case _: return default`.",),
 )
 
 _HELP_MATCH_PATTERN = _HelpCard(
@@ -166,18 +156,16 @@ _HELP_MATCH_PATTERN = _HelpCard(
         'Replace `"silu"` or `2` with an `Enum`/`StrEnum` or dataclass.',
         "Map external strings once in `spec.py`, `plan.py`, or `config.py`.",
     ),
-    avoid=('Switching to `if s == "silu":` chains.',),
 )
 
 _HELP_IF_RAISE = _HelpCard(
     why="Input validation belongs at the cold boundary, not inside hot code.",
     fix=(
         "Move to `__post_init__` or `_validate_*` in `spec`/`plan`/`config`.",
-        "Reserve `assert` for unreachable internal invariants.",
-    ),
-    avoid=(
-        "Turning a `ValueError` into `assert` (stripped by `python -O`).",
-        "Silently clamping an invalid input.",
+        (
+            "Reserve `assert` for unreachable internal invariants, not caller"
+            " validation."
+        ),
     ),
 )
 
@@ -187,7 +175,6 @@ _HELP_MINMAX = _HelpCard(
         "Clamp in `Resolved*Plan.create`, or reject in `_validate_*`.",
         "Keep only variable clamps (`min(start + block, n)`) or `{0, 1}`.",
     ),
-    avoid=("Silently capping `cfg.plan.*` inside hot code.",),
 )
 
 _HELP_WHILE = _HelpCard(
@@ -197,10 +184,6 @@ _HELP_WHILE = _HelpCard(
         "Runtime loop: use `lax.while_loop`.",
         "Static unroll: use `for _ in range(...)` with a fixed bound.",
     ),
-    avoid=(
-        "Keeping a `while` search or flag loop in hot code.",
-        "Moving a `while` heuristic into `config.py` or `common/`.",
-    ),
 )
 
 _HELP_COMP_IF = _HelpCard(
@@ -209,7 +192,6 @@ _HELP_COMP_IF = _HelpCard(
         "Build the filtered tuple once in `config.py`.",
         "Branch on a `cfg.<bool>` inside a plain loop.",
     ),
-    avoid=("Replacing with `filter(...)` in hot code.",),
 )
 
 _HELP_TRY_EXCEPT = _HelpCard(
@@ -220,7 +202,6 @@ _HELP_TRY_EXCEPT = _HelpCard(
             " `config.py`."
         ),
     ),
-    avoid=("Catching an exception to pick a fallback path inside a kernel.",),
 )
 
 _HELP_OTHER = _HelpCard(
@@ -232,17 +213,17 @@ _HELP_OTHER = _HelpCard(
         "Runtime condition: use `lax.cond`, `jnp.where`, or `jnp.logical_*`.",
         "Literal (`if True:` / `if False:`): delete the dead branch.",
     ),
-    avoid=("Assigning `n % 2` or `flags[i]` to a local just to pass `if`.",),
 )
 
-_HELP_CONFIG_LITERAL = _HelpCard(
-    why="`config.py` holds structural facts (`{0, 1}`), not tuning thresholds.",
-    fix=(
-        "Tuning threshold: add a field to `*Plan` and resolve in `plan.py`.",
-        "Validation check: move into `__post_init__` or `_validate_*`.",
-        "HW property: read from `tpu_info` instead of hardcoding.",
+_HELP_COLD_METHOD_CALL = _HelpCard(
+    why=(
+        "Calling a parameterized method on a cold class runs a decision on"
+        " hot-path arguments after construction."
     ),
-    avoid=("Moving a tuning threshold into `config.py` or `common/`.",),
+    fix=(
+        "Compute the value once in `plan.py` or `config.py` and store a field.",
+        "Expose a zero-argument `@property` if it depends only on `self`.",
+    ),
 )
 
 _HELP_GROUPS: tuple[tuple[tuple[_Category, ...], _HelpCard], ...] = (
@@ -270,121 +251,8 @@ _HELP_GROUPS: tuple[tuple[tuple[_Category, ...], _HelpCard], ...] = (
     ((_Category.COMP_IF,), _HELP_COMP_IF),
     ((_Category.TRY_EXCEPT,), _HELP_TRY_EXCEPT),
     ((_Category.IF_OTHER, _Category.MATCH_GUARD_OTHER), _HELP_OTHER),
-    (
-        (
-            _Category.CONFIG_COMPARE_LITERAL,
-            _Category.CONFIG_MATCH_LITERAL,
-            _Category.CONFIG_MINMAX_LITERAL,
-        ),
-        _HELP_CONFIG_LITERAL,
-    ),
+    ((_Category.COLD_METHOD_CALL,), _HELP_COLD_METHOD_CALL),
 )
-
-
-# Two-way ratchet keyed by `(rel_path, qualname, category)` so counts survive
-# line-number shifts while preventing regressions in one function from hiding
-# behind fixes in another. Lower or remove entries as violations are fixed.
-_HOT_BASELINE: Mapping[_RatchetKey, int] = {
-    # Simple: lift structural, dtype, or capability checks to config or assert.
-    ("collective/kernel.py", "collect_inputs", "if_compare"): 1,
-    ("combine/kernel.py", "_unpack_quant_scale", "if_compare"): 1,
-    ("combine/kernel.py", "_unpack_quantized_row", "if_compare"): 1,
-    ("combine/kernel.py", "output_reduce_unpack", "if_compare"): 1,
-    ("gmm/compute.py", "_quantized_block_matmul", "if_call"): 1,
-    ("gmm/compute.py", "_quantized_block_matmul", "if_compare"): 1,
-    ("gmm/compute.py", "_quantized_matmul", "if_call"): 1,
-    ("gmm/compute.py", "_quantized_matmul", "if_compare"): 1,
-    ("gmm/memory/sram_io.py", "PipelineAllocs.create", "if_compare"): 1,
-    ("gmm/memory/sram_io.py", "PipelineIndexMaps.scale_index", "if_compare"): 1,
-    (
-        "gmm/memory/sram_io.py",
-        "RemoteBranchlessBufferedRef.epilogue.send_remote_signal",
-        "if_compare",
-    ): 1,
-    ("gmm/metadata.py", "MetadataRef.resolve", "if_compare"): 1,
-    ("gmm/metadata.py", "_walk_all_groups", "if_compare"): 1,
-    ("gmm/metadata.py", "_walk_live_groups", "if_compare"): 1,
-    ("layer/modular.py", "_prepare_inputs", "if_call"): 1,
-    ("pack/kernel.py", "_input_pack_kernel.num_dma_rows", "if_compare"): 1,
-    ("pack/kernel.py", "_kernel_metadata.to_json", "if_call"): 2,
-    # Simple: replace binary enum checks with a config bool or exhaustive match.
-    ("gmm/compute.py", "matmul", "if_compare"): 1,
-    ("gmm/kernel.py", "routing_gmm", "if_compare_var"): 1,
-    ("gmm/memory/reg_io.py", "_upcast_subchannel_scale", "if_compare"): 1,
-    # Simple: end closed enum or union matches with `typing.assert_never`.
-    ("collective/kernel.py", "collect_inputs", "match_not_exhaustive"): 1,
-    ("gmm/compute.py", "matmul", "match_not_exhaustive"): 1,
-    ("gmm/memory/reg_io.py", "load_weight", "match_not_exhaustive"): 1,
-    ("gmm/memory/reg_io.py", "load_weight_bias", "match_not_exhaustive"): 1,
-    (
-        "gmm/memory/reg_io.py",
-        "load_weight_global_scale",
-        "match_not_exhaustive",
-    ): 1,
-    ("gmm/memory/reg_io.py", "load_weight_scale", "match_not_exhaustive"): 1,
-    (
-        "gmm/memory/sram_io.py",
-        "PipelineBlockSpecs.get_scale_spec",
-        "match_not_exhaustive",
-    ): 1,
-    ("layer/modular.py", "_routing_moe_local", "match_not_exhaustive"): 1,
-    # Planned: move `delay_copy_out` to plan.py and `k2` schedule to config.
-    (
-        "gmm/pipeline.py",
-        "_inner_pipeline.bucket_fn",
-        "assign_compare_literal",
-    ): 1,
-    (
-        "gmm/pipeline.py",
-        "_inner_pipeline.bucket_fn",
-        "match_guard_compare_var",
-    ): 2,
-    ("gmm/pipeline.py", "_inner_pipeline.bucket_fn", "match_not_exhaustive"): 1,
-    ("gmm/pipeline.py", "_inner_pipeline.bucket_fn", "match_pattern"): 3,
-    (
-        "gmm/pipeline.py",
-        "_inner_pipeline.bucket_fn.bucket_fn_first",
-        "bool_op_compare_var",
-    ): 1,
-    (
-        "gmm/pipeline.py",
-        "_inner_pipeline.bucket_fn.bucket_fn_last",
-        "bool_op_compare_var",
-    ): 1,
-    # Planned: replace stringly-typed activation and scoring dispatch.
-    ("gmm/compute.py", "apply_act_fn", "if_compare"): 1,
-    ("gmm/compute.py", "apply_act_fn", "match_guard_call"): 1,
-    ("gmm/compute.py", "apply_act_fn", "match_not_exhaustive"): 1,
-    ("gmm/compute.py", "apply_act_fn", "match_pattern"): 5,
-    ("layer/monolithic.py", "apply_scoring_fn", "match_not_exhaustive"): 1,
-    ("layer/monolithic.py", "apply_scoring_fn", "match_pattern"): 2,
-    # Planned: offload input validation raises into spec.py or config.py.
-    ("combine/kernel.py", "output_reduce_unpack", "if_raise"): 4,
-    ("gmm/compute.py", "matmul", "if_raise"): 2,
-    ("gmm/kernel.py", "routing_gmm", "if_raise"): 2,
-    (
-        "gmm/memory/sram_io.py",
-        "PipelineBlockSpecs.get_scale_spec",
-        "if_raise",
-    ): 1,
-    ("gmm/metadata.py", "_prepare_metadata_inputs", "if_raise"): 1,
-    ("layer/modular.py", "routing_moe", "if_raise"): 3,
-    ("pack/kernel.py", "input_pack", "if_raise"): 1,
-    # Planned: replace sign-encoded offset and `pl.pad_ref` pre-pad workaround.
-    ("gmm/memory/sram_io.py", "IndexBufferedRef.wait_in", "if_compare"): 1,
-    ("pack/kernel.py", "input_pack", "if_compare"): 1,
-    # Known external workarounds (XLA scalar HBM pin, strip-mine stride).
-    (
-        "collective/tc/async_allgather.py",
-        "all_gather_tensors",
-        "minmax_literal",
-    ): 1,
-    (
-        "gmm/pipeline.py",
-        "_deferred_stash_vmem_to_out_vmem._preprocess",
-        "if_compare",
-    ): 1,
-}
 
 
 def _numeric_literal(node: ast.AST) -> int | float | None:
@@ -537,8 +405,18 @@ class _HotControlFlowVisitor(ast.NodeVisitor):
   `case _: raise` for tuple subjects).
   """
 
-  def __init__(self, source: str) -> None:
+  def __init__(
+      self,
+      source: str,
+      *,
+      skip_qualnames: frozenset[str] = frozenset(),
+      param_cold_methods: Mapping[str, str | None] | None = None,
+  ) -> None:
     self._source = source
+    self._skip_qualnames = skip_qualnames
+    self._param_cold_methods: Mapping[str, str | None] = (
+        {} if param_cold_methods is None else param_cold_methods
+    )
     self._scope: list[str] = []
     # Tracks locals assigned from non-`None` comparisons so `flag = x >= 64`
     # cannot flow into `if`, `match` guards, or Python `not`/`and`/`or`.
@@ -652,11 +530,13 @@ class _HotControlFlowVisitor(ast.NodeVisitor):
     self._scope.pop()
 
   def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-    if not _is_validation_func(node):
+    qualname = ".".join((*self._scope, node.name))
+    if not _is_validation_func(node) and qualname not in self._skip_qualnames:
       self._visit_scoped(node.args, node.body, name=node.name)
 
   def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-    if not _is_validation_func(node):
+    qualname = ".".join((*self._scope, node.name))
+    if not _is_validation_func(node) and qualname not in self._skip_qualnames:
       self._visit_scoped(node.args, node.body, name=node.name)
 
   def visit_Lambda(self, node: ast.Lambda) -> None:
@@ -703,6 +583,13 @@ class _HotControlFlowVisitor(ast.NodeVisitor):
   def visit_Call(self, node: ast.Call) -> None:
     if _has_nontrivial_minmax_arg(node):
       self._add(node, _Category.MINMAX_LITERAL)
+    if (
+        isinstance(node.func, ast.Attribute)
+        and node.func.attr in self._param_cold_methods
+        and self._param_cold_methods[node.func.attr]
+        != ".".join(self._scope[:2])
+    ):
+      self._add(node, _Category.COLD_METHOD_CALL)
     self.generic_visit(node)
 
   def visit_UnaryOp(self, node: ast.UnaryOp) -> None:
@@ -745,60 +632,373 @@ class _HotControlFlowVisitor(ast.NodeVisitor):
   # pylint: enable=invalid-name
 
 
-def find_hot_violations(source: str) -> list[_Violation]:
-  """Returns sorted `(lineno, qualname, category, line)` for a hot module."""
-  visitor = _HotControlFlowVisitor(source)
-  visitor.visit(ast.parse(source))
+def find_hot_violations(
+    source: str,
+    *,
+    tree: ast.Module | None = None,
+    skip_qualnames: frozenset[str] = frozenset(),
+    param_cold_methods: Mapping[str, str | None] | None = None,
+) -> list[_Violation]:
+  """Returns sorted `(lineno, qualname, category, line)` for a module."""
+  visitor = _HotControlFlowVisitor(
+      source,
+      skip_qualnames=skip_qualnames,
+      param_cold_methods=param_cold_methods,
+  )
+  visitor.visit(ast.parse(source) if tree is None else tree)
   return sorted(visitor.violations)
 
 
-class _ConfigLiteralVisitor(ast.NodeVisitor):
-  """Rejects literals outside `{0, 1}` in non-validation `config.py` checks."""
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _CallGraph:
+  """Parsed definitions and static reverse caller/constructor edges."""
 
-  def __init__(self, source: str) -> None:
-    self._source = source
-    self.violations: list[tuple[int, str, str]] = []
-
-  def _add(self, node: ast.expr | ast.pattern, category: _Category) -> None:
-    line = ast_test_lib.first_source_line(
-        self._source, node, fallback=type(node).__name__
-    )
-    self.violations.append((node.lineno, category.value, line))
-
-  # pylint: disable=invalid-name  # Required by ast.NodeVisitor dispatch.
-  def visit_Assert(self, node: ast.Assert) -> None:
-    del node
-
-  def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-    if not _is_validation_func(node):
-      self.generic_visit(node)
-
-  def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-    if not _is_validation_func(node):
-      self.generic_visit(node)
-
-  def visit_Compare(self, node: ast.Compare) -> None:
-    if not _is_none_check(node) and _has_nontrivial_literal(node):
-      self._add(node, _Category.CONFIG_COMPARE_LITERAL)
-    self.generic_visit(node)
-
-  def visit_MatchValue(self, node: ast.MatchValue) -> None:
-    if _has_nontrivial_literal(node.value):
-      self._add(node, _Category.CONFIG_MATCH_LITERAL)
-
-  def visit_Call(self, node: ast.Call) -> None:
-    if _has_nontrivial_minmax_arg(node):
-      self._add(node, _Category.CONFIG_MINMAX_LITERAL)
-    self.generic_visit(node)
-
-  # pylint: enable=invalid-name
+  trees: dict[str, ast.Module]
+  functions: dict[_SymbolKey, ast.FunctionDef]
+  classes: dict[_SymbolKey, ast.ClassDef]
+  class_methods: dict[_SymbolKey, dict[str, ast.FunctionDef]]
+  method_owners: dict[str, set[_SymbolKey]]
+  fn_callers: dict[_SymbolKey, set[_SymbolKey]]
+  cls_ctors: dict[_SymbolKey, set[_SymbolKey]]
+  attr_calls: dict[str, set[_SymbolKey]]
 
 
-def find_config_literal_violations(source: str) -> list[tuple[int, str, str]]:
-  """Returns sorted `(lineno, category, line)` for a `config.py` module."""
-  visitor = _ConfigLiteralVisitor(source)
-  visitor.visit(ast.parse(source))
-  return sorted(visitor.violations)
+def _has_decorator(node: ast.FunctionDef, *kinds: type[Any]) -> bool:
+  names = {kind.__name__ for kind in kinds}
+  return any(
+      isinstance(dec, ast.Name) and dec.id in names
+      for dec in node.decorator_list
+  )
+
+
+def _is_frozen_dataclass(node: ast.ClassDef) -> bool:
+  for dec in node.decorator_list:
+    if isinstance(dec, ast.Call) and ast_test_lib.is_dataclass_decorator(dec):
+      if any(
+          kw.arg == "frozen"
+          and isinstance(kw.value, ast.Constant)
+          and isinstance(kw.value.value, bool)
+          and kw.value.value
+          for kw in dec.keywords
+      ):
+        return True
+  return False
+
+
+def _extra_param_count(node: ast.FunctionDef) -> int:
+  args = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+  return (
+      sum(arg.arg not in ("self", "cls") for arg in args)
+      + int(node.args.vararg is not None)
+      + int(node.args.kwarg is not None)
+  )
+
+
+def _add_import_from(
+    stmt: ast.ImportFrom,
+    known: set[str],
+    prefix: str,
+    out: _ModuleImports,
+) -> None:
+  root = prefix.removesuffix(".")
+  mod = stmt.module or ""
+  if mod != root and not mod.startswith(prefix):
+    return
+  base = "" if mod == root else mod.removeprefix(prefix).replace(".", "/")
+  for a in stmt.names:
+    cand = f"{base}/{a.name}.py".lstrip("/")
+    if cand in known:
+      out[a.asname or a.name] = (cand, None)
+    elif base and f"{base}.py" in known:
+      out[a.asname or a.name] = (f"{base}.py", a.name)
+
+
+def _parse_imports(
+    tree: ast.Module, known: set[str], prefix: str
+) -> _ModuleImports:
+  """Maps local import names to `(rel_path, sym_or_none)` within `prefix`."""
+  out: _ModuleImports = {}
+  for stmt in tree.body:
+    if isinstance(stmt, ast.ImportFrom):
+      _add_import_from(stmt, known, prefix, out)
+  return out
+
+
+def _walk_runtime(node: ast.AST) -> Iterator[ast.AST]:
+  """Yields runtime AST nodes under `node`, skipping type annotations."""
+  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+    for stmt in node.body:
+      yield from _walk_runtime(stmt)
+    return
+  yield node
+  for field, val in ast.iter_fields(node):
+    if field in ("annotation", "returns"):
+      continue
+    for item in val if isinstance(val, list) else (val,):
+      if isinstance(item, ast.AST):
+        yield from _walk_runtime(item)
+
+
+def _resolve_attr(
+    graph: _CallGraph,
+    imports: _ModuleImports,
+    mod: str,
+    cur_cls: str | None,
+    name: str,
+    attr: str,
+) -> tuple[_SymbolKey | None, tuple[_SymbolKey, str] | None]:
+  if name in ("cls", "self") and cur_cls is not None:
+    return None, ((mod, cur_cls), attr)
+  if name in imports:
+    tm, sym = imports[name]
+    return ((tm, attr), None) if sym is None else (None, ((tm, sym), attr))
+  if (mod, name) in graph.classes:
+    return None, ((mod, name), attr)
+  return None, None
+
+
+def _lookup_symbol(
+    graph: _CallGraph, ref: _SymbolKey, *, is_call: bool
+) -> tuple[_SymbolKey | None, _SymbolKey | None]:
+  if is_call and ref in graph.classes:
+    post = (ref[0], f"{ref[1]}.__post_init__")
+    return (post if post in graph.functions else None), ref
+  return (ref if ref in graph.functions else None), None
+
+
+def _lookup_member(
+    graph: _CallGraph, cls_key: _SymbolKey, attr: str, *, is_call: bool
+) -> tuple[_SymbolKey | None, _SymbolKey | None]:
+  method = graph.class_methods.get(cls_key, {}).get(attr)
+  if method is None:
+    return None, None
+  cls = cls_key if is_call and _has_decorator(method, classmethod) else None
+  return (cls_key[0], f"{cls_key[1]}.{attr}"), cls
+
+
+def _resolve_target(
+    graph: _CallGraph,
+    imports: _ModuleImports,
+    mod: str,
+    cur_cls: str | None,
+    expr: ast.expr,
+    *,
+    is_call: bool,
+) -> tuple[_SymbolKey | None, _SymbolKey | None]:
+  """Resolves `expr` to at most one `(fn_key, constructed_cls_key)`."""
+  sym_ref, member_ref = None, None
+  match expr:
+    case ast.Name(id=name):
+      tm, sym = (
+          (mod, cur_cls)
+          if name in ("cls", "self") and cur_cls is not None
+          else imports.get(name, (mod, name))
+      )
+      sym_ref = None if sym is None else (tm, sym)
+    case ast.Attribute(value=ast.Name(id=name), attr=attr):
+      sym_ref, member_ref = _resolve_attr(
+          graph, imports, mod, cur_cls, name, attr
+      )
+    case ast.Attribute(
+        value=ast.Attribute(value=ast.Name(id=name), attr=mid), attr=attr
+    ):
+      imported = imports.get(name)
+      if imported is not None and imported[1] is None:
+        member_ref = ((imported[0], mid), attr)
+  if sym_ref is not None:
+    return _lookup_symbol(graph, sym_ref, is_call=is_call)
+  if member_ref is not None:
+    return _lookup_member(graph, member_ref[0], member_ref[1], is_call=is_call)
+  return None, None
+
+
+def _build_call_graph(
+    sources: Sequence[tuple[str, str]], package_prefix: str
+) -> _CallGraph:
+  """Builds parsed definitions and reverse caller/constructor edges."""
+  known = {rel for rel, _ in sources}
+  trees = {rel: ast.parse(src) for rel, src in sources}
+  imports: dict[str, _ModuleImports] = {
+      rel: _parse_imports(t, known, package_prefix) for rel, t in trees.items()
+  }
+  graph = _CallGraph(
+      trees=trees,
+      functions={},
+      classes={},
+      class_methods={},
+      method_owners=collections.defaultdict(set),
+      fn_callers=collections.defaultdict(set),
+      cls_ctors=collections.defaultdict(set),
+      attr_calls=collections.defaultdict(set),
+  )
+  for rel, tree in trees.items():
+    for stmt in tree.body:
+      if isinstance(stmt, ast.FunctionDef):
+        graph.functions[(rel, stmt.name)] = stmt
+      elif isinstance(stmt, ast.ClassDef):
+        cls_key = (rel, stmt.name)
+        graph.classes[cls_key] = stmt
+        methods = {
+            b.name: b for b in stmt.body if isinstance(b, ast.FunctionDef)
+        }
+        graph.class_methods[cls_key] = methods
+        for name, item in methods.items():
+          graph.functions[(rel, f"{stmt.name}.{name}")] = item
+          graph.method_owners[name].add(cls_key)
+  for fn_key, node in graph.functions.items():
+    _record_function_edges(graph, imports[fn_key[0]], fn_key, node)
+  return graph
+
+
+def _record_node_edge(
+    graph: _CallGraph,
+    imports: _ModuleImports,
+    fn_key: _SymbolKey,
+    cur_cls: str | None,
+    sub: ast.AST,
+) -> None:
+  is_call = isinstance(sub, ast.Call)
+  expr = sub.func if is_call else sub
+  if not isinstance(expr, (ast.Name, ast.Attribute)):
+    return
+  mod = fn_key[0]
+  fn_t, cls_t = _resolve_target(
+      graph, imports, mod, cur_cls, expr, is_call=is_call
+  )
+  if fn_t is not None and fn_t != fn_key:
+    graph.fn_callers[fn_t].add(fn_key)
+  if cls_t is not None and cls_t != (mod, cur_cls):
+    graph.cls_ctors[cls_t].add(fn_key)
+  if is_call and isinstance(expr, ast.Attribute):
+    graph.attr_calls[expr.attr].add(fn_key)
+
+
+def _record_function_edges(
+    graph: _CallGraph,
+    imports: _ModuleImports,
+    fn_key: _SymbolKey,
+    node: ast.FunctionDef,
+) -> None:
+  qualname = fn_key[1]
+  cur_cls = qualname.partition(".")[0] if "." in qualname else None
+  for sub in _walk_runtime(node):
+    _record_node_edge(graph, imports, fn_key, cur_cls, sub)
+
+
+def _entry_key(entry: Callable[..., Any]) -> _EntryKey:
+  mod = entry.__module__
+  if not mod.startswith(_ROUTING_MOE_PREFIX):
+    raise ValueError(f"Cold entry {entry!r} is outside {_ROUTING_MOE_PREFIX}.")
+  rel = mod.removeprefix(_ROUTING_MOE_PREFIX).replace(".", "/") + ".py"
+  name, sep, attr = entry.__qualname__.partition(".")
+  return (rel, name, attr if sep else None)
+
+
+def _activate_class(
+    graph: _CallGraph,
+    cls_key: _SymbolKey,
+    entry_attr: str | None,
+    cold_classes: set[_SymbolKey],
+    cold_fns: set[_SymbolKey],
+) -> None:
+  if not _is_frozen_dataclass(graph.classes[cls_key]):
+    raise ValueError(f"Cold class {cls_key} must be `@dataclass(frozen=True)`.")
+  cold_classes.add(cls_key)
+  mod, cls_name = cls_key
+  for attr in ("__post_init__", entry_attr):
+    if attr is None:
+      continue
+    target = (mod, f"{cls_name}.{attr}")
+    if target in graph.functions:
+      cold_fns.add(target)
+    elif attr == entry_attr and attr != object.__init__.__name__:
+      raise ValueError(f"Missing entry method {target}.")
+  for name, method in graph.class_methods[cls_key].items():
+    if _has_decorator(method, property):
+      cold_fns.add((mod, f"{cls_name}.{name}"))
+
+
+def _collect_param_cold_methods(
+    graph: _CallGraph, cold_classes: set[_SymbolKey]
+) -> dict[str, _SymbolKey]:
+  result: dict[str, _SymbolKey] = {}
+  for cls_key in cold_classes:
+    for name, method in graph.class_methods[cls_key].items():
+      if (
+          name.startswith("_")
+          or _has_decorator(method, property, classmethod, staticmethod)
+          or _extra_param_count(method) == 0
+      ):
+        continue
+      if graph.method_owners[name] != {cls_key}:
+        raise ValueError(
+            f"Parameterized cold method `{name}` collides across"
+            f" {sorted(graph.method_owners[name])}."
+        )
+      result[name] = (cls_key[0], f"{cls_key[1]}.{name}")
+  return result
+
+
+def _is_cold_fn(
+    graph: _CallGraph,
+    fn_key: _SymbolKey,
+    cold_fns: set[_SymbolKey],
+    param_cold: Mapping[str, _SymbolKey],
+) -> bool:
+  name = fn_key[1].rpartition(".")[2] if "." in fn_key[1] else ""
+  extra = (
+      graph.attr_calls.get(name, frozenset()) - {fn_key}
+      if param_cold.get(name) == fn_key
+      else frozenset()
+  )
+  callers = graph.fn_callers.get(fn_key, set()) | extra
+  return bool(callers) and callers <= cold_fns
+
+
+def _seed_entries(
+    graph: _CallGraph, entries: Sequence[_EntryKey]
+) -> tuple[set[_SymbolKey], set[_SymbolKey]]:
+  cold_fns: set[_SymbolKey] = set()
+  cold_classes: set[_SymbolKey] = set()
+  for rel, name, attr in entries:
+    key = (rel, name)
+    if attr is None and key in graph.functions:
+      cold_fns.add(key)
+    elif attr is not None and key in graph.classes:
+      _activate_class(graph, key, attr, cold_classes, cold_fns)
+    else:
+      raise ValueError(f"Missing cold entry {(rel, name, attr)}.")
+  return cold_fns, cold_classes
+
+
+def find_cold_symbols(
+    sources: Sequence[tuple[str, str]],
+    entries: Sequence[_EntryKey],
+    *,
+    package_prefix: str = _ROUTING_MOE_PREFIX,
+) -> tuple[dict[str, ast.Module], set[_SymbolKey], dict[str, _SymbolKey]]:
+  """Propagates coldness from `entries` to exclusively cold helpers/classes."""
+  graph = _build_call_graph(sources, package_prefix)
+  cold_fns, cold_classes = _seed_entries(graph, entries)
+
+  while True:
+    param_cold = _collect_param_cold_methods(graph, cold_classes)
+    new_fns = {
+        fn for fn in graph.functions
+        if fn not in cold_fns and _is_cold_fn(graph, fn, cold_fns, param_cold)
+    }
+    cold_fns |= new_fns
+    new_classes = [
+        cls for cls, node in graph.classes.items()
+        if cls not in cold_classes
+        and _is_frozen_dataclass(node)
+        and (ctors := graph.cls_ctors.get(cls))
+        and ctors <= cold_fns
+    ]
+    for cls in new_classes:
+      _activate_class(graph, cls, None, cold_classes, cold_fns)
+    if not new_fns and not new_classes:
+      return graph.trees, cold_fns, param_cold
 
 
 def diff_ratchet(
@@ -839,8 +1039,6 @@ def _format_category_help(categories: Iterable[str]) -> list[str]:
     lines.append(f"  Why: {card.why}")
     lines.append("  Fix:")
     lines.extend(f"    - {item}" for item in card.fix)
-    lines.append("  Avoid:")
-    lines.extend(f"    - {item}" for item in card.avoid)
     lines.append("")
   return lines
 
@@ -863,10 +1061,10 @@ def _format_excess_errors(
 def _format_stale_errors(
     stale: Sequence[tuple[_RatchetKey, int, int]],
 ) -> list[str]:
-  """Formats stale `_HOT_BASELINE` entries that can be lowered or removed."""
+  """Formats stale `HOT_BASELINE` entries that can be lowered or removed."""
   lines = [
-      "Stale `_HOT_BASELINE` entries (lower or remove to keep the ratchet"
-      " tight):"
+      "Stale `HOT_BASELINE` entries in test/ast/control_flow_policy.py"
+      " (lower or remove to keep the ratchet tight):"
   ]
   for key, expected, actual in stale:
     action = "remove entry" if actual == 0 else f"lower to {actual}"
@@ -881,24 +1079,37 @@ class _SampleMode(enum.StrEnum):
 
 class ControlFlowTest(parameterized.TestCase):
 
-  def _collect_hot_violations(self) -> list[_FullViolation]:
+  def _collect_hot_violations(
+      self,
+      sources: Sequence[tuple[str, str]],
+      entries: Sequence[_EntryKey],
+      *,
+      package_prefix: str = _ROUTING_MOE_PREFIX,
+  ) -> list[_FullViolation]:
+    trees, cold_fns, param_cold = find_cold_symbols(
+        sources, entries, package_prefix=package_prefix
+    )
     violations: list[_FullViolation] = []
-    for rel_path, source in ast_test_lib.load_routing_moe_sources(self):
-      path = pathlib.PurePosixPath(rel_path)
-      # Shared utilities in common/ are exempt. Cold config.py is checked below.
-      if (
-          path.parts[0] == "common"
-          or path.name in _COLD_BASENAMES
-          or path.name == "config.py"
+    for rel_path, source in sources:
+      skip = frozenset(qn for mod, qn in cold_fns if mod == rel_path)
+      local_param_targets = {
+          name: qn if mod == rel_path else None
+          for name, (mod, qn) in param_cold.items()
+      }
+      for lineno, qualname, category, line in find_hot_violations(
+          source,
+          tree=trees[rel_path],
+          skip_qualnames=skip,
+          param_cold_methods=local_param_targets,
       ):
-        continue
-      for lineno, qualname, category, line in find_hot_violations(source):
         violations.append((rel_path, lineno, qualname, category, line))
     return violations
 
   def test_hot_modules_follow_control_flow_ratchet(self):
-    violations = self._collect_hot_violations()
-    excess, stale = diff_ratchet(violations, _HOT_BASELINE)
+    sources = ast_test_lib.load_routing_moe_sources(self)
+    entries = tuple(_entry_key(e) for e in control_flow_policy.COLD_ENTRIES)
+    violations = self._collect_hot_violations(sources, entries)
+    excess, stale = diff_ratchet(violations, control_flow_policy.HOT_BASELINE)
     sections: list[str] = []
     if excess:
       sections.append("\n".join(_format_excess_errors(excess)))
@@ -906,23 +1117,6 @@ class ControlFlowTest(parameterized.TestCase):
       sections.append("\n".join(_format_stale_errors(stale)))
     if sections:
       self.fail("\n" + "\n\n".join(sections))
-
-  def test_config_modules_avoid_nontrivial_literals(self):
-    lines: list[str] = []
-    categories: list[str] = []
-    for rel_path, source in ast_test_lib.load_routing_moe_sources(self):
-      if pathlib.PurePosixPath(rel_path).name != "config.py":
-        continue
-      for lineno, category, line in find_config_literal_violations(source):
-        lines.append(f"  [{category}] {rel_path}:{lineno}: {line}")
-        categories.append(category)
-    if lines:
-      msg = [
-          "Nontrivial decision literals in config.py:",
-          *lines,
-          *_format_category_help(categories),
-      ]
-      self.fail("\n" + "\n".join(msg).rstrip())
 
   def test_pyrefly_accepts_assert_never_forms(self):
     mode: _SampleMode = _SampleMode.A
@@ -1174,30 +1368,133 @@ class ControlFlowTest(parameterized.TestCase):
     cats = [c for _, _, c, _ in find_hot_violations(source)]
     self.assertIn(cat, cats)
 
-  def test_config_literal_rules(self):
-    self.assertEmpty(
-        find_config_literal_violations(
-            "def f(x, y):\n  return x > 1 and min(x, y)\n"
-        )
+  def test_cold_propagation_follows_exclusive_callers(self):
+    sources = (
+        (
+            "plan.py",
+            textwrap.dedent("""\
+                import dataclasses
+                from pkg import helper
+                @dataclasses.dataclass(frozen=True)
+                class Plan:
+                  x: int
+                  def __post_init__(self): helper.only_post_init()
+                  @classmethod
+                  def create(cls):
+                    if helper.only_cold() > 1: return cls(x=1)
+                    return cls(x=helper.shared())
+            """),
+        ),
+        (
+            "helper.py",
+            textwrap.dedent("""\
+                def only_post_init(): return 1 if 2 > 1 else 0
+                def only_cold(): return 1 if 3 > 1 else 0
+                def shared(): return 1 if 4 > 1 else 0
+                def unused(): return 1 if 5 > 1 else 0
+            """),
+        ),
+        (
+            "kernel.py",
+            "from pkg import helper, plan\n"
+            + "def run(p: plan.Plan) -> int: return helper.shared()\n",
+        ),
     )
-    cats = [
-        c
-        for _, c, _ in find_config_literal_violations(
-            "def f(x):\n"
-            "  a = x >= 64\n"
-            "  b = max(x, 2)\n"
-            "  match x:\n"
-            "    case 3: pass\n"
-        )
-    ]
+    hits = self._collect_hot_violations(
+        sources, (("plan.py", "Plan", "create"),), package_prefix="pkg."
+    )
     self.assertEqual(
-        cats,
+        [(m, qn, cat) for m, _, qn, cat, _ in hits],
         [
-            "config_compare_literal",
-            "config_minmax_literal",
-            "config_match_literal",
+            ("helper.py", "shared", "if_compare"),
+            ("helper.py", "unused", "if_compare"),
         ],
     )
+
+  def test_cold_propagation_promotes_frozen_dataclass(self):
+    sources = (
+        (
+            "plan.py",
+            textwrap.dedent("""\
+                import dataclasses
+                @dataclasses.dataclass(frozen=True)
+                class ColdInner:
+                  x: int
+                  @property
+                  def big(self): return 1 if self.x > 4 else 0
+                @dataclasses.dataclass(frozen=True)
+                class SharedInner:
+                  x: int
+                  @property
+                  def big(self): return 1 if self.x > 4 else 0
+                @dataclasses.dataclass(frozen=True)
+                class Plan:
+                  a: ColdInner
+                  b: SharedInner
+                  @classmethod
+                  def create(cls): return cls(a=ColdInner(1), b=SharedInner(2))
+            """),
+        ),
+        (
+            "kernel.py",
+            "from pkg import plan\ndef run(): return plan.SharedInner(3)\n",
+        ),
+    )
+    hits = self._collect_hot_violations(
+        sources, (("plan.py", "Plan", "create"),), package_prefix="pkg."
+    )
+    self.assertEqual(
+        [(m, qn, cat) for m, _, qn, cat, _ in hits],
+        [("plan.py", "SharedInner.big", "if_compare")],
+    )
+
+  def test_cold_propagation_tracks_parameterized_methods(self):
+    sources = (
+        (
+            "cfg.py",
+            textwrap.dedent("""\
+                import dataclasses
+                @dataclasses.dataclass(frozen=True)
+                class Cfg:
+                  inner: object
+                  def cold_query(self, n): return 1 if n > 2 else 0
+                  def hot_query(self, n): return self.inner.hot_query(n)
+            """),
+        ),
+        (
+            "plan.py",
+            textwrap.dedent("""\
+                import dataclasses
+                from pkg import cfg
+                @dataclasses.dataclass(frozen=True)
+                class Plan:
+                  x: int
+                  @classmethod
+                  def create(cls, c: cfg.Cfg): return cls(x=c.cold_query(3))
+            """),
+        ),
+        (
+            "kernel.py",
+            "from pkg import cfg\ndef run(c: cfg.Cfg): return c.hot_query(3)\n",
+        ),
+    )
+    hits = self._collect_hot_violations(
+        sources,
+        (("cfg.py", "Cfg", "__init__"), ("plan.py", "Plan", "create")),
+        package_prefix="pkg.",
+    )
+    self.assertEqual(
+        [(m, qn, cat) for m, _, qn, cat, _ in hits],
+        [("kernel.py", "run", "cold_method_call")],
+    )
+
+  def test_cold_entry_rejects_unfrozen_dataclass(self):
+    src = "import dataclasses\n@dataclasses.dataclass\nclass M:\n  x: int\n"
+    with self.assertRaisesRegex(ValueError, "frozen=True"):
+      find_cold_symbols(
+          (("plan.py", src),), (("plan.py", "M", "__init__"),),
+          package_prefix="pkg.",
+      )
 
   def test_ratchet_detects_excess_and_stale_entries(self):
     k1 = ("a.py", "f", "if_compare")

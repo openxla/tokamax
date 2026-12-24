@@ -65,12 +65,13 @@ def load_x(
   assert cfg.num_k == 1
   quant = cfg.x.spec.quant
   assert isinstance(quant, spec_lib.SubchannelQuantSpec)
+  # Cast before splitting so packed dtype can share a single lane broadcast.
   raw_scale = _load_compact_scale_chunks(
       vmem_ref,
       num_logical_chunks=cfg.x.spec.num_logical_chunks,
       num_scale_chunks=cfg.x.spec.num_scale_chunks,
       lanes=cfg.tpu_info.num_lanes,
-  )
+  ).astype(cfg.compute.acc_dtype)
   n_tile = cfg.plan.w_tile_n * (2 if cfg.spec.is_fused_act else 1)
   num_split = pl.cdiv(cfg.plan.tile_k, quant.block_size)
   act_scales = layout_util.split_along_lane(
