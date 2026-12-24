@@ -524,7 +524,7 @@ def receiver_counts(pairs_g, me, *, ep, t_local, g_local, waves, wave_of):
   me = jnp.asarray(me, jnp.int32)
   g_is_pow2 = g_local > 0 and (g_local & (g_local - 1)) == 0
   first = me * g_local
-  if is_compact and (waves == 1 or g_local <= 31):
+  if is_compact and (waves == 1 or g_local <= 32):
     # Operate directly on compact `[ep, t_local * topk]` from the routing
     # all-gather so XLA never materializes a padded `[ep * t_local, topk]`
     # HBM copy.
@@ -547,14 +547,16 @@ def receiver_counts(pairs_g, me, *, ep, t_local, g_local, waves, wave_of):
     table = wave_of.astype(jnp.int32)
     w_iota = jnp.arange(waves, dtype=jnp.int32)
     row = lax.dynamic_index_in_dim(table, me, axis=0, keepdims=False)  # [g]
-    g_bit = jnp.left_shift(jnp.int32(1), jnp.arange(g_local, dtype=jnp.int32))
+    u0 = jnp.uint32(0)
+    u1 = jnp.uint32(1)
+    g_bit = jnp.left_shift(u1, jnp.arange(g_local, dtype=jnp.uint32))
     cum_mask = lax.reduce(
         jnp.where(
             (row[None, :] >= 0) & (row[None, :] <= w_iota[:, None]),
             g_bit[None, :],
-            jnp.int32(0),
+            u0,
         ),
-        jnp.int32(0),
+        u0,
         lax.bitwise_or,
         (1,),
     )  # [W]
@@ -563,18 +565,18 @@ def receiver_counts(pairs_g, me, *, ep, t_local, g_local, waves, wave_of):
     else:
       safe_local = jnp.where(on_me, p - first, jnp.int32(0))
     pair_bit = jnp.where(
-        on_me, jnp.left_shift(jnp.int32(1), safe_local), jnp.int32(0)
+        on_me, jnp.left_shift(u1, safe_local.astype(jnp.uint32)), u0
     )
     tok_mask = lax.reduce_window(
         pair_bit,
-        jnp.int32(0),
+        u0,
         lax.bitwise_or,
         (1, topk),
         (1, topk),
         "VALID",
     )  # [ep, t_local]
     cum_cnt = jnp.sum(
-        ((tok_mask[None, :, :] & cum_mask[:, None, None]) != 0).astype(
+        ((tok_mask[None, :, :] & cum_mask[:, None, None]) != u0).astype(
             jnp.int32
         ),
         axis=(1, 2),
@@ -594,18 +596,20 @@ def receiver_counts(pairs_g, me, *, ep, t_local, g_local, waves, wave_of):
     return jnp.sum(jnp.any(on_me, axis=0).astype(jnp.int32), keepdims=True)
   table = wave_of.astype(jnp.int32)
   w_iota = jnp.arange(waves, dtype=jnp.int32)
-  if g_local <= 31:
-    # Bitmask reduction over the <=31 local experts avoids an [g, K*T] bf16
+  if g_local <= 32:
+    # Bitmask reduction over the <=32 local experts avoids an [g, K*T] bf16
     # one-hot and MXU dot: cum_cnt[w] counts tokens with first-hit wave <= w.
     row = lax.dynamic_index_in_dim(table, me, axis=0, keepdims=False)  # [g]
-    g_bit = jnp.left_shift(jnp.int32(1), jnp.arange(g_local, dtype=jnp.int32))
+    u0 = jnp.uint32(0)
+    u1 = jnp.uint32(1)
+    g_bit = jnp.left_shift(u1, jnp.arange(g_local, dtype=jnp.uint32))
     cum_mask = lax.reduce(
         jnp.where(
             (row[None, :] >= 0) & (row[None, :] <= w_iota[:, None]),
             g_bit[None, :],
-            jnp.int32(0),
+            u0,
         ),
-        jnp.int32(0),
+        u0,
         lax.bitwise_or,
         (1,),
     )  # [W]
@@ -614,11 +618,11 @@ def receiver_counts(pairs_g, me, *, ep, t_local, g_local, waves, wave_of):
     else:
       safe_local = jnp.where(on_me, pk - first, jnp.int32(0))
     pair_bit = jnp.where(
-        on_me, jnp.left_shift(jnp.int32(1), safe_local), jnp.int32(0)
+        on_me, jnp.left_shift(u1, safe_local.astype(jnp.uint32)), u0
     )
-    tok_mask = lax.reduce(pair_bit, jnp.int32(0), lax.bitwise_or, (0,))  # [T]
+    tok_mask = lax.reduce(pair_bit, u0, lax.bitwise_or, (0,))  # [T]
     cum_cnt = jnp.sum(
-        ((tok_mask[None, :] & cum_mask[:, None]) != 0).astype(jnp.int32),
+        ((tok_mask[None, :] & cum_mask[:, None]) != u0).astype(jnp.int32),
         axis=1,
     )
     return jnp.diff(cum_cnt, prepend=jnp.int32(0)).astype(jnp.int32)

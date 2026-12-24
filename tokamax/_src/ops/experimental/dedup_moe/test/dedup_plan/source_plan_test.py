@@ -746,6 +746,53 @@ class SendListGatherAndSortFreeTest(parameterized.TestCase):
           pairs_me=jnp.zeros((8, 2), jnp.int32),
       )
 
+  @parameterized.parameters(
+      dict(compact=False),
+      dict(compact=True),
+  )
+  def test_receiver_counts_g_local_32_uses_full_32bit_mask(self, compact: bool):
+    # Explicitly hit expert index 31 (bit 31, the sign bit of int32) to verify
+    # uint32 bitmask handling matches exact counting for g_local=32.
+    ep, t_local, g_local, topk, waves = 4, 8, 32, 4, 2
+    rng = np.random.default_rng(77)
+    pairs_np = rng.integers(0, ep * g_local, size=(ep * t_local, topk)).astype(
+        np.int32
+    )
+    pairs_np[0, :] = np.array([31, 64, 65, 66], dtype=np.int32)
+    pairs_np[1, :] = np.array([31, 31, 96, 97], dtype=np.int32)
+    pairs_2d = jnp.asarray(pairs_np, jnp.int32)
+    hist = jnp.bincount(pairs_2d.reshape(-1), length=ep * g_local).astype(
+        jnp.int32
+    )
+    _, wave_of, _ = wave_dispatch.wave_plan(
+        hist, ep=ep, g_local=g_local, waves=waves
+    )
+    pairs_in = pairs_2d.reshape(ep, t_local * topk) if compact else pairs_2d
+
+    for me in range(ep):
+      got = np.asarray(
+          sp.receiver_counts(
+              pairs_in,
+              jnp.int32(me),
+              ep=ep,
+              t_local=t_local,
+              g_local=g_local,
+              waves=waves,
+              wave_of=wave_of,
+          )
+      )
+      wo = np.asarray(wave_of)[me]
+      ref = np.zeros(waves, dtype=np.int32)
+      for row in pairs_np:
+        w_hits = [
+            int(wo[e - me * g_local])
+            for e in row
+            if me * g_local <= e < (me + 1) * g_local
+        ]
+        if w_hits:
+          ref[min(w_hits)] += 1
+      np.testing.assert_array_equal(got, ref)
+
 
 if __name__ == "__main__":
   absltest.main()
