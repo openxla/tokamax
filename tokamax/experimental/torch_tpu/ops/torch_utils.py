@@ -16,13 +16,18 @@
 
 import ast
 from collections.abc import Iterable
+import hashlib
 import inspect
+import pathlib
 import re
 import textwrap
+import types
 from typing import Any, Callable
 import jax
 from jax import numpy as jnp
 import torch
+
+_OP_NAME_HASH_CHARS = 12
 
 # Attributes defined on the base `TorchOp` class. Subclasses may only read/write
 # these attributes (and may only assign them inside `__init__`) so that
@@ -57,6 +62,49 @@ ALLOWED_TORCH_OP_METHODS: frozenset[str] = frozenset({
 })
 
 _DUNDER_CLASS_ATTRIBUTE_REGEX: re.Pattern[str] = re.compile(r"^__.*__$")
+
+
+def _resolve_source_paths(
+    source: pathlib.Path | types.ModuleType,
+) -> tuple[pathlib.Path, ...]:
+  if isinstance(source, types.ModuleType):
+    pkg_paths = getattr(source, "__path__", None)
+    if pkg_paths:
+      return tuple(pathlib.Path(p) for p in pkg_paths)
+    source_file = getattr(source, "__file__", None)
+    if source_file is not None:
+      return (pathlib.Path(source_file),)
+    raise ValueError(f"Module {source.__name__!r} has no __file__ or __path__.")
+  return (source,)
+
+
+def _update_digest_from_path(digest: Any, path: pathlib.Path) -> None:
+  files = sorted(path.rglob("*.py")) if path.is_dir() else [path]
+  for file_path in files:
+    rel = (
+        file_path.relative_to(path).as_posix()
+        if path.is_dir()
+        else file_path.name
+    )
+    digest.update(rel.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(file_path.read_bytes())
+    digest.update(b"\0")
+
+
+def hashed_op_name(
+    base: str,
+    *sources: pathlib.Path | types.ModuleType,
+    extra: str = "",
+) -> str:
+  """Appends a deterministic SHA-256 content hash of `sources` and `extra`."""
+  digest = hashlib.sha256()
+  for src in sources:
+    for path in _resolve_source_paths(src):
+      _update_digest_from_path(digest, path)
+  if extra:
+    digest.update(extra.encode("utf-8"))
+  return f"{base}_{digest.hexdigest()[:_OP_NAME_HASH_CHARS]}"
 
 
 def dtype_to_str(

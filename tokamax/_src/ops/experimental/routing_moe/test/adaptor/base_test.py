@@ -447,6 +447,13 @@ class RoutingMoeBaseTest(parameterized.TestCase):
     mesh = jax.sharding.AbstractMesh(
         (2,), ("d",), axis_types=(jax.sharding.AxisType.Auto,)
     )
+    x_spec = jax.ShapeDtypeStruct((8, 32), jnp.bfloat16)
+    tw_spec = jax.ShapeDtypeStruct((8, 2), jnp.float32)
+    ti_spec = jax.ShapeDtypeStruct((8, 2), jnp.int32)
+    w1_spec = jax.ShapeDtypeStruct((4, 32, 32), jnp.bfloat16)
+    w2_spec = jax.ShapeDtypeStruct((4, 16, 32), jnp.bfloat16)
+    shard_idx_spec = jax.ShapeDtypeStruct((2,), jnp.int32)
+
     out = jax.eval_shape(
         lambda x, tw, ti, w1, w2: base.RoutingMoe()(
             hidden_states=x,
@@ -457,14 +464,146 @@ class RoutingMoeBaseTest(parameterized.TestCase):
             mesh=mesh,
             ep_axis="d",
         ),
-        jax.ShapeDtypeStruct((8, 32), jnp.bfloat16),
-        jax.ShapeDtypeStruct((8, 2), jnp.float32),
-        jax.ShapeDtypeStruct((8, 2), jnp.int32),
-        jax.ShapeDtypeStruct((4, 32, 32), jnp.bfloat16),
-        jax.ShapeDtypeStruct((4, 16, 32), jnp.bfloat16),
+        x_spec,
+        tw_spec,
+        ti_spec,
+        w1_spec,
+        w2_spec,
     )
     self.assertEqual(out.shape, (8, 32))
     self.assertEqual(out.dtype, jnp.bfloat16)
+
+    ba = base.RoutingMoe().bind(
+        hidden_states=x_spec,
+        topk_weights=tw_spec,
+        topk_indices=ti_spec,
+        w1=w1_spec,
+        w2=w2_spec,
+        mesh=mesh,
+        ep_axis="d",
+        ep_shard_idx=shard_idx_spec,
+    )
+    self.assertEqual(ba.arguments["ep_shard_idx"], shard_idx_spec)
+
+    mesh_2d = jax.sharding.AbstractMesh(
+        (2, 2),
+        ("ep0", "ep1"),
+        axis_types=(jax.sharding.AxisType.Auto, jax.sharding.AxisType.Auto),
+    )
+    tuple_idx_spec = jax.ShapeDtypeStruct((4,), jnp.int32)
+    ba_tuple = base.RoutingMoe().bind(
+        hidden_states=x_spec,
+        topk_weights=tw_spec,
+        topk_indices=ti_spec,
+        w1=w1_spec,
+        w2=w2_spec,
+        mesh=mesh_2d,
+        ep_axis=("ep0", "ep1"),
+        ep_shard_idx=tuple_idx_spec,
+    )
+    self.assertEqual(ba_tuple.arguments["ep_shard_idx"], tuple_idx_spec)
+
+  def test_ep_shard_idx_raises_not_implemented_in_reference(self):
+    tokens, hidden, inter, experts = 8, 32, 16, 4
+    args = dict(
+        hidden_states=jnp.zeros((tokens, hidden), jnp.float32),
+        topk_weights=jnp.full((tokens, 2), 0.5, dtype=jnp.float32),
+        topk_indices=jnp.tile(
+            jnp.array([[0, 1]], dtype=jnp.int32), (tokens, 1)
+        ),
+        w1=jnp.zeros((experts, hidden, 2 * inter), jnp.float32),
+        w2=jnp.zeros((experts, inter, hidden), jnp.float32),
+        ep_shard_idx=jnp.arange(2, dtype=jnp.int32),
+    )
+    with self.assertRaisesRegex(NotImplementedError, "ep_shard_idx"):
+      base.RoutingMoe()(**args)
+    with self.assertRaisesRegex(NotImplementedError, "ep_shard_idx"):
+      reference.routing_moe_reference(**args)
+
+  @parameterized.named_parameters(
+      (
+          "float_dtype",
+          (2,),
+          jnp.float32,
+          (2,),
+          ("d",),
+          "d",
+          jaxtyping.TypeCheckError,
+          None,
+      ),
+      (
+          "scalar",
+          (),
+          jnp.int32,
+          (2,),
+          ("d",),
+          "d",
+          jaxtyping.TypeCheckError,
+          None,
+      ),
+      (
+          "rank2",
+          (2, 1),
+          jnp.int32,
+          (2,),
+          ("d",),
+          "d",
+          jaxtyping.TypeCheckError,
+          None,
+      ),
+      (
+          "wrong_length",
+          (4,),
+          jnp.int32,
+          (2,),
+          ("d",),
+          "d",
+          ValueError,
+          r"ep_shard_idx length 4 does not match mesh axis 'd' size 2\.",
+      ),
+      (
+          "tuple_axis_wrong_length",
+          (2,),
+          jnp.int32,
+          (2, 2),
+          ("ep0", "ep1"),
+          ("ep0", "ep1"),
+          ValueError,
+          (
+              r"ep_shard_idx length 2 does not match mesh axis"
+              r" \('ep0', 'ep1'\) size 4\."
+          ),
+      ),
+  )
+  def test_rejects_invalid_ep_shard_idx(
+      self, shape, dtype, mesh_shape, mesh_axes, ep_axis, exc_type, exc_regex
+  ):
+    tokens, hidden, inter, experts = 8, 32, 16, 4
+    common = dict(
+        hidden_states=jnp.zeros((tokens, hidden), jnp.bfloat16),
+        topk_weights=jnp.zeros((tokens, 2), jnp.float32),
+        topk_indices=jnp.zeros((tokens, 2), jnp.int32),
+        w1=jnp.zeros((experts, hidden, 2 * inter), jnp.bfloat16),
+        w2=jnp.zeros((experts, inter, hidden), jnp.bfloat16),
+    )
+    mesh = jax.sharding.AbstractMesh(
+        mesh_shape,
+        mesh_axes,
+        axis_types=(jax.sharding.AxisType.Auto,) * len(mesh_axes),
+    )
+    bad_idx = jnp.zeros(shape, dtype)
+    ctx = (
+        self.assertRaisesRegex(exc_type, exc_regex)
+        if exc_regex is not None
+        else self.assertRaises(exc_type)
+    )
+    with ctx:
+      base.RoutingMoe().bind(
+          **common,
+          mesh=mesh,
+          ep_axis=ep_axis,
+          ep_shard_idx=bad_idx,
+      )
 
 
 if __name__ == "__main__":
