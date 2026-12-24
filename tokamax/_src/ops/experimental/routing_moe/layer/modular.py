@@ -20,6 +20,7 @@ import jax
 from jax import numpy as jnp
 from jax import sharding
 from tokamax._src.ops.experimental.routing_moe.collective import kernel as collective
+from tokamax._src.ops.experimental.routing_moe.collective import small_collectives
 from tokamax._src.ops.experimental.routing_moe.combine import kernel as combine
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
@@ -77,6 +78,7 @@ def _routing_moe_local(
     ep_shard_idx: jax.Array | None,
     *,
     cfg: config.RoutingMoEConfig,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
     logical_weight_dtype: jax.typing.DTypeLike | None = None,
 ) -> jax.Array:
   """MPMD MoE function that invokes io kernels and routing gmm."""
@@ -181,18 +183,17 @@ def _routing_moe_local(
     case config.OutputCollective.NONE:
       return out
     case config.OutputCollective.ALL_GATHER:
-      return jax.lax.all_gather(
-          out, axis_name=cfg.spec.reduction_axis, axis=0, tiled=True
+      return small_collectives.output_all_gather(
+          out, axis_name=cfg.spec.reduction_axis, tpu_info=tpu_info
       )
     case config.OutputCollective.REDUCE_SCATTER:
-      return jax.lax.psum_scatter(
-          out,
-          axis_name=cfg.spec.reduction_axis,
-          scatter_dimension=0,
-          tiled=True,
+      return small_collectives.output_reduce_scatter(
+          out, axis_name=cfg.spec.reduction_axis, tpu_info=tpu_info
       )
     case config.OutputCollective.ALL_REDUCE:
-      return jax.lax.psum(out, axis_name=cfg.spec.reduction_axis)
+      return small_collectives.output_all_reduce(
+          out, axis_name=cfg.spec.reduction_axis, tpu_info=tpu_info
+      )
 
 
 @jax.jit(
@@ -314,6 +315,7 @@ def routing_moe(
       functools.partial(
           _routing_moe_local,
           cfg=cfg,
+          tpu_info=tpu_info,
           logical_weight_dtype=logical_weight_dtype,
       ),
       mesh=mesh,
