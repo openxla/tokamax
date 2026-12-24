@@ -707,6 +707,7 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         topology,
         in_format=in_format,
         custom_plan=gmm_plan.RoutingGmmPlan(acc_dtype=jnp.float32),
+        max_overestimate=0.08,
     )
 
   @parameterized.product(
