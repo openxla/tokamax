@@ -1007,4 +1007,41 @@ OPS: tuple[Op, ...] = (
             ),
         ),
     ),
+    Op(
+        name="bf16x6_attention",
+        apis=(),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module="_src/ops/experimental/bf16x6_attention/base.py",
+            ),
+            Impl(
+                name="mosaic_gpu",
+                backend=MOSAIC_GPU,
+                module=(
+                    "_src/ops/experimental/bf16x6_attention/"
+                    "pallas_mosaic_gpu.py"
+                ),
+            ),
+        ),
+    ),
+    Op(
+        name="bf16x6_linear",
+        apis=(),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module="_src/ops/experimental/bf16x6_linear/base.py",
+            ),
+            Impl(
+                name="mosaic_gpu",
+                backend=MOSAIC_GPU,
+                module=(
+                    "_src/ops/experimental/bf16x6_linear/pallas_mosaic_gpu.py"
+                ),
+            ),
+        ),
+    ),
 )
