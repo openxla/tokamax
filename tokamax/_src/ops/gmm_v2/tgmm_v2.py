@@ -73,6 +73,8 @@ class TgmmTilingRequest:
   target_zero_ref_bytes: int
   has_partial_sum: bool = False
   is_out_fused: bool = False
+  is_lhs_fused: bool = False
+  is_rhs_fused: bool = False
 
 
 TileTgmmFn = Callable[[TgmmTilingRequest], gmm_v2.TileSizes]
@@ -109,6 +111,16 @@ class TgmmSpecTransformFn(Protocol):
 
 class TgmmFusionSpecProtocol(Protocol):
   """Protocol for TGMM v2 Pallas fuser specifications."""
+
+  @property
+  def is_lhs_fused(self) -> bool:
+    """Returns whether `lhs` carries a fused prologue."""
+    ...
+
+  @property
+  def is_rhs_fused(self) -> bool:
+    """Returns whether `rhs` carries a fused prologue."""
+    ...
 
   @property
   def is_out_fused(self) -> bool:
@@ -159,11 +171,116 @@ def get_cost_estimate(cfgs: gmm_v2.GmmConfigs) -> pl.CostEstimate:
   )
 
 
+def _tgmm_vmem_bytes(
+    tile_m: int,
+    tile_k: int,
+    tile_n: int,
+    *,
+    lhs_dtype: jnp.dtype,
+    rhs_dtype: jnp.dtype,
+    out_dtype: jnp.dtype,
+    acc_dtype: jnp.dtype,
+    target_zero_ref_bytes: int,
+    has_partial_sum: bool = False,
+    lhs_buffers: int = 2,
+    rhs_buffers: int = 2,
+) -> int:
+  """Estimates VMEM bytes for a candidate TGMM tiling and buffer count."""
+  acc_bytes = jax.dtypes.itemsize_bits(acc_dtype) // 8
+  out_bytes = jax.dtypes.itemsize_bits(out_dtype) // 8
+  lhs_bytes = jax.dtypes.itemsize_bits(lhs_dtype) // 8
+  rhs_bytes = jax.dtypes.itemsize_bits(rhs_dtype) // 8
+  partial_sum_bytes = 2 * out_bytes if has_partial_sum else 0
+  return (
+      tile_k * tile_n * (acc_bytes + 2 * out_bytes + partial_sum_bytes)
+      + (lhs_buffers + 2) * (tile_m * tile_k * lhs_bytes)
+      + (rhs_buffers + 1) * (tile_m * tile_n * rhs_bytes)
+      + target_zero_ref_bytes
+  )
+
+
+_TARGET_ZERO_REF_BYTES = 2 * 1024 * 1024
+
+
+def select_tgmm_buffer_count(
+    tiles: gmm_v2.TileSizes,
+    *,
+    lhs_dtype: jnp.dtype,
+    rhs_dtype: jnp.dtype,
+    out_dtype: jnp.dtype,
+    acc_dtype: jnp.dtype,
+    vmem_limit_bytes: int,
+    target_zero_ref_bytes: int = _TARGET_ZERO_REF_BYTES,
+    has_partial_sum: bool = False,
+    has_lhs_scale: bool = False,
+    has_rhs_scale: bool = False,
+    is_lhs_fused: bool = False,
+    is_rhs_fused: bool = False,
+    is_out_fused: bool = False,
+) -> gmm_v2.TileSizes:
+  """Selects 4/3-buffer lookahead on TPU v7+ when VMEM permits."""
+  # Disabled on TPU < v7 (lookahead not enabled), for fused prologues/epilogues
+  # (pulled operands share the BlockSpec pipeline untracked by
+  # `_tgmm_vmem_bytes`), for scaled inputs, and for sub-16-bit inputs (extra
+  # dequantization/cast buffers).
+  if (
+      gmm_v2.get_tpu_generation() < 7
+      or tiles.lhs_buffer_count != 2
+      or is_lhs_fused
+      or is_rhs_fused
+      or is_out_fused
+      or has_lhs_scale
+      or has_rhs_scale
+      or jnp.dtype(lhs_dtype).itemsize < 2
+      or jnp.dtype(rhs_dtype).itemsize < 2
+  ):
+    return tiles
+  # 0.70 leaves headroom for 4-buffer lookahead plus compiler temporaries;
+  # 0.94 keeps a 6% safety margin for 3-buffer lookahead against VMEM OOMs.
+  for buf_count, frac in ((4, 0.70), (3, 0.94)):
+    if _tgmm_vmem_bytes(
+        tiles.tile_m,
+        tiles.tile_k,
+        tiles.tile_n,
+        lhs_dtype=lhs_dtype,
+        rhs_dtype=rhs_dtype,
+        out_dtype=out_dtype,
+        acc_dtype=acc_dtype,
+        target_zero_ref_bytes=target_zero_ref_bytes,
+        has_partial_sum=has_partial_sum,
+        lhs_buffers=buf_count,
+        rhs_buffers=buf_count,
+    ) <= int(vmem_limit_bytes * frac):
+      return dataclasses.replace(tiles, lhs_buffer_count=buf_count)
+  return tiles
+
+
+def with_auto_tgmm_buffer_count(
+    tiles: gmm_v2.TileSizes, req: TgmmTilingRequest
+) -> gmm_v2.TileSizes:
+  """Selects 4/3-buffer lookahead on TPU v7+ for a `TgmmTilingRequest`."""
+  return select_tgmm_buffer_count(
+      tiles,
+      lhs_dtype=req.lhs_cfgs.dtype,
+      rhs_dtype=req.rhs_cfgs.dtype,
+      out_dtype=req.out_dtype,
+      acc_dtype=req.acc_dtype,
+      vmem_limit_bytes=req.vmem_limit_bytes,
+      target_zero_ref_bytes=req.target_zero_ref_bytes,
+      has_partial_sum=req.has_partial_sum,
+      has_lhs_scale=req.lhs_cfgs.has_scale,
+      has_rhs_scale=req.rhs_cfgs.has_scale,
+      is_lhs_fused=req.is_lhs_fused,
+      is_rhs_fused=req.is_rhs_fused,
+      is_out_fused=req.is_out_fused,
+  )
+
+
 def calculate_tgmm_tiling_from_request(
     req: TgmmTilingRequest,
 ) -> gmm_v2.TileSizes:
   """Default `TileTgmmFn` for `tgmm_v2`: calls `calculate_tgmm_tiling`."""
-  return calculate_tgmm_tiling(
+  tiles = calculate_tgmm_tiling(
       req.dims,
       req.lhs_cfgs,
       req.rhs_cfgs,
@@ -174,6 +291,7 @@ def calculate_tgmm_tiling_from_request(
       req.has_partial_sum,
       req.is_out_fused,
   )
+  return with_auto_tgmm_buffer_count(tiles, req)
 
 
 def calculate_tgmm_tiling(
@@ -208,30 +326,23 @@ def calculate_tgmm_tiling(
   tile_n_lower_bound = min(tile_n_lower_bound, dims.size_n)
   tile_k = gmm_v2.align_to(dims.size_k, num_lanes)
 
-  def within_vmem_limit(tile_m, tile_k, tile_n):
-    acc_bytes = jax.dtypes.itemsize_bits(acc_dtype) // 8
-    out_bytes = jax.dtypes.itemsize_bits(out_dtype) // 8
-    lhs_bytes = jax.dtypes.itemsize_bits(lhs_cfgs.dtype) // 8
-    rhs_bytes = jax.dtypes.itemsize_bits(rhs_cfgs.dtype) // 8
-    num_buffers = 2
-    # Account for double-buffered LHS/RHS, transposed caching, and the in-kernel
-    # lhs_masked/rhs_masked scratch arrays in tgmm_inner_kernel.
-    # For lhs: num_buffers (HBM load) + 1 (transposed cache) + 1 (lhs_masked).
-    # For rhs: num_buffers (HBM load) + 1 (rhs_masked).
-    # The partial sum tile is double-buffered like the output tile.
-    partial_sum_bytes = num_buffers * out_bytes if has_partial_sum else 0
-    budget = (
-        tile_k
-        * tile_n
-        * (acc_bytes + num_buffers * out_bytes + partial_sum_bytes)
-        + (num_buffers + 2) * (tile_m * tile_k * lhs_bytes)
-        + (num_buffers + 1) * (tile_m * tile_n * rhs_bytes)
-        # Reserve VMEM for zero_ref. Use the upper bound target_zero_ref_bytes
-        # since the actual zero_ref size depends on out_dtype/size_k and is
-        # always <= this value.
-        + target_zero_ref_bytes
+  def within_vmem_limit(tile_m, tile_k, tile_n, *, num_buffers: int = 2):
+    return (
+        _tgmm_vmem_bytes(
+            tile_m,
+            tile_k,
+            tile_n,
+            lhs_dtype=lhs_cfgs.dtype,
+            rhs_dtype=rhs_cfgs.dtype,
+            out_dtype=out_dtype,
+            acc_dtype=acc_dtype,
+            target_zero_ref_bytes=target_zero_ref_bytes,
+            has_partial_sum=has_partial_sum,
+            lhs_buffers=num_buffers,
+            rhs_buffers=num_buffers,
+        )
+        <= vmem_limit_bytes
     )
-    return budget <= vmem_limit_bytes
 
   prev_tile_n = tile_n
   while not within_vmem_limit(tile_m, tile_k, tile_n):
@@ -342,10 +453,12 @@ def calculate_tgmm_tiling(
   #   (4 buckets overflow 4 MiB IMEM on large BF16 tiles).
   # - gen >= 8 (128+ MiB VMEM): larger (tile_k, tile_n) tiles overflow IMEM at
   #   3+ buckets.
-  max_num_buckets = 3 if tpu_info.generation == 7 else 2
+  tpu_gen = gmm_v2.get_tpu_generation(tpu_info)
+  max_num_buckets = 3 if tpu_gen == 7 else 2
   bucket_base = tile_m
   num_groups = max(1, dims.size_group, dims.size_lhs_group)
-  max_tile_m = min(dims.size_m, max(bucket_base, dims.size_m // num_groups))
+  avg_group = dims.size_m // num_groups
+  max_tile_m = min(dims.size_m, max(bucket_base, avg_group))
   for _ in range(1, max_num_buckets):
     new_tile_m = tile_m + bucket_base
     if new_tile_m > max_tile_m:
@@ -407,6 +520,8 @@ def make_tgmm_configs(
     target_zero_ref_bytes: int,
     is_out_fused: bool = False,
     lhs_scale: jax.Array | None = None,  # [1, 1, k] or [G, 1, k]
+    is_lhs_fused: bool = False,
+    is_rhs_fused: bool = False,
 ):
   """Fills the GMM config for the TGMM kernel."""
   assert out_dtype, "out_dtype cannot be None"
@@ -494,6 +609,8 @@ def make_tgmm_configs(
             target_zero_ref_bytes=target_zero_ref_bytes,
             has_partial_sum=partial_sum is not None,
             is_out_fused=is_out_fused,
+            is_lhs_fused=is_lhs_fused,
+            is_rhs_fused=is_rhs_fused,
         )
     )
   assert tiles.tile_m % tiles.bucket_base == 0, (
@@ -577,6 +694,8 @@ def tgmm_inner_kernel(
   m_start_local = m_start - m_offset
   m_end_local = m_end - m_offset
 
+  num_lanes = pltpu.get_tpu_info().num_lanes
+
   def _matmul(is_new_group: bool, is_group_changing: bool, bucket_m: int):
     pids = step.index
     if isinstance(tiled_lhs_ref, FusedOperandRef):
@@ -597,19 +716,39 @@ def tgmm_inner_kernel(
           :bucket_m
       ]
 
-    lhs_iota = lax.broadcasted_iota(jnp.int32, tiled_lhs.shape, 0)
-    lhs_mask = jnp.logical_and(
-        m_start_local <= lhs_iota, lhs_iota < m_end_local
-    )
-    lhs_masked = jnp.where(lhs_mask, tiled_lhs, 0)
-    # If there are no NaNs, masking both lhs and rhs shouldn't be necessary.
-    # But without masking both, we sometimes see the result contain NaNs so we
-    # decide to mask both to be safe.
-    rhs_iota = lax.broadcasted_iota(jnp.int32, tiled_rhs.shape, 0)
-    rhs_mask = jnp.logical_and(
-        m_start_local <= rhs_iota, rhs_iota < m_end_local
-    )
-    rhs_masked = jnp.where(rhs_mask, tiled_rhs, 0)
+    if not is_new_group and not is_group_changing:
+      # Strict interior tile: every row in [0, tile_m) belongs to this group.
+      lhs_masked = tiled_lhs
+      rhs_masked = tiled_rhs
+    elif (
+        tiled_lhs.dtype.itemsize >= 2
+        and tiled_rhs.dtype.itemsize >= 2
+        and tiled_lhs.shape[1] % num_lanes == 0
+        and tiled_rhs.shape[1] % num_lanes == 0
+    ):
+      row_iota = lax.broadcasted_iota(jnp.int32, (bucket_m, 1), 0)
+      if is_new_group and is_group_changing:
+        row_mask = (m_start_local <= row_iota) & (row_iota < m_end_local)
+      elif is_new_group:
+        row_mask = m_start_local <= row_iota
+      else:
+        row_mask = row_iota < m_end_local
+      lhs_masked = jnp.where(row_mask, tiled_lhs, 0)
+      rhs_masked = jnp.where(row_mask, tiled_rhs, 0)
+    else:
+      lhs_iota = lax.broadcasted_iota(jnp.int32, tiled_lhs.shape, 0)
+      lhs_mask = jnp.logical_and(
+          m_start_local <= lhs_iota, lhs_iota < m_end_local
+      )
+      lhs_masked = jnp.where(lhs_mask, tiled_lhs, 0)
+      # If there are no NaNs, masking both lhs and rhs shouldn't be necessary.
+      # But without masking both, we sometimes see the result contain NaNs so we
+      # decide to mask both to be safe.
+      rhs_iota = lax.broadcasted_iota(jnp.int32, tiled_rhs.shape, 0)
+      rhs_mask = jnp.logical_and(
+          m_start_local <= rhs_iota, rhs_iota < m_end_local
+      )
+      rhs_masked = jnp.where(rhs_mask, tiled_rhs, 0)
 
     is_int_dot = jnp.issubdtype(lhs_masked.dtype, jnp.integer) and (
         jnp.issubdtype(rhs_masked.dtype, jnp.integer)
@@ -790,13 +929,22 @@ def generate_tgmm_block_specs(
   bounded_slice_gm = pl.BoundedSlice(
       cfgs.tiles.tile_m // cfgs.dims.size_lhs_sublane
   )
+  use_lookahead = (
+      gmm_v2.get_tpu_generation() >= 7 and cfgs.tiles.lhs_buffer_count >= 3
+  )
+  buf_mode = pl.Buffered(
+      buffer_count=cfgs.tiles.lhs_buffer_count,
+      use_lookahead=use_lookahead,
+  )
   lhs_block_spec = pl.BlockSpec(
       (bounded_slice_gm, cfgs.dims.size_lhs_sublane, cfgs.tiles.tile_k),
       index_map.lhs_index_map,
+      pipeline_mode=buf_mode,
   )
   rhs_block_spec = pl.BlockSpec(
       (bounded_slice_gm, cfgs.dims.size_lhs_sublane, cfgs.tiles.tile_n),
       index_map.rhs_index_map,
+      pipeline_mode=buf_mode,
   )
   lhs_scale_block_spec = None
   if cfgs.lhs_cfgs.has_scale:
@@ -836,39 +984,47 @@ def zero_out_start(
   """If group_sizes[i]==0, kick off async DMAs to zero out drhs[i]."""
   num_actual_groups, aligned_k, aligned_n = out_ref.shape
   tile_zero_k = zero_ref.shape[0]
-  zero_ref = zero_ref.reshape(1, tile_zero_k, -1)
+  zero_ref_3d = zero_ref.reshape(1, tile_zero_k, -1)
   num_lanes = pltpu.get_tpu_info().num_lanes
   assert aligned_n % num_lanes == 0
 
-  zero_ref[...] = jnp.zeros_like(zero_ref)
-
-  def fill_zero(local_group_id, should_copy):
-    should_copy_int = should_copy.astype(int)
-    for i in range(pl.cdiv(aligned_k, tile_zero_k)):
-      size_k_to_copy = min(tile_zero_k, aligned_k - i * tile_zero_k)
-      for j in range(aligned_n // num_lanes):
-        src = zero_ref.at[pl.ds(0, should_copy_int), pl.ds(0, size_k_to_copy)]
-        dst = out_ref.at[
-            pl.ds(local_group_id, should_copy_int),
-            pl.ds(i * tile_zero_k, size_k_to_copy),
-            pl.ds(j * num_lanes, num_lanes),
-        ]
-        pltpu.make_async_copy(
-            src_ref=src,
-            dst_ref=dst,
-            sem=semaphore_ref.at[0],
-        ).start(priority=1)
-    return 1
-
   group_offset = group_offset_ref[0]
 
-  def body(local_group_id, num_groups_to_zero):
-    global_group_id = local_group_id + group_offset
-    should_copy = lhs_group_sizes_ref[global_group_id] == 0
-    fill_zero(local_group_id, should_copy)
-    return num_groups_to_zero + should_copy.astype(jnp.int32)
+  def count_empty(local_group_id, count):
+    is_empty = lhs_group_sizes_ref[local_group_id + group_offset] == 0
+    return count + is_empty.astype(jnp.int32)
 
-  return lax.fori_loop(0, num_actual_groups, body, jnp.int32(0))
+  num_groups_to_zero = lax.fori_loop(
+      0, num_actual_groups, count_empty, jnp.int32(0)
+  )
+
+  @pl.when(num_groups_to_zero > 0)
+  def _start_zero_dmas():
+    zero_ref[...] = jnp.zeros_like(zero_ref)
+
+    def launch_for_group(local_group_id, _):
+      @pl.when(lhs_group_sizes_ref[local_group_id + group_offset] == 0)
+      def _copy_empty_group():
+        for i in range(pl.cdiv(aligned_k, tile_zero_k)):
+          size_k_to_copy = min(tile_zero_k, aligned_k - i * tile_zero_k)
+          for j in range(aligned_n // num_lanes):
+            src = zero_ref_3d.at[0:1, 0:size_k_to_copy]
+            dst = out_ref.at[
+                pl.ds(local_group_id, 1),
+                i * tile_zero_k : i * tile_zero_k + size_k_to_copy,
+                j * num_lanes : (j + 1) * num_lanes,
+            ]
+            pltpu.make_async_copy(
+                src_ref=src,
+                dst_ref=dst,
+                sem=semaphore_ref.at[0],
+            ).start(priority=1)
+
+      return 0
+
+    lax.fori_loop(0, num_actual_groups, launch_for_group, 0)
+
+  return num_groups_to_zero
 
 
 def zero_out_end(
@@ -877,13 +1033,16 @@ def zero_out_end(
     semaphore_ref,  # [1]
 ):
   """Drain the DMAs started by zero_out_start."""
-  dst = out_ref.at[pl.ds(0, num_groups_to_zero),]
-  src = dst
-  pltpu.make_async_copy(
-      src_ref=src,
-      dst_ref=dst,
-      sem=semaphore_ref.at[0],
-  ).wait()
+
+  @pl.when(num_groups_to_zero > 0)
+  def _wait_zero_dmas():
+    dst = out_ref.at[pl.ds(0, num_groups_to_zero),]
+    src = dst
+    pltpu.make_async_copy(
+        src_ref=src,
+        dst_ref=dst,
+        sem=semaphore_ref.at[0],
+    ).wait()
 
 
 def tgmm_kernel_main(
@@ -1078,7 +1237,9 @@ def tgmm_v2(
     rhs: jax.Array,  # [size_m, size_n]
     group_sizes: jax.Array,
     num_actual_groups: int,
-    rhs_scale: jax.Array | None = None,  # [1, 1, size_n] or [num_actual_groups, 1, size_n]
+    rhs_scale: (
+        jax.Array | None
+    ) = None,  # [1, 1, size_n] or [num_actual_groups, 1, size_n]
     group_offset: jax.Array | int | None = None,
     partial_sum: jax.Array | None = None,  # [num_actual_groups, size_k, size_n]
     *,
@@ -1153,7 +1314,7 @@ def tgmm_v2(
   # allocation may be smaller after capping by size_k and rounding down to a
   # sublane multiple, so this also serves as an upper bound used by
   # calculate_tgmm_tiling when reserving VMEM for zero_ref.
-  target_zero_ref_bytes = 2 * 1024 * 1024
+  target_zero_ref_bytes = _TARGET_ZERO_REF_BYTES
 
   cfgs = make_tgmm_configs(
       lhs,
@@ -1170,6 +1331,8 @@ def tgmm_v2(
       target_zero_ref_bytes=target_zero_ref_bytes,
       is_out_fused=fusion_spec is not None and fusion_spec.is_out_fused,
       lhs_scale=lhs_scale,
+      is_lhs_fused=fusion_spec is not None and fusion_spec.is_lhs_fused,
+      is_rhs_fused=fusion_spec is not None and fusion_spec.is_rhs_fused,
   )
   dims = cfgs.dims
   tiles = cfgs.tiles

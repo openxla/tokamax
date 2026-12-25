@@ -14,6 +14,7 @@
 # ==============================================================================
 """Tests for Pallas Mosaic TPU v2 Ragged Dot (GMM v2)."""
 
+import dataclasses
 from unittest import mock
 
 from absl.testing import absltest
@@ -1086,6 +1087,457 @@ class PallasMosaicTpuV2VjpConfigTest(parameterized.TestCase):
     chex.assert_trees_all_close(dlhs, expected_dlhs, atol=2e-2, rtol=2e-2)
     chex.assert_trees_all_close(drhs, expected_drhs, atol=2e-2, rtol=2e-2)
     chex.assert_trees_all_equal(dlhs[128:], jnp.zeros_like(dlhs[128:]))
+
+  def test_elides_acc_zero_size_group_offset_and_tgmm_nan_guards(self) -> None:
+    # `size_k == 0` must never elide acc_ref to a placeholder shape.
+    self.assertFalse(
+        gmm_backend._elides_acc_scratch(  # pylint: disable=protected-access
+            7, 128, 0, has_rhs_contract_scale=False
+        )
+    )
+    self.assertFalse(
+        gmm_backend._elides_acc_scratch(  # pylint: disable=protected-access
+            4, 256, 256, has_rhs_contract_scale=False
+        )
+    )
+    self.assertFalse(
+        gmm_backend._elides_acc_scratch(  # pylint: disable=protected-access
+            7, 256, 256, has_rhs_contract_scale=True
+        )
+    )
+    self.assertTrue(
+        gmm_backend._elides_acc_scratch(  # pylint: disable=protected-access
+            7, 256, 256, has_rhs_contract_scale=False
+        )
+    )
+
+    # `zero_size == 0` (all rows visited with zero_initialize=True) + offset.
+    m, k, n, num_groups = 512, 256, 256, 4
+    k0, k1, k2 = jax.random.split(jax.random.key(99), 3)
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16) * 0.2
+    rhs = jax.random.normal(k1, (num_groups, k, n), jnp.bfloat16) * 0.2
+    dout = jax.random.normal(k2, (m, n), jnp.bfloat16) * 0.2
+    gs_full = jnp.array([128, 128, 128, 128], dtype=jnp.int32)
+    op_inst = pallas_mosaic_tpu_v2.PallasMosaicTpuV2RaggedDot()
+    out_full = jax.jit(
+        lambda x, w: op_inst(x, w, group_sizes=gs_full, zero_initialize=True)
+    )(lhs, rhs)
+    ref_full = jax.lax.ragged_dot(lhs, rhs, gs_full)
+    chex.assert_trees_all_close(out_full, ref_full, atol=2e-1, rtol=2e-2)
+
+    # Sharded group_offset slices local rhs groups [1:3] over rows [128:384].
+    out_off = jax.jit(
+        lambda x, w: gmm_backend.gmm_v2(
+            x,
+            w,
+            gs_full,
+            group_offset=jnp.array([1], dtype=jnp.int32),
+            zero_initialize=True,
+        )
+    )(lhs, rhs[1:3])
+    chex.assert_trees_all_equal(out_off[:128], jnp.zeros_like(out_off[:128]))
+    chex.assert_trees_all_equal(out_off[384:], jnp.zeros_like(out_off[384:]))
+    chex.assert_trees_all_close(
+        out_off[128:384], ref_full[128:384], atol=2e-1, rtol=2e-2
+    )
+
+    # NaN sentinels in inactive leading/trailing rows must not leak into
+    # tgmm_v2 output, and active groups spanning >= 3 * tile_m from an
+    # unaligned start must match numerical references (exercising single-sided
+    # start/end masks and strict-interior mask skipping).
+    k3, k4 = jax.random.split(jax.random.key(101), 2)
+    m_tgmm = 768
+    lhs_clean = jax.random.normal(k3, (m_tgmm, k), jnp.bfloat16) * 0.2
+    dout_clean = jax.random.normal(k4, (m_tgmm, n), jnp.bfloat16) * 0.2
+    gs_nan = jnp.array([100, 0, 420, 0], dtype=jnp.int32)
+    tgmm_tiles = gmm_backend.TileSizes(
+        tile_m=128, tile_k=256, tile_n=256, bucket_base=128
+    )
+    lhs_trail_nan = lhs_clean.at[520:].set(jnp.nan)
+    dout_trail_nan = dout_clean.at[520:].set(jnp.nan)
+    dw_nan = jax.jit(
+        lambda x, d: tgmm_backend.tgmm_v2(
+            x,
+            d,
+            gs_nan,
+            num_actual_groups=num_groups,
+            tile_info=tgmm_tiles,
+            preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type]
+        )
+    )(lhs_trail_nan, dout_trail_nan)
+    ref_g0 = (
+        lhs_clean[:100].astype(jnp.float32).T
+        @ dout_clean[:100].astype(jnp.float32)
+    ).astype(jnp.bfloat16)
+    ref_g2 = (
+        lhs_clean[100:520].astype(jnp.float32).T
+        @ dout_clean[100:520].astype(jnp.float32)
+    ).astype(jnp.bfloat16)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(dw_nan))))
+    chex.assert_trees_all_close(dw_nan[0], ref_g0, atol=2e-1, rtol=2e-2)
+    chex.assert_trees_all_equal(dw_nan[1], jnp.zeros_like(dw_nan[1]))
+    chex.assert_trees_all_close(dw_nan[2], ref_g2, atol=2e-1, rtol=2e-2)
+    chex.assert_trees_all_equal(dw_nan[3], jnp.zeros_like(dw_nan[3]))
+
+    # Leading NaNs immediately before unaligned start row 100 plus trailing
+    # NaNs after row 520 (group_offset=2 -> local groups [2, 3]).
+    lhs_lead_nan = lhs_clean.at[:100].set(jnp.nan).at[520:].set(jnp.nan)
+    dout_lead_nan = dout_clean.at[:100].set(jnp.nan).at[520:].set(jnp.nan)
+    dw_lead_nan = jax.jit(
+        lambda x, d: tgmm_backend.tgmm_v2(
+            x,
+            d,
+            gs_nan,
+            num_actual_groups=2,
+            group_offset=jnp.array([2], dtype=jnp.int32),
+            tile_info=tgmm_tiles,
+            preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type]
+        )
+    )(lhs_lead_nan, dout_lead_nan)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(dw_lead_nan))))
+    chex.assert_trees_all_close(dw_lead_nan[0], ref_g2, atol=2e-1, rtol=2e-2)
+    chex.assert_trees_all_equal(dw_lead_nan[1], jnp.zeros_like(dw_lead_nan[1]))
+
+    # Inherited forward `lhs_buffer_count` is cleared on drhs sub-op calls
+    # (auto-selected on v7+, 2 on <v7), while explicit `drhs_config` is kept.
+    fwd_cfg = pallas_mosaic_tpu_v2.Config(
+        tile_m=128, tile_k=256, tile_n=256, bucket_base=128, lhs_buffer_count=3
+    )
+    op_cfg = pallas_mosaic_tpu_v2.PallasMosaicTpuV2RaggedDot(config=fwd_cfg)
+    with mock.patch.object(
+        tgmm_backend, "tgmm_v2", wraps=tgmm_backend.tgmm_v2
+    ) as tgmm_spy:
+
+      def _loss(x, w):
+        return jnp.sum(
+            (op_cfg(x, w, group_sizes=gs_full) * dout).astype(jnp.float32)
+        )
+
+      jax.jit(jax.grad(_loss, argnums=(0, 1)))(lhs, rhs)
+    self.assertNotEmpty(tgmm_spy.call_args_list)
+    expected_auto_buf = 4 if gmm_backend.get_tpu_generation() >= 7 else 2
+    for call in tgmm_spy.call_args_list:
+      self.assertEqual(
+          call.kwargs["tile_info"].lhs_buffer_count, expected_auto_buf
+      )
+
+    # Explicit `drhs_config.lhs_buffer_count=2` is preserved verbatim.
+    explicit_drhs_cfg = pallas_mosaic_tpu_v2.Config(
+        tile_m=128, tile_k=256, tile_n=256, bucket_base=128, lhs_buffer_count=2
+    )
+    op_explicit_drhs = pallas_mosaic_tpu_v2.PallasMosaicTpuV2RaggedDot(
+        config=fwd_cfg, drhs_config=explicit_drhs_cfg
+    )
+    with mock.patch.object(
+        tgmm_backend, "tgmm_v2", wraps=tgmm_backend.tgmm_v2
+    ) as tgmm_spy_explicit:
+
+      def _loss_explicit(x, w):
+        return jnp.sum(
+            (op_explicit_drhs(x, w, group_sizes=gs_full) * dout).astype(
+                jnp.float32
+            )
+        )
+
+      jax.jit(jax.grad(_loss_explicit, argnums=(0, 1)))(lhs, rhs)
+    self.assertNotEmpty(tgmm_spy_explicit.call_args_list)
+    for call in tgmm_spy_explicit.call_args_list:
+      self.assertEqual(call.kwargs["tile_info"].lhs_buffer_count, 2)
+
+  def test_tgmm_auto_buffer_count_policy_and_lookahead_execution(self) -> None:
+    base_tiles = gmm_backend.TileSizes(
+        tile_m=512, tile_k=1024, tile_n=1024, bucket_base=256
+    )
+    base_req = tgmm_backend.TgmmTilingRequest(
+        dims=gmm_backend.Dimensions(
+            size_m=8192,
+            size_k=1024,
+            size_n=1024,
+            size_group=16,
+            size_lhs_group=16,
+            size_lhs_sublane=8,
+        ),
+        lhs_cfgs=gmm_backend.InputConfigs(
+            quant_dtype=None, quant_block_size=-1, dtype=jnp.dtype(jnp.bfloat16)
+        ),
+        rhs_cfgs=gmm_backend.InputConfigs(
+            quant_dtype=None,
+            quant_block_size=8192,
+            dtype=jnp.dtype(jnp.bfloat16),
+        ),
+        vmem_limit_bytes=60 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=jnp.dtype(jnp.float32),
+        target_zero_ref_bytes=2 * 1024 * 1024,
+    )
+    vmem_buf4 = tgmm_backend._tgmm_vmem_bytes(  # pylint: disable=protected-access
+        512,
+        1024,
+        1024,
+        lhs_dtype=jnp.dtype(jnp.bfloat16),
+        rhs_dtype=jnp.dtype(jnp.bfloat16),
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=jnp.dtype(jnp.float32),
+        target_zero_ref_bytes=2 * 1024 * 1024,
+        lhs_buffers=4,
+        rhs_buffers=4,
+    )
+    vmem_buf3 = tgmm_backend._tgmm_vmem_bytes(  # pylint: disable=protected-access
+        512,
+        1024,
+        1024,
+        lhs_dtype=jnp.dtype(jnp.bfloat16),
+        rhs_dtype=jnp.dtype(jnp.bfloat16),
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=jnp.dtype(jnp.float32),
+        target_zero_ref_bytes=2 * 1024 * 1024,
+        lhs_buffers=3,
+        rhs_buffers=3,
+    )
+    with mock.patch.object(gmm_backend, "get_tpu_generation", return_value=7):
+      # Ample VMEM picks 4 buffers; mid VMEM picks 3; tight VMEM stays at 2.
+      self.assertEqual(
+          tgmm_backend.with_auto_tgmm_buffer_count(
+              base_tiles,
+              dataclasses.replace(
+                  base_req, vmem_limit_bytes=int(vmem_buf4 / 0.65)
+              ),
+          ).lhs_buffer_count,
+          4,
+      )
+      self.assertEqual(
+          tgmm_backend.with_auto_tgmm_buffer_count(
+              base_tiles,
+              dataclasses.replace(
+                  base_req, vmem_limit_bytes=int(vmem_buf3 / 0.90)
+              ),
+          ).lhs_buffer_count,
+          3,
+      )
+      self.assertEqual(
+          tgmm_backend.with_auto_tgmm_buffer_count(
+              base_tiles,
+              dataclasses.replace(
+                  base_req, vmem_limit_bytes=int(vmem_buf3 / 0.98)
+              ),
+          ).lhs_buffer_count,
+          2,
+      )
+      # Prologue/epilogue fusions, scales, and sub-16-bit inputs stay at 2.
+      for req_override in (
+          dataclasses.replace(base_req, is_lhs_fused=True),
+          dataclasses.replace(base_req, is_rhs_fused=True),
+          dataclasses.replace(base_req, is_out_fused=True),
+          dataclasses.replace(
+              base_req,
+              lhs_cfgs=dataclasses.replace(base_req.lhs_cfgs, has_scale=True),
+          ),
+          dataclasses.replace(
+              base_req,
+              rhs_cfgs=dataclasses.replace(base_req.rhs_cfgs, has_scale=True),
+          ),
+          dataclasses.replace(
+              base_req,
+              lhs_cfgs=dataclasses.replace(
+                  base_req.lhs_cfgs, dtype=jnp.dtype(jnp.float8_e4m3fn)
+              ),
+          ),
+      ):
+        self.assertEqual(
+            tgmm_backend.with_auto_tgmm_buffer_count(
+                base_tiles,
+                dataclasses.replace(
+                    req_override, vmem_limit_bytes=int(vmem_buf4 / 0.65)
+                ),
+            ).lhs_buffer_count,
+            2,
+        )
+      # Heuristic path shares the same v7+ lookahead policy and fusion guard.
+      heur_tiles = tgmm_backend.calculate_tgmm_tiling_from_request(base_req)
+      self.assertGreaterEqual(heur_tiles.lhs_buffer_count, 3)
+      fused_heur = tgmm_backend.calculate_tgmm_tiling_from_request(
+          dataclasses.replace(base_req, is_lhs_fused=True)
+      )
+      self.assertEqual(fused_heur.lhs_buffer_count, 2)
+
+    # TPU < v7 disables automatic lookahead selection on both paths.
+    with mock.patch.object(gmm_backend, "get_tpu_generation", return_value=6):
+      self.assertEqual(
+          tgmm_backend.with_auto_tgmm_buffer_count(
+              base_tiles,
+              dataclasses.replace(
+                  base_req, vmem_limit_bytes=int(vmem_buf4 / 0.65)
+              ),
+          ).lhs_buffer_count,
+          2,
+      )
+      self.assertEqual(
+          tgmm_backend.calculate_tgmm_tiling_from_request(
+              base_req
+          ).lhs_buffer_count,
+          2,
+      )
+
+    # End-to-end TPU execution with 3- and 4-buffer TGMM lookahead plus
+    # `op.replace(config=cfg)` reproducibility for `lhs_buffer_count=None`.
+    m, k, n, num_groups = 768, 256, 256, 4
+    k0, k1 = jax.random.split(jax.random.key(123), 2)
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16) * 0.2
+    dout = jax.random.normal(k1, (m, n), jnp.bfloat16) * 0.2
+    gs = jnp.array([100, 0, 420, 248], dtype=jnp.int32)
+    ref = tgmm_backend.tgmm_v2(
+        lhs,
+        dout,
+        gs,
+        num_actual_groups=num_groups,
+        tile_info=gmm_backend.TileSizes(
+            tile_m=128, tile_k=256, tile_n=256, bucket_base=128
+        ),
+        preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type]
+    )
+    for buf_count in (3, 4):
+      out_buf = jax.jit(
+          lambda x, d, b=buf_count: tgmm_backend.tgmm_v2(
+              x,
+              d,
+              gs,
+              num_actual_groups=num_groups,
+              tile_info=gmm_backend.TileSizes(
+                  tile_m=128,
+                  tile_k=256,
+                  tile_n=256,
+                  bucket_base=128,
+                  lhs_buffer_count=b,
+              ),
+              preferred_element_type=jnp.bfloat16,  # pyrefly: ignore[bad-argument-type]
+          )
+      )(lhs, dout)
+      chex.assert_trees_all_close(out_buf, ref, atol=2e-1, rtol=2e-2)
+
+    # `op.replace(config=cfg)` resolves `lhs_buffer_count=None` consistently.
+    drhs_cfg = pallas_mosaic_tpu_v2.Config(
+        tile_m=128, tile_k=256, tile_n=256, bucket_base=128
+    )
+    drhs_op = pallas_mosaic_tpu_v2.PallasMosaicTpuV2RaggedDot(
+        num_actual_groups=num_groups, config=drhs_cfg
+    )
+    with mock.patch.object(
+        tgmm_backend, "tgmm_v2", wraps=tgmm_backend.tgmm_v2
+    ) as drhs_spy:
+      out_op = jax.jit(
+          lambda x, d: drhs_op(
+              x,
+              d,
+              group_sizes=gs,
+              ragged_dot_dimension_numbers=pallas_mosaic_tpu_v2.DRHS_RAGGED_DOT_DIM_NUMS,
+          )
+      )(lhs, dout)
+    self.assertNotEmpty(drhs_spy.call_args_list)
+    expected_buf = 4 if gmm_backend.get_tpu_generation() >= 7 else 2
+    self.assertEqual(
+        drhs_spy.call_args_list[0].kwargs["tile_info"].lhs_buffer_count,
+        expected_buf,
+    )
+    chex.assert_trees_all_close(out_op, ref, atol=2e-1, rtol=2e-2)
+
+    # `get_tpu_generation` returns real int generations and rejects autospec
+    # int proxies.
+    self.assertEqual(gmm_backend.get_tpu_generation(mock.Mock(generation=7)), 7)
+    self.assertEqual(
+        gmm_backend.get_tpu_generation(mock.create_autospec(pltpu.TpuInfo)), 0
+    )
+
+    # Mocked non-v7 target `device_kind` (e.g. TPU v5 cache tests running on a
+    # TPU v7x host) must not upgrade `lhs_buffer_count` on explicit configs.
+    with mock.patch.object(gmm_backend, "get_tpu_generation", return_value=7):
+      for device_kind, want_gen in (
+          ("TPU v5", 5),
+          ("TPU v6 lite", 6),
+          ("TPU7x", 7),
+      ):
+        fake_dev = mock.Mock(
+            spec=jax.Device, platform="tpu", device_kind=device_kind
+        )
+        with mock.patch.object(
+            pallas_mosaic_tpu_v2.op.backend,
+            "get_default_device",
+            return_value=fake_dev,
+        ):
+          self.assertEqual(
+              pallas_mosaic_tpu_v2._target_tpu_generation(),  # pylint: disable=protected-access
+              want_gen,
+          )
+    fake_v5_dev = mock.Mock(
+        spec=jax.Device, platform="tpu", device_kind="TPU v5"
+    )
+    with (
+        mock.patch.object(
+            pallas_mosaic_tpu_v2.op.backend,
+            "get_default_device",
+            return_value=fake_v5_dev,
+        ),
+        mock.patch.object(
+            tgmm_backend, "tgmm_v2", wraps=tgmm_backend.tgmm_v2
+        ) as v5_spy,
+    ):
+      jax.jit(
+          lambda x, d: drhs_op(
+              x,
+              d,
+              group_sizes=gs,
+              ragged_dot_dimension_numbers=pallas_mosaic_tpu_v2.DRHS_RAGGED_DOT_DIM_NUMS,
+          )
+      )(lhs, dout)
+    self.assertNotEmpty(v5_spy.call_args_list)
+    self.assertEqual(
+        v5_spy.call_args_list[0].kwargs["tile_info"].lhs_buffer_count, 2
+    )
+
+  def test_cached_tiles_not_overridden_and_lookahead_guards(
+      self,
+  ) -> None:
+    self.assertFalse(
+        gmm_backend._uses_rhs_lookahead(  # pylint: disable=protected-access
+            tpu_generation=7, rhs_buffer_count=3, fuse_act="silu"
+        )
+    )
+    self.assertFalse(
+        gmm_backend._uses_rhs_lookahead(  # pylint: disable=protected-access
+            tpu_generation=7,
+            rhs_buffer_count=3,
+            fuse_act=None,
+            has_rhs_scale=True,
+            avg_group_size=2048,
+        )
+    )
+    self.assertTrue(
+        gmm_backend._uses_rhs_lookahead(  # pylint: disable=protected-access
+            tpu_generation=7, rhs_buffer_count=3, fuse_act=None
+        )
+    )
+
+    # Explicit/cached tile configs pass verbatim into gmm_v2 without override.
+    m, k, n, num_groups = 2048, 256, 256, 16
+    k0, k1 = jax.random.split(jax.random.key(77), 2)
+    lhs = jax.random.normal(k0, (m, k), jnp.bfloat16) * 0.1
+    rhs = jax.random.normal(k1, (num_groups, k, n), jnp.bfloat16) * 0.1
+    gs = jnp.full((num_groups,), 128, dtype=jnp.int32)
+    cfg = pallas_mosaic_tpu_v2.Config(
+        tile_m=128, tile_k=256, tile_n=256, bucket_base=128, lhs_buffer_count=2
+    )
+    op_inst = pallas_mosaic_tpu_v2.PallasMosaicTpuV2RaggedDot(config=cfg)
+    with mock.patch.object(
+        gmm_backend, "gmm_v2", wraps=gmm_backend.gmm_v2
+    ) as gmm_spy:
+      jax.jit(lambda x, w: op_inst(x, w, group_sizes=gs))(lhs, rhs)
+    self.assertNotEmpty(gmm_spy.call_args_list)
+    for call in gmm_spy.call_args_list:
+      passed_tiles = call.kwargs["tile_info"]
+      self.assertIsInstance(passed_tiles, gmm_backend.TileSizes)
+      self.assertEqual(passed_tiles.tile_m, 128)
+      self.assertEqual(passed_tiles.tile_k, 256)
+      self.assertEqual(passed_tiles.tile_n, 256)
+      self.assertEqual(passed_tiles.lhs_buffer_count, 2)
 
 
 if __name__ == "__main__":

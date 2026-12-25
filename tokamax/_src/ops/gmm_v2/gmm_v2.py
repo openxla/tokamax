@@ -869,6 +869,55 @@ class IndexMaps:
     return (pl.ds(row_start, row_size), 0, n_id)
 
 
+def _elides_acc_scratch(
+    tpu_generation: int,
+    tile_k: int,
+    size_k: int,
+    *,
+    has_rhs_contract_scale: bool,
+) -> bool:
+  """Returns whether single-K `gmm_v2` avoids indexing `acc_ref` across K."""
+  return (
+      tpu_generation >= 5
+      and size_k > 0
+      and tile_k > 0
+      and pl.cdiv(size_k, tile_k) == 1
+      and not has_rhs_contract_scale
+  )
+
+
+def get_tpu_generation(tpu_info: Any | None = None) -> int:
+  """Returns the integer TPU generation, or 0 if unknown."""
+  if tpu_info is None:
+    try:
+      info = pltpu.get_tpu_info()
+    except ValueError:
+      return 0
+  else:
+    info = tpu_info
+  gen = getattr(info, "generation", None)
+  # Exact `type()` check rejects `unittest.mock.create_autospec` int proxies.
+  return gen if type(gen) is int else 0  # pylint: disable=unidiomatic-typecheck
+
+
+def _uses_rhs_lookahead(
+    *,
+    tpu_generation: int,
+    rhs_buffer_count: int,
+    fuse_act: str | None,
+    has_rhs_scale: bool = False,
+    avg_group_size: int = 0,
+) -> bool:
+  """Returns whether `generate_block_specs` enables RHS lookahead buffering."""
+  if tpu_generation < 7 or rhs_buffer_count < 3 or fuse_act is not None:
+    return False
+  # Large-group quantized prefills reuse the same expert weight across many
+  # consecutive M tiles, where lookahead adds pipeline/scale overhead.
+  if has_rhs_scale and avg_group_size >= 2048:
+    return False
+  return True
+
+
 def generate_block_specs(
     metadata_ref: MetadataRef,
     cfgs: GmmConfigs,
@@ -885,10 +934,29 @@ def generate_block_specs(
       cfgs.tiles.tile_m // cfgs.dims.size_lhs_sublane
   )
 
+  tpu_gen = get_tpu_generation()
+  total_groups = max(1, cfgs.dims.size_group, cfgs.dims.size_lhs_group)
+  avg_g = cfgs.dims.size_m // total_groups
+  use_rhs_lookahead = _uses_rhs_lookahead(
+      tpu_generation=tpu_gen,
+      rhs_buffer_count=cfgs.tiles.rhs_buffer_count,
+      fuse_act=cfgs.fuse_act,
+      has_rhs_scale=cfgs.rhs_cfgs.has_scale,
+      avg_group_size=avg_g,
+  )
+  use_lhs_lookahead = (
+      use_rhs_lookahead
+      and cfgs.tiles.lhs_buffer_count >= 3
+      and not (cfgs.transpose_rhs and cfgs.tiles.tile_m >= 1024)
+  )
+
   lhs_value_spec = pl.BlockSpec(
       (bounded_slice_gm, cfgs.dims.size_lhs_sublane, cfgs.tiles.tile_k),
       index_map.lhs_index_map,
-      pipeline_mode=pl.Buffered(buffer_count=cfgs.tiles.lhs_buffer_count),
+      pipeline_mode=pl.Buffered(
+          buffer_count=cfgs.tiles.lhs_buffer_count,
+          use_lookahead=use_lhs_lookahead,
+      ),
   )
   def _make_row_or_scalar_scale_spec(
       has_scale: bool,
@@ -903,7 +971,11 @@ def generate_block_specs(
           (bounded_slice_gm, cfgs.dims.size_lhs_sublane, num_lanes),
           scale_index_map,
       )
-    return pl.BlockSpec((1, 1), scale_index_map)
+    return pl.BlockSpec(
+        (1, 1),
+        scale_index_map,
+        pipeline_mode=pl.Buffered(buffer_count=2),
+    )
 
   lhs_scale_spec = _make_row_or_scalar_scale_spec(
       cfgs.lhs_cfgs.has_scale,
@@ -912,28 +984,47 @@ def generate_block_specs(
   )
   lhs_block_spec = LhsRef(value=lhs_value_spec, scale=lhs_scale_spec)
 
+  rhs_buf_mode = pl.Buffered(
+      buffer_count=cfgs.tiles.rhs_buffer_count,
+      use_lookahead=use_rhs_lookahead,
+  )
   if cfgs.transpose_rhs:
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_n, cfgs.tiles.tile_k),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=cfgs.tiles.rhs_buffer_count),
+        pipeline_mode=rhs_buf_mode,
     )
   else:
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=cfgs.tiles.rhs_buffer_count),
+        pipeline_mode=rhs_buf_mode,
     )
+  use_scale_lookahead = (
+      use_rhs_lookahead
+      and cfgs.rhs_cfgs.has_scale
+      and cfgs.num_quant_blocks_per_tile_k <= 4
+  )
+  rhs_bias_mode = pl.Buffered(
+      buffer_count=3 if use_rhs_lookahead else 2,
+      use_lookahead=use_rhs_lookahead,
+  )
+  rhs_scale_mode = pl.Buffered(
+      buffer_count=3 if use_scale_lookahead else 2,
+      use_lookahead=use_scale_lookahead,
+  )
   rhs_scale_block_spec = rhs_bias_block_spec = partial_sum_block_spec = None
   if cfgs.rhs_cfgs.has_bias:
     rhs_bias_block_spec = pl.BlockSpec(
         (None, 1, cfgs.tiles.tile_n),
         index_map.rhs_bias_index_map,
+        pipeline_mode=rhs_bias_mode,
     )
   if cfgs.rhs_cfgs.has_scale:
     rhs_scale_block_spec = pl.BlockSpec(
         (None, cfgs.num_quant_blocks_per_tile_k, 1, cfgs.tiles.tile_n),
         index_map.rhs_scale_index_map,
+        pipeline_mode=rhs_scale_mode,
     )
   elif cfgs.contract_scale_mode is not ContractScaleMode.NONE:
     rhs_scale_block_spec = pl.BlockSpec(
@@ -1649,8 +1740,13 @@ def inner_kernel(
       else:
         assert not isinstance(partial_out_ref, FusedOutRefs)
         last_row = m_end_local // sublane
-        # Mask out rows that does not belong to the current group.
-        iota = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
+        # Mask out rows that do not belong to the current group.
+        iota_shape = (
+            (acc.shape[0], 1)
+            if (acc.dtype.itemsize >= 2 and acc.shape[1] % num_lanes == 0)
+            else acc.shape
+        )
+        iota = lax.broadcasted_iota(jnp.int32, iota_shape, 0)
         mask = jnp.logical_and(m_start_local <= iota, iota < m_end_local)
         acc_masked = jnp.where(mask, acc, 0)
 
@@ -1779,6 +1875,9 @@ def inner_kernel(
       )
       return
 
+    if num_k == 1:
+      matmul_first_last()
+      return
     k_id = step.index[2]
     is_first_k_step = k_id == 0
     is_last_k_step = k_id == (num_k - 1)
@@ -1906,12 +2005,20 @@ def fill_metadata(
     curr_num_gm = jnp.where(group_size > 0, curr_num_gm, 0)
     next_num_gm = num_gm + curr_num_gm
 
-    tm_loop_fn = functools.partial(
-        inner_tm_loop,
-        end_m_offset=end_m_offset,
-        group_id=group_id,
-    )
-    lax.fori_loop(num_gm, next_num_gm, tm_loop_fn, start_m_offset)
+    @pl.when(curr_num_gm == 1)
+    def _store_single_gm():
+      metadata_ref.gm_id_to_group_id[num_gm] = group_id
+      metadata_ref.gm_id_to_m_offset[num_gm] = start_m_offset
+      metadata_ref.gm_id_to_m_offset[num_gm + 1] = end_m_offset
+
+    @pl.when(curr_num_gm > 1)
+    def _store_multi_gm():
+      tm_loop_fn = functools.partial(
+          inner_tm_loop,
+          end_m_offset=end_m_offset,
+          group_id=group_id,
+      )
+      lax.fori_loop(num_gm, next_num_gm, tm_loop_fn, start_m_offset)
 
     return next_num_gm, end_m_offset
 
@@ -1938,7 +2045,6 @@ def zero_out_start(
 
   num_lanes = pltpu.get_tpu_info().num_lanes
   assert num_lanes == zero_ref.shape[-1]
-  zero_ref[...] = jnp.zeros_like(zero_ref)
 
   zero_dma = zero_ref.reshape(-1, dims.size_lhs_sublane, num_lanes)
   out_dma = out_ref.reshape(-1, dims.size_lhs_sublane, out_ref.shape[-1])
@@ -1949,15 +2055,14 @@ def zero_out_start(
 
   left_zero_start = 0
   left_zero_end = compute_start // dims.size_lhs_sublane
-  left_zero_size = left_zero_end - left_zero_start
-  left_num_loops = pl.cdiv(left_zero_size, row_size)
+  left_zero_size = jnp.maximum(left_zero_end - left_zero_start, 0)
 
   right_zero_start = pl.cdiv(compute_end, dims.size_lhs_sublane)
   right_zero_end = out_dma.shape[0]
-  right_zero_size = right_zero_end - right_zero_start
-  right_num_loops = pl.cdiv(right_zero_size, row_size)
+  right_zero_size = jnp.maximum(right_zero_end - right_zero_start, 0)
+  zero_size = left_zero_size + right_zero_size
 
-  def fill_zero(i, zero_size, *, start, end):
+  def fill_zero(i, carry, *, start, end):
     dma_start = start + i * row_size
     dma_end = jnp.minimum(dma_start + row_size, end)
     dma_size = dma_end - dma_start
@@ -1971,18 +2076,28 @@ def zero_out_start(
           sem=semaphore_ref.at[0],
       ).start(priority=1)
 
-    return zero_size + dma_size
+    return carry + dma_size
 
-  @jax.named_scope("left_fill_zero")
-  def left_fill_zero(i, zero_size):
-    return fill_zero(i, zero_size, start=left_zero_start, end=left_zero_end)
+  @pl.when(zero_size > 0)
+  def _issue_zero_dmas():
+    zero_ref[...] = jnp.zeros_like(zero_ref)
+    left_num_loops = pl.cdiv(left_zero_size, row_size)
+    right_num_loops = pl.cdiv(right_zero_size, row_size)
+    lax.fori_loop(
+        0,
+        left_num_loops,
+        functools.partial(fill_zero, start=left_zero_start, end=left_zero_end),
+        0,
+    )
+    lax.fori_loop(
+        0,
+        right_num_loops,
+        functools.partial(
+            fill_zero, start=right_zero_start, end=right_zero_end
+        ),
+        0,
+    )
 
-  @jax.named_scope("right_fill_zero")
-  def right_fill_zero(i, zero_size):
-    return fill_zero(i, zero_size, start=right_zero_start, end=right_zero_end)
-
-  zero_size = lax.fori_loop(0, left_num_loops, left_fill_zero, 0)
-  zero_size = lax.fori_loop(0, right_num_loops, right_fill_zero, zero_size)
   return zero_size
 
 
@@ -1993,12 +2108,14 @@ def zero_out_end(
     *,
     dims: Dimensions,
 ):
-  out_dma = out_ref.reshape(-1, dims.size_lhs_sublane, out_ref.shape[-1])
-  pltpu.make_async_copy(
-      src_ref=out_dma.at[pl.ds(0, zero_size)],
-      dst_ref=out_dma.at[pl.ds(0, zero_size)],
-      sem=semaphore_ref.at[0],
-  ).wait()
+  @pl.when(zero_size > 0)
+  def _wait_zero_dmas():
+    out_dma = out_ref.reshape(-1, dims.size_lhs_sublane, out_ref.shape[-1])
+    pltpu.make_async_copy(
+        src_ref=out_dma.at[pl.ds(0, zero_size)],
+        dst_ref=out_dma.at[pl.ds(0, zero_size)],
+        sem=semaphore_ref.at[0],
+    ).wait()
 
 
 def kernel_main(
@@ -2343,6 +2460,7 @@ def calculate_tiling(
     # so RHS memory is doubled.
     rhs_weight_vmem = tk * tn * rhs_bits // 8
     rhs_scale_vmem = 0
+    num_quant_blocks_per_tile_k = 0
     if rhs_cfgs.has_scale and rhs_cfgs.quant_block_size is not None:
       num_quant_blocks_per_tile_k = (
           1
@@ -2356,8 +2474,27 @@ def calculate_tiling(
     rhs_bias_vmem = 0
     if rhs_cfgs.has_bias:
       rhs_bias_vmem = tn * 4
+    total_groups = max(1, dims.size_group, dims.size_lhs_group)
+    has_lookahead = _uses_rhs_lookahead(
+        tpu_generation=tpu_generation,
+        rhs_buffer_count=3,
+        fuse_act=fuse_act,
+        has_rhs_scale=rhs_cfgs.has_scale,
+        avg_group_size=dims.size_m // total_groups,
+    )
+    rhs_bias_buffers = 3 if has_lookahead else 2
+    if (
+        has_lookahead
+        and rhs_cfgs.has_scale
+        and num_quant_blocks_per_tile_k <= 4
+    ):
+      rhs_scale_buffers = 3
+    else:
+      rhs_scale_buffers = 2
     rhs_vmem = fuse_act_factor * (
-        3 * rhs_weight_vmem + 2 * rhs_scale_vmem + 2 * rhs_bias_vmem
+        3 * rhs_weight_vmem
+        + rhs_scale_buffers * rhs_scale_vmem
+        + rhs_bias_buffers * rhs_bias_vmem
     )
     if rhs_cfgs.dequant_in_vmem:
       # One in-flight N-strip: f32 `codes * scale` plus its dequant-dtype cast.
@@ -2371,7 +2508,9 @@ def calculate_tiling(
       dequant_bytes = jax.dtypes.itemsize_bits(dequant_dt) // 8
       rhs_vmem += tk * tn * dequant_bytes
 
-    # 3. Accumulator
+    # 3. Accumulator: retain the full accumulator estimate even on single-K
+    # tiles where `acc_ref` scratch is elided, leaving headroom for Mosaic's
+    # live matmul output VMEM stack spill across row masking and casting.
     acc_cols = fuse_act_factor * tn
     if (
         lhs_cfgs.quant_dtype is not None
@@ -3381,14 +3520,29 @@ def gmm_v2(
     )
     spec_transform_fn = None
 
-  # Initialize scratch shapes.
+  # Initialize scratch shapes. On single-K tiles (without rhs_contract_scale),
+  # `acc_ref` is never indexed across K steps, so allocate a minimal placeholder
+  # to free VMEM for larger tiles and lookahead buffers.
   max_num_gm = dims.size_group + pl.cdiv(dims.size_m, tiles.tile_m) - 1
   acc_cols = 2 * tiles.tile_n if cfgs.fuse_act is not None else tiles.tile_n
+  elides_acc = _elides_acc_scratch(
+      get_tpu_generation(tpu_info),
+      tiles.tile_k,
+      dims.size_k,
+      has_rhs_contract_scale=(
+          cfgs.contract_scale_mode is not ContractScaleMode.NONE
+      ),
+  )
+  acc_shape = (
+      (tpu_info.num_sublanes, num_lanes)
+      if elides_acc
+      else (tiles.tile_m, acc_cols)
+  )
   scratch_shapes = [
       # partial_out_ref
       partial_out_shape,
       # acc_ref
-      pltpu.VMEM((tiles.tile_m, acc_cols), cfgs.acc_dtype),
+      pltpu.VMEM(acc_shape, cfgs.acc_dtype),
       # metadata_ref
       MetadataRef(
           gm_id_to_group_id=pltpu.SMEM((max_num_gm,), jnp.int32),

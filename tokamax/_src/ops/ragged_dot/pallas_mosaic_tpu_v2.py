@@ -18,6 +18,7 @@ from collections.abc import Callable
 import dataclasses
 import functools
 import itertools
+import re
 from typing import ClassVar, override
 
 import jax
@@ -65,6 +66,25 @@ UNSUPPORTED_DIMENSIONS_MSG = (
     f" dimensions include: {DEFAULT_RAGGED_DOT_DIM_NUMS},"
     f" {DLHS_RAGGED_DOT_DIM_NUMS}, {DRHS_RAGGED_DOT_DIM_NUMS}"
 )
+
+
+_TPU_KIND_GENERATION_RE = re.compile(r"TPU(?:\s*v)?(\d+)")
+
+
+def _target_tpu_generation() -> int:
+  """Returns the target TPU generation, respecting mocked `device_kind`."""
+  gen = gmm_backend.get_tpu_generation()
+  if gen < 7:
+    return gen
+  try:
+    device_kind = getattr(op.backend.get_default_device(), "device_kind", "")
+  except RuntimeError:
+    return gen
+  if isinstance(device_kind, str) and (
+      match := _TPU_KIND_GENERATION_RE.match(device_kind)
+  ):
+    return min(gen, int(match.group(1)))
+  return gen
 
 
 def _has_manual_axes(manual_axis_type) -> bool:
@@ -130,8 +150,12 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
 
       if self.drhs_config is not None:
         drhs_config = self.drhs_config
+      elif self.config is not None:
+        # Clear forward `lhs_buffer_count` so `drhs` auto-selects a VMEM-safe
+        # buffer count instead of blindly inheriting the forward one.
+        drhs_config = dataclasses.replace(self.config, lhs_buffer_count=None)
       else:
-        drhs_config = self.config
+        drhs_config = None
 
       def _vjp(residuals, out, dout, lhs, rhs, **kwargs):
         # Under expert parallelism `group_sizes` is global, but the original
@@ -213,6 +237,9 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
         tgmm_fn=functools.partial(
             gmm_fuser.tgmm_v2_fusible, out_fusions=out_fusions
         ),
+        is_lhs_fused=not isinstance(lhs, (jax.Array, QArray, AsQArray)),
+        is_rhs_fused=not isinstance(rhs, (jax.Array, QArray, AsQArray)),
+        is_out_fused=out_fusions is not None,
         **kwargs,
     )
     return out
@@ -235,6 +262,9 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
       fuse_gateup_activation: str | None = None,
       gmm_fn: Callable[..., jax.Array] | None = None,
       tgmm_fn: Callable[..., jax.Array] | None = None,
+      is_lhs_fused: bool = False,
+      is_rhs_fused: bool = False,
+      is_out_fused: bool = False,
   ) -> tuple[jax.Array, base.Residuals]:
     """Dispatches forward or VJP ragged dot shapes to `gmm_fn` or `tgmm_fn`."""
     if gmm_fn is None:
@@ -498,6 +528,47 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
         rhs_val = rhs
         rhs_scale = None
 
+      drhs_tile_info = (
+          explicit_tiles
+          if explicit_tiles is not None
+          else tgmm_backend.calculate_tgmm_tiling_from_request
+      )
+      if (
+          explicit_tiles is not None
+          and config.lhs_buffer_count is None
+          and _target_tpu_generation() >= 7
+          and not (is_lhs_fused or is_rhs_fused or is_out_fused)
+      ):
+        # Give `lhs_buffer_count=None` one consistent meaning across `_fwd`,
+        # `_fusible_fwd`, `op.replace(config=cfg)`, and `autotune()`:
+        # auto-select 4/3-buffer lookahead on TPU v7+ when VMEM permits.
+        tgmm_vmem = (
+            vmem_limit_bytes
+            if vmem_limit_bytes is not None
+            else int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+        )
+        tgmm_out_dtype = (
+            jnp.dtype(preferred_element_type)
+            if preferred_element_type is not None
+            else jnp.dtype(lhs_val.dtype)
+        )
+        tgmm_acc_dtype = (
+            jnp.dtype(acc_dtype)
+            if acc_dtype is not None
+            else jnp.dtype(jnp.float32)
+        )
+        drhs_tile_info = tgmm_backend.select_tgmm_buffer_count(
+            explicit_tiles,
+            lhs_dtype=jnp.dtype(lhs_val.dtype),
+            rhs_dtype=jnp.dtype(rhs_val.dtype),
+            out_dtype=tgmm_out_dtype,
+            acc_dtype=tgmm_acc_dtype,
+            vmem_limit_bytes=tgmm_vmem,
+            has_rhs_scale=rhs_scale is not None,
+            is_lhs_fused=is_lhs_fused,
+            is_rhs_fused=is_rhs_fused,
+            is_out_fused=is_out_fused,
+        )
       out = tgmm_fn(
           lhs_val,  # [m, k]  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           rhs_val,  # [m, n]  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
@@ -505,9 +576,7 @@ class PallasMosaicTpuV2RaggedDot(base.RaggedDot[Config, None]):
           num_actual_groups,
           rhs_scale=rhs_scale,
           group_offset=group_offset,
-          tile_info=explicit_tiles
-          if explicit_tiles is not None
-          else tgmm_backend.calculate_tgmm_tiling_from_request,
+          tile_info=drhs_tile_info,
           vmem_limit_bytes=vmem_limit_bytes,
           precision=precision,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
           preferred_element_type=preferred_element_type  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
