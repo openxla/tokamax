@@ -1147,6 +1147,60 @@ class FlashLcePallasMosaicTpuKernelTest(parameterized.TestCase):
     self.assertTrue(bool(jnp.all(kernel_grad_w[:, 0] == -jnp.inf)))
     self.assertTrue(bool(jnp.all(kernel_grad_w[:, 1:] == jnp.inf)))
 
+  def test_kernel_bwd_emit_pipeline_dimension_semantics(self) -> None:
+    """Verifies backward emit_pipeline marks all stateful axes ARBITRARY."""
+    b_dim, h_dim, v_dim = 2048, 512, 2048
+    x_shape = jax.ShapeDtypeStruct((b_dim, h_dim), jnp.float32)
+    labels_shape = numerics.RangedArrayInitializer(
+        (b_dim,), jnp.int32, 0, v_dim
+    )
+    w_shape = jax.ShapeDtypeStruct((h_dim, v_dim), jnp.float32)
+    x, labels, w = numerics.random_initialize(
+        (x_shape, labels_shape, w_shape), seed=42
+    )
+    lse = jax.nn.logsumexp(x @ w, axis=-1)
+    dout = jnp.float32(1.0)
+
+    captured_semantics = []
+    orig_emit_pipeline = pltpu.emit_pipeline
+
+    def spy_emit_pipeline(*args, **kwargs):
+      captured_semantics.append(kwargs.get("dimension_semantics"))
+      return orig_emit_pipeline(*args, **kwargs)
+
+    bwd_fn = kernel.linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu
+    with mock.patch.object(
+        pltpu, "emit_pipeline", side_effect=spy_emit_pipeline
+    ):
+      bwd_fn.clear_cache()
+      kernel_grad_x, kernel_grad_w = bwd_fn(
+          dout,
+          lse,
+          x,
+          labels,
+          w,
+          reduction="sum",
+          b_block_size=1024,
+          h_block_size=512,
+          v_block_size=1024,
+      )
+
+    self.assertEqual(
+        captured_semantics,
+        [(pltpu.ARBITRARY, pltpu.ARBITRARY, pltpu.ARBITRARY)],
+    )
+    ref_grad_x, ref_grad_w = (
+        reference.linear_softmax_cross_entropy_loss_bwd_reference(
+            dout, lse, x, labels, w, reduction="sum"
+        )
+    )
+    self._assert_allclose(
+        kernel_grad_x, ref_grad_x, atol=5e-2, rtol=5e-2, name="grad_x"
+    )
+    self._assert_allclose(
+        kernel_grad_w, ref_grad_w, atol=5e-2, rtol=5e-2, name="grad_w"
+    )
+
 
 class HeuristicConfigTest(parameterized.TestCase):
 
