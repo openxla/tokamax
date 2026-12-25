@@ -2631,6 +2631,643 @@ class BoundArgumentsTest(parameterized.TestCase):
     jax.interpreters.partial_eval.lower_jaxpr2(jaxpr.jaxpr)
     self.assertEqual(seen_abstract_devices, [tpu_dev])
 
+  def test_hijax_jvp_linearize_transpose_and_jacrev(self):
+    seen_symbolic_zeros = []
+    seen_vmap_axis_sizes = []
+
+    @jax.custom_jvp
+    def _sym_mul(x, y):
+      return x * y
+
+    def _sym_mul_jvp(primals, tangents):
+      x, y = primals
+      tx, ty = tangents
+      seen_symbolic_zeros.append((
+          isinstance(tx, jax.custom_derivatives.SymbolicZero),
+          isinstance(ty, jax.custom_derivatives.SymbolicZero),
+      ))
+      tx_val = (
+          0.0
+          if isinstance(tx, jax.custom_derivatives.SymbolicZero)
+          else tx * y
+      )
+      ty_val = (
+          0.0
+          if isinstance(ty, jax.custom_derivatives.SymbolicZero)
+          else x * ty
+      )
+      return x * y, tx_val + ty_val
+
+    _sym_mul.defjvp(_sym_mul_jvp, symbolic_zeros=True)
+
+    @dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
+    class _BilinearOp(op_lib.Op[Any, jax.Array, None, op_lib.NullConfig, Any]):
+
+      def _get_heuristics_config(self, ba: op_lib.BoundArguments):
+        seen_vmap_axis_sizes.append(ba.vmap_axis_sizes)
+        return super()._get_heuristics_config(ba)
+
+      def _fwd(
+          self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+      ):
+        del return_residuals, config
+        return _sym_mul(x, y), None
+
+    op = _BilinearOp()
+    x = jnp.array([2.0, 3.0], jnp.float32)
+    y = jnp.array([5.0, 7.0], jnp.float32)
+    g = jnp.array([1.0, -2.0], jnp.float32)
+    tx = jnp.array([[1.0, 0.5], [-1.0, 2.0]], jnp.float32)
+    ty = jnp.array([[0.25, -0.5], [1.5, 0.0]], jnp.float32)
+    tg = jnp.array([[0.5, 1.0], [-0.5, 0.25]], jnp.float32)
+
+    with self.subTest("symbolic_zeros_in_jvp"):
+      out, out_t = jax.jvp(lambda a: op(a, y), (x,), (tx[0],))
+      np.testing.assert_allclose(out, x * y)
+      np.testing.assert_allclose(out_t, tx[0] * y)
+      self.assertEqual(seen_symbolic_zeros[-1], (False, True))
+
+    with self.subTest("linearize_and_third_order_ad"):
+      def backward(a, b, c):
+        z, pullback = jax.vjp(op, a, b)
+        return pullback(z * c)
+
+      def loss(a, b, c):
+        _, lin = jax.linearize(backward, a, b, c)
+        outs = jax.vmap(lin)(tx, ty, tg)
+        return sum(jnp.sum(jnp.sin(leaf)) for leaf in outs)
+
+      def ref_backward(a, b, c):
+        z, pullback = jax.vjp(lambda u, v: u * v, a, b)
+        return pullback(z * c)
+
+      def ref_loss(a, b, c):
+        _, lin = jax.linearize(ref_backward, a, b, c)
+        outs = jax.vmap(lin)(tx, ty, tg)
+        return sum(jnp.sum(jnp.sin(leaf)) for leaf in outs)
+
+      actual = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2)))(x, y, g)
+      expected = jax.jit(jax.value_and_grad(ref_loss, argnums=(0, 1, 2)))(
+          x, y, g
+      )
+      for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+        np.testing.assert_allclose(a, e, rtol=1e-5, atol=1e-5)
+
+    def vjp_one(a, b, c):
+      return jax.vjp(op, a, b)[1](c)
+
+    with self.subTest("mixed_batch_vmap_of_vjp"):
+      for batch in (3, 1, 0):
+        x_b = jnp.ones((batch, 2), jnp.float32) * 2.0
+        dx, dy = jax.jit(
+            jax.vmap(vjp_one, in_axes=(0, None, None), out_axes=(None, 0))
+        )(x_b, y, g)
+        self.assertEqual(dx.shape, (2,))
+        self.assertEqual(dy.shape, (batch, 2))
+        np.testing.assert_allclose(dx, y * g)
+        np.testing.assert_allclose(dy, x_b * g)
+
+    with self.subTest("nested_mixed_vmap_of_vjp"):
+      x_2_3 = jnp.arange(12, dtype=jnp.float32).reshape(2, 3, 2)
+      dx, dy = jax.jit(
+          jax.vmap(
+              jax.vmap(vjp_one, in_axes=(0, None, None), out_axes=(None, 0)),
+              in_axes=(0, None, None),
+              out_axes=(None, 0),
+          )
+      )(x_2_3, y, g)
+      self.assertEqual(dx.shape, (2,))
+      self.assertEqual(dy.shape, (2, 3, 2))
+      np.testing.assert_allclose(dx, y * g)
+      np.testing.assert_allclose(dy, x_2_3 * g)
+
+    with self.subTest("jacrev_no_spurious_none_vmap_axes"):
+      seen_vmap_axis_sizes.clear()
+      jac = jax.jit(jax.jacrev(op, argnums=0))(x, y)
+      np.testing.assert_allclose(jac, jnp.diag(y))
+      self.assertEqual(set(seen_vmap_axis_sizes), {()})
+
+    with self.subTest("vmap_of_jacrev_preserves_primal_vmap_axis_size"):
+      x_b = jnp.ones((3, 2), jnp.float32) * 2.0
+      vmap_jacrev = jax.vmap(jax.jacrev(op, argnums=0), in_axes=(0, None))
+      seen_vmap_axis_sizes.clear()
+      jaxpr = jax.make_jaxpr(vmap_jacrev)(x_b, y)
+      self.assertEqual(set(seen_vmap_axis_sizes), {(), (3,)})
+
+      seen_vmap_axis_sizes.clear()
+      jax.interpreters.partial_eval.lower_jaxpr2(jaxpr.jaxpr)
+      self.assertEqual(set(seen_vmap_axis_sizes), {(3,)})
+
+      jac_b = jax.jit(vmap_jacrev)(x_b, y)
+      np.testing.assert_allclose(
+          jac_b, jnp.broadcast_to(jnp.diag(y), (3, 2, 2))
+      )
+
+    with self.subTest("all_unmapped_vmap_of_op"):
+      seen_vmap_axis_sizes.clear()
+      z = jnp.arange(6, dtype=jnp.float32).reshape(3, 2)
+      out_z = jax.jit(jax.vmap(lambda zi: op(x, y) + zi))(z)
+      np.testing.assert_allclose(out_z, x * y + z)
+      self.assertEqual(set(seen_vmap_axis_sizes), {()})
+
+    with self.subTest("linear_transpose"):
+      (dx,) = jax.jit(jax.linear_transpose(lambda a: op(a, y), x))(g)
+      np.testing.assert_allclose(dx, y * g)
+
+    with self.subTest("custom_vjp_linearize"):
+      custom_vjp_called = []
+
+      @dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
+      class _CustomVjp(_FakeOp):
+
+        def _fwd(  # pyrefly: ignore[bad-override]
+            self,
+            res: None,
+            out: jax.Array,
+            dout: jax.Array,
+            x: jax.Array,
+            y: jax.Array,
+            *,
+            return_residuals: bool = False,
+            config: _FakeOpConfig | None = None,
+        ):
+          del res, out, return_residuals, config
+          custom_vjp_called.append(True)
+          return (dout * y, dout * x), None
+
+      op_vjp = _BilinearOp(vjp=_CustomVjp())
+      prim_out, lin_fn = jax.linearize(op_vjp, x, y)
+      np.testing.assert_allclose(prim_out, x * y)
+      with self.assertRaisesRegex(TypeError, "custom_vjp"):
+        jax.jit(lin_fn)(tx[0], ty[0])
+      dx, dy = jax.jit(jax.linear_transpose(lin_fn, x, y))(g)
+      np.testing.assert_allclose(dx, y * g)
+      np.testing.assert_allclose(dy, x * g)
+      self.assertNotEmpty(custom_vjp_called)
+
+  def test_vjp_vmap_config_alignment_heuristics_overlay_and_autotune(self):
+
+    @dataclasses.dataclass(frozen=True)
+    class _BranchConfig:
+      use_x_in_dx: bool
+
+    @dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
+    class _ConfigBranchOp(
+        op_lib.Op[Any, jax.Array, None, _BranchConfig, Any]
+    ):
+      config_cls: ClassVar[type[_BranchConfig]] = _BranchConfig
+      invert_heuristics: bool = False
+      fixed_heuristics: bool | None = None
+      min_vmap_rank: int = 1
+      default_vjp: bool = False
+
+      def __post_init__(self):
+        if self.default_vjp and self.vjp is None:
+          object.__setattr__(
+              self,
+              "vjp",
+              lambda res, out, dout, x, y: (dout * y, x * dout),
+          )
+
+      def _get_heuristics_config(
+          self, ba: op_lib.BoundArguments
+      ) -> _BranchConfig:
+        if self.fixed_heuristics is not None:
+          return _BranchConfig(use_x_in_dx=self.fixed_heuristics)
+        use_x = len(ba.vmap_axis_sizes) >= self.min_vmap_rank
+        if self.invert_heuristics:
+          use_x = not use_x
+        return _BranchConfig(use_x_in_dx=use_x)
+
+      def _get_autotuning_configs(
+          self, ba: op_lib.BoundArguments
+      ) -> set[_BranchConfig]:
+        del ba
+        return {_BranchConfig(False), _BranchConfig(True)}
+
+      def _fwd(
+          self,
+          x: jax.Array,
+          y: jax.Array,
+          *,
+          return_residuals: bool,
+          config: _BranchConfig,
+      ):
+        del return_residuals
+        if config.use_x_in_dx:
+          return x * y + 0.0 * (x * x), None
+        return x * y, None
+
+    x_b = jnp.arange(6, dtype=jnp.float32).reshape(3, 2) + 1.0
+    y = jnp.array([5.0, 7.0], jnp.float32)
+    g = jnp.array([1.0, -2.0], jnp.float32)
+
+    with self.subTest("vmap_axis_sizes_heuristics"):
+      # `()` -> unbatched dx, `(3,)` -> batched dx: must not crash matchaxis.
+      op_batched_dx = _ConfigBranchOp()
+
+      def vjp_a(a, b, c):
+        return jax.vjp(op_batched_dx, a, b)[1](c)
+
+      dx, dy = jax.jit(jax.vmap(vjp_a, in_axes=(0, None, None)))(x_b, y, g)
+      self.assertEqual(dx.shape, (3, 2))
+      np.testing.assert_allclose(dx, jnp.broadcast_to(y * g, (3, 2)))
+      np.testing.assert_allclose(dy, x_b * g)
+
+      # `()` -> batched dx, `(3,)` -> unbatched dx: `out_axes=(None, 0)` works.
+      op_unbatched_dx = _ConfigBranchOp(invert_heuristics=True)
+
+      def vjp_b(a, b, c):
+        return jax.vjp(op_unbatched_dx, a, b)[1](c)
+
+      dx_u, dy_u = jax.jit(
+          jax.vmap(vjp_b, in_axes=(0, None, None), out_axes=(None, 0))
+      )(x_b, y, g)
+      self.assertEqual(dx_u.shape, (2,))
+      self.assertEqual(dy_u.shape, (3, 2))
+      np.testing.assert_allclose(dx_u, y * g)
+      np.testing.assert_allclose(dy_u, x_b * g)
+
+    with self.subTest("autotuning_cache_overlay"):
+      device_kind = backend.get_default_device().device_kind
+      bench = benchmarking.BenchmarkData(
+          compile_time_ms=0.0,
+          lower_time_ms=0.0,
+          evaluation_times_ms=(1.0,),
+          metadata={},
+      )
+      x_bsd = batching.BatchedShapeDtype((2,), jnp.float32, ((0, 3),))
+      y_bsd = batching.BatchedShapeDtype((2,), jnp.float32, (None,))
+
+      # Heuristics says unbatched dx, overlay selects batched dx.
+      op_ov1 = _ConfigBranchOp(fixed_heuristics=False)
+      ba_ov1 = op_ov1.bind(x_bsd, y_bsd)
+      overlay1 = autotuning_api.AutotuningResult(
+          device_kind=device_kind,
+          data=(
+              (ba_ov1, autotuner.AutotuningData({_BranchConfig(True): bench})),
+          ),
+      )
+      with overlay1:
+        dx1, dy1 = jax.jit(
+            jax.vmap(
+                lambda a, b, c: jax.vjp(op_ov1, a, b)[1](c),
+                in_axes=(0, None, None),
+            )
+        )(x_b, y, g)
+      self.assertEqual(dx1.shape, (3, 2))
+      np.testing.assert_allclose(dx1, jnp.broadcast_to(y * g, (3, 2)))
+      np.testing.assert_allclose(dy1, x_b * g)
+
+      # Heuristics says batched dx, overlay selects unbatched dx.
+      op_ov2 = _ConfigBranchOp(fixed_heuristics=True)
+      ba_ov2 = op_ov2.bind(x_bsd, y_bsd)
+      overlay2 = autotuning_api.AutotuningResult(
+          device_kind=device_kind,
+          data=(
+              (ba_ov2, autotuner.AutotuningData({_BranchConfig(False): bench})),
+          ),
+      )
+      with overlay2:
+        dx2, dy2 = jax.jit(
+            jax.vmap(
+                lambda a, b, c: jax.vjp(op_ov2, a, b)[1](c),
+                in_axes=(0, None, None),
+                out_axes=(None, 0),
+            )
+        )(x_b, y, g)
+      self.assertEqual(dx2.shape, (2,))
+      self.assertEqual(dy2.shape, (3, 2))
+      np.testing.assert_allclose(dx2, y * g)
+      np.testing.assert_allclose(dy2, x_b * g)
+
+      # Tracing inside the overlay and lowering outside must stay consistent
+      # because the unbatched inference pins the resolved config on the prim.
+      vmap_ov2 = jax.vmap(
+          lambda a, b, c: jax.vjp(op_ov2, a, b)[1](c),
+          in_axes=(0, None, None),
+      )
+      with overlay2:
+        jaxpr_in_ov = jax.make_jaxpr(vmap_ov2)(x_b, y, g)
+      jax.interpreters.partial_eval.lower_jaxpr2(jaxpr_in_ov.jaxpr)
+      jaxpr_out_ov = jax.make_jaxpr(vmap_ov2)(x_b, y, g)
+      bwd_in = [
+          eqn.params["_prim"]
+          for eqn in jaxpr_in_ov.jaxpr.eqns
+          if isinstance(eqn.params.get("_prim"), batching._VjpBwdPrimitive)
+      ][0]
+      bwd_out = [
+          eqn.params["_prim"]
+          for eqn in jaxpr_out_ov.jaxpr.eqns
+          if isinstance(eqn.params.get("_prim"), batching._VjpBwdPrimitive)
+      ][0]
+      self.assertNotEqual(bwd_in, bwd_out)
+
+      # Composite NullConfig parent wrapping an unpinned configurable child:
+      # tracing inside the overlay and lowering outside must not crash.
+      @dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
+      class _ParentWrapperOp(
+          op_lib.Op[Any, jax.Array, None, op_lib.NullConfig, Any]
+      ):
+
+        def _fwd(
+            self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+        ):
+          del return_residuals, config
+          return op_ov2(x, y), None
+
+      parent_op = _ParentWrapperOp()
+      vmap_parent = jax.vmap(
+          lambda a, b, c: jax.vjp(parent_op, a, b)[1](c),
+          in_axes=(0, None, None),
+      )
+      with overlay2:
+        jaxpr_parent = jax.make_jaxpr(vmap_parent)(x_b, y, g)
+      jax.interpreters.partial_eval.lower_jaxpr2(jaxpr_parent.jaxpr)
+
+      # Pinning preserves an explicitly stripped `vjp=None` on ops whose
+      # `__post_init__` installs a default VJP.
+      default_op = _ConfigBranchOp(fixed_heuristics=False, default_vjp=True)
+      self.assertIsNotNone(default_op.vjp)
+      stripped_op = default_op.replace(vjp=None)
+      self.assertIsNone(stripped_op.vjp)
+      jaxpr_stripped = jax.make_jaxpr(
+          jax.vmap(
+              lambda a, b, c: jax.vjp(stripped_op, a, b)[1](c),
+              in_axes=(0, None, None),
+              out_axes=(None, 0),
+          )
+      )(x_b, y, g)
+      bwd_stripped = [
+          eqn.params["_prim"]
+          for eqn in jaxpr_stripped.jaxpr.eqns
+          if isinstance(eqn.params.get("_prim"), batching._VjpBwdPrimitive)
+      ][0]
+      self.assertIsInstance(bwd_stripped.prim, op_lib._OpPrimitive)
+      assert isinstance(bwd_stripped.prim, op_lib._OpPrimitive)
+      self.assertIsNone(bwd_stripped.prim.op.vjp)
+      self.assertEqual(bwd_stripped.prim.op.config, _BranchConfig(False))
+
+    with self.subTest("nested_vmap_config_divergence"):
+      # 1-axis vmap picks unbatched dx (`use_x_in_dx=False`), while 2-axis vmap
+      # would pick batched dx (`use_x_in_dx=True`). Pinning the inner config
+      # keeps nested vmap, eager, `vmap(jit(vmap))`, and outer unit axes valid.
+      op_nested = _ConfigBranchOp(min_vmap_rank=2)
+
+      def vjp_nested(a, b, c):
+        return jax.vjp(op_nested, a, b)[1](c)
+
+      x_2_3 = jnp.arange(12, dtype=jnp.float32).reshape(2, 3, 2) + 1.0
+      x_1_3 = jnp.arange(6, dtype=jnp.float32).reshape(1, 3, 2) + 1.0
+      inner_vmap = jax.vmap(vjp_nested, in_axes=(0, None, None))
+      outer_vmap = jax.vmap(inner_vmap, in_axes=(0, None, None))
+      vmap_jit_vmap = jax.vmap(jax.jit(inner_vmap), in_axes=(0, None, None))
+
+      for fn, x_in in (
+          (jax.jit(outer_vmap), x_2_3),
+          (outer_vmap, x_2_3),
+          (vmap_jit_vmap, x_2_3),
+          (jax.jit(outer_vmap), x_1_3),
+      ):
+        dx_n, dy_n = fn(x_in, y, g)
+        np.testing.assert_allclose(dx_n, jnp.broadcast_to(y * g, x_in.shape))
+        np.testing.assert_allclose(dy_n, x_in * g)
+
+    with self.subTest("online_autotune_cache_miss_skips_autotune_in_inference"):
+      autotune_calls = []
+      bench = benchmarking.BenchmarkData(
+          compile_time_ms=0.0,
+          lower_time_ms=0.0,
+          evaluation_times_ms=(1.0,),
+          metadata={},
+      )
+
+      def fake_autotune(ba_self, *args, **kwargs):
+        del ba_self, args, kwargs
+        autotune_calls.append(True)
+        return autotuner.AutotuningData({_BranchConfig(True): bench})
+
+      op_tune = _ConfigBranchOp(
+          fixed_heuristics=False, autotuning_cache_miss_fallback="autotune"
+      )
+      vmap_vjp = jax.vmap(
+          lambda a, b, c: jax.vjp(op_tune, a, b)[1](c),
+          in_axes=(0, None, None),
+      )
+      with mock.patch.object(
+          op_lib.BoundArguments, "autotune", fake_autotune
+      ):
+        # Abstract tracing / batch_dim_rule must not invoke online autotuning.
+        jax.make_jaxpr(vmap_vjp)(x_b, y, g)
+        self.assertEmpty(autotune_calls)
+
+        # Replay runs autotune and succeeds without matchaxis failure.
+        dx_t, dy_t = jax.jit(vmap_vjp)(x_b, y, g)
+        self.assertNotEmpty(autotune_calls)
+      self.assertEqual(dx_t.shape, (3, 2))
+      np.testing.assert_allclose(dx_t, jnp.broadcast_to(y * g, (3, 2)))
+      np.testing.assert_allclose(dy_t, x_b * g)
+
+  def test_vjp_vmap_unit_axis_op_with_non_vmappable_inner(self):
+
+    class _StrictBatchMul(batching.ExpandWithVmapData):
+
+      def __init__(self, a_aval, b_aval):
+        self.in_avals = (a_aval, b_aval)
+        self.out_aval = a_aval
+        self.params = {}
+        super().__init__()
+
+      def expand_with_vmap_data(self, vmap_data, /, *args):
+        del vmap_data
+        a_val, b_val = args
+        return a_val * b_val
+
+      def batch(self, axis_data, args, dims):
+        del axis_data, args, dims
+        raise AssertionError("inner vmap rule must not run for a unit axis")
+
+      def vjp_fwd(self, nzs_in, /, *args):
+        del nzs_in
+        a_val, b_val = args
+        return self(a_val, b_val), (a_val, b_val)
+
+      def vjp_bwd_retval(self, res, outgrad):
+        a_val, b_val = res
+        g_val = batching.to_array(outgrad)
+        return g_val * b_val, a_val * g_val
+
+    @dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
+    class _StrictOp(op_lib.Op[Any, jax.Array, None, op_lib.NullConfig, Any]):
+
+      def _fwd(
+          self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+      ):
+        del return_residuals, config
+        return _StrictBatchMul(jax.typeof(x), jax.typeof(y))(x, y), None
+
+    op = _StrictOp()
+    x_1 = jnp.array([[2.0, 3.0]], jnp.float32)
+    y = jnp.array([5.0, 7.0], jnp.float32)
+    g = jnp.array([1.0, -2.0], jnp.float32)
+
+    dx, dy = jax.jit(
+        jax.vmap(
+            lambda a, b, c: jax.vjp(op, a, b)[1](c),
+            in_axes=(0, None, None),
+            out_axes=(None, 0),
+        )
+    )(x_1, y, g)
+    self.assertEqual(dx.shape, (2,))
+    self.assertEqual(dy.shape, (1, 2))
+    np.testing.assert_allclose(dx, y * g)
+    np.testing.assert_allclose(dy, x_1 * g)
+
+    gx, gy = jax.jit(
+        jax.vmap(
+            jax.grad(lambda a, b: op(a, b).sum(), argnums=(0, 1)),
+            in_axes=(0, None),
+        )
+    )(x_1, y)
+    np.testing.assert_allclose(gx, jnp.broadcast_to(y, (1, 2)))
+    np.testing.assert_allclose(gy, x_1)
+
+    # Control-flow ops (`fori_loop` + `cond`) infer `out_axes=(None, 0)`
+    # consistently across unit and non-unit batch sizes.
+    @dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
+    class _ControlFlowOp(
+        op_lib.Op[Any, jax.Array, None, op_lib.NullConfig, Any]
+    ):
+
+      def _fwd(
+          self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+      ):
+        del return_residuals, config
+        init = jax.lax.cond(jnp.sum(y) > 0, lambda: x * y, lambda: x + y)
+        return jax.lax.fori_loop(0, 2, lambda i, c: c * y, init), None
+
+    cf_op = _ControlFlowOp()
+    for batch in (3, 1, 0):
+      x_b = jnp.ones((batch, 2), jnp.float32) * 2.0
+      dx_cf, dy_cf = jax.jit(
+          jax.vmap(
+              lambda a, b, c: jax.vjp(cf_op, a, b)[1](c),
+              in_axes=(0, None, None),
+              out_axes=(None, 0),
+          )
+      )(x_b, y, g)
+      self.assertEqual(dx_cf.shape, (2,))
+      self.assertEqual(dy_cf.shape, (batch, 2))
+      np.testing.assert_allclose(dx_cf, g * (y**3))
+      np.testing.assert_allclose(dy_cf, 3.0 * x_b * (y**2) * g)
+
+  def test_nested_vmap_dce_with_residuals(self):
+    seen_calls = []
+
+    @dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
+    class _ResidualOp(
+        op_lib.Op[Any, jax.Array, jax.Array, op_lib.NullConfig, Any]
+    ):
+
+      def _get_heuristics_config(self, ba: op_lib.BoundArguments):
+        seen_calls.append((ba.vmap_axis_sizes, ba.kwargs["return_residuals"]))
+        return super()._get_heuristics_config(ba)
+
+      def _fwd(
+          self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+      ):
+        del config
+        return x + y, (x * y if return_residuals else None)
+
+    op = _ResidualOp()
+    x = jnp.arange(12, dtype=jnp.float32).reshape(2, 3, 2)
+    y = jnp.arange(12, dtype=jnp.float32).reshape(2, 3, 2) * 0.5
+    out = jax.jit(
+        jax.vmap(jax.vmap(lambda a, b: op(a, b, return_residuals=True)[0]))
+    )(x, y)
+    np.testing.assert_allclose(out, x + y)
+    self.assertEqual(seen_calls, [((), True), ((2, 3), False)])
+
+  def test_vjp_bwd_context_propagation_bare_custom_vjp(self):
+    seen_abstract_devices = []
+    leaf_op = _DeviceRestrictedOp()
+
+    @jax.custom_vjp
+    def _bare_custom_mul(x, y):
+      return x * y
+
+    def _bare_fwd(x, y):
+      return x * y, (x, y)
+
+    def _bare_bwd(res, g):
+      x, y = res
+      seen_abstract_devices.append(
+          jax.sharding.get_abstract_mesh().abstract_device
+      )
+      dx = leaf_op(g * y, jnp.zeros_like(x))
+      dy = leaf_op(x * g, jnp.zeros_like(y))
+      return dx, dy
+
+    _bare_custom_mul.defvjp(_bare_fwd, _bare_bwd)
+
+    @dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
+    class _BareCustomVjpOp(
+        op_lib.Op[Any, jax.Array, None, op_lib.NullConfig, Any]
+    ):
+
+      def _fwd(
+          self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+      ):
+        del return_residuals, config
+        return _bare_custom_mul(x, y), None
+
+    x = jnp.array([2.0, 3.0], jnp.float32)
+    y = jnp.array([5.0, 7.0], jnp.float32)
+    x_b = jnp.ones((3, 2), jnp.float32) * 2.0
+
+    # Without bypass_device_check, genuine NotImplementedError must propagate
+    # even during vmap(grad(...)) batch_dim_rule.
+    strict_op = _BareCustomVjpOp()
+    with self.assertRaisesRegex(NotImplementedError, "Not supported on"):
+      jax.jit(
+          jax.vmap(
+              jax.grad(lambda a, b: strict_op(a, b).sum(), argnums=(0, 1)),
+              in_axes=(0, None),
+          )
+      )(x_b, y)
+
+    bypass_op = _BareCustomVjpOp(bypass_device_check=True)
+    grad_fn = jax.grad(lambda a, b: bypass_op(a, b).sum(), argnums=(0, 1))
+
+    dx, dy = jax.jit(grad_fn)(x, y)
+    np.testing.assert_allclose(dx, y)
+    np.testing.assert_allclose(dy, x)
+
+    dx_vj, dy_vj = jax.vmap(jax.jit(grad_fn), in_axes=(0, None))(x_b, y)
+    np.testing.assert_allclose(dx_vj, jnp.broadcast_to(y, (3, 2)))
+    np.testing.assert_allclose(dy_vj, x_b)
+
+    dx_jv, dy_jv = jax.jit(
+        jax.vmap(grad_fn, in_axes=(0, None), out_axes=(None, 0))
+    )(x_b, y)
+    self.assertEqual(dx_jv.shape, (2,))
+    np.testing.assert_allclose(dx_jv, y)
+    np.testing.assert_allclose(dy_jv, x_b)
+
+    # Deferred lowering of VJP backward preserves the captured abstract device.
+    tpu_dev = jax.sharding.AbstractDevice(
+        device_kind="TPU v6 lite", num_cores=1, platform="tpu"
+    )
+    x_spec = jax.ShapeDtypeStruct((2,), jnp.float32)
+    with jax.sharding.use_abstract_mesh(
+        jax.sharding.AbstractMesh((), (), abstract_device=tpu_dev)
+    ):
+      jaxpr = jax.make_jaxpr(grad_fn)(x_spec, x_spec)
+
+    seen_abstract_devices.clear()
+    jax.interpreters.partial_eval.lower_jaxpr2(jaxpr.jaxpr)
+    self.assertEqual(seen_abstract_devices, [tpu_dev])
+
 
 if __name__ == "__main__":
   absltest.main()
