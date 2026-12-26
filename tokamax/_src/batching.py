@@ -15,6 +15,8 @@
 """Batching (a.k.a. `vmap`) utilities."""
 
 from collections.abc import Callable, Sequence
+import contextlib
+import contextvars
 import copy
 import functools
 from typing import Any, Self, override
@@ -156,6 +158,26 @@ def is_zero(x: Any) -> bool:
   return isinstance(x, hijax.Zero)
 
 
+def _is_zero_tangent(x: Any) -> bool:
+  return is_zero(x) or getattr(x, 'dtype', None) == jax.dtypes.float0
+
+
+def _aval_to_spec(a: Any) -> jax.ShapeDtypeStruct:
+  """Converts a JAX abstract value to a `ShapeDtypeStruct`."""
+  if isinstance(a, jax.core.ShapedArray):
+    sharding = None if a.sharding.mesh.empty else a.sharding
+    manual_axis_type = None if a.mat.empty else a.mat
+    return jax.ShapeDtypeStruct(
+        a.shape,
+        a.dtype,
+        sharding=sharding,
+        weak_type=a.weak_type,
+        manual_axis_type=manual_axis_type,
+        _memory_space=a.memory_space,
+    )
+  return jax.ShapeDtypeStruct(a.shape, a.dtype)
+
+
 def _leaf_to_array(x: Any) -> Any:
   if is_zero(x):
     return hijax.instantiate_zeros(x)
@@ -282,10 +304,24 @@ def _vmap_rule(axis_data, fn, in_axes, out_axes, *, sum_match=False):
   return hijax.vmap_rule(axis_data, fn, in_axes, out_axes, sum_match=sum_match)
 
 
+class AbstractExpandFallbackError(Exception):
+  """Raised when abstract expansion cannot infer exact output batch dims."""
+
+
 class ExpandWithVmapData(hijax.HiPrim):
   """Primitive to make `vmap` data available when `expand`ing."""
 
   vmap_data: tuple[tuple[Any, Any], ...] = ()
+  _vmap_out_dims: tuple[Any, ...] = ()
+  _vmap_out_dims_flat: tuple[tuple[Any, ...], ...] = ()
+
+  def _context(self) -> contextlib.AbstractContextManager[None]:
+    return contextlib.nullcontext()
+
+  def _pin_for_abstract_expand(self, outer_vmap_data) -> Self:
+    """Returns a copy pinned to the config resolved by `_abstract_expand`."""
+    del outer_vmap_data
+    return self
 
   @override
   def expand(self, *args):
@@ -302,10 +338,27 @@ class ExpandWithVmapData(hijax.HiPrim):
     fn = functools.partial(
         self.expand_with_vmap_data, (*outer_vmap_data, *self.vmap_data)
     )
-    for axis_data, in_dims in reversed(self.vmap_data):
-      out_dim = self.batch_dim_rule(axis_data, in_dims)
+    for (axis_data, in_dims), out_dim in reversed(
+        tuple(zip(self.vmap_data, self._vmap_out_dims, strict=True))
+    ):
       fn = _vmap_rule(axis_data, fn, in_dims, out_dim)
     return fn(*to_array(args))
+
+  def _abstract_expand(self, outer_vmap_data, *args):
+    fn = functools.partial(
+        self._abstract_expand_with_vmap_data,
+        (*outer_vmap_data, *self.vmap_data),
+    )
+    for (axis_data, in_dims), out_dim in reversed(
+        tuple(zip(self.vmap_data, self._vmap_out_dims, strict=True))
+    ):
+      fn = _vmap_rule(axis_data, fn, in_dims, out_dim)
+    return fn(*to_array(args))
+
+  def _abstract_expand_with_vmap_data(self, vmap_data, /, *args):
+    """Side-effect-free expansion for abstract shape and batch-dim inference."""
+    del vmap_data, args
+    raise AbstractExpandFallbackError
 
   def expand_with_vmap_data(self, vmap_data, /, *args):
     """Expands the primitive with the given `vmap` data."""
@@ -316,9 +369,10 @@ class ExpandWithVmapData(hijax.HiPrim):
   @override
   def vjp_bwd_retval(self, res, outgrad):
     fn = functools.partial(self.vjp_bwd_retval_with_vmap_data, self.vmap_data)
-    for axis_data, in_dims in reversed(self.vmap_data):
+    for (axis_data, in_dims), out_dim in reversed(
+        tuple(zip(self.vmap_data, self._vmap_out_dims, strict=True))
+    ):
       res_dim = self.res_batch_dim_rule(axis_data, in_dims)
-      out_dim = self.batch_dim_rule(axis_data, in_dims)
       fn = _vmap_rule(
           axis_data, fn, (res_dim, out_dim), in_dims, sum_match=True
       )
@@ -335,15 +389,25 @@ class ExpandWithVmapData(hijax.HiPrim):
     prim, out_dim = self.batch_prim(axis_data, dims)
     return prim(*args), out_dim
 
-  def batch_prim(self, axis_data, in_dims) -> tuple[Self, Any]:
-    out_dim = self.batch_dim_rule(axis_data, in_dims)
+  def _make_batched_prim(self, axis_data, in_dims, out_dim) -> Self:
+    out_dim_flat = tuple(_flatten_prefix(out_dim, self.out_tree, _is_axis_spec))
     prim = copy.copy(self)
     prim.in_avals = hijax.unmap_avals(axis_data, self.in_avals, in_dims)
     prim.out_aval = hijax.unmap_avals(axis_data, self.out_aval, out_dim)
     prim.vmap_data = ((axis_data, in_dims), *self.vmap_data)
-    prim.params = dict(self.params, vmap_data=prim.vmap_data)
+    prim._vmap_out_dims = (out_dim, *self._vmap_out_dims)  # pylint: disable=protected-access
+    prim._vmap_out_dims_flat = (out_dim_flat, *self._vmap_out_dims_flat)  # pylint: disable=protected-access
+    prim.params = dict(
+        self.params,
+        vmap_data=prim.vmap_data,
+        _vmap_out_dims_flat=prim._vmap_out_dims_flat,  # pylint: disable=protected-access
+    )
     hijax.HiPrim.__init__(prim)
-    return prim, out_dim
+    return prim
+
+  def batch_prim(self, axis_data, in_dims) -> tuple[Self, Any]:
+    out_dim = self.batch_dim_rule(axis_data, in_dims)
+    return self._make_batched_prim(axis_data, in_dims, out_dim), out_dim
 
   def batch_dim_rule(self, axis_data, dims):
     raise NotImplementedError(
@@ -358,6 +422,102 @@ class ExpandWithVmapData(hijax.HiPrim):
     )
 
 
+def jvp_from_expand(prim: ExpandWithVmapData, primals, tangents):
+  """Computes JVP via `prim.expand`, keeping input symbolic/float0 zeros."""
+  primals_flat = prim.in_tree.flatten_up_to(primals)
+  tangents_flat = prim.in_tree.flatten_up_to(tangents)
+  active_mask = [not _is_zero_tangent(t) for t in tangents_flat]
+  if not any(active_mask):
+    out_primals = prim(*to_array(primals))
+    out_tangents = jax.tree.unflatten(
+        prim.out_tree,
+        [hijax.Zero(a.to_tangent_aval()) for a in prim.out_avals_flat],
+    )
+    return out_primals, out_tangents
+
+  primals_arr = [_leaf_to_array(p) for p in primals_flat]
+  active_primals = tuple(
+      p for p, act in zip(primals_arr, active_mask, strict=True) if act
+  )
+  active_tangents = tuple(
+      _leaf_to_array(t)
+      for t, act in zip(tangents_flat, active_mask, strict=True)
+      if act
+  )
+
+  def active_expand(*active_p):
+    it = iter(active_p)
+    full_p = [
+        next(it) if act else p
+        for p, act in zip(primals_arr, active_mask, strict=True)
+    ]
+    return prim.expand(*jax.tree.unflatten(prim.in_tree, full_p))
+
+  out_primals, out_tangents = jax.jvp(
+      active_expand, active_primals, active_tangents
+  )
+  out_tangents_flat = [
+      hijax.Zero(a.to_tangent_aval()) if _is_zero_tangent(t) else t
+      for a, t in zip(
+          prim.out_avals_flat,
+          prim.out_tree.flatten_up_to(out_tangents),
+          strict=True,
+      )
+  ]
+  return out_primals, jax.tree.unflatten(prim.out_tree, out_tangents_flat)
+
+
+def transpose_from_expand(prim: ExpandWithVmapData, out_ct, *args):
+  """Computes transpose of `prim` via `prim.expand`."""
+  out_ct_flat = prim.out_tree.flatten_up_to(out_ct)
+  out_ct_mask = [not _is_zero_tangent(c) for c in out_ct_flat]
+  if not any(out_ct_mask):
+    return
+  active_out_cts = tuple(
+      _leaf_to_array(c)
+      for c, m in zip(out_ct_flat, out_ct_mask, strict=True)
+      if m
+  )
+  args_flat = prim.in_tree.flatten_up_to(args)
+  int_out_cts = all(
+      jnp.issubdtype(c.dtype, jnp.integer) for c in active_out_cts
+  )
+  is_lin = [
+      isinstance(x, hijax.GradAccum)
+      and (
+          jnp.issubdtype(a.dtype, jnp.integer)
+          if int_out_cts
+          else a.to_ct_aval().dtype != jax.dtypes.float0
+      )
+      for x, a in zip(args_flat, prim.in_avals_flat, strict=True)
+  ]
+  if not any(is_lin):
+    return
+  vals = [
+      hijax.instantiate_zeros(hijax.Zero(a))
+      if isinstance(x, hijax.GradAccum)
+      else _leaf_to_array(x)
+      for x, a, lin in zip(args_flat, prim.in_avals_flat, is_lin, strict=True)
+      if not lin
+  ]
+
+  def lin_map(*lin_flat):
+    lin_it = iter(lin_flat)
+    val_it = iter(vals)
+    full = [next(lin_it) if lin else next(val_it) for lin in is_lin]
+    outs = prim.expand(*jax.tree.unflatten(prim.in_tree, full))
+    outs_flat = prim.out_tree.flatten_up_to(outs)
+    return tuple(o for o, m in zip(outs_flat, out_ct_mask, strict=True) if m)
+
+  dummies = tuple(
+      a for a, lin in zip(prim.in_avals_flat, is_lin, strict=True) if lin
+  )
+  cts = iter(jax.linear_transpose(lin_map, *dummies)(active_out_cts))
+  for x, lin in zip(args_flat, is_lin, strict=True):
+    if lin:
+      x.accum(next(cts))
+
+
 def _vjp_bwd_from_expand(prim: ExpandWithVmapData, res, outgrad):
   """Computes VJP backward of `prim` via an `ExpandWithVmapData` primitive."""
   primals, nzs_in = res
@@ -368,16 +528,25 @@ def _vjp_bwd_from_expand(prim: ExpandWithVmapData, res, outgrad):
       nz and a.to_ct_aval().dtype != jax.dtypes.float0
       for a, nz in zip(prim.in_avals_flat, nzs_flat, strict=True)
   )
-  if not any(active_mask):
+  outgrad_flat = prim.out_tree.flatten_up_to(outgrad)
+  outgrad_mask = tuple(not _is_zero_tangent(g) for g in outgrad_flat)
+  if not any(active_mask) or not any(outgrad_mask):
     return jax.tree.unflatten(
         prim.in_tree,
         [hijax.Zero(a.to_ct_aval()) for a in prim.in_avals_flat],
     )
-  outgrad = to_array(outgrad)
-  bwd_prim = _VjpBwdPrimitive(
-      prim, active_mask, jax.tree.map(jax.typeof, outgrad)
+  active_outgrads = tuple(
+      _leaf_to_array(g)
+      for g, m in zip(outgrad_flat, outgrad_mask, strict=True)
+      if m
   )
-  active_cts = iter(bwd_prim(primals, outgrad))
+  bwd_prim = _VjpBwdPrimitive(
+      prim,
+      active_mask,
+      outgrad_mask,
+      tuple(jax.typeof(g) for g in active_outgrads),
+  )
+  active_cts = iter(bwd_prim(primals, active_outgrads))
   in_cts_flat = [
       next(active_cts) if act else hijax.Zero(a.to_ct_aval())
       for a, act in zip(prim.in_avals_flat, active_mask, strict=True)
@@ -385,17 +554,133 @@ def _vjp_bwd_from_expand(prim: ExpandWithVmapData, res, outgrad):
   return jax.tree.unflatten(prim.in_tree, in_cts_flat)
 
 
+def _filter_primal_vmap_data(vmap_data):
+  return tuple(
+      (axis_data, primal_dims)
+      for axis_data, (primal_dims, _) in vmap_data
+      if any(d is not None for d in jax.tree.leaves(primal_dims))
+  )
+
+
+def _has_abstract_expand(prim: ExpandWithVmapData) -> bool:
+  while isinstance(prim, _VjpBwdPrimitive):
+    prim = prim.prim
+  return (
+      type(prim)._abstract_expand_with_vmap_data  # pylint: disable=protected-access
+      is not ExpandWithVmapData._abstract_expand_with_vmap_data  # pylint: disable=protected-access
+  )
+
+
+def _propagate_mapped_vars(
+    jaxpr,
+    invar_mapped: Sequence[bool],
+    constvar_mapped: Sequence[bool] = (),
+) -> list[bool]:
+  """Propagates conservative mapped-input reachability through `jaxpr`."""
+  var_cls = jax._src.core.Var  # pylint: disable=protected-access
+  drop_var_cls = jax._src.core.DropVar  # pylint: disable=protected-access
+  mapped_vars = {
+      v for v, m in zip(jaxpr.invars, invar_mapped, strict=True) if m
+  }
+  if constvar_mapped:
+    mapped_vars.update(
+        v for v, m in zip(jaxpr.constvars, constvar_mapped, strict=True) if m
+    )
+
+  def is_mapped(v) -> bool:
+    return isinstance(v, var_cls) and v in mapped_vars
+
+  for eqn in jaxpr.eqns:
+    eqn_in = [is_mapped(v) for v in eqn.invars]
+    name = eqn.primitive.name
+    out_mapped: list[bool] | None = None
+    if not any(eqn_in):
+      out_mapped = [False] * len(eqn.outvars)
+    else:
+      try:
+        if name in ('jit', 'pjit') and 'jaxpr' in eqn.params:
+          sub = eqn.params['jaxpr'].jaxpr
+          if len(sub.invars) == len(eqn_in) and len(sub.outvars) == len(
+              eqn.outvars
+          ):
+            out_mapped = _propagate_mapped_vars(sub, eqn_in)
+        elif name == 'remat2' and 'jaxpr' in eqn.params:
+          sub = eqn.params['jaxpr']
+          nc = len(sub.constvars)
+          if nc + len(sub.invars) == len(eqn_in) and len(sub.outvars) == len(
+              eqn.outvars
+          ):
+            out_mapped = _propagate_mapped_vars(sub, eqn_in[nc:], eqn_in[:nc])
+        elif name == 'cond' and 'branches' in eqn.params and not eqn_in[0]:
+          branches = eqn.params['branches']
+          op_in = eqn_in[1:]
+          if branches and all(
+              len(b.jaxpr.invars) == len(op_in)
+              and len(b.jaxpr.outvars) == len(eqn.outvars)
+              for b in branches
+          ):
+            out_mapped = [False] * len(eqn.outvars)
+            for b in branches:
+              for i, m in enumerate(_propagate_mapped_vars(b.jaxpr, op_in)):
+                out_mapped[i] |= m
+        elif name == 'scan' and 'jaxpr' in eqn.params:
+          sub = eqn.params['jaxpr'].jaxpr
+          if 'ft_in' in eqn.params:
+            nc, n_carry, _ = (len(x) for x in eqn.params['ft_in'].unpack())
+          elif 'num_consts' in eqn.params and 'num_carry' in eqn.params:
+            nc = eqn.params['num_consts']
+            n_carry = eqn.params['num_carry']
+          else:
+            nc = n_carry = -1
+          if (
+              nc >= 0
+              and len(sub.invars) == len(eqn_in)
+              and len(sub.outvars) == len(eqn.outvars)
+          ):
+            consts_m = eqn_in[:nc]
+            carry_m = list(eqn_in[nc : nc + n_carry])
+            xs_m = eqn_in[nc + n_carry :]
+            while True:
+              body_out = _propagate_mapped_vars(
+                  sub, [*consts_m, *carry_m, *xs_m]
+              )
+              next_carry = [
+                  c or oc
+                  for c, oc in zip(carry_m, body_out[:n_carry], strict=True)
+              ]
+              if next_carry == carry_m:
+                out_mapped = [*carry_m, *body_out[n_carry:]]
+                break
+              carry_m = next_carry
+      except (AttributeError, KeyError, TypeError, ValueError):
+        out_mapped = None
+    if out_mapped is None:
+      out_mapped = [True] * len(eqn.outvars)
+    for v, m in zip(eqn.outvars, out_mapped, strict=True):
+      if m and not isinstance(v, drop_var_cls):
+        mapped_vars.add(v)
+  return [is_mapped(v) for v in jaxpr.outvars]
+
+
+_NESTED_PIN_FLAG: contextvars.ContextVar[list[bool] | None] = (
+    contextvars.ContextVar('_NESTED_PIN_FLAG', default=None)
+)
+
+
 class _VjpBwdPrimitive(ExpandWithVmapData):
   """`ExpandWithVmapData` wrapper for the backward pass of `prim`."""
 
+  skip_linearization_on_zero_tangents = True
   prim: ExpandWithVmapData
   active_mask: tuple[bool, ...]
+  outgrad_mask: tuple[bool, ...]
 
   def __init__(
       self,
       prim: ExpandWithVmapData,
       active_mask: tuple[bool, ...],
-      outgrad_avals: Any,
+      outgrad_mask: tuple[bool, ...],
+      outgrad_avals: tuple[Any, ...],
   ):
     self.in_avals = (prim.in_avals, outgrad_avals)
     self.out_aval = tuple(
@@ -403,16 +688,29 @@ class _VjpBwdPrimitive(ExpandWithVmapData):
         for a, act in zip(prim.in_avals_flat, active_mask, strict=True)
         if act
     )
-    self.params = dict(prim=prim, active_mask=active_mask)
+    self.params = dict(
+        prim=prim, active_mask=active_mask, outgrad_mask=outgrad_mask
+    )
     super().__init__()
 
   @override
-  def expand_with_vmap_data(self, vmap_data, /, *args):
-    primals, outgrad = args
-    outer_vmap_data = tuple(
-        (axis_data, primal_dims) for axis_data, (primal_dims, _) in vmap_data
-    )
-    primals_flat = jax.tree.leaves(primals)
+  def _context(self) -> contextlib.AbstractContextManager[None]:
+    return self.prim._context()  # pylint: disable=protected-access
+
+  @override
+  def _pin_for_abstract_expand(self, outer_vmap_data) -> Self:
+    vmap_data = (*outer_vmap_data, *self.vmap_data)
+    primal_vmap_data = _filter_primal_vmap_data(vmap_data)
+    pinned = self.prim._pin_for_abstract_expand(primal_vmap_data)  # pylint: disable=protected-access
+    if pinned is self.prim:
+      return self
+    prim = copy.copy(self)
+    prim.params = dict(self.params, prim=pinned)
+    hijax.HiPrim.__init__(prim)
+    return prim
+
+  def _expand_bwd(self, expand_prim, primals, outgrads):
+    primals_flat = self.prim.in_tree.flatten_up_to(primals)
     active_primals = [
         p for p, act in zip(primals_flat, self.active_mask, strict=True) if act
     ]
@@ -423,22 +721,168 @@ class _VjpBwdPrimitive(ExpandWithVmapData):
           next(it) if act else p
           for p, act in zip(primals_flat, self.active_mask, strict=True)
       ]
-      return self.prim._expand(  # pylint: disable=protected-access
-          outer_vmap_data, *jax.tree.unflatten(self.prim.in_tree, all_p)
+      outs = expand_prim(*jax.tree.unflatten(self.prim.in_tree, all_p))
+      outs_flat = self.prim.out_tree.flatten_up_to(outs)
+      return tuple(
+          o for o, m in zip(outs_flat, self.outgrad_mask, strict=True) if m
       )
 
-    _, vjp_fn = jax.vjp(primal_fn, *active_primals)
-    return tuple(map(jnp.asarray, vjp_fn(outgrad)))
+    with self._context():
+      _, vjp_fn = jax.vjp(primal_fn, *active_primals)
+      return tuple(map(jnp.asarray, vjp_fn(outgrads)))
+
+  @override
+  def expand_with_vmap_data(self, vmap_data, /, *args):
+    primals, outgrads = args
+    outer_vmap_data = _filter_primal_vmap_data(vmap_data)
+    return self._expand_bwd(
+        functools.partial(self.prim._expand, outer_vmap_data),  # pylint: disable=protected-access
+        primals,
+        outgrads,
+    )
+
+  @override
+  def _abstract_expand_with_vmap_data(self, vmap_data, /, *args):
+    primals, outgrads = args
+    outer_vmap_data = _filter_primal_vmap_data(vmap_data)
+    return self._expand_bwd(
+        functools.partial(self.prim._abstract_expand, outer_vmap_data),  # pylint: disable=protected-access
+        primals,
+        outgrads,
+    )
+
+  def _unit_axis_batch_dim_rule(self, outer_vmap_data, dims):
+    in_avals_flat = self.in_avals_flat
+    dims_flat = _flatten_prefix(dims, self.in_tree, _is_axis_spec)
+    is_float0 = [a.dtype == jax.dtypes.float0 for a in in_avals_flat]
+    non_float0_specs = [
+        _aval_to_spec(a)
+        for a, f0 in zip(in_avals_flat, is_float0, strict=True)
+        if not f0
+    ]
+    mapped_non_float0 = [
+        d is not None
+        for d, f0 in zip(dims_flat, is_float0, strict=True)
+        if not f0
+    ]
+
+    def trace_unbatched(*non_float0_args):
+      it = iter(non_float0_args)
+      full_args = [
+          hijax.instantiate_zeros(hijax.Zero(a)) if f0 else next(it)
+          for a, f0 in zip(in_avals_flat, is_float0, strict=True)
+      ]
+      args = self.in_tree.unflatten(full_args)
+      return self._abstract_expand(outer_vmap_data, *args)
+
+    try:
+      with self._context():
+        jaxpr = jax.make_jaxpr(trace_unbatched)(*non_float0_specs).jaxpr
+    except AbstractExpandFallbackError:
+      return tuple(0 for _ in self.out_aval)
+
+    return tuple(
+        0 if m else None
+        for m in _propagate_mapped_vars(jaxpr, mapped_non_float0)
+    )
+
+  def _infer_batch_dims(
+      self, axis_data, dims
+  ) -> tuple[tuple[int | None, ...], Self]:
+    if all(d is None for d in jax.tree.leaves(dims)):
+      return tuple(None for _ in self.out_aval), self
+    if not _has_abstract_expand(self.prim):
+      return tuple(0 for _ in self.out_aval), self
+    outer_vmap_data = ((axis_data, dims),)
+    try:
+      with self._context():
+        pinned = self._pin_for_abstract_expand(outer_vmap_data)
+    except AbstractExpandFallbackError:
+      return tuple(0 for _ in self.out_aval), self
+    if (
+        isinstance(axis_data.size, int)
+        and axis_data.size == 1
+        and axis_data.explicit_mesh_axis is None
+    ):
+      nested_pinned = [False]
+      token = _NESTED_PIN_FLAG.set(nested_pinned)
+      try:
+        out_dims = pinned._unit_axis_batch_dim_rule(outer_vmap_data, dims)  # pylint: disable=protected-access
+      finally:
+        _NESTED_PIN_FLAG.reset(token)
+      if nested_pinned[0]:
+        return tuple(0 for _ in self.out_aval), self
+      return out_dims, pinned
+    infer = jax._src.interpreters.batching.infer  # pylint: disable=protected-access
+    in_avals = hijax.unmap_avals(axis_data, self.in_avals, dims)
+    in_avals_flat, in_tree = jax.tree.flatten(in_avals)
+    is_float0 = [a.dtype == jax.dtypes.float0 for a in in_avals_flat]
+    non_float0_specs = [
+        _aval_to_spec(a)
+        for a, f0 in zip(in_avals_flat, is_float0, strict=True)
+        if not f0
+    ]
+    inferred_dims: list[Any] = []
+
+    def trace_vmap(*non_float0_args):
+      it = iter(non_float0_args)
+      full_args = [
+          hijax.instantiate_zeros(hijax.Zero(a)) if f0 else next(it)
+          for a, f0 in zip(in_avals_flat, is_float0, strict=True)
+      ]
+      args = in_tree.unflatten(full_args)
+      out, out_dims = hijax.vmap_rule(
+          axis_data,
+          functools.partial(pinned._abstract_expand, outer_vmap_data),  # pylint: disable=protected-access
+          dims,
+          infer,
+      )(*args)
+      inferred_dims.append(out_dims)
+      return out
+
+    nested_pinned = [False]
+    token = _NESTED_PIN_FLAG.set(nested_pinned)
+    try:
+      with self._context():
+        jax.eval_shape(trace_vmap, *non_float0_specs)
+    except AbstractExpandFallbackError:
+      return tuple(0 for _ in self.out_aval), self
+    finally:
+      _NESTED_PIN_FLAG.reset(token)
+    if nested_pinned[0]:
+      return tuple(0 for _ in self.out_aval), self
+    assert len(inferred_dims) == 1
+    out_dims = inferred_dims[0]
+    return tuple(None if d is None else 0 for d in out_dims), pinned
 
   @override
   def batch_dim_rule(self, axis_data, dims):
-    del axis_data
-    out_dim = None if all(d is None for d in jax.tree.leaves(dims)) else 0
-    return tuple(out_dim for _ in self.out_aval)
+    return self._infer_batch_dims(axis_data, dims)[0]
+
+  @override
+  def batch_prim(self, axis_data, in_dims) -> tuple[Self, Any]:
+    out_dim, pinned = self._infer_batch_dims(axis_data, in_dims)
+    # Pin the inferred config when keeping an unbatched output so replay and
+    # any enclosing vmap use the same config that justified `None`.
+    if any(d is None for d in out_dim):
+      if pinned is not self and (flag := _NESTED_PIN_FLAG.get()) is not None:
+        flag[0] = True
+      base = pinned
+    else:
+      base = self
+    return base._make_batched_prim(axis_data, in_dims, out_dim), out_dim  # pylint: disable=protected-access
 
   @override
   def jvp(self, primals, tangents):
-    return jax.jvp(self.expand, to_array(primals), to_array(tangents))
+    with self._context():
+      return jvp_from_expand(self, primals, tangents)
+
+  lin, linearized = hijax.linearize_from_jvp
+
+  @override
+  def transpose(self, out_ct, *args):
+    with self._context():
+      transpose_from_expand(self, out_ct, *args)
 
   vjp_fwd = hijax.vjp_from_jvp[0]
   vjp_bwd_retval = _vjp_bwd_from_expand

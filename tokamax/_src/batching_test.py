@@ -740,6 +740,432 @@ class BatchingTest(absltest.TestCase):
         )
         np.testing.assert_allclose(sharded_disabled(x), expected)
 
+  def test_jvp_from_expand_preserves_symbolic_zeros(self):
+    seen_symbolic_zeros = []
+
+    @jax.custom_jvp
+    def _inner_mul(a, b):
+      return a * b
+
+    def _inner_mul_jvp(primals, tangents):
+      a, b = primals
+      ta, tb = tangents
+      seen_symbolic_zeros.append((
+          isinstance(ta, jax.custom_derivatives.SymbolicZero),
+          isinstance(tb, jax.custom_derivatives.SymbolicZero),
+      ))
+      out = a * b
+      ta_val = (
+          0.0
+          if isinstance(ta, jax.custom_derivatives.SymbolicZero)
+          else ta * b
+      )
+      tb_val = (
+          0.0
+          if isinstance(tb, jax.custom_derivatives.SymbolicZero)
+          else a * tb
+      )
+      return out, ta_val + tb_val
+
+    _inner_mul.defjvp(_inner_mul_jvp, symbolic_zeros=True)
+
+    expand_calls = []
+    jvp_calls = []
+
+    class _BilinearPrim(batching.ExpandWithVmapData):
+
+      def __init__(self, a_aval, b_aval):
+        self.in_avals = (a_aval, b_aval)
+        self.out_aval = a_aval
+        self.params = {}
+        super().__init__()
+
+      def expand_with_vmap_data(self, vmap_data, /, *args):
+        del vmap_data
+        expand_calls.append(True)
+        return _inner_mul(*args)
+
+      def _abstract_expand_with_vmap_data(self, vmap_data, /, *args):
+        del vmap_data
+        return _inner_mul(*args)
+
+      def batch_dim_rule(self, axis_data, in_dims):
+        del axis_data
+        return None if all(d is None for d in in_dims) else 0
+
+      def jvp(self, primals, tangents):
+        jvp_calls.append(True)
+        return batching.jvp_from_expand(self, primals, tangents)
+
+      lin, linearized = hijax.linearize_from_jvp
+
+      def transpose(self, out_ct, *args):
+        batching.transpose_from_expand(self, out_ct, *args)
+
+      vjp_fwd, vjp_bwd_retval = batching.vjp_from_expand
+
+    def fn(a, b):
+      return _BilinearPrim(jax.typeof(a), jax.typeof(b))(a, b)
+
+    a = jnp.array([2.0, 3.0], jnp.float32)
+    b = jnp.array([5.0, 7.0], jnp.float32)
+    ta = jnp.array([1.0, -1.0], jnp.float32)
+
+    # Differentiating only w.r.t. `a` keeps `b`'s tangent as a SymbolicZero.
+    out, out_t = jax.jvp(lambda x: fn(x, b), (a,), (ta,))
+    np.testing.assert_allclose(out, a * b)
+    np.testing.assert_allclose(out_t, ta * b)
+    self.assertEqual(seen_symbolic_zeros[-1], (False, True))
+
+    # All-zero / float0 tangents short-circuit inside `jvp_from_expand`.
+    class _IntFloatPrim(batching.ExpandWithVmapData):
+
+      def __init__(self, a_aval, b_aval):
+        self.in_avals = (a_aval, b_aval)
+        self.out_aval = b_aval
+        self.params = {}
+        super().__init__()
+
+      def expand_with_vmap_data(self, vmap_data, /, *args):
+        del vmap_data
+        a_int, b_val = args
+        return _inner_mul(a_int.astype(b_val.dtype), b_val)
+
+      def jvp(self, primals, tangents):
+        jvp_calls.append(True)
+        return batching.jvp_from_expand(self, primals, tangents)
+
+      lin, linearized = hijax.linearize_from_jvp
+
+    def int_float_fn(a_int, b_val):
+      return _IntFloatPrim(jax.typeof(a_int), jax.typeof(b_val))(a_int, b_val)
+
+    a_int = jnp.array([2, 3], jnp.int32)
+    seen_symbolic_zeros.clear()
+    jvp_calls.clear()
+    out0, lin0 = jax.linearize(lambda x: int_float_fn(x, b), a_int)
+    np.testing.assert_allclose(out0, a_int.astype(b.dtype) * b)
+    np.testing.assert_allclose(
+        lin0(np.zeros(a_int.shape, jax.dtypes.float0)), jnp.zeros_like(b)
+    )
+    self.assertLen(jvp_calls, 1)
+    self.assertEmpty(seen_symbolic_zeros)
+
+    # `jax.linearize` on both primal and VJP backward, plus `linear_transpose`.
+    prim_out, lin_fn = jax.linearize(fn, a, b)
+    np.testing.assert_allclose(prim_out, a * b)
+    np.testing.assert_allclose(lin_fn(ta, jnp.zeros_like(b)), ta * b)
+
+    bwd_out, bwd_lin = jax.linearize(
+        lambda x, y, g: jax.vjp(fn, x, y)[1](g), a, b, ta
+    )
+    np.testing.assert_allclose(bwd_out[0], b * ta)
+    np.testing.assert_allclose(bwd_out[1], a * ta)
+    db_a, db_b = bwd_lin(ta, jnp.zeros_like(b), jnp.zeros_like(ta))
+    np.testing.assert_allclose(db_a, jnp.zeros_like(a))
+    np.testing.assert_allclose(db_b, ta * ta)
+
+    (transposed_a,) = jax.linear_transpose(lambda x: fn(x, b), a)(ta)
+    np.testing.assert_allclose(transposed_a, ta * b)
+
+    # Mixed-batch `vmap` over `vjp` with `out_axes=(None, 0)`, incl. batch=0.
+    for batch in (3, 1, 0):
+      a_b = jnp.ones((batch, 2), jnp.float32) * 2.0
+
+      def vjp_one(x_i, y_i, g_i):
+        return jax.vjp(fn, x_i, y_i)[1](g_i)
+
+      expand_calls.clear()
+      jax.eval_shape(
+          jax.vmap(vjp_one, in_axes=(0, None, None), out_axes=(None, 0)),
+          a_b,
+          b,
+          ta,
+      )
+      self.assertEmpty(expand_calls)
+
+      da, db = jax.jit(
+          jax.vmap(vjp_one, in_axes=(0, None, None), out_axes=(None, 0))
+      )(a_b, b, ta)
+      self.assertEqual(da.shape, (2,))
+      self.assertEqual(db.shape, (batch, 2))
+      np.testing.assert_allclose(da, b * ta)
+      np.testing.assert_allclose(db, a_b * ta)
+
+  def test_vjp_bwd_unit_axis_does_not_call_inner_batch(self):
+
+    class _StrictBatchMul(hijax.HiPrim):
+
+      def __init__(self, a_aval, b_aval):
+        self.in_avals = (a_aval, b_aval)
+        self.out_aval = a_aval
+        self.params = {}
+        super().__init__()
+
+      def expand(self, *args):
+        a_val, b_val = args
+        return a_val * b_val
+
+      def batch(self, axis_data, args, dims):
+        del axis_data, args, dims
+        raise AssertionError('inner vmap rule must not run for a unit axis')
+
+      def jvp(self, primals, tangents):
+        return jax.jvp(
+            self.expand,
+            jax.tree.map(jnp.asarray, primals),
+            batching.to_array(tangents),
+        )
+
+      vjp_fwd, vjp_bwd_retval = hijax.vjp_from_jvp
+
+    class _StrictPrim(batching.ExpandWithVmapData):
+
+      def __init__(self, a_aval, b_aval):
+        self.in_avals = (a_aval, b_aval)
+        self.out_aval = a_aval
+        self.params = {}
+        super().__init__()
+
+      def expand_with_vmap_data(self, vmap_data, /, *args):
+        del vmap_data
+        a_val, b_val = args
+        return _StrictBatchMul(jax.typeof(a_val), jax.typeof(b_val))(
+            a_val, b_val
+        )
+
+      def _abstract_expand_with_vmap_data(self, vmap_data, /, *args):
+        return self.expand_with_vmap_data(vmap_data, *args)
+
+      def batch_dim_rule(self, axis_data, in_dims):
+        del axis_data
+        return None if all(d is None for d in in_dims) else 0
+
+      def jvp(self, primals, tangents):
+        return batching.jvp_from_expand(self, primals, tangents)
+
+      vjp_fwd, vjp_bwd_retval = batching.vjp_from_expand
+
+    def fn(a_val, b_val):
+      return _StrictPrim(jax.typeof(a_val), jax.typeof(b_val))(a_val, b_val)
+
+    a_1 = jnp.array([[2.0, 3.0]], jnp.float32)
+    b = jnp.array([5.0, 7.0], jnp.float32)
+    g = jnp.array([1.0, -2.0], jnp.float32)
+
+    def vjp_one(x_i, y_i, g_i):
+      return jax.vjp(fn, x_i, y_i)[1](g_i)
+
+    da, db = jax.jit(
+        jax.vmap(vjp_one, in_axes=(0, None, None), out_axes=(None, 0))
+    )(a_1, b, g)
+    self.assertEqual(da.shape, (2,))
+    self.assertEqual(db.shape, (1, 2))
+    np.testing.assert_allclose(da, b * g)
+    np.testing.assert_allclose(db, a_1 * g)
+
+    # Genuine `NotImplementedError` inside `_abstract_expand_with_vmap_data`
+    # must propagate rather than silently falling back in `batch_dim_rule`.
+    class _BrokenAbstractPrim(_StrictPrim):
+
+      def _abstract_expand_with_vmap_data(self, vmap_data, /, *args):
+        del vmap_data, args
+        raise NotImplementedError('unsupported abstract op')
+
+    def broken_vjp(x_i, y_i, g_i):
+      return jax.vjp(
+          lambda u, v: _BrokenAbstractPrim(jax.typeof(u), jax.typeof(v))(u, v),
+          x_i,
+          y_i,
+      )[1](g_i)
+
+    with self.assertRaisesRegex(NotImplementedError, 'unsupported abstract op'):
+      jax.eval_shape(
+          jax.vmap(broken_vjp, in_axes=(0, None, None)),
+          jnp.ones((3, 2), jnp.float32),
+          b,
+          g,
+      )
+
+  def test_vjp_from_expand_partial_and_all_zero_outgrads(self):
+    expand_calls = []
+
+    class _MultiOutPrim(batching.ExpandWithVmapData):
+
+      def __init__(self, a_aval, b_aval):
+        self.in_avals = (a_aval, b_aval)
+        self.out_aval = (a_aval, a_aval)
+        self.params = {}
+        super().__init__()
+
+      def expand_with_vmap_data(self, vmap_data, /, *args):
+        del vmap_data
+        expand_calls.append(True)
+        a_val, b_val = args
+        return a_val * b_val, a_val + b_val * 2.0
+
+      def _abstract_expand_with_vmap_data(self, vmap_data, /, *args):
+        a_val, b_val = args
+        return a_val * b_val, a_val + b_val * 2.0
+
+      def batch_dim_rule(self, axis_data, in_dims):
+        del axis_data
+        d = None if all(x is None for x in in_dims) else 0
+        return (d, d)
+
+      def jvp(self, primals, tangents):
+        return batching.jvp_from_expand(self, primals, tangents)
+
+      vjp_fwd, vjp_bwd_retval = batching.vjp_from_expand
+
+    def fn(a_val, b_val):
+      return _MultiOutPrim(jax.typeof(a_val), jax.typeof(b_val))(a_val, b_val)
+
+    a = jnp.array([2.0, 3.0], jnp.float32)
+    b = jnp.array([5.0, 7.0], jnp.float32)
+
+    # Partial float outgrad: only the first output gets a non-zero cotangent.
+    partial_grad = jax.grad(lambda u, v: fn(u, v)[0].sum(), argnums=(0, 1))
+    jaxpr_partial = jax.make_jaxpr(partial_grad)(a, b).jaxpr
+    bwd_prims = [
+        eqn.params['_prim']
+        for eqn in jaxpr_partial.eqns
+        if isinstance(eqn.params.get('_prim'), batching._VjpBwdPrimitive)
+    ]
+    self.assertLen(bwd_prims, 1)
+    self.assertEqual(bwd_prims[0].outgrad_mask, (True, False))
+    da, db = jax.jit(partial_grad)(a, b)
+    np.testing.assert_allclose(da, b)
+    np.testing.assert_allclose(db, a)
+
+    a_b = jnp.ones((3, 2), jnp.float32) * 2.0
+    da_v, db_v = jax.jit(
+        jax.vmap(partial_grad, in_axes=(0, None), out_axes=(None, 0))
+    )(a_b, b)
+    self.assertEqual(da_v.shape, (2,))
+    self.assertEqual(db_v.shape, (3, 2))
+    np.testing.assert_allclose(da_v, b)
+    np.testing.assert_allclose(db_v, a_b)
+
+    # Direct rule call with all-zero outgrads or all-False `nzs_in`
+    # short-circuits and returns symbolic `hijax.Zero` input cotangents.
+    a_aval = jax.typeof(a)
+    prim = _MultiOutPrim(a_aval, jax.typeof(b))
+    zero_ct = hijax.Zero(a_aval.to_ct_aval())
+    expand_calls.clear()
+    cts_zero_out = batching.vjp_from_expand[1](
+        prim, ((a, b), (True, True)), (zero_ct, zero_ct)
+    )
+    self.assertLen(cts_zero_out, 2)
+    for ct in cts_zero_out:
+      self.assertIsInstance(ct, hijax.Zero)
+      self.assertEqual(ct.aval, a_aval.to_ct_aval())
+    self.assertEmpty(expand_calls)
+
+    cts_inactive = batching.vjp_from_expand[1](
+        prim, ((a, b), (False, False)), (jnp.ones_like(a), jnp.ones_like(a))
+    )
+    self.assertLen(cts_inactive, 2)
+    for ct in cts_inactive:
+      self.assertIsInstance(ct, hijax.Zero)
+      self.assertEqual(ct.aval, a_aval.to_ct_aval())
+    self.assertEmpty(expand_calls)
+
+  def test_transpose_from_expand_int_to_int(self):
+
+    class _IntScalePrim(batching.ExpandWithVmapData):
+
+      def __init__(self, x_aval, y_aval):
+        self.in_avals = (x_aval, y_aval)
+        self.out_aval = x_aval
+        self.params = {}
+        super().__init__()
+
+      def expand_with_vmap_data(self, vmap_data, /, *args):
+        del vmap_data
+        x_int, y_float = args
+        del y_float
+        return x_int * jnp.int32(3)
+
+      def transpose(self, out_ct, *args):
+        batching.transpose_from_expand(self, out_ct, *args)
+
+    x_int = jnp.array([1, 2, 3], jnp.int32)
+    y_float = jnp.array([1.0], jnp.float32)
+    ct_int = jnp.array([4, -5, 6], jnp.int32)
+
+    def fn(x):
+      return _IntScalePrim(jax.typeof(x), jax.typeof(y_float))(x, y_float)
+
+    (tx,) = jax.jit(jax.linear_transpose(fn, x_int))(ct_int)
+    self.assertEqual(tx.dtype, jnp.int32)
+    np.testing.assert_array_equal(tx, ct_int * jnp.int32(3))
+
+  def test_vjp_from_expand_float0_primal_under_vmap(self):
+
+    class _Float0PrimalPrim(batching.ExpandWithVmapData):
+
+      def __init__(self, a_aval, b_aval, f0_aval):
+        self.in_avals = (a_aval, b_aval, f0_aval)
+        self.out_aval = a_aval
+        self.params = {}
+        super().__init__()
+
+      def expand_with_vmap_data(self, vmap_data, /, *args):
+        del vmap_data
+        a_val, b_val, _ = args
+        return a_val * b_val
+
+      def _abstract_expand_with_vmap_data(self, vmap_data, /, *args):
+        return self.expand_with_vmap_data(vmap_data, *args)
+
+      def batch_dim_rule(self, axis_data, in_dims):
+        del axis_data
+        return None if all(d is None for d in in_dims) else 0
+
+      def jvp(self, primals, tangents):
+        return batching.jvp_from_expand(self, primals, tangents)
+
+      vjp_fwd, vjp_bwd_retval = batching.vjp_from_expand
+
+    def fn(a_val, b_val, f0_val):
+      return _Float0PrimalPrim(
+          jax.typeof(a_val), jax.typeof(b_val), jax.typeof(f0_val)
+      )(a_val, b_val, f0_val)
+
+    b = jnp.array([5.0, 7.0], jnp.float32)
+    g = jnp.array([1.0, -2.0], jnp.float32)
+
+    def vjp_one(a_i, b_i, f0_i, g_i):
+      da, db, _ = jax.vjp(fn, a_i, b_i, f0_i)[1](g_i)
+      return da, db
+
+    for batch in (3, 1, 0):
+      a_b = jnp.ones((batch, 2), jnp.float32) * 2.0
+      for f0_axis in (None, 0):
+        f0_shape = (2,) if f0_axis is None else (batch, 2)
+        f0 = np.zeros(f0_shape, jax.dtypes.float0)
+        da, db = jax.jit(
+            jax.vmap(
+                vjp_one, in_axes=(0, None, f0_axis, None), out_axes=(None, 0)
+            )
+        )(a_b, b, f0, g)
+        self.assertEqual(da.shape, (2,))
+        self.assertEqual(db.shape, (batch, 2))
+        np.testing.assert_allclose(da, b * g)
+        np.testing.assert_allclose(db, a_b * g)
+
+  def test_jacrev_filters_unmapped_primal_vmap_axes(self):
+    recorded = []
+    x = jnp.array([1.0, 2.0, 3.0], jnp.float32)
+
+    def fn(a):
+      return _RecordVmapPrimitive(jax.typeof(a), recorded)(a)
+
+    jac = jax.jit(jax.jacrev(fn))(x)
+    np.testing.assert_allclose(jac, jnp.eye(3, dtype=jnp.float32) * 2.0)
+    self.assertEqual(recorded, [()])
+
 
 if __name__ == '__main__':
   absltest.main()

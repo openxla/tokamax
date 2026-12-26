@@ -485,6 +485,37 @@ class BoundArguments[C, K: Hashable]:
         str(BOUND_ARGS_ADAPTER.dump_json(json_ba), "utf-8")
     )
 
+  def _get_cache_miss_fallback(self) -> str:
+    """Returns the validated autotuning cache-miss fallback policy."""
+    cache_miss_fallback = (
+        self.op.autotuning_cache_miss_fallback
+        if self.op.autotuning_cache_miss_fallback is not None
+        else config_lib.autotuning_cache_miss_fallback.value
+    )
+    if cache_miss_fallback not in config_lib.AUTOTUNING_CACHE_MISS_FALLBACKS:
+      raise ValueError(
+          "Invalid `autotuning_cache_miss_fallback`:"
+          f" {cache_miss_fallback!r}. Expected one of"
+          f" {config_lib.AUTOTUNING_CACHE_MISS_FALLBACKS} or None."
+      )
+    return cache_miss_fallback
+
+  def _lookup_config(
+      self, *, check_autotuning_cache: bool = True
+  ) -> tuple[C | None, C]:
+    """Returns `(resolved_config, heuristics_config)` without autotuning."""
+    if (config := self.op.config) is not None:
+      return config, config
+
+    if (heuristics_config := self.heuristics_config) is _NULL_CONFIG:
+      return heuristics_config, heuristics_config
+
+    if check_autotuning_cache:
+      if (data := self.cached_autotuning_data) is not None and data.items():
+        return data.fastest_config, heuristics_config
+
+    return None, heuristics_config
+
   @property
   def default_config(self) -> C:
     """Returns the default config for the op.
@@ -505,17 +536,7 @@ class BoundArguments[C, K: Hashable]:
     Returns:
       The default config for the op.
     """
-    cache_miss_fallback = (
-        self.op.autotuning_cache_miss_fallback
-        if self.op.autotuning_cache_miss_fallback is not None
-        else config_lib.autotuning_cache_miss_fallback.value
-    )
-    if cache_miss_fallback not in config_lib.AUTOTUNING_CACHE_MISS_FALLBACKS:
-      raise ValueError(
-          "Invalid `autotuning_cache_miss_fallback`:"
-          f" {cache_miss_fallback!r}. Expected one of"
-          f" {config_lib.AUTOTUNING_CACHE_MISS_FALLBACKS} or None."
-      )
+    cache_miss_fallback = self._get_cache_miss_fallback()
     return self.get_config(
         autotune_configs=AUTO if cache_miss_fallback == "autotune" else None,
         allow_heuristics=cache_miss_fallback != "error",
@@ -542,15 +563,11 @@ class BoundArguments[C, K: Hashable]:
       A config for the op.
     """
     # TODO: Add logging.
-    if (config := self.op.config) is not None:
+    config, heuristics_config = self._lookup_config(
+        check_autotuning_cache=check_autotuning_cache
+    )
+    if config is not None:
       return config
-
-    if (heuristics_config := self.heuristics_config) is _NULL_CONFIG:
-      return heuristics_config
-
-    if check_autotuning_cache:
-      if (data := self.cached_autotuning_data) is not None and data.items():
-        return data.fastest_config
 
     if autotune_configs is not None:
       device_kind = self._device_kind() if check_autotuning_cache else None
@@ -985,6 +1002,16 @@ def _arg_grads_leaves(arg: Any, grad: Any) -> list[Any]:
   ]
 
 
+def _get_abstract_config(ba: BoundArguments[Any, Any]) -> Any:
+  """Resolves the op config without running online autotuning."""
+  config, heuristics_config = ba._lookup_config()  # pylint: disable=protected-access
+  if config is not None:
+    return config
+  if ba._get_cache_miss_fallback() == "heuristics":  # pylint: disable=protected-access
+    return heuristics_config
+  raise batching.AbstractExpandFallbackError
+
+
 class _OpPrimitive[T, R](batching.ExpandWithVmapData):
   """`Op` primitive to capture the batch environment and handle VJPs."""
 
@@ -1041,6 +1068,25 @@ class _OpPrimitive[T, R](batching.ExpandWithVmapData):
         self.op, arrays, return_residuals=self.return_residuals
     )
 
+  def _bind_batched_args(
+      self, vmap_data, args: Sequence[Any]
+  ) -> BoundArguments[Any, Any]:
+    batched_args = tuple(
+        batching.BatchedShapeDtype(x.shape, x.dtype, ()) for x in args
+    )
+    for axis_data, dims in vmap_data:
+      if all(d is None for d in dims):
+        continue
+      size = axis_data.size
+      batched_args = tuple(
+          batching.BatchedShapeDtype(
+              x.shape, x.dtype, (*x.vmap_axes, None if d is None else (d, size))
+          )
+          for x, d in zip(batched_args, dims, strict=True)
+      )
+    return self._bind_args(batched_args)
+
+  @override
   def _context(self) -> contextlib.AbstractContextManager[None]:
     return _op_context(
         self.op,
@@ -1052,27 +1098,49 @@ class _OpPrimitive[T, R](batching.ExpandWithVmapData):
     )
 
   @override
-  def expand_with_vmap_data(self, vmap_data, *args) -> tuple[T, R | None]:
-    batched_args = tuple(
-        batching.BatchedShapeDtype(x.shape, x.dtype, ()) for x in args
-    )
-
-    for axis_data, dims in vmap_data:
-      size = axis_data.size
-      batched_args = tuple(
-          batching.BatchedShapeDtype(
-              x.shape, x.dtype, (*x.vmap_axes, None if d is None else (d, size))
-          )
-          for x, d in zip(batched_args, dims, strict=True)
+  def _pin_for_abstract_expand(self, outer_vmap_data) -> Self:
+    if self.op.config is not None:
+      return self
+    vmap_data = (*outer_vmap_data, *self.vmap_data)
+    unbatched_avals = self.in_avals
+    for axis_data, dims in self.vmap_data:
+      map_aval = functools.partial(jax._src.core.mapped_aval, axis_data.size)  # pylint: disable=protected-access
+      unbatched_avals = tuple(
+          a if d is None else map_aval(d, a)
+          for a, d in zip(unbatched_avals, dims, strict=True)
       )
+    ba_batched = self._bind_batched_args(vmap_data, unbatched_avals)
+    with self._context():
+      config = _get_abstract_config(ba_batched)
+    if config is _NULL_CONFIG:
+      return self
+    prim = copy.copy(self)
+    prim.params = dict(
+        self.params, op=self.op.replace(config=config, vjp=self.op.vjp)
+    )
+    hijax.HiPrim.__init__(prim)
+    return prim
 
+  @override
+  def expand_with_vmap_data(self, vmap_data, *args) -> tuple[T, R | None]:
     # We first bind the batched args to get the config (as we need vmap axes).
-    ba_batched = self._bind_args(batched_args)
+    ba_batched = self._bind_batched_args(vmap_data, args)
     ba = self._bind_args(args)
     with self._context():
       config = ba_batched.default_config
       with ba_batched._tokamax_metadata(config):  # pylint: disable=protected-access
         out, residuals = self.op._fwd(*ba.args, config=config, **ba.kwargs)  # pylint: disable=protected-access
+    return out, (None if self.out_aval[1] is None else residuals)
+
+  @override
+  def _abstract_expand_with_vmap_data(
+      self, vmap_data, *args
+  ) -> tuple[T, R | None]:
+    ba_batched = self._bind_batched_args(vmap_data, args)
+    ba = self._bind_args(args)
+    with self._context():
+      config = _get_abstract_config(ba_batched)
+      out, residuals = self.op._fwd(*ba.args, config=config, **ba.kwargs)  # pylint: disable=protected-access
     return out, (None if self.out_aval[1] is None else residuals)
 
   @override
@@ -1199,9 +1267,10 @@ class _OpPrimitive[T, R](batching.ExpandWithVmapData):
 
   @override
   def jvp(self, primals, tangents) -> tuple[tuple[T, R], tuple[T, R]]:
-    primals = tuple(map(jnp.asarray, primals))
     if self.op.vjp is None:
-      return jax.jvp(self.expand, primals, batching.to_array(tangents))
+      with self._context():
+        return batching.jvp_from_expand(self, primals, tangents)
+    primals = batching.to_array(primals)
 
     def to_tangent(aval, tangent):
       if (
@@ -1237,6 +1306,16 @@ class _OpPrimitive[T, R](batching.ExpandWithVmapData):
     )
     return primals_out, jax.tree.unflatten(self.out_tree, tangents_out_flat)
 
+  lin, linearized = hijax.linearize_from_jvp
+
+  @override
+  def transpose(self, out_ct, *args):
+    if self.op.vjp is None:
+      with self._context():
+        batching.transpose_from_expand(self, out_ct, *args)
+      return
+    super().transpose(out_ct, *args)
+
   @override
   def dce(self, used_outs, live_ins):
     del live_ins
@@ -1249,6 +1328,13 @@ class _OpPrimitive[T, R](batching.ExpandWithVmapData):
       prim = copy.copy(self)
       prim.params = dict(self.params, return_residuals=False)
       prim.out_aval = (self.out_aval[0], None)
+      if self._vmap_out_dims:
+        prim._vmap_out_dims = tuple((d[0], None) for d in self._vmap_out_dims)  # pylint: disable=protected-access
+        n = jax.tree.structure(self.out_aval[0]).num_leaves
+        prim._vmap_out_dims_flat = tuple(  # pylint: disable=protected-access
+            d[:n] for d in self._vmap_out_dims_flat
+        )
+        prim.params["_vmap_out_dims_flat"] = prim._vmap_out_dims_flat  # pylint: disable=protected-access
       hijax.HiPrim.__init__(prim)
       return True, (True, False), prim
     else:
