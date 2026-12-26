@@ -357,5 +357,19 @@ table.ops-table code {
       <td align="center" style="text-align: center;">✅</td>
       <td>Sorts arrays on TPU (forward pass uses in-VMEM transpose-planar and out-of-core HBM sample-sort Pallas kernels up to 10B+ elements; backward pass runs via XLA).</td>
     </tr>
+    <tr>
+      <td><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/bf16x6_attention"><code>bf16x6_attention</code></a> (experimental)</td>
+      <td>GPU (Hopper)</td>
+      <td align="center" style="text-align: center;">✅</td>
+      <td align="center" style="text-align: center;"></td>
+      <td>Computes FP32-accuracy dense D64 attention on Hopper Tensor Cores using three-limb BF16 residual decomposition and six-product WGMMA emulation (<code>attention</code>, <code>forward</code>, <code>backward</code>).</td>
+    </tr>
+    <tr>
+      <td><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/bf16x6_linear"><code>bf16x6_linear</code></a> (experimental)</td>
+      <td>GPU (Hopper)</td>
+      <td align="center" style="text-align: center;">✅</td>
+      <td align="center" style="text-align: center;"></td>
+      <td>Computes FP32-accuracy frozen-weight linear projections and input gradients on Hopper Tensor Cores using three-limb BF16 WGMMA emulation and JAX <code>BF16_BF16_F32_X6</code> (<code>linear</code>, <code>forward</code>, <code>dx</code>).</td>
+    </tr>
   </tbody>
 </table>
