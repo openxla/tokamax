@@ -1274,6 +1274,28 @@ class SmemBudgetTest(parameterized.TestCase):
           top_k=1,
       )
 
+  @parameterized.parameters(
+      (None, 511, 512, True),
+      (None, 512, 512, False),
+      (None, 513, 512, False),
+      (gmm_plan.RoutingGmmPlan(live_group_walk=None), 511, 512, True),
+      (gmm_plan.RoutingGmmPlan(live_group_walk=True), 1024, 512, True),
+      (gmm_plan.RoutingGmmPlan(live_group_walk=False), 1, 512, False),
+  )
+  def test_should_use_live_group_walk(
+      self,
+      plan: gmm_plan.RoutingGmmPlan | None,
+      size_out_m: int,
+      num_global_groups: int,
+      expected: bool,
+  ):
+    self.assertEqual(
+        gmm_plan.should_use_live_group_walk(
+            plan, size_out_m=size_out_m, num_global_groups=num_global_groups
+        ),
+        expected,
+    )
+
 
 class SmemEstimateMatchesKernelTest(parameterized.TestCase):
   """Checks metadata_smem_estimate and smem_estimate match traced kernels."""
