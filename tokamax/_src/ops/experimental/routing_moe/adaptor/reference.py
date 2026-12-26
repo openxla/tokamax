@@ -127,9 +127,14 @@ def routing_moe_reference(
     ep_axis: tensor_spec.AxisSpec = None,
     use_sp: bool = False,
     reduce_output: bool = True,
+    ep_shard_idx: jax.Array | None = None,
 ) -> jax.Array:
   """Unsharded XLA reference for routing_moe using jax.lax.ragged_dot."""
   del mesh, ep_axis, use_sp
+  if ep_shard_idx is not None:
+    raise NotImplementedError(
+        "Unsharded XLA reference does not support ep_shard_idx."
+    )
   if tensor_spec.normalize_axis(tp_axis):
     raise NotImplementedError(
         f"Unsharded XLA reference does not support tp_axis={tp_axis!r}."

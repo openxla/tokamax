@@ -36,7 +36,7 @@ def _unsupported_impl(**kwargs) -> jax.Array:
 
 
 class _RecordingRoutingMoe(base.RoutingMoe):
-  """Test op that records the bound mesh."""
+  """Test op that records bound mesh and ep_shard_idx."""
 
   recorder: dict[str, Any] | None = None
 
@@ -44,17 +44,22 @@ class _RecordingRoutingMoe(base.RoutingMoe):
     bound_args = super().bind(*args, **kwargs)
     if _RecordingRoutingMoe.recorder is not None:
       _RecordingRoutingMoe.recorder["op"] = bound_args.arguments.get("mesh")
+      shard_idx = bound_args.arguments.get("ep_shard_idx")
+      _RecordingRoutingMoe.recorder["op_ep_shard_idx"] = (
+          None if shard_idx is None else (shard_idx.shape, shard_idx.dtype)
+      )
     return bound_args
 
 
 class _PlainCallable:
-  """Test callable that records the passed mesh."""
+  """Test callable that records passed mesh and ep_shard_idx."""
 
   def __init__(self, recorder: dict[str, Any]):
     self._recorder = recorder
 
   def __call__(self, **kwargs) -> jax.Array:
     self._recorder["callable"] = kwargs.get("mesh")
+    self._recorder["callable_ep_shard_idx"] = kwargs.get("ep_shard_idx")
     return kwargs["hidden_states"]
 
 
@@ -75,6 +80,15 @@ class ApiTest(parameterized.TestCase):
     args = self._zeros_args()
     with self.assertRaisesRegex(NotImplementedError, "tp_axis"):
       api.routing_moe(**args, tp_axis="tp", implementation="xla")
+
+  def test_ep_shard_idx_xla_raises_not_implemented_error(self):
+    args = self._zeros_args()
+    with self.assertRaisesRegex(NotImplementedError, "ep_shard_idx"):
+      api.routing_moe(
+          **args,
+          ep_shard_idx=jnp.array([0], dtype=jnp.int32),
+          implementation="xla",
+      )
 
   def test_default_implementation_cpu_fallback(self):
     tokens = 16
@@ -201,15 +215,33 @@ class ApiTest(parameterized.TestCase):
         atol=1e-3,
     )
 
-  def test_mesh_is_forwarded_to_all_implementations(self):
+  def test_mesh_and_ep_shard_idx_forwarded_to_all_implementations(self):
     seen = {}
     _RecordingRoutingMoe.recorder = seen
     mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:1]), ("d",))
+    ep_shard_idx = jnp.array([0], dtype=jnp.int32)
     args = self._zeros_args()
-    api.routing_moe(**args, mesh=mesh, implementation=[_RecordingRoutingMoe()])
-    api.routing_moe(**args, mesh=mesh, implementation=[_PlainCallable(seen)])
+    with self.assertRaisesRegex(NotImplementedError, "ep_shard_idx"):
+      api.routing_moe(
+          **args,
+          mesh=mesh,
+          ep_axis="d",
+          ep_shard_idx=ep_shard_idx,
+          implementation=[_RecordingRoutingMoe()],
+      )
+    api.routing_moe(
+        **args,
+        mesh=mesh,
+        ep_axis="d",
+        ep_shard_idx=ep_shard_idx,
+        implementation=[_PlainCallable(seen)],
+    )
     self.assertEqual(seen["op"], mesh)
     self.assertEqual(seen["callable"], mesh)
+    self.assertEqual(
+        seen["op_ep_shard_idx"], (ep_shard_idx.shape, ep_shard_idx.dtype)
+    )
+    np.testing.assert_array_equal(seen["callable_ep_shard_idx"], ep_shard_idx)
 
 
 if __name__ == "__main__":
