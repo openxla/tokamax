@@ -130,6 +130,11 @@ class ExtendedTpuInfo:
     """The byte size of one vector register sublane."""
     return self.word_bytes * self.num_lanes
 
+  @property
+  def vreg_elems(self) -> int:
+    """The number of 32-bit elements in one vector register."""
+    return self.num_sublanes * self.num_lanes
+
   def get_sublane_tiling(self, dtype: jax.typing.DTypeLike) -> int:
     """Returns the hardware 2nd-minor sublane tiling for `dtype`."""
     resolved_dtype = jnp.dtype(dtype)
