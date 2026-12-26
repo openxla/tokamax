@@ -24,6 +24,9 @@ from absl.testing import parameterized
 from flax import linen as nn
 import jax
 import jax.numpy as jnp
+from tokamax._src import numerics
+from tokamax._src import test_utils
+from tokamax._src.ops.attention import base
 from tokamax._src.ops.attention import test_base
 from tokamax._src.ops.attention import xla_chunked
 
@@ -48,11 +51,6 @@ class XlaChunkedAttentionTest(test_base.AttentionTestBase):
         q_shape, *args, dtype=dtype, impl_kwargs=impl_kwargs, **kwargs
     )
 
-  def _run_test_with_inputs(self, *args, **kwargs):
-    if kwargs.get("impl_kwargs", {}).get("return_residuals", False):
-      self.skipTest("Residuals unsupported with XLA chunked attention.")
-    super()._run_test_with_inputs(*args, **kwargs)
-
   @parameterized.parameters(31, 123, 256, 2048, (64, 128), (128, 64))
   def test_chunk_sizes(self, *chunk_size):
     chunk_size = chunk_size[0] if len(chunk_size) == 1 else chunk_size
@@ -60,6 +58,105 @@ class XlaChunkedAttentionTest(test_base.AttentionTestBase):
     mocked_impl = dataclasses.replace(op, chunk_size=chunk_size)
     with mock.patch.object(self, "_attention_fn", mocked_impl):
       self._run_test((2, 1024, 4, 64))
+
+  @parameterized.product(
+      seq_q=(100, 256, 300),
+      is_causal=(False, True),
+      normalize_output=(True, False),
+  )
+  def test_return_residuals(self, seq_q, is_causal, normalize_output):
+    op = xla_chunked.XlaChunkedDotProductAttention(chunk_size=128)
+    ref = base.DotProductAttention()
+    q, k, v = numerics.random_initialize([
+        jax.ShapeDtypeStruct((2, seq_q, 4, 32), jnp.float32),
+        jax.ShapeDtypeStruct((2, 200, 2, 32), jnp.float32),
+        jax.ShapeDtypeStruct((2, 200, 2, 32), jnp.float32),
+    ])
+    out, (m, l) = jax.jit(
+        lambda a, b, c: op(
+            a,
+            b,
+            c,
+            precision=jax.lax.Precision.HIGHEST,
+            is_causal=is_causal,
+            normalize_output=normalize_output,
+            return_residuals=True,
+        )
+    )(q, k, v)
+    ref_out, (ref_m, ref_l) = jax.jit(
+        lambda a, b, c: ref(
+            a,
+            b,
+            c,
+            precision=jax.lax.Precision.HIGHEST,
+            is_causal=is_causal,
+            normalize_output=normalize_output,
+            return_residuals=True,
+        )
+    )(q, k, v)
+    test_utils.assert_trees_all_close(out, ref_out, atol=1e-5, rtol=1e-5)
+    test_utils.assert_trees_all_close(
+        (m, l), (ref_m, ref_l), atol=1e-5, rtol=1e-5
+    )
+
+  def test_return_residuals_all_masked_and_vjp(self):
+    op = xla_chunked.XlaChunkedDotProductAttention(chunk_size=64)
+    ref = base.DotProductAttention()
+    q, k, v, dout = numerics.random_initialize([
+        jax.ShapeDtypeStruct((2, 150, 4, 32), jnp.float32),
+        jax.ShapeDtypeStruct((2, 150, 2, 32), jnp.float32),
+        jax.ShapeDtypeStruct((2, 150, 2, 32), jnp.float32),
+        jax.ShapeDtypeStruct((2, 150, 4, 32), jnp.float32),
+    ])
+    mask = base.Mask(causal_mask=base.CausalMask(offset=-32))
+
+    def _run_with_res():
+      (out, res), vjp_fn = jax.vjp(
+          lambda a, b, c: op(
+              a,
+              b,
+              c,
+              precision=jax.lax.Precision.HIGHEST,
+              mask=mask,
+              return_residuals=True,
+          ),
+          q,
+          k,
+          v,
+      )
+      dres = jax.tree.map(jnp.zeros_like, res)
+      return out, vjp_fn((dout, dres))
+
+    def _run_ref():
+      out, vjp_fn = jax.vjp(
+          lambda a, b, c: ref(
+              a, b, c, precision=jax.lax.Precision.HIGHEST, mask=mask
+          ),
+          q,
+          k,
+          v,
+      )
+      return out, vjp_fn(dout)
+
+    out_res, grads_res = jax.jit(_run_with_res)()
+    out_ref, grads_ref = jax.jit(_run_ref)()
+    test_utils.assert_trees_all_close(out_res, out_ref, atol=1e-5, rtol=1e-5)
+    test_utils.assert_trees_all_close(
+        grads_res, grads_ref, atol=2e-5, rtol=2e-5
+    )
+
+    _, (m, l) = jax.jit(
+        lambda a, b, c: op(
+            a,
+            b,
+            c,
+            precision=jax.lax.Precision.HIGHEST,
+            mask=mask,
+            return_residuals=True,
+        )
+    )(q, k, v)
+    self.assertTrue(bool(jnp.all(jnp.isneginf(m[..., :32]))))
+    self.assertTrue(bool(jnp.all(l[..., :32] == 0.0)))
 
   def test_normalize_output(self):
     with test_base.override_test_args(atol_grads=3e-5):
@@ -190,9 +287,6 @@ class XlaPagedAttentionTest(test_base.AttentionTestBase):
     ):
       self.skipTest("Causal mask unsupported with paged attention.")
 
-    if impl_kwargs.get("return_residuals", False):
-      self.skipTest("Residuals unsupported with XLA paged attention.")
-
     batch, unpadded_seq_kv, *_ = unpadded_k.shape
     max_num_pages = batch * unpadded_seq_kv  # Worst case: each page has 1 token
     max_page_size = 128  # Best case: each page has 128 tokens.
@@ -240,6 +334,64 @@ class XlaPagedAttentionTest(test_base.AttentionTestBase):
         impl_kwargs=impl_kwargs,
         ref_impl=ref_impl,
         **kwargs,
+    )
+
+  def test_partial_attention(self):
+    self.skipTest("Partial KV chunking splits page axis rather than sequence.")
+
+  def test_paged_return_residuals(self):
+    op = xla_chunked.XlaChunkedDotProductAttention(chunk_size=128)
+    ref = base.DotProductAttention()
+    q, unpadded_k, unpadded_v = numerics.random_initialize([
+        jax.ShapeDtypeStruct((2, 256, 4, 32), jnp.float32),
+        jax.ShapeDtypeStruct((2, 200, 2, 32), jnp.float32),
+        jax.ShapeDtypeStruct((2, 200, 2, 32), jnp.float32),
+    ])
+    max_page_size = 128
+    (
+        k_pages,
+        v_pages,
+        max_num_active_pages,
+        num_active_pages,
+        active_page_indices,
+        lengths,
+    ) = _split_into_pages(
+        unpadded_k, unpadded_v, 2 * 200, max_page_size
+    )
+    ref_k, ref_v, ref_mask = _concatenate_pages(
+        k_pages,
+        v_pages,
+        max_num_active_pages,
+        num_active_pages,
+        active_page_indices,
+        max_page_size,
+    )
+    paging_info = xla_chunked.PagingInfo(
+        num_active_pages, active_page_indices, lengths
+    )
+    out, (m, l) = jax.jit(
+        lambda: op(
+            q,
+            k_pages,
+            v_pages,
+            precision=jax.lax.Precision.HIGHEST,
+            paging_info=paging_info,
+            return_residuals=True,
+        )
+    )()
+    ref_out, (ref_m, ref_l) = jax.jit(
+        lambda: ref(
+            q,
+            ref_k,
+            ref_v,
+            precision=jax.lax.Precision.HIGHEST,
+            mask=ref_mask,
+            return_residuals=True,
+        )
+    )()
+    test_utils.assert_trees_all_close(out, ref_out, atol=1e-5, rtol=1e-5)
+    test_utils.assert_trees_all_close(
+        (m, l), (ref_m, ref_l), atol=1e-5, rtol=1e-5
     )
 
   def test_normalize_output(self):

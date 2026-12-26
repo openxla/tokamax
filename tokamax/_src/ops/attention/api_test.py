@@ -53,13 +53,6 @@ class DotProductAttentionTest(parameterized.TestCase):
       use_vmap=[False, True],
   )
   def test_dot_product_attention(self, dtype, group_num, use_vmap):
-
-    if jax.default_backend() == 'tpu' and self.IMPL == 'mosaic':
-      if dtype == jnp.float16:
-        self.skipTest(
-            'FP16 precision is not supported on Mosaic TPU attention.'
-        )
-
     B, S, T, N, H, G = 2, 128, 128, 4, 64, group_num
     q = jax.ShapeDtypeStruct((B, T, N, H), dtype)
     k = jax.ShapeDtypeStruct((B, S, N // G, H), dtype)
@@ -168,19 +161,6 @@ class DotProductAttentionTest(parameterized.TestCase):
     if isinstance(mask_mode, str):
       mask_mode = (mask_mode,)
 
-    if jax.default_backend() == 'tpu' and self.IMPL == 'mosaic':
-      # TODO: Remove once bias is supported.
-      if 'bias' in mask_mode:
-        self.skipTest('Bias is not supported on Mosaic TPU attention.')
-      # TODO: Remove once padding is supported.
-      if 'padding' in mask_mode:
-        self.skipTest('Padding is not supported on Mosaic TPU attention.')
-      # TODO: Remove once sliding window is supported.
-      if 'sliding_window' in mask_mode:
-        self.skipTest(
-            'Sliding window is not supported on Mosaic TPU attention.'
-        )
-
     dtype = jnp.bfloat16
     cudnn_bias = self.IMPL == 'cudnn' and 'bias' in mask_mode
     B, S, T, N, H = (1 if cudnn_bias else 2), 256, 256, 4, 64
@@ -259,11 +239,6 @@ class DotProductAttentionTest(parameterized.TestCase):
 
   @parameterized.product(batch_size=[1, 16], use_vmap=[False, True])
   def test_dot_product_attention_bias_gradient(self, batch_size, use_vmap):
-    if jax.default_backend() == 'tpu' and self.IMPL == 'mosaic':
-      # TODO: Remove once a learnable bias is supported on Mosaic
-      # TPU attention.
-      self.skipTest('Bias is not supported on Mosaic TPU attention.')
-
     dtype = jnp.bfloat16
     B, S, N, H = batch_size, 128, 4, 64
     x = jax.ShapeDtypeStruct((B, S, N, H), dtype)
@@ -321,15 +296,6 @@ class DotProductAttentionTest(parameterized.TestCase):
     if self.IMPL in (None, 'cudnn'):
       self.skipTest(
           'Memory scaling guarantees not made for this implementation'
-      )
-    # TODO: Fwd+bwd pass for mosaic TPU is O(N^2).
-    if (
-        jax.default_backend() == 'tpu'
-        and self.IMPL == 'mosaic'
-        and mode == 'fwd_bwd'
-    ):
-      self.skipTest(
-          'Skip test. Memory scaling for fwd+bwd for mosaic TPU is O(N^2).'
       )
 
     seq_len = 1024
@@ -423,7 +389,8 @@ class DotProductAttentionCudnnTest(DotProductAttentionTest):
     if jax.default_backend() != 'gpu':
       self.skipTest(f'cuDNN only supported on GPU, not {jax.default_backend()}')
     if gpu_utils.is_sm100():
-      # cuDNN deterministic algorithms are not supported on Blackwell below 9.18.0.
+      # cuDNN deterministic algorithms are not supported on Blackwell below
+      # 9.18.0.
       xla_flags = os.environ.get('XLA_FLAGS', '')
       if '--xla_gpu_deterministic_ops' in xla_flags.split():
         self.skipTest(
@@ -432,7 +399,10 @@ class DotProductAttentionCudnnTest(DotProductAttentionTest):
         )
 
   def test_impl_in_hlo(self):
-    fn = functools.partial(api.dot_product_attention, implementation=self.IMPL)  # pyrefly: ignore[bad-argument-type]
+    fn = functools.partial(
+        api.dot_product_attention,
+        implementation=self.IMPL,  # pyrefly: ignore[bad-argument-type]
+    )
     x = jax.ShapeDtypeStruct((2, 256, 4, 64), dtype=jnp.bfloat16)
     lowered = jax.jit(fn).lower(x, x, x)
     self.assertIsNotNone(hlo := lowered.compiler_ir('hlo'))

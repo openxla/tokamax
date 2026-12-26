@@ -125,8 +125,9 @@ def _attend_chunked(
     q_indices: Int[Array, "*#B #H T"] | None,
     k_indices: Int[Array, "*#B #h t"] | None,
     normalize_output: bool,
+    return_residuals: bool,
     chunk_size: tuple[int, int],
-) -> tuple[Float[Array, "*B T H d"], None]:
+) -> tuple[Float[Array, "*B T H d"], base.Residuals | None]:
   """Computes chunked attention."""
   if paging_info is not None:
     raise NotImplementedError("Paged attention not supported.")
@@ -167,9 +168,10 @@ def _attend_chunked(
     )
 
     intermediates_shape = (*b, h, q_chunk.shape[-3])
+    intermediates_dtype = jnp.promote_types(logits_dtype, jnp.float32)
     acc = jnp.zeros(q_chunk.shape[:-1] + (d_out,), jnp.float32)
-    x_max = jnp.full(intermediates_shape, float("-inf"))
-    denom = jnp.zeros(intermediates_shape, jnp.float32)
+    x_max = jnp.full(intermediates_shape, float("-inf"), intermediates_dtype)
+    denom = jnp.zeros(intermediates_shape, intermediates_dtype)
 
     def kv_loop_fn(_, carry, *, kv_chunk_size):
       kv_chunk_idx, accum, x_max, denom = carry
@@ -236,13 +238,14 @@ def _attend_chunked(
       carry = remat_kv_loop_fn(k_remainder)(even_chunks, carry)
 
     # Final normalization by the denominator.
-    _, acc, _, denom = carry
+    _, acc, x_max, denom = carry
     out = (
         acc / jnp.where(denom == 0.0, 1.0, denom).mT[..., None]
         if normalize_output
         else acc
     )
-    return q_chunk_idx + q_chunk_size, out.astype(q.dtype)
+    residuals = (x_max, denom) if return_residuals else None
+    return q_chunk_idx + q_chunk_size, (out.astype(q.dtype), residuals)
 
   def remat_q_loop_fn(size):
     return jax.remat(
@@ -252,21 +255,37 @@ def _attend_chunked(
   # Main q loop
   if seq_q >= q_chunk_size:
     length = seq_q // q_chunk_size
-    q_chunk_idx, out = jax.lax.scan(
+    q_chunk_idx, (out, residuals) = jax.lax.scan(
         remat_q_loop_fn(q_chunk_size), init=0, length=length
     )
     out = shape_lib.einshape("q...thd->...(qt)hd")(out)
+    if residuals is not None:
+      residuals = jax.tree.map(
+          shape_lib.einshape("q...ht->...h(qt)"), residuals
+      )
   else:
     q_chunk_idx = 0
     out = None
+    residuals = None
 
   # Remainder q loop
   if (q_remainder := (seq_q % q_chunk_size)) != 0:
-    _, rem_out = remat_q_loop_fn(q_remainder)(q_chunk_idx, None)
+    _, (rem_out, rem_residuals) = remat_q_loop_fn(q_remainder)(
+        q_chunk_idx, None
+    )
     out = rem_out if out is None else jnp.concatenate([out, rem_out], axis=-3)
+    if rem_residuals is not None:
+      if residuals is None:
+        residuals = rem_residuals
+      else:
+        residuals = jax.tree.map(
+            lambda a, b: jnp.concatenate([a, b], axis=-1),
+            residuals,
+            rem_residuals,
+        )
 
   assert out is not None
-  return out, None
+  return out, residuals
 
 
 @jaxtyping.jaxtyped
@@ -287,8 +306,9 @@ def _attend_paged(
     q_indices: Int[Array, "*#B #H T"] | None,
     k_indices: Int[Array, "*#B #h t"] | None,
     normalize_output: bool,
+    return_residuals: bool,
     chunk_size: int,
-) -> tuple[Float[Array, "*B T H d"], None]:
+) -> tuple[Float[Array, "*B T H d"], base.Residuals | None]:
   """Computes paged attention."""
   del q_indices  # Unused.
   assert paging_info is not None
@@ -304,9 +324,10 @@ def _attend_paged(
 
     def sq_loop_fn(_, q_chunk):
       intermediates_shape = (h, q_chunk.shape[0])
+      intermediates_dtype = jnp.promote_types(logits_dtype, jnp.float32)
       acc = jnp.zeros(q_chunk.shape[:-1] + (v.shape[-1],), jnp.float32)
-      x_max = jnp.full(intermediates_shape, float("-inf"))
-      denom = jnp.zeros(intermediates_shape, jnp.float32)
+      x_max = jnp.full(intermediates_shape, float("-inf"), intermediates_dtype)
+      denom = jnp.zeros(intermediates_shape, intermediates_dtype)
 
       def kv_loop_fn(i, carry):
         accum, x_max, denom = carry
@@ -331,22 +352,27 @@ def _attend_paged(
       carry = jax.lax.fori_loop(0, num_pages, kv_loop_fn, (acc, x_max, denom))
 
       # Final normalization by the denominator.
-      acc, _, denom = carry
+      acc, x_max, denom = carry
       out = (
           acc / jnp.where(denom == 0.0, 1.0, denom).mT[..., None]
           if normalize_output
           else acc
       )
-      return -1, out.astype(q.dtype)
+      residuals = (x_max, denom) if return_residuals else None
+      return -1, (out.astype(q.dtype), residuals)
 
     if seq_q % chunk_size != 0:
       raise NotImplementedError(f"{seq_q=} must be a multiple of {chunk_size}.")
 
     q_batch = q_batch.reshape(seq_q // chunk_size, chunk_size, h, -1)
-    _, out = jax.lax.scan(sq_loop_fn, init=0, xs=q_batch)
-    return bidx + 1, out.reshape(seq_q, *out.shape[2:])
+    _, (out, residuals) = jax.lax.scan(sq_loop_fn, init=0, xs=q_batch)
+    out = out.reshape(seq_q, *out.shape[2:])
+    if residuals is not None:
+      residuals = jax.tree.map(shape_lib.einshape("qht->h(qt)"), residuals)
+    return bidx + 1, (out, residuals)
 
-  return jax.lax.scan(bq_loop_fn, init=0, xs=q)[1], None
+  _, (out, residuals) = jax.lax.scan(bq_loop_fn, init=0, xs=q)
+  return out, residuals
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
@@ -380,10 +406,7 @@ class XlaChunkedDotProductAttention(
       normalize_output: bool,
       return_residuals: bool,
       config: op.NullConfig,
-  ) -> tuple[Float[Array, "*B T H d"], None]:
-    if return_residuals:
-      raise NotImplementedError("`return_residuals=True` not supported.")
-
+  ) -> tuple[Float[Array, "*B T H d"], base.Residuals | None]:
     q, k, v = map(quantization.as_array, (q, k, v))
     if k.shape[-2] not in (1, q.shape[-2]):
       repeats = q.shape[-2] // k.shape[-2]
@@ -427,4 +450,5 @@ class XlaChunkedDotProductAttention(
         q_indices=q_indices,
         k_indices=k_indices,
         normalize_output=normalize_output,
+        return_residuals=return_residuals,
     )
