@@ -30,19 +30,11 @@ from typing import Any, Final, Literal, cast, overload
 
 import jax
 from jax.experimental import layout as jax_layout
-from jax.experimental.mosaic.gpu import profiler
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src import batching
 from tokamax._src import numerics
 from tokamax._src import utils
-
-xprof_session, profile_data = None, None  # stubs for internal benchmarking
-
-try:
-  from xprof.cli.tools import get_kernel_stats_tool  # pylint: disable=g-import-not-at-top
-except ImportError:
-  get_kernel_stats_tool = None
 
 type BenchmarkMode = Literal[
     'forward', 'forward_res', 'vjp', 'forward_and_vjp', 'jvp'
@@ -115,11 +107,26 @@ def _safe_reset_jax_profiler_state() -> None:
     pass
 
 
-def _check_xprof_available() -> None:
-  if get_kernel_stats_tool is None:
+def _get_xprof_modules() -> tuple[Any, Any]:
+  """Lazily imports internal xprof session modules."""
+  return None, None  # stubs for internal benchmarking
+
+
+def _get_kernel_stats_tool() -> Any:
+  """Lazily imports the xprof kernel stats tool, returning None if absent."""
+  try:
+    from xprof.cli.tools import get_kernel_stats_tool  # pylint: disable=g-import-not-at-top
+  except ImportError:
+    return None
+  return get_kernel_stats_tool
+
+
+def _check_xprof_available() -> Any:
+  if (tool := _get_kernel_stats_tool()) is None:
     raise ImportError(
         'XProf benchmarking requires the xprof package to be installed.'
     )
+  return tool
 
 
 class XprofProfileSession(contextlib.AbstractContextManager):
@@ -167,8 +174,10 @@ class XprofProfileSession(contextlib.AbstractContextManager):
     self._hermetic: bool = hermetic
     self.xprof_url: str | None = None
     self._jax_profiler_mode = use_jax_profiler
-    if xprof_session is None or profile_data is None:
-      self._jax_profiler_mode = True
+    if not self._jax_profiler_mode:
+      xprof_session, profile_data = _get_xprof_modules()
+      if xprof_session is None or profile_data is None:
+        self._jax_profiler_mode = True
     self._profiler_wallclock_start_time: float | None = None
     self._profiler_wallclock_time: float | None = None
     self._profile_tempdir: pathlib.Path | None = None
@@ -273,6 +282,7 @@ class XprofProfileSession(contextlib.AbstractContextManager):
       except Exception as e:
         raise RuntimeError('Unable to start jax profiling session.') from e
     else:
+      xprof_session, profile_data = _get_xprof_modules()
       if profile_data is None or xprof_session is None:
         raise ValueError('Xprof modules are missing, cannot use xprof profile.')
       self._xprof_session = xprof_session.XprofSession()
@@ -357,6 +367,7 @@ class XprofProfileSession(contextlib.AbstractContextManager):
       assert (start_time := self._profiler_wallclock_start_time) is not None
       self._profiler_wallclock_start_time = None
       self._profiler_wallclock_time = end_time - start_time
+      _, profile_data = _get_xprof_modules()
       assert profile_data is not None
       self._profile = profile_data.ProfileData.from_serialized_xspace(
           xspace.SerializeToString()
@@ -368,8 +379,7 @@ class XprofProfileSession(contextlib.AbstractContextManager):
     """Pre-computes Disjoint Interval Union timings for this session."""
     if self._profile is None:
       return
-    _check_xprof_available()
-    assert get_kernel_stats_tool is not None
+    get_kernel_stats_tool = _check_xprof_available()
 
     trace_matchers = None if (re := self._event_filter_regex) is None else (re,)
 
@@ -536,6 +546,8 @@ def wallclock_timer[T](f: Callable[[T], Any], args: T) -> Timer:
 
 
 def cupti_timer[T](f: Callable[[T], Any], args: T) -> Timer:
+  from jax.experimental.mosaic.gpu import profiler  # pylint: disable=g-import-not-at-top
+
   timer = profiler.Cupti(finalize=False).measure(f)
   return lambda _: (timer(args)[1], {})
 
