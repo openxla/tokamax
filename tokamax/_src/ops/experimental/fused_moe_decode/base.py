@@ -28,6 +28,8 @@ AbstractArray = jax.ShapeDtypeStruct | jax.core.ShapedArray | np.ndarray
 
 _Q_BLOCK = 512
 _LANE = 128
+# Canonical routed_scale for the autotuning cache key.
+ROUTED_SCALE = 1.0
 
 
 def _reshape(
@@ -161,6 +163,18 @@ class FusedMoeDecode[C](op.Op[Any, jax.Array, None, C, Any]):
         routed_scale=routed_scale,
         axis_name=axis_name,
         return_residuals=return_residuals,
+    )
+
+  @override
+  def _get_autotuning_cache_key(self, ba: op.BoundArguments) -> Any:
+    return super()._get_autotuning_cache_key(
+        ba.replace(
+            arguments={
+                **ba.arguments,
+                "routed_scale": ROUTED_SCALE,
+                "axis_name": None,
+            }
+        )
     )
 
   @override
