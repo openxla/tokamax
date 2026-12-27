@@ -14,9 +14,7 @@
 # ==============================================================================
 """Input relayout helper from large to compact layout."""
 
-import dataclasses
 import functools
-import json
 
 import jax
 from jax.experimental import hijax
@@ -88,15 +86,15 @@ def _input_pack_kernel(
   batch_size = cfg.spec.batch_size
 
   def num_dma_rows(
-      tile_idx: jax.Array | int, total_rows: int
+      tile_idx: jax.Array | int, total_rows: int, *, clamp_tail: bool
   ) -> jax.Array | int:
-    if total_rows % tile_rows == 0:
-      return tile_rows
-    return jnp.minimum(tile_rows, total_rows - tile_idx * tile_rows)
+    if clamp_tail:
+      return jnp.minimum(tile_rows, total_rows - tile_idx * tile_rows)
+    return tile_rows
 
   def copy_in(tile_idx: jax.Array | int, slot: jax.Array | int):
     start_row = tile_idx * tile_rows
-    num_rows = num_dma_rows(tile_idx, max(batch_size, tile_rows))
+    num_rows = num_dma_rows(tile_idx, cfg.in_rows, clamp_tail=cfg.clamp_in_tail)
     num_sublanes = cfg.tpu_info.num_sublanes
     num_rows = pl.cdiv(num_rows, num_sublanes) * num_sublanes
     return pltpu.make_async_copy(
@@ -107,7 +105,7 @@ def _input_pack_kernel(
 
   def copy_out(tile_idx: jax.Array | int, slot: jax.Array | int):
     start_row = tile_idx * tile_rows
-    num_rows = num_dma_rows(tile_idx, batch_size)
+    num_rows = num_dma_rows(tile_idx, batch_size, clamp_tail=cfg.clamp_out_tail)
     return pltpu.make_async_copy(
         out_scratch_ref.at[
             slot, pl.ds(0, num_rows), : cfg.spec.out_spec.num_physical_chunks
@@ -179,7 +177,7 @@ def _scratch_types(cfg: config.InputPackConfig) -> dict[str, pl.MemoryRef]:
           (
               cfg.plan.num_buffers,
               cfg.plan.tile_rows,
-              plan_lib.vmem_chunks(cfg.spec, cfg.tpu_info),
+              cfg.vmem_chunks,
               layout_util.get_packing(cfg.spec.out_dtype),
               cfg.tpu_info.num_lanes,
           ),
@@ -188,19 +186,6 @@ def _scratch_types(cfg: config.InputPackConfig) -> dict[str, pl.MemoryRef]:
       send_sem_ref=pltpu.SemaphoreType.DMA((cfg.plan.num_buffers,)),
       recv_sem_ref=pltpu.SemaphoreType.DMA((cfg.plan.num_buffers,)),
   )
-
-
-def _kernel_metadata(cfg: config.InputPackConfig) -> dict[str, str]:
-  """The JSON-serialized config metadata for XProf."""
-
-  def to_json(obj: object) -> object:
-    if isinstance(obj, extended_tpu_info.ExtendedTpuInfo):
-      return str(obj.chip_version)
-    if dataclasses.is_dataclass(obj):
-      return vars(obj)
-    return str(obj)
-
-  return {"xprof_metadata": json.dumps(cfg, default=to_json)}
 
 
 @jax.jit(static_argnames=("out_format", "plan"))
@@ -237,8 +222,7 @@ def input_pack(
 
   # TODO: Remove this padding and use `pl.pad_ref` in
   # `_input_pack_kernel` once the minimum JAX version is >= 0.12.1.
-  if x.shape[0] < cfg.plan.tile_rows:
-    x = jnp.pad(x, ((0, cfg.plan.tile_rows - x.shape[0]), (0, 0)))
+  x = jnp.pad(x, ((0, cfg.in_rows - cfg.spec.batch_size), (0, 0)))
 
   # No layout constraint on `x`: the kernel is equally fast with any sublane
   # tiling, and leaving the choice to XLA avoids a relayout copy for inputs in
@@ -256,6 +240,6 @@ def input_pack(
           disable_bounds_checks=True,
       ),
       name=cfg.kernel_name,
-      metadata=_kernel_metadata(cfg),
+      metadata=cfg.kernel_metadata,
   )(x)
   return arg.ActivationWrapper(data=out, scale=None, spec=cfg.spec.out_spec)

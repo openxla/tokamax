@@ -15,6 +15,7 @@
 """Modular MoE entry point accepting pre-computed top-k weights and indices."""
 
 import functools
+import typing
 
 import jax
 from jax import numpy as jnp
@@ -43,8 +44,8 @@ def _prepare_inputs(
   num_ep_shards = jax.lax.axis_size(cfg.spec.ep_axis)
   if ep_shard_idx is None:
     ep_shard_idx = jax.lax.axis_index(cfg.spec.ep_axis)
-  elif not jnp.isscalar(ep_shard_idx):
-    ep_shard_idx = ep_shard_idx[0]
+  else:
+    ep_shard_idx = jnp.atleast_1d(ep_shard_idx)[0]
   global_num_experts = local_num_experts * num_ep_shards
 
   # Calculate starting expert group offset of the current shard.
@@ -193,6 +194,8 @@ def _routing_moe_local(
       )
     case config.OutputCollective.ALL_REDUCE:
       return jax.lax.psum(out, axis_name=cfg.spec.reduction_axis)
+    case _:
+      typing.assert_never(cfg.output_collective)
 
 
 @jax.jit(

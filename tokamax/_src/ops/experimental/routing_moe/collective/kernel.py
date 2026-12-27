@@ -14,6 +14,8 @@
 # ==============================================================================
 """Entry point and dispatcher for MoE sequence-parallel input collectives."""
 
+import typing
+
 import jax
 from tokamax._src.ops.experimental.routing_moe.collective import config as config_lib
 from tokamax._src.ops.experimental.routing_moe.collective import plan as plan_lib
@@ -74,12 +76,12 @@ def collect_inputs(
   resolved_plan = plan_lib.ResolvedInputCollectivePlan.create(
       plan, spec=spec, tpu_info=tpu_info
   )
-  # No point in performing collective when axis size is 1.
-  if spec.num_reduction_shards == 1:
-    return x_compact, topk_indices, topk_weights
   cfg = config_lib.InputCollectiveConfig.create(
       spec=spec, plan=resolved_plan, tpu_info=tpu_info
   )
+  # No point in performing collective when axis size is 1.
+  if cfg.skip_collective:
+    return x_compact, topk_indices, topk_weights
 
   # Step 3: Dispatch input activation collective on XLA, SC, or CAE.
   match cfg.plan.mode:
@@ -91,6 +93,8 @@ def collect_inputs(
       )
     case plan_lib.InputCollectiveMode.CAE_ALL2ALL:
       raise NotImplementedError("CAE_ALL2ALL is not yet implemented.")
+    case _:
+      typing.assert_never(cfg.plan.mode)
 
   # Step 4: All-gather routing tensors on TensorCore.
   if topk_weights is None:

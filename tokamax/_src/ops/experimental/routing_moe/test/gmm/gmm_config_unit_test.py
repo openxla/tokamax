@@ -215,6 +215,148 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         _make_config(8, out_format=fmt, size_n=1024).defer_out_to_stash
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="single_eager",
+          tile_k2=1536,
+          delay_copy_out=False,
+          expected_steps=(("first", True, True, True),),
+      ),
+      dict(
+          testcase_name="single_delayed",
+          tile_k2=1536,
+          delay_copy_out=True,
+          expected_steps=(("first", True, True, True),),
+      ),
+      dict(
+          testcase_name="pair_eager",
+          tile_k2=768,
+          delay_copy_out=False,
+          expected_steps=(
+              ("first", True, False, True),
+              ("last", False, True, False),
+          ),
+      ),
+      dict(
+          testcase_name="pair_delayed",
+          tile_k2=768,
+          delay_copy_out=True,
+          expected_steps=(
+              ("first", True, False, False),
+              ("last", False, True, True),
+          ),
+      ),
+      dict(
+          testcase_name="triple_delayed",
+          tile_k2=512,
+          delay_copy_out=True,
+          expected_steps=(
+              ("first", True, False, False),
+              ("second", False, False, True),
+              ("last", False, True, False),
+          ),
+      ),
+      dict(
+          testcase_name="triple_eager",
+          tile_k2=512,
+          delay_copy_out=False,
+          expected_steps=(
+              ("first", True, False, True),
+              ("mid", False, False, False),
+              ("last", False, True, False),
+          ),
+      ),
+      dict(
+          testcase_name="quad_delayed",
+          tile_k2=384,
+          delay_copy_out=True,
+          expected_steps=(
+              ("first", True, False, False),
+              ("second", False, False, True),
+              ("mid", False, False, False),
+              ("last", False, True, False),
+          ),
+      ),
+      dict(
+          testcase_name="quad_eager",
+          tile_k2=384,
+          delay_copy_out=False,
+          expected_steps=(
+              ("first", True, False, True),
+              ("mid", False, False, False),
+              ("last", False, True, False),
+          ),
+      ),
+  )
+  def test_k2_steps(
+      self,
+      tile_k2: int,
+      delay_copy_out: bool,
+      expected_steps: tuple[tuple[str, bool, bool, bool], ...],
+  ):
+    cfg = _make_config(
+        8,
+        gmm_plan.RoutingGmmPlan(
+            tile_m=16,
+            bucket_base=16,
+            tile_k2=tile_k2,
+            tile_n=1024,
+            fuse_up_and_down=True,
+            delay_copy_out=delay_copy_out,
+        ),
+        size_k=1024,
+        size_n=3072,
+        quantize_w=False,
+        fuse_act="silu",
+        with_w2=True,
+    )
+    self.assertEqual(
+        tuple(
+            (s.name, s.is_first, s.is_last, s.copy_out) for s in cfg.k2_steps
+        ),
+        expected_steps,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="single",
+          tile_k2=1536,
+          expected=gmm_config.K2DispatchMode.SINGLE,
+      ),
+      dict(
+          testcase_name="binary",
+          tile_k2=768,
+          expected=gmm_config.K2DispatchMode.BINARY,
+      ),
+      dict(
+          testcase_name="triple",
+          tile_k2=512,
+          expected=gmm_config.K2DispatchMode.SWITCH,
+      ),
+      dict(
+          testcase_name="quad",
+          tile_k2=384,
+          expected=gmm_config.K2DispatchMode.SWITCH,
+      ),
+  )
+  def test_k2_dispatch(self, tile_k2: int, expected: gmm_config.K2DispatchMode):
+    cfg = _make_config(
+        8,
+        gmm_plan.RoutingGmmPlan(
+            tile_m=16,
+            bucket_base=16,
+            tile_k2=tile_k2,
+            tile_n=1024,
+            fuse_up_and_down=True,
+        ),
+        size_k=1024,
+        size_n=3072,
+        quantize_w=False,
+        fuse_act="silu",
+        with_w2=True,
+    )
+    self.assertEqual(cfg.k2_dispatch, expected)
+
   def test_remote_scatter_divides_out_rows_by_size_ep(self):
     out_spec = _make_config(8, size_ep=4).out.spec
     self.assertEqual(out_spec.row_size, 20)
@@ -388,7 +530,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
           expected=False,
       ),
   )
-  def test_contiguous_fused_w(
+  def test_fetch_contiguous_fused_w(
       self,
       fuse_act: str | None,
       tile_n: int | None,
@@ -408,7 +550,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         fuse_act=fuse_act,
         with_w2=with_w2,
     )
-    self.assertEqual(cfg.contiguous_fused_w, expected)
+    self.assertEqual(cfg.fetch_contiguous_fused_w, expected)
 
   def test_explicit_tile_k2_must_hold_whole_e4m3_scale_words(self):
     def make(tile_k2: int) -> gmm_config.RoutingGmmConfig:
@@ -832,7 +974,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     self.assertEqual(scale_spec.block_shape, (None, scale_rows, 256))
     self.assertEqual(scale_spec.index_map, weight_spec.index_map)
 
-  def test_block_scaled_scale_block_spec_rejects_unsupported_tile_k(self):
+  def test_block_scaled_config_rejects_k_tiling(self):
     gmm_spec, resolved_fmt, _, tpu_8t = self._block_scaled_fixture()
     w_spec = dataclasses.replace(
         gmm_spec.w,
@@ -844,15 +986,13 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     cur_plan = gmm_plan.ResolvedGmmPlan.create(
         None, spec=cur_spec, out_format=resolved_fmt, tpu_info=tpu_8t
     )
-    cfg = gmm_config.RoutingGmmConfig.create(
-        spec=cur_spec, out_format=resolved_fmt, plan=cur_plan, tpu_info=tpu_8t
-    )
-    index_maps = sram_io.PipelineIndexMaps(cast(Any, None), cfg)
-    block_specs = sram_io.PipelineBlockSpecs(cfg, index_maps)
-    with self.assertRaises(ValueError):
-      block_specs.get_scale_spec(w_spec, tile_k=1, tile_n=256)
-    with self.assertRaisesRegex(NotImplementedError, "sub-K tiling"):
-      block_specs.get_scale_spec(w_spec, tile_k=1024, tile_n=256)
+    with self.assertRaisesRegex(NotImplementedError, "K dim tiling"):
+      gmm_config.RoutingGmmConfig.create(
+          spec=cur_spec,
+          out_format=resolved_fmt,
+          plan=dataclasses.replace(cur_plan, tile_k=1024),
+          tpu_info=tpu_8t,
+      )
 
   def test_block_scaled_fp4_config_and_scale_block_spec(self):
     gmm_spec, resolved_fmt, _, tpu_8t = self._block_scaled_fixture()
@@ -1630,7 +1770,7 @@ class CarrierWeightMemoryRefTest(parameterized.TestCase):
       self.assertIs(transformed.w.scale, inputs.w.scale)
       self.assertIsNone(transformed.w2)
     elif mode == "contiguous_fused":
-      self.assertTrue(cfg.contiguous_fused_w)
+      self.assertTrue(cfg.fetch_contiguous_fused_w)
       self.assertIsInstance(transformed.w, data_ref.ContiguousFusedWeightRef)
       assert isinstance(transformed.w, data_ref.ContiguousFusedWeightRef)
       self.assertEqual(transformed.w.weight.dtype, expected_dtype)
@@ -1640,7 +1780,7 @@ class CarrierWeightMemoryRefTest(parameterized.TestCase):
       self.assertEqual(transformed.w2.weight.dtype, expected_dtype)
       self.assertIs(transformed.w2.scale, inputs.w2.scale)
     else:
-      self.assertFalse(cfg.contiguous_fused_w)
+      self.assertFalse(cfg.fetch_contiguous_fused_w)
       self.assertIsInstance(transformed.w, data_ref.FusedWeightRef)
       assert isinstance(transformed.w, data_ref.FusedWeightRef)
       expected_slice = (Ellipsis, slice(cfg.spec.w.out_size // 2, None))

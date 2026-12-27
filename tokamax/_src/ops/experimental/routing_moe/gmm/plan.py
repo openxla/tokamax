@@ -76,6 +76,8 @@ class RoutingGmmPlan:
   weight_lookahead: bool | None = None
   # Keep small x in VMEM outside the kernel so rows gather in VMEM.
   prefetched_x: bool | None = None
+  # Delay copy_out of the previous tile past k2 slice 0 when k2-tiled.
+  delay_copy_out: bool | None = None
 
   # Meta tuning fields that influence how other tuning fields are chosen.
   # ----------------------------------------------------------------------------
@@ -125,11 +127,13 @@ class RoutingGmmPlan:
         "smem_indices",
         "weight_lookahead",
         "prefetched_x",
+        "delay_copy_out",
         "max_num_w_buffers",
     ),
     internal=(
         "base_num_xo_buffers",
         "base_num_w_buffers",
+        "delay_copy_out_min_tile_m",
     ),
 )
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -153,6 +157,8 @@ class GmmPlanDefaults:
   base_num_xo_buffers: int
   # Starting weight buffer count before spare-VMEM growth.
   base_num_w_buffers: int
+  # Minimum tile_m at which copy_out is delayed past k2 slice 0 by default.
+  delay_copy_out_min_tile_m: int
 
   @classmethod
   def create(
@@ -187,6 +193,7 @@ class GmmPlanDefaults:
         dma_floor_divisor=16,
         base_num_xo_buffers=3,
         base_num_w_buffers=2,
+        delay_copy_out_min_tile_m=64,
     )
 
 
@@ -297,6 +304,7 @@ class ResolvedGmmPlan:
   smem_indices: bool
   weight_lookahead: bool
   prefetched_x: bool
+  delay_copy_out: bool
 
   @property
   def w_tile_n(self) -> int:
@@ -449,6 +457,12 @@ class ResolvedGmmPlan:
           vmem_limit_bytes=effective_vmem_limit_bytes,
           tpu_info=tpu_info,
       )
+    # Keep copy_out on slice 0 for small-m tiles to avoid delaying decode.
+    delay_copy_out = (
+        tiling.tile_m >= defaults.delay_copy_out_min_tile_m
+        if plan.delay_copy_out is None
+        else plan.delay_copy_out
+    )
     return cls(
         tile_m=tiling.tile_m,
         tile_k=tiling.tile_k,
@@ -469,6 +483,7 @@ class ResolvedGmmPlan:
         smem_indices=smem_indices,
         weight_lookahead=weight_lookahead,
         prefetched_x=prefetched_x,
+        delay_copy_out=delay_copy_out,
     )
 
 

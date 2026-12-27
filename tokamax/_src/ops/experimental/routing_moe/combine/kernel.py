@@ -59,29 +59,18 @@ def _unpack_quant_scale(
     scale_u32: jax.Array, acc_chunks: int, *, cfg: config.Config
 ) -> jax.Array:
   """Converts an `f32[1, lanes]` scale chunk to `acc_dtype` words."""
-  if cfg.plan.acc_dtype == jnp.float32:
-    return jnp.broadcast_to(scale_u32, (acc_chunks, cfg.lanes))
-  scale_f32 = pltpu.bitcast(scale_u32, jnp.float32)
-  packed_u32 = pltpu.pack_elementwise(
-      [scale_f32, scale_f32], packed_dtype=jnp.bfloat16
-  )
-  return jnp.broadcast_to(packed_u32, (acc_chunks, cfg.lanes))
+  if cfg.pack_acc_pairs:
+    scale_f32 = pltpu.bitcast(scale_u32, jnp.float32)
+    scale_u32 = pltpu.pack_elementwise(
+        [scale_f32, scale_f32], packed_dtype=cfg.plan.acc_dtype
+    )
+  return jnp.broadcast_to(scale_u32, (acc_chunks, cfg.lanes))
 
 
 def _unpack_quantized_row(
     row_u32: jax.Array, *, cfg: config.Config
 ) -> tuple[jax.Array, jax.Array]:
   """Splits interleaved payload and scale chunks into `(payload_u32, scale)`."""
-  if cfg.num_quant_blocks == 1:
-    payload_u32, scale_u32 = jnp.split(
-        row_u32, [cfg.quant_block_in_chunks], axis=0
-    )
-    scale = pltpu.bitcast(
-        _unpack_quant_scale(scale_u32, cfg.acc_chunks, cfg=cfg),
-        cfg.plan.acc_dtype,
-    )
-    return payload_u32, scale
-
   payload_blocks = []
   scale_blocks = []
   for block_u32 in jnp.split(row_u32, cfg.num_quant_blocks, axis=0):
@@ -377,17 +366,19 @@ def output_reduce_unpack(
   span = jnp.maximum(k_hi - k_lo + 1, 0)
   k_lo = jnp.where(span > 0, k_lo, 0)
 
-  if cfg.plan.acc_dtype == jnp.float32:
-    w_i32 = lax.bitcast_convert_type(w_padded.astype(jnp.float32), jnp.int32)
-  else:
-    # Duplicate each bf16 weight into both 16-bit halves of int32 so a
-    # single 32-bit SMEM broadcast populates both packed bf16 sublanes.
+  if cfg.pack_acc_pairs:
+    # Duplicate each 16-bit weight into both halves of int32 so a single
+    # 32-bit SMEM broadcast populates both packed sublanes.
     w16 = lax.bitcast_convert_type(
-        w_padded.astype(jnp.bfloat16), jnp.uint16
+        w_padded.astype(cfg.plan.acc_dtype), jnp.uint16
     ).astype(jnp.int32)
     # Pack [w16, w16] into bits [31:16] and [15:0] of each int32 element.
     # Avoids per-pick SALU unpack/repack overhead from 16-bit SMEM loads.
     w_i32 = (w16 << 16) | w16
+  else:
+    w_i32 = lax.bitcast_convert_type(
+        w_padded.astype(cfg.plan.acc_dtype), jnp.int32
+    )
   # One `TokenWeights` record per token, [k_lo, span, w[0..topk)], grouped
   # into per-batch blocks streamed HBM -> SMEM (see Config.topk_weights_size).
   num_weights_batches = cfg.num_batches + cfg.plan.num_input_buffers - 1

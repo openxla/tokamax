@@ -15,6 +15,7 @@
 """Dynamic activation quantization shared across routing_moe kernels."""
 
 import functools
+import typing
 
 import jax
 import jax.numpy as jnp
@@ -57,6 +58,8 @@ def compute_scale(
       assert x.shape[-1] == block_col_size
       chunks = jnp.split(x, block_col_size // lanes, axis=-1)
       absmax = functools.reduce(jnp.maximum, [jnp.abs(c) for c in chunks])
+    case _:
+      typing.assert_never(quant)
   scale = absmax / dtype_max(dtype)
   # 1 / 0 is inf, which would turn 0 into NaN when quantizing.
   inv_scale = jnp.where(scale == 0, 0, 1 / scale)

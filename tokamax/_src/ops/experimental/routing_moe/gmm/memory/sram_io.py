@@ -18,6 +18,7 @@ import abc
 from collections.abc import Callable
 import dataclasses
 import functools
+import typing
 from typing import Any, Self, override
 
 import jax
@@ -26,7 +27,6 @@ from jax.experimental import hijax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
-from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import spec as spec_lib
 from tokamax._src.ops.experimental.routing_moe.gmm import config
@@ -228,6 +228,7 @@ class IndexBufferedRef(pltpu.BufferedRef):
   )
   cfg: config.RoutingGmmConfig = dataclasses.field(metadata=dict(static=True))
   fetch_offset: int = dataclasses.field(metadata=dict(static=True))
+  fetch_last_step: bool = dataclasses.field(metadata=dict(static=True))
 
   @classmethod
   def create(
@@ -236,6 +237,7 @@ class IndexBufferedRef(pltpu.BufferedRef):
       cfg: config.RoutingGmmConfig,
       metadata_ref: metadata.MetadataRef[hijax.TransformedRef],
       fetch_offset: int,
+      fetch_last_step: bool,
       **kwargs: Any,
   ) -> Self:
     standard_ref = pltpu.BufferedRef.create(*args, **kwargs)
@@ -243,6 +245,7 @@ class IndexBufferedRef(pltpu.BufferedRef):
         metadata_ref=metadata_ref,
         cfg=cfg,
         fetch_offset=fetch_offset,
+        fetch_last_step=fetch_last_step,
         **{
             f.name: getattr(standard_ref, f.name)
             for f in dataclasses.fields(pltpu.BufferedRef)
@@ -319,7 +322,7 @@ class IndexBufferedRef(pltpu.BufferedRef):
     copied = window_ref.at[pl.ds(0, aligned_size)]
     pltpu.make_async_copy(copied, copied, sem_recvs.at[slot]).wait()
 
-    if self.fetch_offset < 0:
+    if self.fetch_last_step:
       # One of the unfortunate side effect of piggy-backing on emit_pipeline
       # is that it fails to fetch a data for gm_id step because the last fetch
       # ends at (num_gm - 1) - fetch_offset. Therefore, we have to manually
@@ -782,10 +785,9 @@ class RemoteBranchlessBufferedRef(BranchlessBufferedRef):
       )
 
       # Remove redundant counting when N-tiling is applied.
-      if self.cfg.num_n > 1:
-        num_sent = lax.div(
-            num_sent.astype(jnp.uint32), jnp.uint32(self.cfg.num_n)
-        ).astype(jnp.int32)
+      num_sent = lax.div(
+          num_sent.astype(jnp.uint32), jnp.uint32(self.cfg.num_n)
+      ).astype(jnp.int32)
 
       # Step 1: pack the data and signal them.
       packed = jnp.bitwise_or(jnp.int32(1 << remote_shift), num_sent)
@@ -898,24 +900,17 @@ class PipelineIndexMaps:
       k1_id: jax.Array | int,
       *,
       is_w2: bool = False,
+      tiles_per_block: int = 1,
   ) -> tuple[jax.Array, jax.Array | int, int, jax.Array | int]:
     """Returns the block index tuple for a quantization scale tensor."""
-    group_id = self.metadata_ref.gm_id_to_group_id[gm_id]
-    if self.cfg.spec.w2 is None:
-      return (group_id, k1_id, 0, n_id)
-    if not is_w2:
-      return (group_id, k1_id, 0, k2_id)
-    # w2 is sliced along its input rows (k2). When the slice is smaller than
-    # the scale block, several slices share one block (one per-channel block
-    # covers every slice); otherwise each slice owns tile_k2 // block_size
-    # whole blocks. The planner keeps slices from straddling blocks.
-    w2_quant = self.cfg.spec.w2.quant
-    tile_k2 = self.cfg.plan.tile_k2
-    assert isinstance(w2_quant, spec_lib.SubchannelQuantSpec)
-    assert tile_k2 is not None
-    if tile_k2 < w2_quant.block_size:
-      return (group_id, k2_id * tile_k2 // w2_quant.block_size, 0, n_id)
-    return (group_id, k2_id, 0, n_id)
+    group_id, k_id, col_id = self.weight_index(
+        n_id, gm_id, k2_id, k1_id, is_w2=is_w2
+    )
+    # Use faster unsigned division as k_id is guaranteed to be non-negative.
+    scale_k_id = lax.div(jnp.uint32(k_id), jnp.uint32(tiles_per_block)).astype(
+        jnp.int32
+    )
+    return (group_id, scale_k_id, 0, col_id)
 
   def bias_index(
       self,
@@ -964,17 +959,11 @@ class PipelineBlockSpecs:
   def _act_spec(
       self,
       act_cfg: config.ActivationConfig,
-      num_tiles: int,
+      num_tile_chunks: int,
       index_map: Callable[..., tuple[pl.Slice, pl.Slice, int, int]],
   ) -> pl.BlockSpec:
     """Builds the VMEM BlockSpec for a compact activation tensor."""
     hbm_shape = act_cfg.spec.physical_compact_shape
-    tile_chunks = hbm_shape[1] // num_tiles
-    num_tile_chunks = layout_util.to_bank_conflict_aware_stride(
-        tile_chunks,
-        bank_size=self.cfg.tpu_info.num_vmem_banks,
-        num_steps=self.cfg.tpu_info.num_sublanes,
-    )
     block_shape = (
         pl.BoundedSlice(self.cfg.plan.tile_m),
         pl.BoundedSlice(num_tile_chunks),
@@ -991,7 +980,7 @@ class PipelineBlockSpecs:
     """Returns the BlockSpec for the input activation tensor."""
     return self._act_spec(
         self.cfg.x,
-        self.cfg.num_k,
+        self.cfg.x_vmem_chunks,
         self.index_map_provider.x_index,
     )
 
@@ -999,7 +988,7 @@ class PipelineBlockSpecs:
     """Returns the BlockSpec for the output activation tensor."""
     return self._act_spec(
         self.cfg.out,
-        self.cfg.num_n,
+        self.cfg.out_vmem_chunks,
         self.index_map_provider.out_index,
     )
 
@@ -1035,30 +1024,29 @@ class PipelineBlockSpecs:
         # scale (one block over the full K) also covers a k2 slice of w2 that
         # is smaller than the block.
         num_blocks = max(1, tile_k // block_size)
+        # Config validates that tile_k and block_size divide one another, so
+        # multiple slices share one block only when tile_k < block_size.
+        tiles_per_block = max(1, block_size // tile_k)
         packing = w_spec.scale_packing
         block_shape = (None, num_blocks // packing, packing, tile_n)
         index_map = functools.partial(
-            self.index_map_provider.scale_index, is_w2=is_w2
+            self.index_map_provider.scale_index,
+            is_w2=is_w2,
+            tiles_per_block=tiles_per_block,
         )
       case spec_lib.BlockScaledQuantSpec(scale_rows=scale_rows):
-        lhs_dtype = (
-            self.cfg.plan.w2_matmul_dtype
-            if is_w2
-            else self.cfg.plan.matmul_dtype
+        assert tile_k == w_spec.in_size, (
+            "Block-scaled sub-K tiling is not supported yet. Got"
+            f" tile_k={tile_k}, in_size={w_spec.in_size}."
         )
-        assert lhs_dtype is not None
-        block_scaled.check_tile_k(tile_k, w_spec.in_size, lhs_dtype)
-        if tile_k != w_spec.in_size:
-          raise NotImplementedError(
-              "Block-scaled sub-K tiling is not supported yet. Got"
-              f" tile_k={tile_k}, in_size={w_spec.in_size}."
-          )
         block_shape = (
             None,
             scale_rows,
             tile_n,
         )
         index_map = self._weight_index_map(is_w2=is_w2)
+      case _:
+        typing.assert_never(w_spec.quant)
     return pl.BlockSpec(
         block_shape=block_shape,
         index_map=index_map,
@@ -1166,7 +1154,7 @@ class PipelineInputs[T]:
     inputs = dataclasses.replace(self, w=w, w2=w2)
     if not cfg.spec.is_fused_act:
       return inputs
-    if cfg.contiguous_fused_w:
+    if cfg.fetch_contiguous_fused_w:
       w_fused = data_ref.ContiguousFusedWeightRef(
           weight=w.weight,
           scale=w.scale,
@@ -1261,6 +1249,7 @@ def _make_index_bref(
     metadata_ref: metadata.MetadataRef[hijax.TransformedRef],
     cfg: config.RoutingGmmConfig,
     fetch_offset: int,
+    fetch_last_step: bool,
 ) -> IndexBufferedRef | None:
   """Allocates an `IndexBufferedRef` when streaming indices from HBM."""
   if idx_ref is None or cfg.plan.smem_indices:
@@ -1274,6 +1263,7 @@ def _make_index_bref(
       cfg=cfg,
       metadata_ref=metadata_ref,
       fetch_offset=fetch_offset,
+      fetch_last_step=fetch_last_step,
   )
 
 
@@ -1341,7 +1331,7 @@ class PipelineAllocs:
         block_specs=pipeline_block_specs,
         cfg=cfg,
         fuse_act=cfg.spec.is_fused_act,
-        contiguous_fused=cfg.contiguous_fused_w,
+        contiguous_fused=cfg.fetch_contiguous_fused_w,
     )
     w2_bref = None
     if cfg.spec.w2 is not None:
@@ -1383,6 +1373,7 @@ class PipelineAllocs:
         metadata_ref=metadata_ref,
         cfg=cfg,
         fetch_offset=cfg.plan.num_xo_buffers - 1,
+        fetch_last_step=False,
     )
     scatter_bref = _make_index_bref(
         in_hbm_ref.scatter_idx,
@@ -1390,10 +1381,11 @@ class PipelineAllocs:
         metadata_ref=metadata_ref,
         cfg=cfg,
         fetch_offset=-1,
+        fetch_last_step=True,
     )
 
     out_acc = None
-    if cfg.num_k2 > 1:
+    if cfg.allocate_out_acc:
       out_acc = pltpu.VMEM(
           (cfg.plan.tile_m, cfg.spec.size_out_n), cfg.plan.acc_dtype
       )

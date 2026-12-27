@@ -239,7 +239,6 @@ def routing_gmm(
       scatter=scatter,
       cfg=cfg,
   )
-  remote = cfg.out.mode == config.RoutingMode.REMOTE
 
   # Step 4: Call kernel.
   num_cores = cfg.tpu_info.num_cores
@@ -253,7 +252,7 @@ def routing_gmm(
           vmem_limit_bytes=cfg.plan.vmem_limit_bytes,
           disable_bounds_checks=True,
           # Remote DMA barriers use the collective barrier semaphore.
-          collective_id=0 if remote else None,
+          collective_id=cfg.collective_id,
           # NOTE: This is critical to ensure DMA instructions are correctly
           # scheduled to avoid resource contention.
           flags={"XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True},

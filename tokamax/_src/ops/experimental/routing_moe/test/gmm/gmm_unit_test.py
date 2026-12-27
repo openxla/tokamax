@@ -1360,7 +1360,7 @@ class RoutingGmmUnitTest(parameterized.TestCase):
     )
 
   @parameterized.parameters((False, True), (True, False))
-  def test_contiguous_fused_w_matches_split_tiles(
+  def test_fetch_contiguous_fused_w_matches_split_tiles(
       self, quant_w1: bool, has_bias: bool
   ) -> None:
     case = gmm_test_lib.GmmCase.make_case(

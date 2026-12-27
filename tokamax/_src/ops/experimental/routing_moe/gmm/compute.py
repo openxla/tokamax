@@ -14,6 +14,8 @@
 # ==============================================================================
 """Functions required to perform matrix multiplication."""
 
+import typing
+
 import jax
 import jax.numpy as jnp
 from tokamax._src import block_scaled
@@ -99,7 +101,8 @@ def _quantized_block_matmul(
   # Unlike unquantized path, compiler may not perform implicit type
   # conversion due to numeric concerns. As this can cause unsupported
   # matmul error, explicit type conversion is performed.
-  if not cfg.tpu_info.is_matmul_supported(x_q_dtype, block_w.dtype):
+  assert block_w.dtype == cfg.w_dtype
+  if cfg.needs_w_cast:
     block_w = block_w.astype(x_q_dtype)
 
   # If w_q_block_size < q_block_size, this loops
@@ -124,8 +127,8 @@ def _quantized_block_matmul(
     block_acc = sub_acc if block_acc is None else block_acc + sub_acc
 
   assert block_acc is not None
-  if block_x_scale.shape[1] > block_acc.shape[1]:
-    block_x_scale = block_x_scale[:, : block_acc.shape[1]]
+  # Slice clamps to 1 when unbroadcast and trims wider scales on a tail strip.
+  block_x_scale = block_x_scale[:, : block_acc.shape[1]]
   return block_acc * block_x_scale.astype(cfg.acc_dtype)
 
 
@@ -151,18 +154,16 @@ def _quantized_matmul(
     assert len(x_scale) == (tile_k + x_q_block_size - 1) // x_q_block_size
   # TODO: I think current code assumes x_q_block_size is always
   # smaller than w_q_block_size? Revisit this later.
-  if num_w_blocks > 1:
-    # With a single weight block (per-channel), every x block lies within it,
-    # so the block sizes need not divide one another.
-    block_sizes = (x_q_block_size, w_q_block_size)
-    assert (
-        max(block_sizes) % min(block_sizes) == 0
-    ), f"{x_q_block_size=} and {w_q_block_size=} must divide one another."
+  # With a single weight block (per-channel), every x block lies within it, so
+  # the block sizes need not divide one another.
+  assert (
+      num_w_blocks == 1
+      or max(x_q_block_size, w_q_block_size)
+      % min(x_q_block_size, w_q_block_size)
+      == 0
+  ), f"{x_q_block_size=} and {w_q_block_size=} must divide one another."
 
-  if jnp.issubdtype(x_q_dtype, jnp.floating):
-    preferred_element_type = jnp.float32.dtype
-  else:
-    preferred_element_type = jnp.int32.dtype
+  preferred_element_type = cfg.preferred_element_type
 
   # Without n outer loop, result of quantized matmul becomes available only
   # at the last iteration of the loop. This means [tile_m, tile_n] value
@@ -291,6 +292,11 @@ def _scale_before_matmul(
   return jnp.concat(list_acc, axis=1)
 
 
+def _unpack_w_scale(w_scale: jax.Array) -> jax.Array:
+  """Reshapes `(num_blocks // packing, packing, n)` to `(num_blocks, 1, n)`."""
+  return w_scale.reshape(-1, 1, w_scale.shape[-1])
+
+
 def matmul(
     cfg: config.ComputeConfig,
     x: jax.Array,
@@ -321,13 +327,12 @@ def matmul(
     Accumulated output tile of shape `[rows, tile_n]`.
   """
 
-  if cfg.static_quant is not None and x_scale is None:
-    raise ValueError("x_scale must be provided when static_quant is set.")
-  if cfg.static_quant is None and x_scale is not None:
-    raise ValueError("x_scale cannot be provided when static_quant is None.")
-  if w_scale is not None and cfg.matmul_mode != config.MatmulMode.BLOCK_SCALED:
-    # (num_blocks // packing, packing, tile_n) -> (num_blocks, 1, tile_n).
-    w_scale = w_scale.reshape(-1, 1, w_scale.shape[-1])
+  assert (
+      cfg.static_quant is None or x_scale is not None
+  ), "x_scale must be provided when static_quant is set."
+  assert (
+      cfg.static_quant is not None or x_scale is None
+  ), "x_scale cannot be provided when static_quant is None."
   match cfg.matmul_mode:
     case config.MatmulMode.UNQUANTIZED:
       acc = jnp.matmul(x, w, preferred_element_type=jnp.float32).astype(
@@ -335,7 +340,7 @@ def matmul(
       )
     case config.MatmulMode.QUANTIZED:
       assert w_scale is not None
-      acc = _quantized_matmul(cfg, x, w, w_scale, x_scale)
+      acc = _quantized_matmul(cfg, x, w, _unpack_w_scale(w_scale), x_scale)
     case config.MatmulMode.BLOCK_SCALED:
       assert w_scale is not None
       acc = block_scaled.matmul(
@@ -347,12 +352,12 @@ def matmul(
       )
     case config.MatmulMode.WEIGHT_ONLY_SCALE_AFTER:
       assert w_scale is not None
-      acc = _scale_after_matmul(cfg, x, w, w_scale)
+      acc = _scale_after_matmul(cfg, x, w, _unpack_w_scale(w_scale))
     case config.MatmulMode.WEIGHT_ONLY_SCALE_BEFORE:
       assert w_scale is not None
-      acc = _scale_before_matmul(cfg, x, w, w_scale)
+      acc = _scale_before_matmul(cfg, x, w, _unpack_w_scale(w_scale))
     case _:
-      raise NotImplementedError(f"Unsupported matmul mode: {cfg.matmul_mode}")
+      typing.assert_never(cfg.matmul_mode)
 
   if w_global_scale is not None:
     acc = (acc.astype(jnp.float32) * w_global_scale).astype(acc.dtype)

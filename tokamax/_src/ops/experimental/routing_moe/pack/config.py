@@ -20,6 +20,7 @@ problem spec and the resolved plan without applying tuning heuristics.
 """
 
 import dataclasses
+import json
 from typing import Self
 
 from jax.experimental import pallas as pl
@@ -73,6 +74,26 @@ class InputPackConfig:
     return min(self.plan.num_buffers, self.num_tiles)
 
   @property
+  def in_rows(self) -> int:
+    """The kernel input row count after padding up to `tile_rows`."""
+    return max(self.spec.batch_size, self.plan.tile_rows)
+
+  @property
+  def clamp_in_tail(self) -> bool:
+    """Whether input DMA must clamp the final tile to `in_rows`."""
+    return self.in_rows % self.plan.tile_rows != 0
+
+  @property
+  def clamp_out_tail(self) -> bool:
+    """Whether output DMA must clamp the final tile to `spec.batch_size`."""
+    return self.spec.batch_size % self.plan.tile_rows != 0
+
+  @property
+  def vmem_chunks(self) -> int:
+    """The bank-conflict-free VMEM chunk stride for output tiles."""
+    return plan_lib.vmem_chunks(self.spec, self.tpu_info)
+
+  @property
   def kernel_name(self) -> str:
     name = (
         f"input_pack_b{self.spec.batch_size}_d{self.spec.dim_size}"
@@ -81,3 +102,16 @@ class InputPackConfig:
     if (quant := self.spec.out_quant) is not None:
       name += f"_q{self.spec.out_dtype}_bs{quant.block_size}"
     return name
+
+  @property
+  def kernel_metadata(self) -> dict[str, str]:
+    """The JSON-serialized config metadata for XProf."""
+
+    def to_json(obj: object) -> object:
+      if isinstance(obj, extended_tpu_info.ExtendedTpuInfo):
+        return str(obj.chip_version)
+      if dataclasses.is_dataclass(obj):
+        return vars(obj)
+      return str(obj)
+
+    return {"xprof_metadata": json.dumps(self, default=to_json)}

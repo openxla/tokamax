@@ -21,9 +21,10 @@ decisions already resolved in cold code.
 
 import ast
 import collections
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 import dataclasses
 import enum
+import pathlib
 import textwrap
 import typing
 from typing import Any
@@ -36,12 +37,20 @@ from tokamax._src.ops.experimental.routing_moe.test.ast import control_flow_poli
 type _Violation = tuple[int, str, str, str]  # (lineno, qualname, cat, line)
 type _RatchetKey = tuple[str, str, str]  # (rel_path, qualname, category)
 type _FullViolation = tuple[str, int, str, str, str]
-type _SymbolKey = tuple[str, str]  # (rel_path, qualname)
-type _EntryKey = tuple[str, str, str | None]  # (rel_path, name, attr)
+type _SymbolKey = tuple[str, str]  # (module, qualname)
+type _EntryKey = tuple[str, str, str | None]  # (module, name, attr)
 type _ModuleImports = dict[str, tuple[str, str | None]]
 
 _ROUTING_MOE_PREFIX = "tokamax._src.ops.experimental.routing_moe."
 _TRIVIAL_LITERALS = frozenset({0, 1})
+
+
+class _Role(enum.StrEnum):
+  """Submodule cold-entry roles matching child module names."""
+
+  SPEC = enum.auto()
+  PLAN = enum.auto()
+  CONFIG = enum.auto()
 
 
 class _Category(enum.StrEnum):
@@ -101,9 +110,9 @@ Hot-path control-flow violations. Who owns this decision?
   - Invalid input or unsupported case -> __post_init__ / _validate_* (cold)"""
 
 _HOT_FOOTER = """\
-Circumventing this check is forbidden. Raising HOT_BASELINE or extending
-COLD_ENTRIES in test/ast/control_flow_policy.py requires an inline rationale
-and reviewer approval. If none of the fixes above apply, consult a reviewer."""
+Circumventing this check is forbidden. Raising HOT_DEBT/HOT_WONT_FIX or adding
+COLD_ENTRIES/SHARED_COLD_ENTRIES in test/ast/control_flow_policy.py needs a
+rationale and reviewer approval. If no fix above applies, consult a reviewer."""
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -118,7 +127,10 @@ _HELP_COMPARE = _HelpCard(
     why="Branching on a comparison hides a tuning or structural decision.",
     fix=(
         "Tuning threshold (`tile_m >= 64`): add `bool | None` in `plan.py`.",
-        "Structural fact (`num_n == 1`): precompute a `bool` on `Config`.",
+        (
+            "Structural fact (`num_k2 > 1`): add an action-named `bool` on"
+            " `Config` (imperative verb, e.g. `allocate_out_acc`)."
+        ),
         "Enum check (`mode == Mode.A`): use an exhaustive `match`.",
         "Runtime (`k == 0`): `lax.cond`, `jnp.where`, or `jnp.logical_*`.",
     ),
@@ -694,9 +706,14 @@ def _extra_param_count(node: ast.FunctionDef) -> int:
   )
 
 
+def _module_name(rel_path: str) -> str:
+  """Converts a package-relative file path to a dotted module name."""
+  return ".".join(pathlib.PurePosixPath(rel_path).with_suffix("").parts)
+
+
 def _add_import_from(
     stmt: ast.ImportFrom,
-    known: set[str],
+    known: Collection[str],
     prefix: str,
     out: _ModuleImports,
 ) -> None:
@@ -704,19 +721,19 @@ def _add_import_from(
   mod = stmt.module or ""
   if mod != root and not mod.startswith(prefix):
     return
-  base = "" if mod == root else mod.removeprefix(prefix).replace(".", "/")
-  for a in stmt.names:
-    cand = f"{base}/{a.name}.py".lstrip("/")
+  base = "" if mod == root else mod.removeprefix(prefix)
+  for alias in stmt.names:
+    cand = f"{base}.{alias.name}" if base else alias.name
     if cand in known:
-      out[a.asname or a.name] = (cand, None)
-    elif base and f"{base}.py" in known:
-      out[a.asname or a.name] = (f"{base}.py", a.name)
+      out[alias.asname or alias.name] = (cand, None)
+    elif base and base in known:
+      out[alias.asname or alias.name] = (base, alias.name)
 
 
 def _parse_imports(
-    tree: ast.Module, known: set[str], prefix: str
+    tree: ast.Module, known: Collection[str], prefix: str
 ) -> _ModuleImports:
-  """Maps local import names to `(rel_path, sym_or_none)` within `prefix`."""
+  """Maps local import names to `(module, sym_or_none)` within `prefix`."""
   out: _ModuleImports = {}
   for stmt in tree.body:
     if isinstance(stmt, ast.ImportFrom):
@@ -813,13 +830,14 @@ def _resolve_target(
 
 
 def _build_call_graph(
-    sources: Sequence[tuple[str, str]], package_prefix: str
+    module_sources: Sequence[tuple[str, str]], package_prefix: str
 ) -> _CallGraph:
   """Builds parsed definitions and reverse caller/constructor edges."""
-  known = {rel for rel, _ in sources}
-  trees = {rel: ast.parse(src) for rel, src in sources}
+  known = {mod for mod, _ in module_sources}
+  trees = {mod: ast.parse(src) for mod, src in module_sources}
   imports: dict[str, _ModuleImports] = {
-      rel: _parse_imports(t, known, package_prefix) for rel, t in trees.items()
+      mod: _parse_imports(tree, known, package_prefix)
+      for mod, tree in trees.items()
   }
   graph = _CallGraph(
       trees=trees,
@@ -831,19 +849,21 @@ def _build_call_graph(
       cls_ctors=collections.defaultdict(set),
       attr_calls=collections.defaultdict(set),
   )
-  for rel, tree in trees.items():
+  for mod, tree in trees.items():
     for stmt in tree.body:
       if isinstance(stmt, ast.FunctionDef):
-        graph.functions[(rel, stmt.name)] = stmt
+        graph.functions[(mod, stmt.name)] = stmt
       elif isinstance(stmt, ast.ClassDef):
-        cls_key = (rel, stmt.name)
+        cls_key = (mod, stmt.name)
         graph.classes[cls_key] = stmt
         methods = {
-            b.name: b for b in stmt.body if isinstance(b, ast.FunctionDef)
+            item.name: item
+            for item in stmt.body
+            if isinstance(item, ast.FunctionDef)
         }
         graph.class_methods[cls_key] = methods
         for name, item in methods.items():
-          graph.functions[(rel, f"{stmt.name}.{name}")] = item
+          graph.functions[(mod, f"{stmt.name}.{name}")] = item
           graph.method_owners[name].add(cls_key)
   for fn_key, node in graph.functions.items():
     _record_function_edges(graph, imports[fn_key[0]], fn_key, node)
@@ -885,13 +905,263 @@ def _record_function_edges(
     _record_node_edge(graph, imports, fn_key, cur_cls, sub)
 
 
-def _entry_key(entry: Callable[..., Any]) -> _EntryKey:
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _PolicyScope:
+  """Scanned package layout used to validate a `ColdEntries` tree."""
+
+  roles_by_pkg: Mapping[str, frozenset[_Role]]
+  shared_pkg: str | None
+  package_prefix: str
+
+
+def _relative_module(entry: Callable[..., Any], package_prefix: str) -> str:
   mod = entry.__module__
-  if not mod.startswith(_ROUTING_MOE_PREFIX):
-    raise ValueError(f"Cold entry {entry!r} is outside {_ROUTING_MOE_PREFIX}.")
-  rel = mod.removeprefix(_ROUTING_MOE_PREFIX).replace(".", "/") + ".py"
+  if not mod.startswith(package_prefix):
+    raise ValueError(f"Cold entry {entry!r} is outside {package_prefix}.")
+  return mod.removeprefix(package_prefix)
+
+
+def _entry_key(
+    entry: Callable[..., Any],
+    *,
+    package_prefix: str = _ROUTING_MOE_PREFIX,
+) -> _EntryKey:
+  rel_mod = _relative_module(entry, package_prefix)
   name, sep, attr = entry.__qualname__.partition(".")
-  return (rel, name, attr if sep else None)
+  return (rel_mod, name, attr if sep else None)
+
+
+def _nearest_registered_ancestor(
+    pkg: str, registered: Collection[str]
+) -> str | None:
+  ancestor = pkg.rpartition(".")[0]
+  while ancestor:
+    if ancestor in registered:
+      return ancestor
+    ancestor = ancestor.rpartition(".")[0]
+  return None
+
+
+def _parse_role_entry(
+    role: _Role, entry: Callable[..., Any], scope: _PolicyScope
+) -> tuple[str, _EntryKey]:
+  rel_mod = _relative_module(entry, scope.package_prefix)
+  pkg, has_pkg, mod_name = rel_mod.rpartition(".")
+  if not has_pkg:
+    raise ValueError(f"Cold entry {rel_mod!r} must live inside a package.")
+  if pkg == scope.shared_pkg:
+    raise ValueError(
+        f"Cold entry {rel_mod!r} from shared package {pkg!r} belongs in"
+        " SHARED_COLD_ENTRIES."
+    )
+  if mod_name != role.value:
+    raise ValueError(
+        f"Role {role.value!r} entry {rel_mod!r} must be defined in module"
+        f" {role.value!r}."
+    )
+  return pkg, _entry_key(entry, package_prefix=scope.package_prefix)
+
+
+def _resolve_node_roles(
+    node: control_flow_policy.ColdEntries,
+    *,
+    parent_pkg: str | None,
+    scope: _PolicyScope,
+) -> tuple[str, dict[_Role, _EntryKey]]:
+  role_entries = (
+      (_Role.SPEC, node.spec),
+      (_Role.PLAN, node.plan),
+      (_Role.CONFIG, node.config),
+  )
+  own_roles: dict[_Role, _EntryKey] = {}
+  own_packages: set[str] = set()
+  for role, entry in role_entries:
+    if entry is None:
+      continue
+    pkg, key = _parse_role_entry(role, entry, scope)
+    own_roles[role] = key
+    own_packages.add(pkg)
+
+  if not own_roles:
+    location = (
+        f"under {parent_pkg!r}" if parent_pkg is not None else "at top level"
+    )
+    role_list = ", ".join(role.value for role in _Role)
+    raise ValueError(
+        f"ColdEntries {location} must set at least one of: {role_list}."
+    )
+  if len(own_packages) > 1:
+    raise ValueError(
+        f"ColdEntries roles span multiple packages: {sorted(own_packages)}."
+    )
+  return next(iter(own_packages)), own_roles
+
+
+def _collect_policy_node(
+    node: control_flow_policy.ColdEntries,
+    *,
+    parent_pkg: str | None,
+    inherited_roles: frozenset[_Role],
+    scope: _PolicyScope,
+    parent_by_pkg: dict[str, str | None],
+    entries: list[_EntryKey],
+) -> None:
+  pkg, own_roles = _resolve_node_roles(node, parent_pkg=parent_pkg, scope=scope)
+  if pkg in parent_by_pkg:
+    raise ValueError(f"Duplicate ColdEntries for package {pkg!r}.")
+
+  is_top_level = "." not in pkg
+  if parent_pkg is None and not is_top_level:
+    raise ValueError(
+        f"Nested package {pkg!r} must be listed under its ancestor's children,"
+        " not at top level."
+    )
+  is_strict_descendant = parent_pkg is not None and pkg.startswith(
+      f"{parent_pkg}."
+  )
+  if parent_pkg is not None and not is_strict_descendant:
+    raise ValueError(
+        f"Package {pkg!r} is not nested under parent package {parent_pkg!r}."
+    )
+
+  expected_roles = scope.roles_by_pkg.get(pkg, frozenset())
+  missing_modules = sorted(
+      role.value for role in expected_roles - own_roles.keys()
+  )
+  if missing_modules:
+    raise ValueError(
+        f"Package {pkg!r} must declare ColdEntries for existing modules:"
+        f" {missing_modules}."
+    )
+  unexpected_modules = sorted(
+      role.value for role in own_roles.keys() - expected_roles
+  )
+  if unexpected_modules:
+    raise ValueError(
+        f"Package {pkg!r} declares ColdEntries for missing modules:"
+        f" {unexpected_modules}."
+    )
+
+  # Roots start with empty `inherited_roles`, so requiring all three effective
+  # roles enforces a complete triplet at the root without a separate rule.
+  effective_roles = inherited_roles | own_roles.keys()
+  missing_roles = [role.value for role in _Role if role not in effective_roles]
+  if missing_roles:
+    raise ValueError(
+        f"Package {pkg!r} is missing required roles (not defined or inherited):"
+        f" {missing_roles}."
+    )
+
+  parent_by_pkg[pkg] = parent_pkg
+  entries.extend(own_roles.values())
+  for child in node.children:
+    _collect_policy_node(
+        child,
+        parent_pkg=pkg,
+        inherited_roles=frozenset(effective_roles),
+        scope=scope,
+        parent_by_pkg=parent_by_pkg,
+        entries=entries,
+    )
+
+
+def _collect_shared_entries(
+    shared: Sequence[Callable[..., Any]],
+    *,
+    known_modules: Collection[str],
+    package_prefix: str,
+) -> tuple[str | None, list[_EntryKey]]:
+  entries: list[_EntryKey] = []
+  seen: set[_EntryKey] = set()
+  shared_packages: set[str] = set()
+  for entry in shared:
+    rel_mod = _relative_module(entry, package_prefix)
+    pkg, has_pkg, _ = rel_mod.rpartition(".")
+    is_top_level = bool(has_pkg) and "." not in pkg
+    if not is_top_level:
+      raise ValueError(
+          f"Shared cold entry {rel_mod!r} must live in a top-level package."
+      )
+    if rel_mod not in known_modules:
+      raise ValueError(
+          f"Shared cold entry {entry!r} references unknown module {rel_mod!r}."
+      )
+    key = _entry_key(entry, package_prefix=package_prefix)
+    if key in seen:
+      raise ValueError(f"Duplicate shared cold entry {key}.")
+    seen.add(key)
+    shared_packages.add(pkg)
+    entries.append(key)
+  if len(shared_packages) > 1:
+    raise ValueError(
+        "SHARED_COLD_ENTRIES span multiple packages:"
+        f" {sorted(shared_packages)}."
+    )
+  return next(iter(shared_packages), None), entries
+
+
+def resolve_cold_entries(
+    roots: Sequence[control_flow_policy.ColdEntries],
+    shared: Sequence[Callable[..., Any]],
+    modules: Iterable[str],
+    *,
+    package_prefix: str = _ROUTING_MOE_PREFIX,
+) -> tuple[_EntryKey, ...]:
+  """Validates `ColdEntries` trees and `shared` entries, returning flat keys."""
+  known_modules = frozenset(modules)
+  role_by_name = {role.value: role for role in _Role}
+  roles_mutable: dict[str, set[_Role]] = collections.defaultdict(set)
+  for rel_mod in known_modules:
+    pkg, has_pkg, mod_name = rel_mod.rpartition(".")
+    if not has_pkg:
+      raise ValueError(f"Module {rel_mod!r} must live inside a package.")
+    role = role_by_name.get(mod_name)
+    if role is not None:
+      roles_mutable[pkg].add(role)
+
+  shared_pkg, shared_entries = _collect_shared_entries(
+      shared, known_modules=known_modules, package_prefix=package_prefix
+  )
+  scope = _PolicyScope(
+      roles_by_pkg={
+          pkg: frozenset(roles) for pkg, roles in roles_mutable.items()
+      },
+      shared_pkg=shared_pkg,
+      package_prefix=package_prefix,
+  )
+  parent_by_pkg: dict[str, str | None] = {}
+  entries: list[_EntryKey] = []
+  for root in roots:
+    _collect_policy_node(
+        root,
+        parent_pkg=None,
+        inherited_roles=frozenset(),
+        scope=scope,
+        parent_by_pkg=parent_by_pkg,
+        entries=entries,
+    )
+
+  for pkg, declared_parent in parent_by_pkg.items():
+    nearest_ancestor = _nearest_registered_ancestor(pkg, parent_by_pkg)
+    if nearest_ancestor != declared_parent:
+      raise ValueError(
+          f"Package {pkg!r} is nested under {declared_parent!r}, expected"
+          f" nearest registered ancestor {nearest_ancestor!r}."
+      )
+
+  expected_packages = {
+      pkg for pkg in scope.roles_by_pkg if pkg != scope.shared_pkg
+  }
+  missing_packages = sorted(expected_packages - parent_by_pkg.keys())
+  if missing_packages:
+    role_names = "/".join(role.value for role in _Role)
+    raise ValueError(
+        f"Packages with {role_names} modules missing from COLD_ENTRIES:"
+        f" {missing_packages}."
+    )
+
+  entries.extend(shared_entries)
+  return tuple(entries)
 
 
 def _activate_class(
@@ -960,25 +1230,25 @@ def _seed_entries(
 ) -> tuple[set[_SymbolKey], set[_SymbolKey]]:
   cold_fns: set[_SymbolKey] = set()
   cold_classes: set[_SymbolKey] = set()
-  for rel, name, attr in entries:
-    key = (rel, name)
+  for mod, name, attr in entries:
+    key = (mod, name)
     if attr is None and key in graph.functions:
       cold_fns.add(key)
     elif attr is not None and key in graph.classes:
       _activate_class(graph, key, attr, cold_classes, cold_fns)
     else:
-      raise ValueError(f"Missing cold entry {(rel, name, attr)}.")
+      raise ValueError(f"Missing cold entry {(mod, name, attr)}.")
   return cold_fns, cold_classes
 
 
 def find_cold_symbols(
-    sources: Sequence[tuple[str, str]],
+    module_sources: Sequence[tuple[str, str]],
     entries: Sequence[_EntryKey],
     *,
     package_prefix: str = _ROUTING_MOE_PREFIX,
 ) -> tuple[dict[str, ast.Module], set[_SymbolKey], dict[str, _SymbolKey]]:
   """Propagates coldness from `entries` to exclusively cold helpers/classes."""
-  graph = _build_call_graph(sources, package_prefix)
+  graph = _build_call_graph(module_sources, package_prefix)
   cold_fns, cold_classes = _seed_entries(graph, entries)
 
   while True:
@@ -1061,9 +1331,9 @@ def _format_excess_errors(
 def _format_stale_errors(
     stale: Sequence[tuple[_RatchetKey, int, int]],
 ) -> list[str]:
-  """Formats stale `HOT_BASELINE` entries that can be lowered or removed."""
+  """Formats stale policy entries that can be lowered or removed."""
   lines = [
-      "Stale `HOT_BASELINE` entries in test/ast/control_flow_policy.py"
+      "Stale HOT_WONT_FIX/HOT_DEBT entries in test/ast/control_flow_policy.py"
       " (lower or remove to keep the ratchet tight):"
   ]
   for key, expected, actual in stale:
@@ -1077,6 +1347,15 @@ class _SampleMode(enum.StrEnum):
   B = "b"
 
 
+def _fake_entry(module: str) -> Callable[..., Any]:
+  def _fn():
+    pass
+
+  _fn.__module__ = module
+  _fn.__qualname__ = "C.create"
+  return _fn
+
+
 class ControlFlowTest(parameterized.TestCase):
 
   def _collect_hot_violations(
@@ -1086,19 +1365,22 @@ class ControlFlowTest(parameterized.TestCase):
       *,
       package_prefix: str = _ROUTING_MOE_PREFIX,
   ) -> list[_FullViolation]:
+    module_sources = [(_module_name(rel), src) for rel, src in sources]
     trees, cold_fns, param_cold = find_cold_symbols(
-        sources, entries, package_prefix=package_prefix
+        module_sources, entries, package_prefix=package_prefix
     )
     violations: list[_FullViolation] = []
-    for rel_path, source in sources:
-      skip = frozenset(qn for mod, qn in cold_fns if mod == rel_path)
+    for (rel_path, source), (mod_name, _) in zip(
+        sources, module_sources, strict=True
+    ):
+      skip = frozenset(qn for mod, qn in cold_fns if mod == mod_name)
       local_param_targets = {
-          name: qn if mod == rel_path else None
+          name: qn if mod == mod_name else None
           for name, (mod, qn) in param_cold.items()
       }
       for lineno, qualname, category, line in find_hot_violations(
           source,
-          tree=trees[rel_path],
+          tree=trees[mod_name],
           skip_qualnames=skip,
           param_cold_methods=local_param_targets,
       ):
@@ -1107,9 +1389,19 @@ class ControlFlowTest(parameterized.TestCase):
 
   def test_hot_modules_follow_control_flow_ratchet(self):
     sources = ast_test_lib.load_routing_moe_sources(self)
-    entries = tuple(_entry_key(e) for e in control_flow_policy.COLD_ENTRIES)
+    entries = resolve_cold_entries(
+        control_flow_policy.COLD_ENTRIES,
+        control_flow_policy.SHARED_COLD_ENTRIES,
+        (_module_name(rel) for rel, _ in sources),
+    )
     violations = self._collect_hot_violations(sources, entries)
-    excess, stale = diff_ratchet(violations, control_flow_policy.HOT_BASELINE)
+    wont_fix = control_flow_policy.HOT_WONT_FIX
+    debt = control_flow_policy.HOT_DEBT
+    overlap = sorted(wont_fix.keys() & debt.keys())
+    self.assertEmpty(
+        overlap, msg=f"Keys in both HOT_WONT_FIX and HOT_DEBT: {overlap}"
+    )
+    excess, stale = diff_ratchet(violations, {**wont_fix, **debt})
     sections: list[str] = []
     if excess:
       sections.append("\n".join(_format_excess_errors(excess)))
@@ -1137,231 +1429,140 @@ class ControlFlowTest(parameterized.TestCase):
     self.assertEqual((res1, res2), (1, 1))
 
   @parameterized.named_parameters(
-      dict(
-          testcase_name="bool_attr",
-          source="def f(cfg):\n  if cfg.flag: return 1\n",
+      ("bool_attr", "def f(cfg):\n  if cfg.flag: return 1\n"),
+      (
+          "bool_ops_and_none",
+          "def f(c, x):\n  return 1 if (not c.a and x is not None) else 0\n",
       ),
-      dict(
-          testcase_name="bool_ops_and_none",
-          source=(
-              "def f(cfg, x):\n"
-              "  return 1 if (not cfg.a and x is not None) else 0\n"
-          ),
+      (
+          "assert_never_subject",
+          "def f(cfg):\n  match cfg.mode:\n"
+          + "    case Mode.A | Mode.B: return 1\n"
+          + "    case _: typing.assert_never(cfg.mode)\n",
       ),
-      dict(
-          testcase_name="assert_never_subject",
-          source=(
-              "def f(cfg):\n"
-              "  match cfg.mode:\n"
-              "    case Mode.A | Mode.B: return 1\n"
-              "    case _: typing.assert_never(cfg.mode)\n"
-          ),
+      (
+          "assert_never_wildcard_as",
+          "def f(mode):\n  match mode:\n"
+          + "    case Mode.A: return 1\n    case _ as u: assert_never(u)\n",
       ),
-      dict(
-          testcase_name="assert_never_wildcard_as",
-          source=(
-              "def f(mode):\n"
-              "  match mode:\n"
-              "    case Mode.A: return 1\n"
-              "    case _ as u: assert_never(u)\n"
-          ),
+      (
+          "assert_never_bind_with_field",
+          "def f(q):\n  match q:\n    case SubSpec(block_size=bs): return bs\n"
+          + "    case None: return 0\n    case u: assert_never(u)\n",
       ),
-      dict(
-          testcase_name="assert_never_bind_with_field",
-          source=(
-              "def f(q):\n"
-              "  match q:\n"
-              "    case SubSpec(block_size=bs): return bs\n"
-              "    case None: return 0\n"
-              "    case u: assert_never(u)\n"
-          ),
+      (
+          "tuple_match_with_raise",
+          "def f(a, b):\n  match (a, b):\n"
+          + "    case (Mode.A, Space.HBM): return 1\n"
+          + "    case _: raise NotImplementedError()\n",
       ),
-      dict(
-          testcase_name="tuple_match_with_raise",
-          source=(
-              "def f(a, b):\n"
-              "  match (a, b):\n"
-              "    case (Mode.A, Space.HBM): return 1\n"
-              "    case _: raise NotImplementedError()\n"
-          ),
+      ("safe_minmax", "def f(x, y):\n  return min(x, y) + max(0, x - 1)\n"),
+      (
+          "runtime_jax_compare",
+          "def f(k):\n  is_first = k == 0\n"
+          + "  return lax.cond(is_first, lambda: 1, lambda: 0)\n",
       ),
-      dict(
-          testcase_name="safe_minmax",
-          source="def f(x, y):\n  return min(x, y) + max(0, x - 1)\n",
-      ),
-      dict(
-          testcase_name="runtime_jax_compare",
-          source=(
-              "def f(k):\n"
-              "  is_first = k == 0\n"
-              "  return lax.cond(is_first, lambda: 1, lambda: 0)\n"
-          ),
-      ),
-      dict(
-          testcase_name="assert_and_validate",
-          source=(
-              "def f(x):\n  assert x >= 64\n"
-              "def _validate(x):\n  if x >= 64: raise ValueError()\n"
-              "class C:\n"
-              "  def __post_init__(self):\n"
-              "    if self.x > 1: raise ValueError()\n"
-          ),
+      (
+          "assert_and_validate",
+          "def f(x):\n  assert x >= 64\n"
+          + "def _validate(x):\n  if x >= 64: raise ValueError()\n"
+          + "class C:\n  def __post_init__(self):\n"
+          + "    if self.x > 1: raise ValueError()\n",
       ),
   )
   def test_allows_permitted_hot_constructs(self, source: str):
     self.assertEmpty(find_hot_violations(source))
 
   @parameterized.named_parameters(
-      dict(
-          testcase_name="if_compare",
-          source="def f(x):\n  if x >= 64: pass\n",
-          cat="if_compare",
+      ("if_compare", "def f(x):\n  if x >= 64: pass\n", "if_compare"),
+      ("if_call", "def f(x):\n  if isinstance(x, int): pass\n", "if_call"),
+      (
+          "if_raise",
+          "def f(x):\n  if x.ndim != 2: raise ValueError()\n",
+          "if_raise",
       ),
-      dict(
-          testcase_name="enum_eq",
-          source="def f(m):\n  if m != Mode.A: pass\n",
-          cat="if_compare",
+      (
+          "temp_var_to_if",
+          "def f(x):\n  big = x > 1\n  if big: pass\n",
+          "if_compare_var",
       ),
-      dict(
-          testcase_name="if_call",
-          source="def f(x):\n  if isinstance(x, int): pass\n",
-          cat="if_call",
+      (
+          "temp_var_to_not",
+          "def f(x):\n  big = x > 1\n  g(flag=not big)\n",
+          "bool_op_compare_var",
       ),
-      dict(
-          testcase_name="if_raise",
-          source="def f(x):\n  if x.ndim != 2:\n    raise ValueError()\n",
-          cat="if_raise",
+      (
+          "assign_negative_one_compare",
+          "def f(x):\n  flag = x == -1\n",
+          "assign_compare_literal",
       ),
-      dict(
-          testcase_name="temp_var_to_if",
-          source="def f(x):\n  big = x > 1\n  if big: pass\n",
-          cat="if_compare_var",
+      (
+          "assign_literal_compare",
+          "def f(x):\n  delay = x >= 64\n",
+          "assign_compare_literal",
       ),
-      dict(
-          testcase_name="temp_var_to_not",
-          source="def f(x):\n  big = x > 1\n  g(flag=not big)\n",
-          cat="bool_op_compare_var",
+      (
+          "match_missing_assert_never",
+          "def f(m):\n  match m:\n    case Mode.A: pass\n",
+          "match_not_exhaustive",
       ),
-      dict(
-          testcase_name="assign_negative_one_compare",
-          source="def f(x):\n  flag = x == -1\n",
-          cat="assign_compare_literal",
+      (
+          "single_match_raise_rejected",
+          "def f(m):\n  match m:\n    case Mode.A: pass\n"
+          + "    case _: raise ValueError()\n",
+          "match_not_exhaustive",
       ),
-      dict(
-          testcase_name="assign_literal_compare",
-          source="def f(x):\n  delay = x >= 64\n",
-          cat="assign_compare_literal",
+      (
+          "assert_never_wrong_arg",
+          "def f(m, other):\n  match m:\n    case Mode.A: pass\n"
+          + "    case _: assert_never(other)\n",
+          "match_not_exhaustive",
       ),
-      dict(
-          testcase_name="match_missing_assert_never",
-          source="def f(m):\n  match m:\n    case Mode.A: pass\n",
-          cat="match_not_exhaustive",
+      (
+          "match_literal_pattern",
+          "def f(n):\n  match n:\n    case 1: pass\n"
+          + "    case _ as u: assert_never(u)\n",
+          "match_pattern",
       ),
-      dict(
-          testcase_name="single_match_raise_rejected",
-          source=(
-              "def f(m):\n"
-              "  match m:\n"
-              "    case Mode.A: pass\n"
-              "    case _: raise ValueError()\n"
-          ),
-          cat="match_not_exhaustive",
+      ("minmax_literal", "def f(x):\n  return max(x, 2)\n", "minmax_literal"),
+      ("python_while", "def f(n):\n  while n: pass\n", "python_while"),
+      ("comp_if", "def f(xs):\n  return [x for x in xs if x]\n", "comp_if"),
+      (
+          "try_except",
+          "def f():\n  try:\n    pass\n  except Exception:\n    pass\n",
+          "try_except",
       ),
-      dict(
-          testcase_name="assert_never_wrong_arg",
-          source=(
-              "def f(m, other):\n"
-              "  match m:\n"
-              "    case Mode.A: pass\n"
-              "    case _: assert_never(other)\n"
-          ),
-          cat="match_not_exhaustive",
+      ("if_other", "def f(n):\n  if n % 2: pass\n", "if_other"),
+      (
+          "match_guard_compare",
+          "def f(m, x):\n  match m:\n    case Mode.A if x > 1: pass\n"
+          + "    case _: assert_never(m)\n",
+          "match_guard_compare",
       ),
-      dict(
-          testcase_name="match_literal_pattern",
-          source=(
-              "def f(n):\n"
-              "  match n:\n"
-              "    case 1: pass\n"
-              "    case _ as u: assert_never(u)\n"
-          ),
-          cat="match_pattern",
+      (
+          "match_guard_compare_var",
+          "def f(m, x):\n  flag = x > 1\n  match m:\n"
+          + "    case Mode.A if flag: pass\n    case _: assert_never(m)\n",
+          "match_guard_compare_var",
       ),
-      dict(
-          testcase_name="minmax_literal",
-          source="def f(x):\n  return max(x, 2)\n",
-          cat="minmax_literal",
+      (
+          "match_guard_call",
+          "def f(m, x):\n  match m:\n    case Mode.A if isinstance(x, int):"
+          " pass\n"
+          + "    case _: assert_never(m)\n",
+          "match_guard_call",
       ),
-      dict(
-          testcase_name="python_while",
-          source="def f(n):\n  while n: pass\n",
-          cat="python_while",
+      (
+          "match_guard_other",
+          "def f(m, n):\n  match m:\n    case Mode.A if n % 2: pass\n"
+          + "    case _: assert_never(m)\n",
+          "match_guard_other",
       ),
-      dict(
-          testcase_name="comp_if",
-          source="def f(xs):\n  return [x for x in xs if x]\n",
-          cat="comp_if",
-      ),
-      dict(
-          testcase_name="try_except",
-          source="def f():\n  try:\n    pass\n  except Exception:\n    pass\n",
-          cat="try_except",
-      ),
-      dict(
-          testcase_name="if_other",
-          source="def f(n):\n  if n % 2: pass\n",
-          cat="if_other",
-      ),
-      dict(
-          testcase_name="match_guard_compare",
-          source=(
-              "def f(m, x):\n"
-              "  match m:\n"
-              "    case Mode.A if x > 1: pass\n"
-              "    case _: assert_never(m)\n"
-          ),
-          cat="match_guard_compare",
-      ),
-      dict(
-          testcase_name="match_guard_compare_var",
-          source=(
-              "def f(m, x):\n"
-              "  flag = x > 1\n"
-              "  match m:\n"
-              "    case Mode.A if flag: pass\n"
-              "    case _: assert_never(m)\n"
-          ),
-          cat="match_guard_compare_var",
-      ),
-      dict(
-          testcase_name="match_guard_call",
-          source=(
-              "def f(m, x):\n"
-              "  match m:\n"
-              "    case Mode.A if isinstance(x, int): pass\n"
-              "    case _: assert_never(m)\n"
-          ),
-          cat="match_guard_call",
-      ),
-      dict(
-          testcase_name="match_guard_other",
-          source=(
-              "def f(m, n):\n"
-              "  match m:\n"
-              "    case Mode.A if n % 2: pass\n"
-              "    case _: assert_never(m)\n"
-          ),
-          cat="match_guard_other",
-      ),
-      dict(
-          testcase_name="match_compare_var",
-          source=(
-              "def f(x):\n"
-              "  flag = x > 1\n"
-              "  match flag:\n"
-              "    case _: assert_never(flag)\n"
-          ),
-          cat="match_compare_var",
+      (
+          "match_compare_var",
+          "def f(x):\n  flag = x > 1\n  match flag:\n"
+          + "    case _: assert_never(flag)\n",
+          "match_compare_var",
       ),
   )
   def test_rejects_disallowed_hot_constructs(self, source: str, cat: str):
@@ -1401,7 +1602,7 @@ class ControlFlowTest(parameterized.TestCase):
         ),
     )
     hits = self._collect_hot_violations(
-        sources, (("plan.py", "Plan", "create"),), package_prefix="pkg."
+        sources, (("plan", "Plan", "create"),), package_prefix="pkg."
     )
     self.assertEqual(
         [(m, qn, cat) for m, _, qn, cat, _ in hits],
@@ -1441,7 +1642,7 @@ class ControlFlowTest(parameterized.TestCase):
         ),
     )
     hits = self._collect_hot_violations(
-        sources, (("plan.py", "Plan", "create"),), package_prefix="pkg."
+        sources, (("plan", "Plan", "create"),), package_prefix="pkg."
     )
     self.assertEqual(
         [(m, qn, cat) for m, _, qn, cat, _ in hits],
@@ -1480,7 +1681,7 @@ class ControlFlowTest(parameterized.TestCase):
     )
     hits = self._collect_hot_violations(
         sources,
-        (("cfg.py", "Cfg", "__init__"), ("plan.py", "Plan", "create")),
+        (("cfg", "Cfg", "__init__"), ("plan", "Plan", "create")),
         package_prefix="pkg.",
     )
     self.assertEqual(
@@ -1492,7 +1693,8 @@ class ControlFlowTest(parameterized.TestCase):
     src = "import dataclasses\n@dataclasses.dataclass\nclass M:\n  x: int\n"
     with self.assertRaisesRegex(ValueError, "frozen=True"):
       find_cold_symbols(
-          (("plan.py", src),), (("plan.py", "M", "__init__"),),
+          (("plan", src),),
+          (("plan", "M", "__init__"),),
           package_prefix="pkg.",
       )
 
@@ -1543,6 +1745,82 @@ class ControlFlowTest(parameterized.TestCase):
     )
     self.assertIn("baseline 2, actual 0 (remove entry)", stale_text)
     self.assertIn("baseline 3, actual 1 (lower to 1)", stale_text)
+
+  @parameterized.named_parameters(
+      (
+          "root_missing_role",
+          (
+              control_flow_policy.ColdEntries(
+                  spec=_fake_entry("pkg.a.spec"), plan=_fake_entry("pkg.a.plan")
+              ),
+          ),
+          ("a.spec", "a.plan"),
+          "missing required roles.*config",
+      ),
+      (
+          "child_repeats_parent",
+          (
+              control_flow_policy.ColdEntries(
+                  spec=_fake_entry("pkg.a.spec"),
+                  plan=_fake_entry("pkg.a.plan"),
+                  config=_fake_entry("pkg.a.config"),
+                  children=(
+                      control_flow_policy.ColdEntries(
+                          spec=_fake_entry("pkg.a.spec"),
+                          config=_fake_entry("pkg.a.sub.config"),
+                      ),
+                  ),
+              ),
+          ),
+          ("a.spec", "a.plan", "a.config", "a.sub.config"),
+          "span multiple packages",
+      ),
+      (
+          "skips_registered_ancestor",
+          (
+              control_flow_policy.ColdEntries(
+                  spec=_fake_entry("pkg.a.spec"),
+                  plan=_fake_entry("pkg.a.plan"),
+                  config=_fake_entry("pkg.a.config"),
+                  children=(
+                      control_flow_policy.ColdEntries(
+                          plan=_fake_entry("pkg.a.b.plan")
+                      ),
+                      control_flow_policy.ColdEntries(
+                          config=_fake_entry("pkg.a.b.c.config")
+                      ),
+                  ),
+              ),
+          ),
+          ("a.spec", "a.plan", "a.config", "a.b.plan", "a.b.c.config"),
+          "nearest registered ancestor 'a.b'",
+      ),
+      (
+          "missing_existing_module",
+          (
+              control_flow_policy.ColdEntries(
+                  spec=_fake_entry("pkg.a.spec"),
+                  plan=_fake_entry("pkg.a.plan"),
+                  config=_fake_entry("pkg.a.config"),
+                  children=(
+                      control_flow_policy.ColdEntries(
+                          config=_fake_entry("pkg.a.sub.config")
+                      ),
+                  ),
+              ),
+          ),
+          ("a.spec", "a.plan", "a.config", "a.sub.plan", "a.sub.config"),
+          "existing modules.*plan",
+      ),
+  )
+  def test_resolve_cold_entries_rejects_invalid(
+      self,
+      roots: tuple[control_flow_policy.ColdEntries, ...],
+      modules: tuple[str, ...],
+      pattern: str,
+  ):
+    with self.assertRaisesRegex(ValueError, pattern):
+      resolve_cold_entries(roots, (), modules, package_prefix="pkg.")
 
 
 if __name__ == "__main__":

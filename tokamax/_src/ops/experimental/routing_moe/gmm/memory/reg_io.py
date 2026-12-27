@@ -14,6 +14,8 @@
 # ==============================================================================
 """VMEM <-> VREG loads, stores, and layout transforms for the routing GMM."""
 
+import typing
+
 import jax
 from jax.experimental import hijax
 from jax.experimental import pallas as pl
@@ -115,7 +117,7 @@ def load_weight(w_ref: data_ref.WeightRef[hijax.TransformedRef]) -> jax.Array:
       w_gate, w_up = jnp.split(weight[...], 2, axis=1)
       return layout_util.large_interleave_lane(w_gate, w_up)
     case _:
-      raise TypeError(f"Unsupported weight ref: {type(w_ref)}")
+      typing.assert_never(w_ref)
 
 
 def _upcast_subchannel_scale(
@@ -133,9 +135,18 @@ def _upcast_subchannel_scale(
   Returns:
     The scale.
   """
-  if matmul_mode != config.MatmulMode.BLOCK_SCALED:
-    return scale.astype(jnp.float32)
-  return scale
+  match matmul_mode:
+    case config.MatmulMode.BLOCK_SCALED:
+      return scale
+    case (
+        config.MatmulMode.UNQUANTIZED
+        | config.MatmulMode.QUANTIZED
+        | config.MatmulMode.WEIGHT_ONLY_SCALE_AFTER
+        | config.MatmulMode.WEIGHT_ONLY_SCALE_BEFORE
+    ):
+      return scale.astype(jnp.float32)
+    case _:
+      typing.assert_never(matmul_mode)
 
 
 def load_weight_scale(
@@ -161,7 +172,7 @@ def load_weight_scale(
       )
       return layout_util.large_interleave_lane(s_gate, s_up)
     case _:
-      raise TypeError(f"Unsupported weight ref: {type(w_ref)}")
+      typing.assert_never(w_ref)
 
 
 def load_weight_bias(
@@ -180,7 +191,7 @@ def load_weight_bias(
       b_gate, b_up = jnp.split(bias[...], 2, axis=1)
       return layout_util.large_interleave_lane(b_gate, b_up)
     case _:
-      raise TypeError(f"Unsupported weight ref: {type(w_ref)}")
+      typing.assert_never(w_ref)
 
 
 def load_weight_global_scale(
@@ -201,7 +212,7 @@ def load_weight_global_scale(
       g_gate, g_up = jnp.split(global_scale[...], 2, axis=1)
       return layout_util.large_interleave_lane(g_gate, g_up)
     case _:
-      raise TypeError(f"Unsupported weight ref: {type(w_ref)}")
+      typing.assert_never(w_ref)
 
 
 def store_quant_stash(

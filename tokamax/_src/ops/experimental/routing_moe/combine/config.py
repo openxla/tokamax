@@ -54,6 +54,12 @@ class Config:
     return layout_util.get_packing(self.plan.acc_dtype)
 
   @property
+  def pack_acc_pairs(self) -> bool:
+    """Whether to pack two identical `acc_dtype` scalars per 32-bit word."""
+    assert self.acc_packing in (1, 2)
+    return self.acc_packing == 2
+
+  @property
   def num_quant_blocks(self) -> int:
     return self.spec.rows.num_scale_chunks
 

@@ -71,6 +71,25 @@ class MatmulMode(enum.StrEnum):
   WEIGHT_ONLY_SCALE_BEFORE = enum.auto()
 
 
+class K2DispatchMode(enum.StrEnum):
+  """Dispatch mode for selecting a K2Step branch at runtime."""
+
+  SINGLE = enum.auto()
+  BINARY = enum.auto()
+  SWITCH = enum.auto()
+
+
+@dataclass_util.require_no_default
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class K2Step:
+  """Compile-time flags for one distinct k2-slice branch of the core kernel."""
+
+  name: str
+  is_first: bool
+  is_last: bool
+  copy_out: bool
+
+
 @dataclass_util.require_no_default
 @dataclasses.dataclass(frozen=True)
 class IndexWindow:
@@ -154,6 +173,20 @@ class ComputeConfig:
     if self.dynamic_quant is not None:
       return self.dynamic_quant
     return self.static_quant
+
+  @property
+  def needs_w_cast(self) -> bool:
+    """Whether weights must be cast to `matmul_dtype` before the matmul."""
+    return not self.tpu_info.is_matmul_supported(
+        self.matmul_dtype, self.w_dtype
+    )
+
+  @property
+  def preferred_element_type(self) -> jnp.dtype:
+    """The MXU accumulation dtype for `matmul_dtype`."""
+    if jnp.issubdtype(self.matmul_dtype, jnp.floating):
+      return jnp.float32.dtype
+    return jnp.int32.dtype
 
   def _validate_static_quant(self) -> None:
     """Validates pre-quantized LHS and weight quantization invariants."""
@@ -785,6 +818,11 @@ class RoutingGmmConfig:
     return pl.cdiv(self.spec.size_out_n, self.plan.tile_n)
 
   @property
+  def split_step_across_n(self) -> bool:
+    """Whether `MetadataRef.resolve` must split flat `step` into `(n, gm)`."""
+    return self.num_n > 1
+
+  @property
   def num_k(self) -> int:
     num_k = pl.cdiv(self.spec.size_k, self.plan.tile_k)
     # TODO: Add support for K dim tiling.
@@ -801,7 +839,79 @@ class RoutingGmmConfig:
     return pl.cdiv(size_k2, self.plan.tile_k2)
 
   @property
-  def contiguous_fused_w(self) -> bool:
+  def allocate_out_acc(self) -> bool:
+    """Whether to allocate a VMEM output accumulator across k2 slices."""
+    return self.num_k2 > 1
+
+  @property
+  def k2_steps(self) -> tuple[K2Step, ...]:
+    """The distinct k2-slice branches ordered from first to last."""
+    is_tiled = self.num_k2 > 1
+    delay = self.plan.delay_copy_out and is_tiled
+    first = K2Step(
+        name="first",
+        is_first=True,
+        is_last=not is_tiled,
+        copy_out=not delay,
+    )
+    second = K2Step(name="second", is_first=False, is_last=False, copy_out=True)
+    mid = K2Step(name="mid", is_first=False, is_last=False, copy_out=False)
+    last = K2Step(
+        name="last",
+        is_first=False,
+        is_last=True,
+        copy_out=delay and self.num_k2 == 2,
+    )
+    match self.num_k2:
+      case 1:
+        return (first,)
+      case 2:
+        return (first, last)
+      case 3 if delay:
+        return (first, second, last)
+      case _ if delay:
+        return (first, second, mid, last)
+      case _:
+        return (first, mid, last)
+
+  @property
+  def k2_dispatch(self) -> K2DispatchMode:
+    """The dispatch form for selecting a `k2_steps` branch at runtime."""
+    match self.num_k2:
+      case 1:
+        return K2DispatchMode.SINGLE
+      case 2:
+        return K2DispatchMode.BINARY
+      case _:
+        return K2DispatchMode.SWITCH
+
+  @property
+  def x_vmem_chunks(self) -> int:
+    """The bank-conflict-aware VMEM chunk stride for an input tile."""
+    tile_chunks = self.x.spec.num_physical_chunks // self.num_k
+    return layout_util.to_bank_conflict_aware_stride(
+        tile_chunks,
+        bank_size=self.tpu_info.num_vmem_banks,
+        num_steps=self.tpu_info.num_sublanes,
+    )
+
+  @property
+  def out_vmem_chunks(self) -> int:
+    """The bank-conflict-aware VMEM chunk stride for an output tile."""
+    tile_chunks = self.out.spec.num_physical_chunks // self.num_n
+    return layout_util.to_bank_conflict_aware_stride(
+        tile_chunks,
+        bank_size=self.tpu_info.num_vmem_banks,
+        num_steps=self.tpu_info.num_sublanes,
+    )
+
+  @property
+  def seek_group_start_row(self) -> bool:
+    """Whether metadata walks must locate the starting row of `group_start`."""
+    return self.spec.size_local_groups < self.spec.num_global_groups
+
+  @property
+  def fetch_contiguous_fused_w(self) -> bool:
     """Whether fused gate and up weights are fetched as one `[K, 2*N]` block."""
     return self.spec.is_fused_act and self.num_n == 1 and self.num_k2 == 1
 
@@ -834,6 +944,13 @@ class RoutingGmmConfig:
       name += f"-tk2{self.plan.tile_k2}"
     name += f"-tn{self.plan.tile_n}"
     return name
+
+  @property
+  def collective_id(self) -> int | None:
+    """Barrier collective ID for remote output, or None otherwise."""
+    if self.out.mode == RoutingMode.REMOTE:
+      return 0
+    return None
 
   @property
   def remote_sem_shift(self) -> int:

@@ -100,6 +100,18 @@ class InputCollectiveConfig:
     return int(fraction * capacity_bytes) // self.tpu_info.word_bytes
 
   @property
+  def skip_collective(self) -> bool:
+    """Whether to skip the collective because only one shard participates."""
+    return self.spec.num_reduction_shards == 1
+
+  @property
+  def tc_allgather_dma_size(self) -> int:
+    """Flattened DMA element count per shard for TensorCore all-gather."""
+    # Workaround for XLA refusing to pin data to HBM when data is effectively a
+    # scalar (i.e., 1 element).
+    return max(self.spec.batch_size * self.spec.topk, 2)
+
+  @property
   def tc_allgather_kernel_name(self) -> str:
     """Name prefix for TensorCore routing all-gather Pallas custom calls."""
     return (

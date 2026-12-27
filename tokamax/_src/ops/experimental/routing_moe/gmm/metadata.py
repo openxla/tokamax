@@ -128,7 +128,7 @@ class MetadataRef[T]:
     step = self.step(n_id, gm_id, k2_id, k1_id)
     valid = jnp.logical_and(0 <= step, step < self.num_steps)
     # TODO: Add equivalent logic for K tiling when the feature lands.
-    if self.cfg.num_n > 1:
+    if self.cfg.split_step_across_n:
       # Because of truncated division, if signed integer is used, compiler
       # introduces various additional costly instructions to ensure division
       # returns correct number. This can be avoided if unsigned integer is used.
@@ -203,7 +203,7 @@ def _walk_all_groups(
   """Walks every local group in order; empty groups write no tiles."""
   cfg = metadata_ref.cfg
   init_row = jnp.int32(0)
-  if cfg.spec.size_local_groups < cfg.spec.num_global_groups:
+  if cfg.seek_group_start_row:
     init_row = lax.fori_loop(
         0,
         group_start,
@@ -248,7 +248,7 @@ def _walk_live_groups(
     return row_group[jnp.minimum(row_idx, size_out_m - 1)]
 
   row = jnp.int32(0)
-  if cfg.spec.size_local_groups < cfg.spec.num_global_groups:
+  if cfg.seek_group_start_row:
     row = _searchsorted_left(row_group, size_out_m, group_start)
 
   def cond_fn(state: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
@@ -315,8 +315,7 @@ def _prepare_metadata_inputs(
     group_offset = jnp.atleast_1d(group_offset).astype(jnp.int32)
   row_group_i32 = None
   if cfg.plan.live_group_walk:
-    if row_group is None:
-      raise ValueError("live_group_walk=True requires row_group.")
+    assert row_group is not None, "live_group_walk=True requires row_group."
     row_group_i32 = row_group.astype(jnp.int32)
   metadata_in = MetadataInputs(
       group_sizes=group_sizes.astype(jnp.int32),

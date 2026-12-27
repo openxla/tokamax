@@ -46,7 +46,7 @@ jax.config.parse_flags_with_absl()
 
 _WeightTuple = tuple[jax.Array, jax.Array | None, jax.Array | None]
 _CORE_KERNEL_SCOPE_RE = re.compile(
-    r"bm\d+_(?:first_last|first|second|mid|last)"
+    r"bm\d+_(?:first|second|mid|last)"
 )
 _DYNAMIC_CONTROL_FLOW_PRIMITIVES = frozenset({"cond", "while", "scan"})
 
@@ -1129,7 +1129,7 @@ class CoreKernelBranchlessTest(parameterized.TestCase):
 
   def test_scanner_catches_cond_inside_core_kernel_scope(self):
     def _bad(x: jax.Array, pred: jax.Array) -> jax.Array:
-      with jax.named_scope("bm128_first_last"):
+      with jax.named_scope("bm128_first"):
         return jax.lax.cond(pred, lambda a: a + 1.0, lambda a: a - 1.0, x)
 
     closed = jax.make_jaxpr(_bad)(
@@ -1137,8 +1137,8 @@ class CoreKernelBranchlessTest(parameterized.TestCase):
         jax.ShapeDtypeStruct((), jnp.bool_),
     )
     seen, violations = _find_core_kernel_control_flow(closed.jaxpr)
-    self.assertEqual(seen, {"bm128_first_last"})
-    self.assertEqual(violations, [("bm128_first_last", "cond")])
+    self.assertEqual(seen, {"bm128_first"})
+    self.assertEqual(violations, [("bm128_first", "cond")])
 
   @parameterized.named_parameters(
       dict(
@@ -1182,7 +1182,7 @@ class CoreKernelBranchlessTest(parameterized.TestCase):
           ),
       ),
       dict(
-          testcase_name="remote_fp8_fused_k2_3",
+          testcase_name="remote_fp8_fused_k2_4",
           ep=4,
           topology="tpu7x=2x2x1",
           fused=True,
@@ -1289,21 +1289,9 @@ class CoreKernelBranchlessTest(parameterized.TestCase):
           x, w1, w2 if fused else None, routing
       )
 
-    delay_copy_out = cfg.plan.tile_m >= 64
-    match cfg.num_k2:
-      case 1:
-        suffixes = ("first_last",)
-      case 2:
-        suffixes = ("first", "last")
-      case 3 if delay_copy_out:
-        suffixes = ("first", "second", "last")
-      case _ if delay_copy_out:
-        suffixes = ("first", "second", "mid", "last")
-      case _:
-        suffixes = ("first", "mid", "last")
     expected_scopes = {
-        f"bm{bm}_{s}"
-        for bm, s in itertools.product(cfg.plan.bucket_rows, suffixes)
+        f"bm{bm}_{k2_step.name}"
+        for bm, k2_step in itertools.product(cfg.plan.bucket_rows, cfg.k2_steps)
     }
     seen_scopes, violations = _find_core_kernel_control_flow(closed.jaxpr)
     self.assertEqual(seen_scopes, expected_scopes)

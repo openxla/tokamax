@@ -345,46 +345,6 @@ class MatmulTest(parameterized.TestCase):
         atol=1e-1,
     )
 
-  def test_prequant_x_scale_mismatch_raises(self):
-    x, w, bias = _inputs(False)
-    w_q, w_scale = _quantize_w(w, jnp.float8_e4m3fn, 512)
-    q_spec = spec.SubchannelQuantSpec(
-        block_size=_TILE_K,
-        is_replicated_scale=True,
-        scale_dtype=jnp.dtype(jnp.float32),
-    )
-    prequant_cfg = config.ComputeConfig(
-        matmul_mode=config.MatmulMode.QUANTIZED,
-        matmul_dtype=jnp.dtype(jnp.float8_e4m3fn),
-        w_dtype=jnp.dtype(jnp.float8_e4m3fn),
-        acc_dtype=jnp.dtype(jnp.bfloat16),
-        tpu_info=extended_tpu_info.ExtendedTpuInfo.from_chip(
-            pltpu.ChipVersion.TPU_7X
-        ),
-        dynamic_quant=None,
-        static_quant=q_spec,
-        w_quant=spec.SubchannelQuantSpec(
-            block_size=512,
-            is_replicated_scale=False,
-            scale_dtype=jnp.dtype(jnp.float32),
-        ),
-    )
-    with self.assertRaisesRegex(ValueError, "x_scale must be provided"):
-      compute.matmul(prequant_cfg, x, w_q, w_scale, bias)
-
-    dyn_cfg = _compute_config(
-        config.MatmulMode.QUANTIZED, jnp.float8_e4m3fn, jnp.float8_e4m3fn
-    )
-    with self.assertRaisesRegex(ValueError, "x_scale cannot be provided"):
-      compute.matmul(
-          dyn_cfg,
-          x,
-          w_q,
-          w_scale,
-          bias,
-          [jnp.ones((_TILE_M, 1), dtype=jnp.float32)],
-      )
-
 
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 

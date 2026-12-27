@@ -1226,16 +1226,6 @@ class SmemBudgetTest(parameterized.TestCase):
     self.assertTrue(_resolve(8, row_group=True).live_group_walk)
     self.assertFalse(_resolve(8, row_group=False).live_group_walk)
 
-  def test_compute_metadata_rejects_missing_row_group(self):
-    cfg = _make_config(8, gmm_plan.RoutingGmmPlan(live_group_walk=True))
-    with self.assertRaisesRegex(ValueError, "requires row_group"):
-      metadata.compute_metadata(
-          jnp.zeros((cfg.spec.num_global_groups,), jnp.int32),
-          None,
-          cfg,
-          row_group=None,
-      )
-
   def test_separate_kernel_smem_budgets_allow_combined_over_budget(self):
     # row_group (200 KB) lives only in the metadata kernel while gather_idx and
     # scatter_idx (400 KB) live only in the main kernel; combined > 596,377 B.
@@ -2057,6 +2047,20 @@ class BufferingAndLookaheadTest(parameterized.TestCase):
     self.assertEqual(
         _resolve(num_tokens, custom_plan).weight_lookahead, weight_lookahead
     )
+
+  @parameterized.parameters((32, False), (64, True), (128, True))
+  def test_delay_copy_out_default(self, tile_m: int, expected: bool):
+    custom_plan = gmm_plan.RoutingGmmPlan(tile_m=tile_m, bucket_base=tile_m)
+    self.assertEqual(_resolve(8, custom_plan).delay_copy_out, expected)
+
+  @parameterized.parameters((32, True), (64, False))
+  def test_explicit_delay_copy_out_is_kept(
+      self, tile_m: int, delay_copy_out: bool
+  ):
+    custom_plan = gmm_plan.RoutingGmmPlan(
+        tile_m=tile_m, bucket_base=tile_m, delay_copy_out=delay_copy_out
+    )
+    self.assertEqual(_resolve(8, custom_plan).delay_copy_out, delay_copy_out)
 
   def test_remote_scatter_prefill_grows_xo_buffers_without_shrinking_tiling(
       self,
@@ -2948,6 +2952,7 @@ class GmmPlanDefaultsTest(parameterized.TestCase):
             dma_floor_divisor=16,
             base_num_xo_buffers=3,
             base_num_w_buffers=2,
+            delay_copy_out_min_tile_m=64,
         ),
     )
 

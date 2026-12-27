@@ -106,9 +106,8 @@ def all_gather_tensors(
   metadata = cfg.kernel_metadata
   local_rows, cols = tensors[0].shape
   flat_size = local_rows * cols
-  # Workaround for XLA refusing to pin data to HBM when data is effectively a
-  # scalar (i.e., 1 element).
-  dma_size = max(flat_size, 2)
+  assert flat_size == cfg.spec.batch_size * cfg.spec.topk
+  dma_size = cfg.tc_allgather_dma_size
   pad_size = dma_size - flat_size
 
   def _to_hbm(x: jax.Array) -> jax.Array:

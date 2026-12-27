@@ -17,6 +17,7 @@
 from collections.abc import Callable
 import dataclasses
 import functools
+import typing
 
 import jax
 from jax import lax
@@ -242,76 +243,45 @@ def _inner_pipeline(
   grid_indices = (n_id, gm_id, k2_id, k1_id)
 
   def bucket_fn(bucket_m: int) -> None:
-    def _call_kernel(
-        *,
-        is_first_k2_step: bool = False,
-        is_last_k2_step: bool = False,
-        copy_out: bool = False,
-    ) -> None:
-      _core_kernel(
-          in_ref,
-          out_ref,
-          final_allocs,
-          in_hbm_ref,
-          out_hbm_ref,
-          grid_indices,
-          bucket_m=bucket_m,
-          is_first_k2_step=is_first_k2_step,
-          is_last_k2_step=is_last_k2_step,
-          copy_out=copy_out,
-          cfg=cfg,
-      )
-
-    # Keep copy_out on slice 0 for small-m tiles to avoid delaying decode.
-    delay_copy_out = cfg.plan.tile_m >= 64
-
-    @jax.named_scope(f"bm{bucket_m}_first_last")
-    def bucket_fn_first_last():
-      _call_kernel(is_first_k2_step=True, is_last_k2_step=True, copy_out=True)
-
-    @jax.named_scope(f"bm{bucket_m}_first")
-    def bucket_fn_first():
-      _call_kernel(is_first_k2_step=True, copy_out=not delay_copy_out)
-
-    @jax.named_scope(f"bm{bucket_m}_second")
-    def bucket_fn_second():
-      _call_kernel(copy_out=True)
-
-    @jax.named_scope(f"bm{bucket_m}_mid")
-    def bucket_fn_mid():
-      _call_kernel()
-
-    @jax.named_scope(f"bm{bucket_m}_last")
-    def bucket_fn_last():
-      _call_kernel(
-          is_last_k2_step=True,
-          copy_out=delay_copy_out and cfg.num_k2 == 2,
-      )
-
-    # Only compile the variants that can run for the given num_k2.
-    is_first_k2 = k2_id == 0
-    is_last_k2 = k2_id == cfg.num_k2 - 1
-    match cfg.num_k2:
-      case 1:
-        bucket_fn_first_last()
-      case 2:
-        lax.cond(is_first_k2, bucket_fn_first, bucket_fn_last)
-      case 3 if delay_copy_out:
-        k2_idx = jnp.where(is_first_k2, 0, jnp.where(is_last_k2, 2, 1))
-        lax.switch(k2_idx, [bucket_fn_first, bucket_fn_second, bucket_fn_last])
-      case _ if delay_copy_out:
-        k2_idx = jnp.where(
-            is_first_k2,
-            0,
-            jnp.where(k2_id == 1, 1, jnp.where(is_last_k2, 3, 2)),
+    def _make_branch(k2_step: config.K2Step) -> Callable[[], None]:
+      @jax.named_scope(f"bm{bucket_m}_{k2_step.name}")
+      def _branch() -> None:
+        _core_kernel(
+            in_ref,
+            out_ref,
+            final_allocs,
+            in_hbm_ref,
+            out_hbm_ref,
+            grid_indices,
+            bucket_m=bucket_m,
+            is_first_k2_step=k2_step.is_first,
+            is_last_k2_step=k2_step.is_last,
+            copy_out=k2_step.copy_out,
+            cfg=cfg,
         )
-        lax.switch(
-            k2_idx,
-            [bucket_fn_first, bucket_fn_second, bucket_fn_mid, bucket_fn_last],
-        )
+
+      return _branch
+
+    branches = [_make_branch(k2_step) for k2_step in cfg.k2_steps]
+    match cfg.k2_dispatch:
+      case config.K2DispatchMode.SINGLE:
+        branches[0]()
+      case config.K2DispatchMode.BINARY:
+        # lax.cond avoids extra clamp ops and a branch-order flip in Mosaic.
+        lax.cond(k2_id == 0, branches[0], branches[1])
+      case config.K2DispatchMode.SWITCH:
+        last_idx = len(branches) - 1
+        mid_idx = last_idx - 1
+        is_last_k2 = k2_id == cfg.num_k2 - 1
+        # Clamp k2_id to mid_idx so first (and second) map to their own
+        # branches while remaining middle steps reuse the mid branch.
+        capped_k2_id = jnp.minimum(k2_id, mid_idx)
+        # last_idx does not always match k2_id. Instead, it is reserved for last
+        # k2_id of the entire k2 step.
+        k2_idx = jnp.where(is_last_k2, last_idx, capped_k2_id)
+        lax.switch(k2_idx, branches)
       case _:
-        k2_idx = jnp.where(is_first_k2, 0, jnp.where(is_last_k2, 2, 1))
-        lax.switch(k2_idx, [bucket_fn_first, bucket_fn_mid, bucket_fn_last])
+        typing.assert_never(cfg.k2_dispatch)
 
   # Select which bucket to choose based on number of active rows of given tile.
   num_rows = metadata_ref.gm_id_to_num_rows[gm_id]

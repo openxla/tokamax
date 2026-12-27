@@ -98,19 +98,18 @@ def load_compact_to_large(
   chunks = []
   for c in range(num_chunks):
     packed = words[c::stride]
-    if packing > 1:
-      unpacked_list = []
-      for p in range(packing):
-        shift = p * (itemsize * 8)
-        unpacked_shifted = jnp.bitwise_right_shift(packed, shift)
-        # .astype groups "packing" number of elements from second last dim,
-        # extracts rightmost "itemsize" bits per 32-bits, and compacts them into
-        # the same 32-bits. Because we have already performed right shift, and
-        # stride load, it is guaranteed that rightmost "itemsize" bits all came
-        # from the same row.
-        unpacked_list.append(unpacked_shifted.astype(uint_dtype))
-      packed = jnp.concat(unpacked_list, axis=-1)
-    chunks.append(pltpu.bitcast(packed, dtype))
+    unpacked_list = []
+    for p in range(packing):
+      shift = p * (itemsize * 8)
+      unpacked_shifted = jnp.bitwise_right_shift(packed, shift)
+      # .astype groups "packing" number of elements from second last dim,
+      # extracts rightmost "itemsize" bits per 32-bits, and compacts them into
+      # the same 32-bits. Because we have already performed right shift, and
+      # stride load, it is guaranteed that rightmost "itemsize" bits all came
+      # from the same row.
+      unpacked_list.append(unpacked_shifted.astype(uint_dtype))
+    unpacked = jnp.concat(unpacked_list, axis=-1)
+    chunks.append(pltpu.bitcast(unpacked, dtype))
   return jnp.concat(chunks, axis=-1)[:, :real_cols]
 
 
@@ -236,8 +235,7 @@ def split_along_lane(
     vreg: Lane-packed array of shape `[rows, num_chunks * lanesize]`.
     num_split: Number of elements to extract from `vreg`.
     is_replicated: Whether `vreg`'s single scale is already replicated across
-      all lanes in its first chunk, skipping cross-lane reduction when
-      `broadcast_size >= lanesize`.
+      all lanes in its first chunk, avoiding cross-lane reduction.
     broadcast_size: Target width along axis 1 for each split output.
     lanesize: Hardware lane width.
 
@@ -249,7 +247,7 @@ def split_along_lane(
   assert 0 < num_split <= cols
   assert broadcast_size >= 1
 
-  if is_replicated and broadcast_size >= lanesize:
+  if is_replicated:
     assert num_split == 1
     chunk = vreg[:, :lanesize]
     num_chunks = (broadcast_size + lanesize - 1) // lanesize
