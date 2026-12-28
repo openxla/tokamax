@@ -193,6 +193,8 @@ def rpa_metadata_schedule_kernel(
   schedule_ref.actual_steps[0] = (
       pl.cdiv(count, cfgs.batch_size) + carry.hbm_offset
   )
+  for i in range(1, schedule.RpaSchedule.ACTUAL_STEPS_WORDS):
+    schedule_ref.actual_steps[i] = 0
   schedule_ref.flush_final_chunk_to_hbm(
       count,
       schedule_hbm_ref,
