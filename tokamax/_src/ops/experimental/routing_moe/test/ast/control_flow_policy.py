@@ -24,6 +24,8 @@ from tokamax._src.ops.experimental.routing_moe.collective import config as colle
 from tokamax._src.ops.experimental.routing_moe.collective import plan as collective_plan
 from tokamax._src.ops.experimental.routing_moe.collective import spec as collective_spec
 from tokamax._src.ops.experimental.routing_moe.collective.sc import config as sc_config
+from tokamax._src.ops.experimental.routing_moe.collective.small_output import config as small_output_config
+from tokamax._src.ops.experimental.routing_moe.collective.small_output import plan as small_output_plan
 from tokamax._src.ops.experimental.routing_moe.combine import config as combine_config
 from tokamax._src.ops.experimental.routing_moe.combine import plan as combine_plan
 from tokamax._src.ops.experimental.routing_moe.combine import spec as combine_spec
@@ -73,7 +75,13 @@ COLD_ENTRIES: tuple[ColdEntries, ...] = (
         spec=collective_spec.InputCollectiveSpec.create,
         plan=collective_plan.ResolvedInputCollectivePlan.create,
         config=collective_config.InputCollectiveConfig.create,
-        children=(ColdEntries(config=sc_config.ScAll2AllConfig.create),),
+        children=(
+            ColdEntries(config=sc_config.ScAll2AllConfig.create),
+            ColdEntries(
+                plan=small_output_plan.OutputCollectivePlan.create,
+                config=small_output_config.create_config,
+            ),
+        ),
     ),
     ColdEntries(
         spec=combine_spec.OutputReduceSpec.__init__,
