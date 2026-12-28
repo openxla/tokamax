@@ -492,6 +492,16 @@ SHARDS: ShardMap = {
         ),
         minutes=8,
     ),
+    'experimental-routing-moe-sort': Spec(
+        paths=(
+            'tokamax/_src/ops/experimental/routing_moe/test/sort/sort_aot_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/sort/sort_config_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/sort/sort_plan_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/sort/sort_spec_unit_test.py',
+            'tokamax/_src/ops/experimental/routing_moe/test/sort/sort_unit_test.py',
+        ),
+        minutes=8,
+    ),
     'experimental-proj-and-save-state': Spec(
         paths=(
             'tokamax/_src/ops/proj_and_save_state/api_test.py',

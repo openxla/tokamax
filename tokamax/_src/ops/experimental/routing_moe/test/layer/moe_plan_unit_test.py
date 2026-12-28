@@ -29,6 +29,7 @@ from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan
 from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec_lib
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
+from tokamax._src.ops.experimental.routing_moe.sort import plan as sort_plan
 
 _DEFAULT_SUBCHANNEL = tensor_spec.SubchannelQuantSpec(
     block_size=512,
@@ -572,21 +573,27 @@ class MoEPlanTest(parameterized.TestCase):
     self.assertIsNone(default_resolved.gmm_plan)
     self.assertIsNone(default_resolved.pack_plan)
     self.assertIsNone(default_resolved.combine_plan)
+    self.assertIsNone(default_resolved.sort_plan)
 
     user_gmm_plan = gmm_plan.RoutingGmmPlan(tile_m=32)
     user_pack_plan = pack_plan.InputPackPlan(tile_rows=16)
     user_combine_plan = combine_plan.OutputReducePlan(tokens_per_batch=16)
+    user_sort_plan = sort_plan.RoutingSortPlan(
+        sort_backend=sort_plan.RoutingSortBackend.ALL_PAIRS
+    )
     resolved = moe_plan.ResolvedMoEPlan.create(
         moe_plan.RoutingMoEPlan(
             gmm_plan=user_gmm_plan,
             pack_plan=user_pack_plan,
             combine_plan=user_combine_plan,
+            sort_plan=user_sort_plan,
         ),
         spec=spec,
     )
     self.assertIs(resolved.gmm_plan, user_gmm_plan)
     self.assertIs(resolved.pack_plan, user_pack_plan)
     self.assertIs(resolved.combine_plan, user_combine_plan)
+    self.assertIs(resolved.sort_plan, user_sort_plan)
 
   def test_phased_collective_plan_raises(self):
     spec = _make_spec(x_dtype=jnp.bfloat16)

@@ -130,6 +130,11 @@ class ExtendedTpuInfo:
     """The byte size of one vector register sublane."""
     return self.word_bytes * self.num_lanes
 
+  @property
+  def vreg_elems(self) -> int:
+    """The number of 32-bit elements in one vector register."""
+    return self.num_sublanes * self.num_lanes
+
   def get_sublane_tiling(self, dtype: jax.typing.DTypeLike) -> int:
     """Returns the hardware 2nd-minor sublane tiling for `dtype`."""
     resolved_dtype = jnp.dtype(dtype)
@@ -253,3 +258,11 @@ def get_extended_tpu_info(
     ):
       return ExtendedTpuInfo(pltpu.get_tpu_info())
   return ExtendedTpuInfo(pltpu.get_tpu_info())
+
+
+def get_active_tpu_info() -> ExtendedTpuInfo | None:
+  """Returns active `ExtendedTpuInfo`, or `None` on non-TPU hosts."""
+  try:
+    return get_extended_tpu_info()
+  except (ValueError, RuntimeError):
+    return None

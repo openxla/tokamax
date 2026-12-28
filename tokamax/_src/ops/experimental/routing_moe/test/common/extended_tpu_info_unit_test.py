@@ -311,6 +311,12 @@ class ExtendedTpuInfoTest(parameterized.TestCase):
     self.assertEqual(info_7x.num_vmem_banks, 32)
     self.assertEqual(info_7x.word_bytes, 4)
     self.assertEqual(info_7x.sublane_bytes, 512)
+    self.assertEqual(info_7x.vreg_elems, 1024)
+
+    info_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
+    self.assertEqual(info_8t.vreg_elems, 2048)
 
   def test_get_sublane_tiling_future_generation(self):
     info_7x = extended_tpu_info.ExtendedTpuInfo.from_chip(
