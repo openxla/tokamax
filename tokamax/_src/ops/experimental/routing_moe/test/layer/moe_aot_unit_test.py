@@ -35,6 +35,7 @@ from tokamax._src.ops.experimental.routing_moe.layer import modular
 from tokamax._src.ops.experimental.routing_moe.layer import monolithic
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan_lib
+from tokamax._src.ops.experimental.routing_moe.sort import plan as sort_plan_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_hlo
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
@@ -548,7 +549,7 @@ class MoEAotUnitTest(parameterized.TestCase):
       mode: str,
       remote_scatter: bool,
   ):
-    """Verifies pack, gmm, and combine plans are forwarded to each kernel."""
+    """Verifies pack, gmm, combine, and sort plans are forwarded."""
     (
         mesh,
         ep_sharding,
@@ -615,9 +616,16 @@ class MoEAotUnitTest(parameterized.TestCase):
             gmm_plan=gmm_plan_lib.RoutingGmmPlan(tile_m=32),
             pack_plan=pack_plan_lib.InputPackPlan(tile_rows=16),
             combine_plan=combine_plan_lib.OutputReducePlan(tokens_per_batch=16),
+            sort_plan=sort_plan_lib.RoutingSortPlan(sc_pad_alignment=16),
         )
     )
-    self.assertIn("tpu_custom_call", lowered.as_text("hlo"))
+    default_hlo = lowered.as_text("hlo")
+    self.assertIn("tpu_custom_call", default_hlo)
+    factored_dot_re = (
+        r"f32\[4,4\][^\n]*\bdot\([^)]+\),\s*"
+        r"lhs_contracting_dims=\{0\},\s*rhs_contracting_dims=\{0\}"
+    )
+    self.assertIsNone(re.search(factored_dot_re, default_hlo))
 
     with self.assertRaisesRegex(ValueError, "num_buffers .* must be positive"):
       _lower(
@@ -638,6 +646,149 @@ class MoEAotUnitTest(parameterized.TestCase):
               ),
           )
       )
+
+    factored_hlo = _lower(
+        moe_plan_lib.RoutingMoEPlan(
+            remote_scatter=remote_scatter,
+            sort_plan=sort_plan_lib.RoutingSortPlan(
+                histogram_backend=(
+                    sort_plan_lib.RoutingHistogramBackend.FACTORED_MXU
+                ),
+            ),
+        )
+    ).as_text("hlo")
+    self.assertRegex(factored_hlo, factored_dot_re)
+
+  def _trace_sort_key_rhs(self, hlo_text: str) -> str:
+    """Returns the defining HLO RHS of the 1024-key sort operand."""
+    computations = {
+        m.group(1).lstrip("%"): m.group(2)
+        for m in re.finditer(
+            r"^(?:ENTRY\s+)?(%?[^\s({]+)(?:\s*\([^\n]*\))?\s*\{(.*?)^\}",
+            hlo_text,
+            re.MULTILINE | re.DOTALL,
+        )
+    }
+    sort_re = re.compile(
+        r"\(s32\[1024\][^)\n]*,\s*s32\[1024\][^)\n]*\)\s*sort\(([^,\s)]+),"
+    )
+    sort_site = next(
+        (
+            (name, m.group(1))
+            for name, body in computations.items()
+            if (m := sort_re.search(body)) is not None
+        ),
+        None,
+    )
+    self.assertIsNotNone(sort_site, msg=hlo_text)
+    assert sort_site is not None
+    comp_name, operand = sort_site
+    # Step through `@jax.jit` `call` boundaries without skipping value ops.
+    for _ in range(len(computations)):
+      body = computations[comp_name]
+      key_def = re.search(
+          rf"^\s*(?:ROOT\s+)?{re.escape(operand)}\s*=\s*(.+)$",
+          body,
+          re.MULTILINE,
+      )
+      self.assertIsNotNone(key_def, msg=body)
+      assert key_def is not None
+      key_rhs = key_def.group(1)
+      param = re.match(r"^s32\[1024\][^\n]*\bparameter\((\d+)\)", key_rhs)
+      if param is None:
+        return key_rhs
+      call_re = re.compile(
+          r"(?<![-\w])call\(([^)]*)\)[^\n]*\bto_apply=%?"
+          + re.escape(comp_name)
+          + r"(?:[,\s]|$)"
+      )
+      caller = next(
+          (
+              (c_name, cm.group(1))
+              for c_name, c_body in computations.items()
+              if (cm := call_re.search(c_body)) is not None
+          ),
+          None,
+      )
+      if caller is None:
+        return key_rhs
+      comp_name, args_str = caller
+      operand = [a.strip() for a in args_str.split(",")][int(param.group(1))]
+    self.fail(f"Cycle tracing sort key operand in HLO:\n{hlo_text}")
+
+  @parameterized.product(
+      mode=["modular", "monolithic"],
+      remote_scatter=[False, True],
+  )
+  def test_routing_moe_skips_sort_key_clamping_aot(
+      self,
+      mode: str,
+      remote_scatter: bool,
+  ):
+    """Verifies `_routing_moe_local` forwards `keys_in_bounds=True`."""
+    (
+        mesh,
+        ep_sharding,
+        hidden_states,
+        topk_weights,
+        topk_indices,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+    ) = self._make_ep_aot_inputs(
+        topology_name="tpu7x=2x2x1",
+        local_num_tokens=64,
+        hidden=512,
+    )
+    plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter)
+    if mode == "modular":
+      lowered = modular.routing_moe.lower(
+          hidden_states,
+          topk_weights,
+          topk_indices,
+          w1,
+          w2,
+          w1_scale,
+          w2_scale,
+          None,
+          None,
+          mesh=mesh,
+          activation="silu",
+          tp_axis=None,
+          ep_axis="ep",
+          use_sp=True,
+          plan=plan,
+      )
+    else:
+      gating_output = jax.ShapeDtypeStruct(
+          (hidden_states.shape[0], w1.shape[0]),
+          jnp.bfloat16,
+          sharding=ep_sharding,
+      )
+      lowered = monolithic.gated_routing_moe.lower(
+          hidden_states,
+          gating_output,
+          w1,
+          w2,
+          w1_scale,
+          w2_scale,
+          None,
+          None,
+          topk=topk_indices.shape[-1],
+          renormalize=True,
+          mesh=mesh,
+          activation="silu",
+          scoring_fn="softmax",
+          tp_axis=None,
+          ep_axis="ep",
+          use_sp=True,
+          plan=plan,
+      )
+    hlo_text = lowered.as_text("hlo")
+    self.assertRegex(
+        self._trace_sort_key_rhs(hlo_text), r"^s32\[1024\][^\n]*\breshape\("
+    )
 
   @parameterized.named_parameters(
       dict(

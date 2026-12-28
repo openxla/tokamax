@@ -30,6 +30,7 @@ PACKAGES = (
     "gmm/memory",
     "layer",
     "pack",
+    "sort",
 )
 
 

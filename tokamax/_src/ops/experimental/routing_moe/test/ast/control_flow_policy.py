@@ -41,6 +41,9 @@ from tokamax._src.ops.experimental.routing_moe.layer import spec as layer_spec
 from tokamax._src.ops.experimental.routing_moe.pack import config as pack_config
 from tokamax._src.ops.experimental.routing_moe.pack import plan as pack_plan
 from tokamax._src.ops.experimental.routing_moe.pack import spec as pack_spec
+from tokamax._src.ops.experimental.routing_moe.sort import config as sort_config
+from tokamax._src.ops.experimental.routing_moe.sort import plan as sort_plan
+from tokamax._src.ops.experimental.routing_moe.sort import spec as sort_spec
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -95,6 +98,11 @@ COLD_ENTRIES: tuple[ColdEntries, ...] = (
         plan=pack_plan.ResolvedInputPackPlan.create,
         config=pack_config.InputPackConfig.create,
     ),
+    ColdEntries(
+        spec=sort_spec.RoutingSortSpec.create,
+        plan=sort_plan.ResolvedRoutingSortPlan.create,
+        config=sort_config.RoutingSortConfig.create,
+    ),
 )
 
 # Shared cold-path entries in `common`, exempt from the `spec`/`plan`/`config`
@@ -111,6 +119,8 @@ SHARED_COLD_ENTRIES: tuple[Callable[..., Any], ...] = (
     # Hardware info.
     extended_tpu_info.ExtendedTpuInfo.from_chip,
     extended_tpu_info.get_extended_tpu_info,
+    # Optional TPU probe for routing_sort's CPU XLA fallback.
+    extended_tpu_info.get_active_tpu_info,
     # Import-time decorators.
     dataclass_util.defaults_for,
     dataclass_util.require_no_default,

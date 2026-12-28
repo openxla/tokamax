@@ -84,6 +84,13 @@ routing_moe/
 │   ├── modular.py: Modular MoE entry point for pre-computed top-k routing.
 │   ├── monolithic.py: Monolithic MoE entry point computing routing + MoE.
 │   └── plan.py: Tunable MoE execution parameters with no impact on outputs.
+├── sort/
+│   ├── config.py: Compile-time static configuration object.
+│   ├── kernel.py: JIT-compiled routing sort and histogram dispatcher.
+│   ├── plan.py: Tunable execution parameters and hardware-derived heuristics.
+│   ├── sort_util.py: Shared array clamping, padding, and histogram helpers.
+│   ├── spec.py: Validated problem specification of routing_sort.
+│   └── xla_sort.py: Pure-XLA, SparseCore-aligned sort, and MXU count helpers.
 └── test/
     ├── ast/
     │   ├── ast_test_lib.py: Shared source discovery and AST helpers.
