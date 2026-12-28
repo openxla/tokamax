@@ -84,6 +84,7 @@ def _dequantize_cache_kv(
         "return_scores",
         "uniform_q_len",
         "complete_blocks_only",
+        "sorted",
     ),
 )
 def lightning_indexer(
@@ -104,6 +105,7 @@ def lightning_indexer(
     return_scores: bool = False,
     uniform_q_len: int | None = None,
     complete_blocks_only: bool = False,
+    sorted: bool = True,  # pylint: disable=redefined-builtin
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
   """Pure JAX reference implementation for Lightning Indexer retrieval.
 
@@ -134,6 +136,8 @@ def lightning_indexer(
     uniform_q_len: Optional static query length for the uniform-q segment
     complete_blocks_only: Whether a token at `pos` only sees the completed
       blocks `[0, (pos + 1) // compression_ratio)`
+    sorted: Whether rows are in descending score order; with False the
+      selected indices come in ascending index order, then the `-1` padding
 
   Returns
     top_indices of shape [max_num_tokens, k]
@@ -229,6 +233,14 @@ def lightning_indexer(
   top_indices = jnp.where(
       jnp.isfinite(top_scores), top_indices.astype(jnp.int32), -1
   )
+  if not sorted:
+    # Ascending index order, then the `-1` padding.
+    order = jnp.argsort(
+        jnp.where(top_indices >= 0, top_indices, jnp.iinfo(jnp.int32).max),
+        axis=-1,
+    )
+    top_indices = jnp.take_along_axis(top_indices, order, axis=-1)
+    top_scores = jnp.take_along_axis(top_scores, order, axis=-1)
   if return_scores:
     top_scores_bits = lax.bitcast_convert_type(top_scores, jnp.int32)
     return top_indices, top_scores_bits

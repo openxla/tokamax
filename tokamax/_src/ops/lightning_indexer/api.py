@@ -62,6 +62,7 @@ def lightning_indexer(
     return_scores: bool = False,
     uniform_q_len: int | None = None,
     complete_blocks_only: bool = False,
+    sorted: bool = True,  # pylint: disable=redefined-builtin
     implementation: Implementation | Sequence[Implementation] | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
   """Computes Lightning Indexer retrieval using the selected implementation.
@@ -97,6 +98,10 @@ def lightning_indexer(
     complete_blocks_only: If True, a query token at position `pos` only sees
       the completed blocks `[0, (pos + 1) // compression_ratio)` rather than
       `[0, pos // compression_ratio]`.
+    sorted: If True (default), each row is in descending score order (ties by
+      ascending index). If False, each row holds the same indices in an
+      unspecified order, still followed by the -1 padding; implementations may
+      then skip sorting. Returned scores always match their indices.
     implementation: Implementation(s) to try ("mosaic" or "xla"). If None, tries
       the default implementation order.
 
@@ -122,6 +127,7 @@ def lightning_indexer(
       return_scores=return_scores,
       uniform_q_len=uniform_q_len,
       complete_blocks_only=complete_blocks_only,
+      sorted=sorted,
   )
   if implementation is None:
     implementations = _DEFAULT_IMPLEMENTATION

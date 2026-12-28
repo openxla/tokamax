@@ -50,6 +50,8 @@ class LightningIndexer[C](
   A query token at position `pos` sees compressed positions
   `[0, pos // compression_ratio]`, or only the completed blocks
   `[0, (pos + 1) // compression_ratio)` with `complete_blocks_only=True`.
+  With `sorted=False` each row holds the same indices in an unspecified order
+  (still followed by the `-1` padding).
   """
 
   @override
@@ -73,6 +75,7 @@ class LightningIndexer[C](
       return_scores: bool = False,
       uniform_q_len: int | None = None,
       complete_blocks_only: bool = False,
+      sorted: bool = True,  # pylint: disable=redefined-builtin
       return_residuals: bool = False,
   ) -> op.BoundArguments:
     """Validates input shapes and binds arguments for Lightning Indexer."""
@@ -119,6 +122,7 @@ class LightningIndexer[C](
         return_scores=return_scores,
         uniform_q_len=uniform_q_len,
         complete_blocks_only=complete_blocks_only,
+        sorted=sorted,
         return_residuals=return_residuals,
     )
 
@@ -143,6 +147,7 @@ class LightningIndexer[C](
       return_scores: bool = False,
       uniform_q_len: int | None = None,
       complete_blocks_only: bool = False,
+      sorted: bool = True,  # pylint: disable=redefined-builtin
       return_residuals: bool = False,
       config: C,
   ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], None]:
@@ -164,5 +169,6 @@ class LightningIndexer[C](
         return_scores=return_scores,
         uniform_q_len=uniform_q_len,
         complete_blocks_only=complete_blocks_only,
+        sorted=sorted,
     )
     return out, None

@@ -32,7 +32,7 @@ import functools
 import itertools
 import math
 import operator
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 from jax import lax
@@ -2003,6 +2003,850 @@ def select_topk_two_level(
       return None
 
     lax.fori_loop(1, (max_res + (res_buckets - 1)) // res_buckets, _extra, None)
+
+
+# --------------------------------------------------------------------------- #
+# Unsorted exact Top-K of VMEM-resident keys (bitmap selection, no sorting).
+# --------------------------------------------------------------------------- #
+
+# Probes per bracket-narrowing pass over the keys (`2**m - 1`).
+_UNSORTED_PROBES: int = 3
+# Per-lane slots holding the keys inside the final bracket. A row stops
+# narrowing once no lane has more in-bracket keys than this.
+_UNSORTED_BUCKETS: int = 8
+# Emission keeps the selection bitmap in registers up to this many vregs.
+_EMIT_REGISTER_VREGS: int = 16
+# Most emission rounds staged in `emit_ref` at a time.
+_EMIT_CHUNK_ROUNDS: int = 32
+# The probes are placed by the lane-wise maxima of every `_SAMPLE_STRIDE`-th
+# key tile, sorted along the lanes. First-pass probes sit at the sample ranks
+# `E +- c * sqrt(E)`, `E` being the expected sample rank of the `k`-th key,
+# for these `c` (descending, so the probes ascend).
+_SAMPLE_STRIDE: int = 16
+_FIRST_PASS_SDS: tuple[float, ...] = (3.0, 1.5, 0.0, -1.5, -3.0)
+
+
+def _unsorted_bits_per_word(tiles_per_block: int) -> int:
+  """Key tiles per bitmap word of `select_topk_unsorted` (a power of 2)."""
+  return math.gcd(tiles_per_block, 32)
+
+
+def unsorted_bitmap_words(tiles_per_block: int, max_blocks: int) -> int:
+  """Bitmap words (per row block) used by `select_topk_unsorted`."""
+  return max_blocks * (
+      tiles_per_block // _unsorted_bits_per_word(tiles_per_block)
+  )
+
+
+def unsorted_emit_rounds(tiles_per_block: int, max_blocks: int, k: int) -> int:
+  """Emission rounds staged at a time (`emit_ref` rows)."""
+  return min(k, tiles_per_block * max_blocks, _EMIT_CHUNK_ROUNDS)
+
+
+def _as_u(x: jax.Array) -> jax.Array:
+  """Signed order key -> biased (unsigned order) key, both held as `int32`."""
+  return lax.bitwise_xor(x, jnp.int32(EMPTY_ORD_SENTINEL))
+
+
+_as_signed = _as_u  # The bias is its own inverse.
+
+
+# Probes per round of the exact search within the in-bracket slots.
+_SLOT_PROBES: int = 7
+
+
+def _bracket_probes(
+    lo_u: jax.Array, hi_u: jax.Array, num_probes: int
+) -> list[jax.Array]:
+  """`num_probes` non-decreasing biased keys in `(lo_u, hi_u]` if non-empty.
+
+  Evenly spaced; once the bracket is narrower than `num_probes + 1` they are
+  `lo_u + 1, lo_u + 2, ...` capped at `hi_u`, which finishes it.
+
+  Args:
+    lo_u: Biased lower bound.
+    hi_u: Biased upper bound (`>= lo_u` as unsigned).
+    num_probes: `2**m - 1` probes.
+
+  Returns:
+    The probes, as biased keys.
+  """
+  m = (num_probes + 1).bit_length() - 1
+  step = jnp.maximum(lax.shift_right_logical(hi_u - lo_u, m), 1)
+  probes = []
+  for i in range(1, num_probes + 1):
+    p = lo_u + step * jnp.int32(i)
+    # Unsigned `min(p, hi_u)`; with `step == 1`, `lo_u + i` may pass `hi_u`
+    # (or wrap around), so it is capped.
+    over = (_as_signed(p) > _as_signed(hi_u)) | (
+        _as_signed(p) <= _as_signed(lo_u)
+    )
+    probes.append(jnp.where(over, hi_u, p))
+  return probes
+
+
+# Loops over at most this many bitmap words (or slots) are unrolled.
+_MAX_UNROLLED_WORDS: int = 16
+
+
+def _short_loop(n: int, body, carry):
+  """`lax.fori_loop(0, n, body, carry)`, unrolled for small static `n`."""
+  if n <= _MAX_UNROLLED_WORDS:
+    for i in range(n):
+      carry = body(i, carry)
+    return carry
+  return lax.fori_loop(0, n, body, carry)
+
+
+def _first_nonzero_word(
+    load_word, num_words: int, shape: tuple[int, ...]
+) -> tuple[jax.Array, jax.Array]:
+  """Per element, the lowest `w` with `load_word(w) != 0` and that word.
+
+  Args:
+    load_word: `w -> shape` int32 bitmap word (`w` may be traced).
+    num_words: Static number of words.
+    shape: Shape of each word.
+
+  Returns:
+    `(first, word)`: `first` is `num_words` (and `word` is 0) where every
+    word is 0.
+  """
+
+  def _body(w, carry):
+    first, word = carry
+    v = load_word(w)
+    hit = (first == num_words) & (v != 0)
+    return jnp.where(hit, w, first), jnp.where(hit, v, word)
+
+  return _short_loop(
+      num_words,
+      _body,
+      (jnp.full(shape, num_words, jnp.int32), jnp.zeros(shape, jnp.int32)),
+  )
+
+
+def _gather_lanes_rows(x: jax.Array, idx: jax.Array) -> jax.Array:
+  """`_gather_lanes` of `(8 * n, 128)` arrays, one `(8, 128)` slab at a time."""
+  if x.shape[0] == 8:
+    return _gather_lanes(x, idx)
+  return jnp.concatenate(
+      [
+          _gather_lanes(x[r : r + 8], idx[r : r + 8])
+          for r in range(0, x.shape[0], 8)
+      ],
+      axis=0,
+  )
+
+
+def _lowest_bit_index(lowbit: jax.Array) -> jax.Array:
+  """Index of the single set bit of each nonzero `lowbit` (any of 32 bits)."""
+  bits = lax.bitcast_convert_type(lowbit.astype(jnp.float32), jnp.int32)
+  return lax.bitwise_and(lax.shift_right_logical(bits, 23), 0xFF) - 127
+
+
+def _lane_exclusive_prefix(x: jax.Array) -> jax.Array:
+  """Exclusive prefix sum of each row along the lanes."""
+  lanes = lax.broadcasted_iota(jnp.int32, x.shape, 1)
+  s = x
+  d = 1
+  while d < 128:
+    s = s + jnp.where(lanes >= d, pltpu.roll(s, d, 1), 0)
+    d *= 2
+  return s - x
+
+
+def _sort_lanes_descending(x: jax.Array) -> jax.Array:
+  """Sorts each row along the lanes, largest first (bitonic)."""
+  lanes = lax.broadcasted_iota(jnp.int32, x.shape, 1)
+  size = 2
+  while size <= 128:
+    d = size // 2
+    while d:
+      partner = _gather_lanes_rows(x, lax.bitwise_xor(lanes, d))
+      lower = lax.bitwise_and(lanes, d) == 0
+      desc = lax.bitwise_and(lanes, size) == 0
+      x = jnp.where(
+          lower == desc, jnp.maximum(x, partner), jnp.minimum(x, partner)
+      )
+      d //= 2
+    size *= 2
+  return x
+
+
+class _UnsortedBracket(NamedTuple):
+  """Per-row bracket of the `k`-th key left by `_unsorted_narrow_bracket`.
+
+  Every field is `(rows, 128)` and constant along the lanes. Unless
+  `take_all`, `count(key >= lo) >= k > count(key > hi)`.
+  """
+
+  # Signed order keys bounding the `k`-th key.
+  lo: jax.Array
+  hi: jax.Array
+  # `count(key >= lo)` and `count(key > hi)`.
+  cnt_lo: jax.Array
+  cnt_gt: jax.Array
+  # Rows with at most `k` valid keys, all of which are selected.
+  take_all: jax.Array
+  # Rows whose bracket is the single `k`-th key (`lo == hi`).
+  exact: jax.Array
+
+
+def _unsorted_narrow_bracket(
+    load_tile,
+    n_blocks: jax.Array | int,
+    tiles_per_block: int,
+    num_words: int,
+    shape: tuple[int, ...],
+    *,
+    k: int,
+) -> _UnsortedBracket:
+  """Step 1 of `select_topk_unsorted`: narrows each row's `k`-th key bracket.
+
+  Counting passes over the keys, with probes placed by a sorted sample of the
+  keys, until the bracket is a single key or no lane holds more than
+  `_UNSORTED_BUCKETS` keys inside it.
+
+  Args:
+    load_tile: `(block, tile) -> (rows, 128)` int32 order keys.
+    n_blocks: Number of key blocks to scan (may be dynamic); `>= 1`.
+    tiles_per_block: Static number of key tiles per block.
+    num_words: Bitmap words per row block (bounds the per-lane key counts).
+    shape: `(rows, 128)`.
+    k: Number of entries to keep per row.
+
+  Returns:
+    The narrowed bracket.
+  """
+  bpw = _unsorted_bits_per_word(tiles_per_block)
+  nb_d = _UNSORTED_BUCKETS
+  # Brackets are held as signed order keys; probes are always valid keys.
+  zero = jnp.zeros(shape, jnp.int32)
+  total_tiles = n_blocks * tiles_per_block
+  n_t = jnp.maximum(total_tiles // _SAMPLE_STRIDE, 1)
+
+  def _sample_max(i, col):
+    g = i * _SAMPLE_STRIDE
+    tile = load_tile(g // tiles_per_block, g % tiles_per_block)
+    return jnp.maximum(col, tile)
+
+  column = _sort_lanes_descending(
+      lax.fori_loop(
+          0, n_t, _sample_max, jnp.full(shape, EMPTY_ORD_SENTINEL, jnp.int32)
+      )
+  )
+
+  def _sample_at(rank):
+    # Column key of descending rank `rank`, as a valid key.
+    picked = _gather_lanes_rows(column, jnp.clip(rank, 0, 127))
+    return jnp.maximum(picked, MIN_VALID_ORD)
+
+  # `m` sample keys above a key leave about `128 * (1 - (1 - m / n)**n_t)`
+  # column keys above it (`n = 128 * n_t` sample keys).
+  n_tf = (zero + n_t).astype(jnp.float32)
+
+  def _column_rank(m):
+    frac = jnp.clip(m / (128.0 * n_tf), 0.0, 1.0 - 1e-6)
+    return 128.0 * (1.0 - jnp.exp(n_tf * jnp.log(1.0 - frac)))
+
+  # Per-lane counts fit in `field` bits, so up to `per_word` counts of
+  # non-decreasing probes share one accumulator: a key adds one to the field
+  # of every probe it reaches, chosen with nested selects.
+  field = (num_words * bpw).bit_length()
+  per_word = max(1, min(3, 31 // field))
+  field_mask = (1 << field) - 1
+
+  def _count_pass(probes):
+    """Per-lane `count(key >= p)` of non-decreasing (per row) `probes`."""
+    packs = [probes[i : i + per_word] for i in range(0, len(probes), per_word)]
+
+    def _body(b, accs):
+      accs = list(accs)
+      for t in range(tiles_per_block):
+        x = load_tile(b, t)
+        for j, pack in enumerate(packs):
+          v = jnp.where(x >= pack[0], 1, 0)
+          for m in range(1, len(pack)):
+            weight = sum(1 << (field * i) for i in range(m + 1))
+            v = jnp.where(x >= pack[m], weight, v)
+          accs[j] = accs[j] + v
+      return tuple(accs)
+
+    accs = lax.fori_loop(0, n_blocks, _body, (zero,) * len(packs))
+    counts = []
+    for acc, pack in zip(accs, packs):
+      for m in range(len(pack)):
+        lane = lax.shift_right_logical(acc, field * m)
+        counts.append(lax.bitwise_and(lane, field_mask))
+    return counts
+
+  def _update(state, probes, lane_counts):
+    # Keeps `count(key >= lo) >= k > count(key > hi)` for any valid probes.
+    lo, hi, cnt_lo, cnt_gt, lane_lo, lane_gt = state
+    for p, lc in zip(probes, lane_counts):
+      c = _row_sum(lc)
+      up = (c >= k) & (p > lo)
+      lo = jnp.where(up, p, lo)
+      cnt_lo = jnp.where(up, c, cnt_lo)
+      lane_lo = jnp.where(up, lc, lane_lo)
+      down = (c < k) & (p - 1 < hi)
+      hi = jnp.where(down, p - 1, hi)
+      cnt_gt = jnp.where(down, c, cnt_gt)
+      lane_gt = jnp.where(down, lc, lane_gt)
+    return lo, hi, cnt_lo, cnt_gt, lane_lo, lane_gt
+
+  # First pass: the valid count and probes placed by the sample around the
+  # expected sample rank of the `k`-th key (plus the key right above the
+  # middle one, which settles a `k`-th key with many ties in one pass).
+  exp_rank = (
+      jnp.float32(k) * n_tf / (zero + jnp.maximum(total_tiles, 1)).astype(
+          jnp.float32
+      )
+  )
+  sd = jnp.sqrt(exp_rank)
+  first = []
+  for c in _FIRST_PASS_SDS:
+    rank = jnp.ceil(_column_rank(exp_rank + c * sd)) - 1.0
+    first.append(_sample_at(rank.astype(jnp.int32)))
+  # The probes ascend; so does the list with the tie probe after `mid`.
+  half = len(first) // 2
+  mid = first[half]
+  tie = jnp.where(mid == _INT32_MAX, mid, mid + 1)
+  above_mid = [jnp.maximum(p, tie) for p in first[half + 1 :]]
+  first = first[: half + 1] + [tie] + above_mid
+  lane_counts = _count_pass([jnp.int32(MIN_VALID_ORD)] + first)
+  lane_valid = lane_counts[0]
+  row_valid = _row_sum(lane_valid)
+  take_all = row_valid <= k
+  state = (
+      jnp.full(shape, MIN_VALID_ORD, jnp.int32),
+      jnp.full(shape, _INT32_MAX, jnp.int32),
+      row_valid,
+      zero,
+      lane_valid,
+      zero,
+  )
+  state = _update(state, first, lane_counts[1:])
+
+  def _converged(state):
+    lo, hi, _, _, lane_lo, lane_gt = state
+    return (
+        take_all
+        | (lo == hi)
+        | (_row_reduce(lane_lo - lane_gt, jnp.max) <= nb_d)
+    )
+
+  def _narrow(carry):
+    _, state = carry
+    lo, hi = state[0], state[1]
+    # Column keys inside `[lo, hi]` hold descending ranks `[above, ge)`.
+    above = _row_sum(jnp.where(column > hi, 1, 0))
+    ge = _row_sum(jnp.where(column >= lo, 1, 0))
+    n_in = ge - above
+    num_p = _UNSORTED_PROBES
+    # Ascending, like the evenly spaced probes.
+    from_sample = [
+        _sample_at(above + (n_in * i) // (num_p + 1))
+        for i in range(num_p, 0, -1)
+    ]
+    # Sample probes need one probe above `lo` to make progress; otherwise
+    # (or with too few column keys inside) the probes are evenly spaced.
+    use_sample = (n_in > num_p) & (from_sample[-1] > lo)
+    even = _bracket_probes(_as_u(lo), _as_u(hi), num_p)
+    probes = [
+        jnp.where(use_sample, ps, jnp.maximum(_as_signed(pe), MIN_VALID_ORD))
+        for ps, pe in zip(from_sample, even)
+    ]
+    state = _update(state, probes, _count_pass(probes))
+    return jnp.all(_converged(state)), state
+
+  _, state = lax.while_loop(
+      lambda c: jnp.logical_not(c[0]),
+      _narrow,
+      (jnp.all(_converged(state)), state),
+  )
+  lo, hi, cnt_lo, cnt_gt, _, _ = state
+  return _UnsortedBracket(
+      lo=lo,
+      hi=hi,
+      cnt_lo=cnt_lo,
+      cnt_gt=cnt_gt,
+      take_all=take_all,
+      exact=jnp.logical_not(take_all) & (lo == hi),
+  )
+
+
+def _unsorted_mark_bitmaps(
+    load_tile,
+    n_blocks: jax.Array | int,
+    tiles_per_block: int,
+    bracket: _UnsortedBracket,
+    def_ref: Any,
+    inb_ref: Any,
+    tie_ref: Any,
+) -> tuple[list[jax.Array], jax.Array]:
+  """Step 2 of `select_topk_unsorted`: one marking pass over the keys.
+
+  Sets the bits of the keys above the bracket in `def_ref` and of the keys
+  inside it in `inb_ref`, clears `tie_ref`, and keeps each lane's first
+  `_UNSORTED_BUCKETS` in-bracket keys in slots.
+
+  Args:
+    load_tile: `(block, tile) -> (rows, 128)` int32 order keys.
+    n_blocks: Number of key blocks to scan (may be dynamic); `>= 1`.
+    tiles_per_block: Static number of key tiles per block.
+    bracket: The narrowed bracket.
+    def_ref: `[num_words, rows, 128]` int32 VMEM scratch.
+    inb_ref: `[num_words, rows, 128]` int32 VMEM scratch.
+    tie_ref: `[num_words, rows, 128]` int32 VMEM scratch.
+
+  Returns:
+    `(slots, slot_cnt)`: the `_UNSORTED_BUCKETS` slots (slot 0 holds the
+    newest key) and each lane's number of in-bracket keys.
+  """
+  bpw = _unsorted_bits_per_word(tiles_per_block)
+  words_per_block = tiles_per_block // bpw
+  num_words = def_ref.shape[0]
+  nb_d = _UNSORTED_BUCKETS
+  shape = tuple(def_ref.shape[1:])
+  zero = jnp.zeros(shape, jnp.int32)
+  # Keys above `gt_thr` are selected; keys in `[lo, gt_thr]` are candidates.
+  gt_thr = jnp.where(
+      bracket.take_all, jnp.int32(EMPTY_ORD_SENTINEL), bracket.hi
+  )
+  lo = jnp.where(bracket.take_all, jnp.int32(MIN_VALID_ORD), bracket.lo)
+  empty = jnp.full(shape, EMPTY_ORD_SENTINEL, jnp.int32)
+
+  def _mark(b, carry):
+    slots, slot_cnt = list(carry[0]), carry[1]
+    for wb in range(words_per_block):
+      w_def, w_inb = zero, zero
+      for j in range(bpw):
+        x = load_tile(b, wb * bpw + j)
+        bit = jnp.int32(1 << j) if j < 31 else jnp.int32(EMPTY_ORD_SENTINEL)
+        gt = x > gt_thr
+        inb = (x >= lo) & jnp.logical_not(gt)
+        w_def = lax.bitwise_or(w_def, jnp.where(gt, bit, 0))
+        w_inb = lax.bitwise_or(w_inb, jnp.where(inb, bit, 0))
+        push = inb & (slot_cnt < nb_d)
+        for r in range(nb_d - 1, 0, -1):
+          slots[r] = jnp.where(push, slots[r - 1], slots[r])
+        slots[0] = jnp.where(push, x, slots[0])
+        slot_cnt = slot_cnt + jnp.where(inb, 1, 0)
+      word = b * words_per_block + wb
+      def_ref[word] = w_def
+      inb_ref[word] = w_inb
+    return tuple(slots), slot_cnt
+
+  # Words past the scanned blocks stay empty.
+  def _clear(w, _):
+    def_ref[w] = zero
+    inb_ref[w] = zero
+    tie_ref[w] = zero
+    return None
+
+  _short_loop(num_words, _clear, None)
+  slots, slot_cnt = lax.fori_loop(
+      0, n_blocks, _mark, ((empty,) * nb_d, zero)
+  )
+  return list(slots), slot_cnt
+
+
+def _unsorted_resolve_ties(
+    tiles_per_block: int,
+    bracket: _UnsortedBracket,
+    slots: Sequence[jax.Array],
+    slot_cnt: jax.Array,
+    def_ref: Any,
+    inb_ref: Any,
+    tie_ref: Any,
+    *,
+    k: int,
+) -> None:
+  """Step 3 of `select_topk_unsorted`: completes the selection in `def_ref`.
+
+  Finds the exact `k`-th key `tau` (from the slots, or the bracket if it is a
+  single key), splits the in-bracket bits into `> tau` (into `def_ref`) and
+  ties (into `tie_ref`), admits the lowest-index ties still needed, and merges
+  them into `def_ref`. Works on the bitmaps and slots alone.
+
+  Args:
+    tiles_per_block: Static number of key tiles per block.
+    bracket: The narrowed bracket.
+    slots: The in-bracket key slots from `_unsorted_mark_bitmaps`.
+    slot_cnt: Each lane's number of in-bracket keys.
+    def_ref: `[num_words, rows, 128]` int32 VMEM scratch.
+    inb_ref: `[num_words, rows, 128]` int32 VMEM scratch.
+    tie_ref: `[num_words, rows, 128]` int32 VMEM scratch.
+    k: Number of entries to keep per row.
+  """
+  bpw = _unsorted_bits_per_word(tiles_per_block)
+  num_words = def_ref.shape[0]
+  nb_d = _UNSORTED_BUCKETS
+  shape = tuple(def_ref.shape[1:])
+  zero = jnp.zeros(shape, jnp.int32)
+  empty = jnp.full(shape, EMPTY_ORD_SENTINEL, jnp.int32)
+  take_all, exact = bracket.take_all, bracket.exact
+  lo_u, hi_u = _as_u(bracket.lo), _as_u(bracket.hi)
+  # Rows that rely on the slots (neither take-all nor a single key); by the
+  # bracket's stopping rule no lane of theirs has more keys than slots.
+  slot_rows = jnp.logical_not(take_all | exact)
+
+  # ---- 3a. Exact k-th key of the slot rows from their slots. ----
+  need = k - bracket.cnt_gt
+
+  def _search(lh):
+    blo, bhi = lh
+    active = blo != bhi
+    # Snap the bracket to the smallest and largest slot keys inside it, so
+    # that the probes only split the candidates' own range.
+    lo_s, hi_s = _as_signed(blo), _as_signed(bhi)
+    mn = jnp.full(shape, _INT32_MAX, jnp.int32)
+    mx = empty
+    for sl in slots:
+      inside = (sl >= lo_s) & (sl <= hi_s)
+      mn = jnp.minimum(mn, jnp.where(inside, sl, _INT32_MAX))
+      mx = jnp.maximum(mx, jnp.where(inside, sl, EMPTY_ORD_SENTINEL))
+    blo = jnp.where(active, _as_u(_row_reduce(mn, jnp.min)), blo)
+    bhi = jnp.where(active, _as_u(_row_reduce(mx, jnp.max)), bhi)
+    probes = _bracket_probes(blo, bhi, _SLOT_PROBES)
+    counts = []
+    for p in probes:
+      acc = zero
+      for sl in slots:
+        acc = acc + jnp.where(sl >= _as_signed(p), 1, 0)
+      counts.append(_row_sum(acc))
+    active = blo != bhi
+    for p, c in zip(probes, counts):
+      blo = jnp.where(active & (c >= need), p, blo)
+    for p, c in zip(probes[::-1], counts[::-1]):
+      bhi = jnp.where(active & (c < need), p - 1, bhi)
+    return blo, bhi
+
+  tau_u, _ = lax.while_loop(
+      lambda lh: jnp.any(lh[0] != lh[1]),
+      _search,
+      (lo_u, jnp.where(slot_rows, hi_u, lo_u)),
+  )
+  tau = jnp.where(exact, _as_signed(lo_u), _as_signed(tau_u))
+  gt_slots = _row_sum(
+      functools.reduce(
+          operator.add, [jnp.where(s > tau, 1, 0) for s in slots]
+      )
+  )
+  eq_slots = _row_sum(
+      functools.reduce(
+          operator.add, [jnp.where(s == tau, 1, 0) for s in slots]
+      )
+  )
+  # Ties at `tau` still to admit, and how many there are.
+  rem = jnp.where(exact, k - bracket.cnt_gt, need - gt_slots)
+  num_ties = jnp.where(exact, bracket.cnt_lo - bracket.cnt_gt, eq_slots)
+  limited = jnp.logical_not(take_all) & (rem < num_ties)
+
+  # ---- 3b. Split the slot rows' bracket bits into `> tau` and ties. ----
+  # The `r`-th oldest bracket key of a lane is slot `slot_cnt - 1 - r`, and
+  # its bit is the lane's `r`-th lowest bracket bit.
+  def _split(r, _):
+    first, word = _first_nonzero_word(
+        lambda w: inb_ref[w], num_words, shape
+    )
+    has = slot_rows & (word != 0)
+    lowbit = lax.bitwise_and(word, -word)
+    pick = slot_cnt - 1 - r
+    val = empty
+    for s_i, s in enumerate(slots):
+      val = jnp.where(pick == s_i, s, val)
+    keep_gt = has & (val > tau)
+    keep_tie = has & (val == tau)
+
+    def _move_bit(w, _):
+      here = first == w
+      v = inb_ref[w]
+      inb_ref[w] = jnp.where(has & here, lax.bitwise_xor(v, lowbit), v)
+      def_ref[w] = lax.bitwise_or(
+          def_ref[w], jnp.where(keep_gt & here, lowbit, 0)
+      )
+      tie_ref[w] = lax.bitwise_or(
+          tie_ref[w], jnp.where(keep_tie & here, lowbit, 0)
+      )
+      return None
+
+    _short_loop(num_words, _move_bit, None)
+    return None
+
+  # Skipped when every row is take-all or exact (common with many ties).
+  lax.cond(
+      jnp.any(slot_rows),
+      lambda: _short_loop(nb_d, _split, None),
+      lambda: None,
+  )
+
+  # Exact rows: every in-bracket key is a tie.
+  def _copy_ties(w, _):
+    tie_ref[w] = jnp.where(exact, inb_ref[w], tie_ref[w])
+    return None
+
+  _short_loop(num_words, _copy_ties, None)
+
+  # ---- 3c. Admit the lowest-index `rem` ties of the limited rows. ----
+  def _limit():
+    # Word holding the `rem`-th tie (index order is word, bit, lane).
+    def _find_word(w, carry):
+      cum, cw, before = carry
+      c = _row_sum(lax.population_count(tie_ref[w]))
+      hit = (cw == num_words) & (cum + c >= rem)
+      return (
+          cum + c,
+          jnp.where(hit, w, cw),
+          jnp.where(hit, cum, before),
+      )
+
+    _, cw, before = _short_loop(
+        num_words,
+        _find_word,
+        (zero, jnp.full(shape, num_words, jnp.int32), zero),
+    )
+    cword = _short_loop(
+        num_words,
+        lambda w, cword: jnp.where(cw == w, tie_ref[w], cword),
+        zero,
+    )
+    left = rem - before
+    # Bit of `cword` holding the `left`-th tie: the highest `cbit` with fewer
+    # than `left` ties below it, by binary search (`bpw` is a power of 2).
+    cbit = zero
+    left_at = left
+    step = bpw // 2
+    while step:
+      cand = cbit + step
+      mask = lax.shift_left(jnp.int32(1), cand) - 1
+      c = _row_sum(lax.population_count(lax.bitwise_and(cword, mask)))
+      fewer = c < left
+      cbit = jnp.where(fewer, cand, cbit)
+      left_at = jnp.where(fewer, left - c, left_at)
+      step //= 2
+    plane = lax.bitwise_and(lax.shift_right_logical(cword, cbit), 1)
+    keep_lane = (plane != 0) & (
+        _lane_exclusive_prefix(plane) < left_at
+    )
+    below = lax.shift_left(jnp.int32(1), cbit) - 1
+
+    def _keep(w, _):
+      v = tie_ref[w]
+      part = lax.bitwise_or(
+          lax.bitwise_and(v, below),
+          jnp.where(keep_lane, lax.shift_left(jnp.int32(1), cbit), 0),
+      )
+      kept = jnp.where(cw > w, v, jnp.where(cw == w, part, 0))
+      tie_ref[w] = jnp.where(limited, kept, v)
+      return None
+
+    _short_loop(num_words, _keep, None)
+
+  lax.cond(jnp.any(limited), _limit, lambda: None)
+
+  def _merge(w, _):
+    def_ref[w] = lax.bitwise_or(def_ref[w], tie_ref[w])
+    return None
+
+  _short_loop(num_words, _merge, None)
+
+
+def _unsorted_emit_indices(
+    tiles_per_block: int,
+    def_ref: Any,
+    emit_ref: Any,
+    *,
+    num_blocks: int,
+    write_out: Callable[[tuple[jax.Array, ...]], None],
+) -> None:
+  """Step 4 of `select_topk_unsorted`: emits the indices set in `def_ref`.
+
+  Each lane's selected indices (in tile order) come out back to back, lanes
+  in order, followed by `-1` padding.
+
+  Args:
+    tiles_per_block: Static number of key tiles per block.
+    def_ref: `[num_words, rows, 128]` int32 VMEM selection bitmaps.
+    emit_ref: `[unsorted_emit_rounds(...), rows, 128]` int32 VMEM scratch.
+    num_blocks: Number of `(rows, 128)` output blocks (`128 * num_blocks >=
+      k`).
+    write_out: Receives `num_blocks` block-major index blocks (`-1` padded).
+  """
+  bpw = _unsorted_bits_per_word(tiles_per_block)
+  num_words = def_ref.shape[0]
+  shape = tuple(def_ref.shape[1:])
+  lanes = lax.broadcasted_iota(jnp.int32, shape, 1)
+  zero = jnp.zeros(shape, jnp.int32)
+
+  def _count(w, acc):
+    return acc + lax.population_count(def_ref[w])
+
+  lane_cnt = _short_loop(num_words, _count, zero)
+  start = _lane_exclusive_prefix(lane_cnt)
+  total = _row_sum(lane_cnt)
+  num_rounds = jnp.max(lane_cnt)
+
+  # Output position `p` takes round `p - start[l]` of the last lane `l` with
+  # `start[l] <= p`.
+  src_lane, rank = [], []
+  for q in range(num_blocks):
+    pos = q * 128 + lanes
+    lane_of = zero
+    step = 64
+    while step:
+      cand = lane_of + step
+      after = _gather_lanes_rows(start, cand) <= pos
+      lane_of = jnp.where(after, cand, lane_of)
+      step //= 2
+    src_lane.append(lane_of)
+    rank.append(pos - _gather_lanes_rows(start, lane_of))
+
+  # Round `r` holds each lane's `r`-th selected index (in tile order); the
+  # rounds go through `emit_ref` in chunks of its size.
+  chunk = emit_ref.shape[0]
+  in_registers = num_words * (shape[0] // 8) <= _EMIT_REGISTER_VREGS
+
+  def _extract(row, words):
+    first = jnp.full(shape, num_words, jnp.int32)
+    word = zero
+    for w in range(num_words - 1, -1, -1):
+      nz = words[w] != 0
+      first = jnp.where(nz, w, first)
+      word = jnp.where(nz, words[w], word)
+    lowbit = lax.bitwise_and(word, -word)
+    emit_ref[row] = (first * bpw + _lowest_bit_index(lowbit)) * 128 + lanes
+    return tuple(
+        lax.bitwise_xor(v, jnp.where(first == w, lowbit, 0))
+        for w, v in enumerate(words)
+    )
+
+  def _extract_round(row, words):
+    if in_registers:
+      return _extract(row, words)
+    # One word at a time: find the lowest set bit, then clear it.
+    first, word = _first_nonzero_word(
+        lambda w: def_ref[w], num_words, shape
+    )
+    lowbit = lax.bitwise_and(word, -word)
+    emit_ref[row] = (first * bpw + _lowest_bit_index(lowbit)) * 128 + lanes
+
+    def _clear_bit(w, _):
+      v = def_ref[w]
+      def_ref[w] = lax.bitwise_xor(v, jnp.where(first == w, lowbit, 0))
+      return None
+
+    _short_loop(num_words, _clear_bit, None)
+    return words
+
+  def _emit_chunk(c, carry):
+    words, out = carry
+    base = c * chunk
+    n_r = jnp.minimum(num_rounds - base, chunk)
+    words = lax.fori_loop(0, n_r, _extract_round, words)
+
+    def _pick(r, out):
+      row = emit_ref[r]
+      return tuple(
+          jnp.where(rk == base + r, _gather_lanes_rows(row, sl), o)
+          for o, rk, sl in zip(out, rank, src_lane)
+      )
+
+    return words, lax.fori_loop(0, n_r, _pick, out)
+
+  words0 = (
+      tuple(def_ref[w] for w in range(num_words)) if in_registers else ()
+  )
+  _, out = lax.fori_loop(
+      0,
+      (num_rounds + (chunk - 1)) // chunk,
+      _emit_chunk,
+      (words0, (jnp.full(shape, -1, jnp.int32),) * num_blocks),
+  )
+  write_out(
+      tuple(
+          jnp.where(q * 128 + lanes < total, o, -1) for q, o in enumerate(out)
+      )
+  )
+
+
+def select_topk_unsorted(
+    load_tile,
+    n_blocks: jax.Array | int,
+    tiles_per_block: int,
+    def_ref: Any,
+    inb_ref: Any,
+    tie_ref: Any,
+    emit_ref: Any,
+    *,
+    k: int,
+    num_blocks: int,
+    write_out: Callable[[tuple[jax.Array, ...]], None],
+) -> None:
+  """Exact per-row Top-K of VMEM-resident keys, in no particular order.
+
+  Selects the same `min(k, num_valid)` indices as `jax.lax.top_k` (ties at the
+  `k`-th key admitted by ascending index) without sorting:
+
+  1. A few counting passes narrow a per-row key bracket `[lo, hi]` with
+     `count(key >= lo) >= k > count(key > hi)` until it is a single key or
+     no lane holds more than `_UNSORTED_BUCKETS` keys inside it. The probes
+     are placed by a sorted sample of the keys.
+  2. One pass records per-lane bitmaps of the keys above and inside the
+     bracket, and the in-bracket keys in `_UNSORTED_BUCKETS` per-lane slots.
+  3. The exact `k`-th key and the index bound of the admitted ties are found
+     on the bitmaps and slots alone.
+  4. The selected indices are emitted from the bitmaps: each lane's indices
+     (in tile order) back to back, lanes in order.
+
+  Index `i` of key tile `(block, tile)` and lane `lane` is
+  `(block * tiles_per_block + tile) * 128 + lane`. Rows are independent; a
+  multiple of 8 rows (several query groups) hides the latency of the
+  cross-lane steps.
+
+  Args:
+    load_tile: `(block, tile) -> (rows, 128)` int32 order keys.
+    n_blocks: Number of key blocks to scan (may be dynamic); must be `>= 1`.
+    tiles_per_block: Static number of key tiles per block.
+    def_ref: `[num_words, rows, 128]` int32 VMEM scratch.
+    inb_ref: `[num_words, rows, 128]` int32 VMEM scratch.
+    tie_ref: `[num_words, rows, 128]` int32 VMEM scratch.
+    emit_ref: `[unsorted_emit_rounds(...), rows, 128]` int32 VMEM scratch.
+    k: Number of entries to keep per row.
+    num_blocks: Number of `(rows, 128)` output blocks (`128 * num_blocks >=
+      k`).
+    write_out: Receives `num_blocks` block-major index blocks (`-1` padded).
+  """
+  bracket = _unsorted_narrow_bracket(
+      load_tile,
+      n_blocks,
+      tiles_per_block,
+      def_ref.shape[0],
+      tuple(def_ref.shape[1:]),
+      k=k,
+  )
+  slots, slot_cnt = _unsorted_mark_bitmaps(
+      load_tile, n_blocks, tiles_per_block, bracket, def_ref, inb_ref, tie_ref
+  )
+  _unsorted_resolve_ties(
+      tiles_per_block,
+      bracket,
+      slots,
+      slot_cnt,
+      def_ref,
+      inb_ref,
+      tie_ref,
+      k=k,
+  )
+  _unsorted_emit_indices(
+      tiles_per_block,
+      def_ref,
+      emit_ref,
+      num_blocks=num_blocks,
+      write_out=write_out,
+  )
 
 
 # --------------------------------------------------------------------------- #

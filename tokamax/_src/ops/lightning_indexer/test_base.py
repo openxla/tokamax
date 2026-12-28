@@ -499,3 +499,56 @@ class LightningIndexerTestBase(parameterized.TestCase):
     np.testing.assert_array_equal(
         actual_bits[first : first + 3], BITS_NEG_INF
     )
+
+  @parameterized.product(
+      relu_ties=(False, True),
+      mode=("decode", "prefill"),
+      return_scores=(False, True),
+  )
+  def test_unsorted_matches_sorted(self, relu_ties, mode, return_scores):
+    if mode == "decode":
+      q_lens = [1] * 16
+      seq_lens = [8192, 100, 2047, 2048, 4000, 6000, 8191, 300] * 2
+    else:
+      q_lens, seq_lens = [64, 64], [8192, 1800]
+    inputs = make_test_inputs(
+        q_lens,
+        seq_lens,
+        page_size=256,
+        pages_per_seq=8,
+        seed=17,
+        cache_dtype=jnp.bfloat16,
+        q_dtype=jnp.bfloat16,
+        uniform_weights=True,
+        relu_ties=relu_ties,
+    )
+    kwargs: dict[str, Any] = dict(
+        **inputs,
+        k=512,
+        compression_ratio=4,
+        return_scores=return_scores,
+    )
+    unsorted = self._topk_fn(**kwargs, sorted=False)
+    expected = self._ref_fn(**kwargs)
+    if return_scores:
+      (u_idx, u_bits), (e_idx, e_bits) = unsorted, expected
+    else:
+      (u_idx, u_bits), (e_idx, e_bits) = (unsorted, None), (expected, None)
+    u_idx, e_idx = np.asarray(u_idx), np.asarray(e_idx)
+    np.testing.assert_array_equal(
+        np.sort(u_idx, axis=-1), np.sort(e_idx, axis=-1)
+    )
+    n = np.sum(u_idx >= 0, axis=-1)
+    for row in range(u_idx.shape[0]):
+      self.assertTrue(np.all(u_idx[row, : n[row]] >= 0))
+      self.assertTrue(np.all(u_idx[row, n[row] :] == -1))
+    if return_scores:
+      u_scores = np.asarray(u_bits).view(np.float32)
+      e_scores = np.asarray(e_bits).view(np.float32)
+      for row in range(u_idx.shape[0]):
+        want = dict(zip(e_idx[row].tolist(), e_scores[row].tolist()))
+        for i, sc in zip(u_idx[row].tolist(), u_scores[row].tolist()):
+          if i >= 0:
+            np.testing.assert_allclose(sc, want[i], rtol=1e-5, atol=1e-6)
+          else:
+            self.assertEqual(sc, -np.inf)

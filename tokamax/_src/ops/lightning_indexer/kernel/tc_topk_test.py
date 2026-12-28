@@ -18,6 +18,8 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.lightning_indexer.kernel import metadata
@@ -453,6 +455,149 @@ class TcTopKTest(parameterized.TestCase):
         want = set(np.argsort(-scores[t], kind="stable")[:k].tolist())
         self.assertEqual(set(reassembled), want)
 
+
+def _unsorted_keys(mode, num_tiles, seed, rows=8):
+  """`[num_tiles, rows, 128]` int32 order keys for `select_topk_unsorted`."""
+  rng = np.random.default_rng(seed)
+  shape = (num_tiles, rows, 128)
+  if mode == "random":
+    scores = rng.standard_normal(shape).astype(np.float32)
+  elif mode == "ties":
+    scores = rng.integers(0, 4, shape).astype(np.float32)
+  elif mode == "zero":
+    scores = np.zeros(shape, np.float32)
+  elif mode == "sparse":
+    # Mostly exact zeros (ReLU), so the k-th key is usually 0.
+    scores = np.where(
+        rng.random(shape) < 0.99, 0.0, rng.random(shape) + 0.5
+    ).astype(np.float32)
+  elif mode == "lane_skew":
+    # The largest keys all sit in two lanes.
+    scores = rng.random(shape).astype(np.float32)
+    scores[:, :, 5] += 10 + rng.random((num_tiles, rows))
+    scores[:, :, 77] += 10 + rng.random((num_tiles, rows))
+  else:
+    raise ValueError(mode)
+  ords = np.asarray(
+      tc_topk.f32_to_ord_i32(jnp.asarray(scores), jnp.ones(shape, jnp.bool_))
+  )
+  return ords
+
+
+def _run_unsorted(keys, n_blocks, tiles_per_block, max_blocks, k):
+  """Runs `select_topk_unsorted` on `keys.shape[1]` rows in a Pallas kernel."""
+  rows = keys.shape[1]
+  _, num_blocks = tc_topk.topk_capacity(k)
+  words = tc_topk.unsorted_bitmap_words(tiles_per_block, max_blocks)
+  rounds = tc_topk.unsorted_emit_rounds(tiles_per_block, max_blocks, k)
+
+  def kernel(nb_ref, keys_ref, out_ref, def_ref, inb_ref, tie_ref, emit_ref):
+    def _write(blocks):
+      for r, blk in enumerate(blocks):
+        out_ref[r] = blk
+
+    tc_topk.select_topk_unsorted(
+        lambda b, t: keys_ref[b * tiles_per_block + t],
+        nb_ref[0],
+        tiles_per_block,
+        def_ref,
+        inb_ref,
+        tie_ref,
+        emit_ref,
+        k=k,
+        num_blocks=num_blocks,
+        write_out=_write,
+    )
+
+  smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+  vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+  out = pl.pallas_call(
+      kernel,
+      in_specs=[smem, vmem],
+      out_specs=vmem,
+      out_shape=jax.ShapeDtypeStruct((num_blocks, rows, 128), jnp.int32),
+      scratch_shapes=[pltpu.VMEM((words, rows, 128), jnp.int32)] * 3
+      + [pltpu.VMEM((rounds, rows, 128), jnp.int32)],
+  )(jnp.asarray([n_blocks], jnp.int32), jnp.asarray(keys))
+  # `[rows, num_blocks * 128]`: row `r` holds position `q * 128 + lane`.
+  return np.asarray(out).transpose(1, 0, 2).reshape(rows, -1)[:, :k]
+
+
+class UnsortedSelectTest(parameterized.TestCase):
+  """`select_topk_unsorted`: exact Top-K sets without sorting."""
+
+  def setUp(self):
+    super().setUp()
+    if jax.default_backend() != "tpu":
+      self.skipTest("TensorCore Pallas kernels require TPU backend.")
+
+  @parameterized.product(
+      mode=("random", "ties", "zero", "sparse", "lane_skew"),
+      shape=((2, 128, 2), (16, 16, 16), (8, 4, 8), (4, 16, 3), (20, 16, 20)),
+      k=(64, 300, 512),
+      valid=("all", "few", "none"),
+  )
+  def test_matches_lax_top_k(self, mode, shape, k, valid):
+    max_blocks, tiles_per_block, n_blocks = shape
+    max_tiles = max_blocks * tiles_per_block
+    keys = _unsorted_keys(mode, max_tiles, seed=k + max_tiles)
+    n_tiles = n_blocks * tiles_per_block
+    # Row `r` keeps the first `lengths[r]` positions; the rest are empty.
+    lengths = np.array(
+        {
+            "all": [n_tiles * 128] * 8,
+            "few": [0, 1, 17, k - 1, k, k + 1, 200, n_tiles * 128 // 3],
+            "none": [0] * 8,
+        }[valid]
+    )
+    flat = keys.transpose(1, 0, 2).reshape(8, -1)  # [row, tile * 128 + lane]
+    pos = np.arange(flat.shape[1])[None, :]
+    flat = np.where(
+        pos < np.minimum(lengths, n_tiles * 128)[:, None],
+        flat,
+        tc_topk.EMPTY_ORD_SENTINEL,
+    )
+    keys = flat.reshape(8, max_tiles, 128).transpose(1, 0, 2)
+    got = _run_unsorted(keys, n_blocks, tiles_per_block, max_blocks, k)
+    for r in range(8):
+      row = flat[r, : n_tiles * 128].astype(np.int64)
+      valid_pos = np.flatnonzero(row > tc_topk.EMPTY_ORD_SENTINEL)
+      order = np.lexsort((valid_pos, -row[valid_pos]))[:k]
+      want = set(valid_pos[order].tolist())
+      n = len(want)
+      self.assertEqual(set(got[r, :n].tolist()), want, f"row {r}")
+      np.testing.assert_array_equal(got[r, n:], -1)
+
+  @parameterized.product(
+      mode=("random", "sparse", "lane_skew"),
+      # (20, 16, 20) has more bitmap words than are unrolled and emits from
+      # VMEM rather than registers.
+      shape=((2, 128, 2), (4, 16, 3), (20, 16, 20)),
+      rows=(16, 32),
+  )
+  def test_stacked_rows(self, mode, shape, rows):
+    # Several query groups stacked along the rows are selected independently.
+    k = 300
+    max_blocks, tiles_per_block, n_blocks = shape
+    max_tiles = max_blocks * tiles_per_block
+    keys = _unsorted_keys(mode, max_tiles, seed=rows + max_tiles, rows=rows)
+    n_tiles = n_blocks * tiles_per_block
+    lengths = (np.arange(rows) * 997) % (n_tiles * 128 + 1)
+    flat = keys.transpose(1, 0, 2).reshape(rows, -1)
+    pos = np.arange(flat.shape[1])[None, :]
+    flat = np.where(
+        pos < lengths[:, None], flat, tc_topk.EMPTY_ORD_SENTINEL
+    )
+    keys = flat.reshape(rows, max_tiles, 128).transpose(1, 0, 2)
+    got = _run_unsorted(keys, n_blocks, tiles_per_block, max_blocks, k)
+    for r in range(rows):
+      row = flat[r, : n_tiles * 128].astype(np.int64)
+      valid_pos = np.flatnonzero(row > tc_topk.EMPTY_ORD_SENTINEL)
+      order = np.lexsort((valid_pos, -row[valid_pos]))[:k]
+      want = set(valid_pos[order].tolist())
+      n = len(want)
+      self.assertEqual(set(got[r, :n].tolist()), want, f"row {r}")
+      np.testing.assert_array_equal(got[r, n:], -1)
 
 if __name__ == "__main__":
   absltest.main()

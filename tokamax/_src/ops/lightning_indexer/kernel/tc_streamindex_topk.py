@@ -61,6 +61,8 @@ _MAX_UNROLLED_INSERT_CHUNKS = 2
 # Multi-KV-block passes use `stream` when the total number of score tiles
 # across all KV blocks is at most this multiple of `num_blocks`.
 _STREAM_MAX_TOTAL_TILES_PER_TOPK_BLOCK = 12
+# Query groups selected together by `sorted=False` (overlaps their latency).
+_UNSORTED_GROUP_BATCH = 8
 
 
 def cdiv(a: int, b: int) -> int:
@@ -794,6 +796,8 @@ class _PassConfig:
   start_bound: SeqBound
   end_bound: SeqBound
   chunk_start: int | None
+  # Whether the Top-K of each row must come out in descending score order.
+  sorted: bool
   complete_blocks_only: bool = False
 
 
@@ -807,6 +811,66 @@ def _is_blocked_prefill_enabled(
       and bq_sz > 1
       and math.gcd(bq_sz, 32) % q_sublane_tiling == 0
   )
+
+
+def _use_unsorted_select(
+    *,
+    sorted_flag: bool,
+    use_select: bool,
+    num_partitions: int,
+    need_scores: bool,
+) -> bool:
+  """Returns whether a pass runs the `sorted=False` bitmap selection.
+
+  `sorted=False` passes that return scores or partition rows across sublanes
+  keep the sorted `select` path, which is a valid unsorted result too.
+
+  Args:
+    sorted_flag: Whether the Top-K must come out in descending score order.
+    use_select: Whether the pass uses the VMEM-resident `select` Top-K.
+    num_partitions: Sublanes cooperating per query row.
+    need_scores: Whether the pass returns scores.
+  """
+  return (
+      not sorted_flag and use_select and num_partitions == 1 and not need_scores
+  )
+
+
+def _unsorted_group_batch(num_q_groups: int) -> int:
+  """Query groups selected together by the `sorted=False` selection."""
+  return math.gcd(num_q_groups, _UNSORTED_GROUP_BATCH)
+
+
+def _unsorted_scratch_shapes(
+    num_q_groups: int, m_part: int, num_kv_blocks: int, k: int
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+  """Returns the VMEM scratch shapes of the `sorted=False` selection.
+
+  Args:
+    num_q_groups: Query groups (of 8 rows) of the query block.
+    m_part: Key tiles per KV block and query row.
+    num_kv_blocks: Most KV blocks of a sequence.
+    k: Number of entries to keep per row.
+
+  Returns:
+    `(bitmap, emit)`: int32 shapes of each of the three bitmap buffers and of
+    the emission buffer.
+  """
+  rows = 8 * _unsorted_group_batch(num_q_groups)
+  return (
+      (tc_topk.unsorted_bitmap_words(m_part, num_kv_blocks), rows, 128),
+      (tc_topk.unsorted_emit_rounds(m_part, num_kv_blocks, k), rows, 128),
+  )
+
+
+def _unsorted_scratch_bytes(
+    num_q_groups: int, m_part: int, num_kv_blocks: int, k: int
+) -> int:
+  """VMEM bytes of the `sorted=False` selection's scratch buffers."""
+  bitmap, emit = _unsorted_scratch_shapes(
+      num_q_groups, m_part, num_kv_blocks, k
+  )
+  return (3 * math.prod(bitmap) + math.prod(emit)) * 4
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1021,7 +1085,20 @@ def _tc_kernel_body(
   num_kv_blocks = cdiv(pages_per_seq, bkv_p)
   select_idx_bits = max(1, (num_positions - 1).bit_length())
   m_part = num_sublanes_bkv // num_partitions
-  use_two_level = use_select and m_part >= 4 and num_kv_blocks >= 4 * num_blocks
+  # `sorted=False` selects with bitmaps instead of sorting (one query row per
+  # sublane, indices only); the selected set is the same.
+  use_unsorted = _use_unsorted_select(
+      sorted_flag=cfg.sorted,
+      use_select=use_select,
+      num_partitions=num_partitions,
+      need_scores=need_scores,
+  )
+  use_two_level = (
+      use_select
+      and not use_unsorted
+      and m_part >= 4
+      and num_kv_blocks >= 4 * num_blocks
+  )
   subbatch_w = math.gcd(m_part, min(num_blocks, 4))
   num_subbatches = m_part // subbatch_w
   num_direct_chunks = cdiv(m_part, num_blocks)
@@ -1358,6 +1435,13 @@ def _tc_kernel_body(
   )
   ev_vmem = pltpu.VMEM((num_q_groups, m_part, 8, 128), jnp.int32)
   cells_vmem = pltpu.VMEM((num_q_groups, num_kv_blocks, 8, 128), jnp.int32)
+  unsorted_groups = _unsorted_group_batch(num_q_groups)
+  # Accounted for by `_unsorted_scratch_bytes` when the pass is planned.
+  bitmap_shape, emit_shape = _unsorted_scratch_shapes(
+      num_q_groups, m_part, num_kv_blocks, k
+  )
+  bitmap_vmem = pltpu.VMEM(bitmap_shape, jnp.int32)
+  emit_vmem = pltpu.VMEM(emit_shape, jnp.int32)
 
   q_hm_spec = None
   wb_spec = None
@@ -1375,11 +1459,13 @@ def _tc_kernel_body(
   keys_vmem = pltpu.VMEM(
       (num_q_groups, num_kv_blocks * m_part, 8, 128), jnp.int32
   )
+  # The unsorted selection writes its output directly (no running Top-K).
+  use_top_vmem = (use_select and not use_unsorted) or use_stream
   scratch_spec = dict(
       eff_len=vec_vmem,
       scores=None if use_select else scores_vmem,
-      top_o=topk_vmem if (use_select or use_stream) else None,
-      top_i=topk_vmem if (use_select or use_stream) else None,
+      top_o=topk_vmem if use_top_vmem else None,
+      top_i=topk_vmem if use_top_vmem else None,
       cand_o=topk_vmem if use_stream else None,
       cand_i=topk_vmem if use_stream else None,
       tau=vec_vmem if use_stream else None,
@@ -1390,6 +1476,10 @@ def _tc_kernel_body(
       keys=keys_vmem if use_select else None,
       cell_max=cells_vmem if use_two_level else None,
       cell_arg=cells_vmem if use_two_level else None,
+      bm_def=bitmap_vmem if use_unsorted else None,
+      bm_inb=bitmap_vmem if use_unsorted else None,
+      bm_tie=bitmap_vmem if use_unsorted else None,
+      bm_emit=emit_vmem if use_unsorted else None,
       q_hm=q_hm_spec,
       wb=wb_spec,
   )
@@ -1409,6 +1499,10 @@ def _tc_kernel_body(
     keys_ref = scratch["keys"]
     cell_max_ref = scratch["cell_max"]
     cell_arg_ref = scratch["cell_arg"]
+    bm_def_ref = scratch["bm_def"]
+    bm_inb_ref = scratch["bm_inb"]
+    bm_tie_ref = scratch["bm_tie"]
+    bm_emit_ref = scratch["bm_emit"]
     q_hm_ref = scratch["q_hm"]
     wb_ref = scratch["wb"]
 
@@ -1959,6 +2053,57 @@ def _tc_kernel_body(
       def _idx_tile(b, t):
         return b * bkv_sz + t * 128 + _part_col_offset()
 
+      def _unsorted_groups(gb, _):
+        # `unsorted_groups` query groups at once, stacked along the rows.
+        g0 = gb * unsorted_groups
+
+        def _load_rows(b, t):
+          return jnp.concatenate(
+              [
+                  keys_ref[g0 + j, b * m_part + t]
+                  for j in range(unsorted_groups)
+              ],
+              axis=0,
+          )
+
+        def _write_rows(blocks):
+          for j in range(unsorted_groups):
+
+            def _write(j=j):
+              _write_group_out(
+                  out_vmem,
+                  g0 + j,
+                  None,
+                  tuple(blk[8 * j : 8 * (j + 1)] for blk in blocks),
+              )
+
+            active = g0 + j < n_act
+            if j == 0 or (isinstance(active, bool) and active):
+              _write()
+            elif not isinstance(active, bool):
+              pl.when(active)(_write)
+
+        tc_topk.select_topk_unsorted(
+            _load_rows,
+            n_kv_blocks,
+            m_part,
+            bm_def_ref,
+            bm_inb_ref,
+            bm_tie_ref,
+            bm_emit_ref,
+            k=k,
+            num_blocks=num_blocks,
+            write_out=_write_rows,
+        )
+        return None
+
+      if use_unsorted:
+        _fori(
+            (n_act + (unsorted_groups - 1)) // unsorted_groups,
+            _unsorted_groups,
+        )
+        return
+
       def _finalize_group(g, _):
         def _load_tile(b, t):
           return keys_ref[g, b * m_part + t]
@@ -2279,6 +2424,7 @@ def tc_kernel(
         "uniform_q_len",
         "topk_impl",
         "complete_blocks_only",
+        "sorted",
     ),
 )
 def tc_streamindex_topk(
@@ -2307,6 +2453,7 @@ def tc_streamindex_topk(
     uniform_q_len: int | None = None,
     topk_impl: str = TOPK_IMPL_AUTO,
     complete_blocks_only: bool = False,
+    sorted: bool = True,  # pylint: disable=redefined-builtin
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
   """Fused TensorCore StreamIndex Top-K retrieval (no SparseCore needed).
 
@@ -2362,6 +2509,10 @@ def tc_streamindex_topk(
     complete_blocks_only: Whether a query token at position `pos` only sees
       completed blocks, `[0, (pos + 1) // compression_ratio)`, instead of
       `[0, pos // compression_ratio]` (see `visible_positions`).
+    sorted: Whether each row's Top-K comes out in descending score order (ties
+      by ascending index). With False, the same set of indices comes out in an
+      unspecified order, still followed by the `-1` padding, which lets the
+      kernel skip sorting.
 
   Returns:
     `int32[num_tokens, k]` top-k indices in this rank's local compressed
@@ -2464,6 +2615,32 @@ def tc_streamindex_topk(
     """VMEM bytes of one query group's resident `select` keys."""
     return cdiv(pages_per_seq, bkv_p) * page_size * bkv_p * 8 * 4
 
+  def _num_partitions(bq_sz, bkv_p, seq_batch_size):
+    """Sublanes cooperating per query row (as in `_tc_kernel_body`)."""
+    if _is_blocked_prefill_enabled(bq_sz, q.dtype, seq_batch_size):
+      return 1
+    return tc_topk.sublane_partition_count(
+        seq_batch_size * bq_sz, page_size * bkv_p
+    )
+
+  def _select_bytes(bq_sz, bkv_p, seq_batch_size):
+    """VMEM bytes of a `select` pass: resident keys (+ unsorted scratch)."""
+    num_q_groups = cdiv(seq_batch_size * bq_sz, 8)
+    key_bytes = num_q_groups * _select_group_bytes(bkv_p)
+    num_partitions = _num_partitions(bq_sz, bkv_p, seq_batch_size)
+    if not _use_unsorted_select(
+        sorted_flag=sorted,
+        use_select=True,
+        num_partitions=num_partitions,
+        need_scores=return_scores,
+    ):
+      return key_bytes
+    # `select` runs the unsorted selection (`use_unsorted` in the kernel).
+    m_part = page_size * bkv_p // 128 // num_partitions
+    return key_bytes + _unsorted_scratch_bytes(
+        num_q_groups, m_part, cdiv(pages_per_seq, bkv_p), k
+    )
+
   def _select_bq_sz(num_queries_per_block, bkv_p, static_q_len, chunk_len):
     bq_sz = (
         min(num_queries_per_block, static_q_len)
@@ -2479,21 +2656,41 @@ def tc_streamindex_topk(
       max_groups = select_budget // _select_group_bytes(bkv_p)
       if 1 <= max_groups < cdiv(bq_sz, 8):
         bq_sz = min(bq_sz, 1 << ((8 * max_groups).bit_length() - 1))
+    if (
+        topk_impl != TOPK_IMPL_STREAM
+        and not sorted
+        and not return_scores
+        and bq_sz > 8
+    ):
+      # The unsorted selection (also used for a single KV block) keeps its
+      # bitmaps next to the keys: halve the query block until both fit, if
+      # they ever do. (`bq_sz > 8` implies `seq_batch_size == 1`.)
+      fit_sz = bq_sz
+      while fit_sz > 8 and _select_bytes(fit_sz, bkv_p, 1) > select_budget:
+        fit_sz = max(8, 1 << ((fit_sz - 1).bit_length() - 1))
+      if _select_bytes(fit_sz, bkv_p, 1) <= select_budget:
+        bq_sz = fit_sz
     return bq_sz
 
   def _pass_topk_impl(bq_sz, bkv_p, seq_batch_size):
     """Resolves `topk_impl` for one fused pass."""
     if topk_impl != TOPK_IMPL_AUTO:
       return topk_impl
+    bkv_sz = page_size * bkv_p
+    num_partitions = _num_partitions(bq_sz, bkv_p, seq_batch_size)
+    select_fits = (
+        _select_bytes(bq_sz, bkv_p, seq_batch_size) <= select_budget
+    )
+    if select_fits and _use_unsorted_select(
+        sorted_flag=sorted,
+        use_select=True,
+        num_partitions=num_partitions,
+        need_scores=return_scores,
+    ):
+      # The unsorted bitmap selection beats sorting on every block shape.
+      return TOPK_IMPL_SELECT
     if pages_per_seq <= bkv_p:
       return TOPK_IMPL_STREAM
-    bq_total = seq_batch_size * bq_sz
-    bkv_sz = page_size * bkv_p
-    num_partitions = (
-        1
-        if _is_blocked_prefill_enabled(bq_sz, q.dtype, seq_batch_size)
-        else tc_topk.sublane_partition_count(bq_total, bkv_sz)
-    )
     tiles_per_block = bkv_sz // 128 // num_partitions
     num_kv_blocks = cdiv(pages_per_seq, bkv_p)
     if (
@@ -2502,8 +2699,7 @@ def tc_streamindex_topk(
         or tiles_per_block < 4
     ):
       return TOPK_IMPL_STREAM
-    key_bytes = cdiv(bq_total, 8) * _select_group_bytes(bkv_p)
-    return TOPK_IMPL_SELECT if key_bytes <= select_budget else TOPK_IMPL_STREAM
+    return TOPK_IMPL_SELECT if select_fits else TOPK_IMPL_STREAM
 
   def _pass_config(
       *,
@@ -2531,7 +2727,13 @@ def tc_streamindex_topk(
     layout_tag = "" if kv_layout == KVLayout.HEAD_ALONG_SUBLANE else "-sal"
     name = f"{case.symbol}-bq_{bq_sz}-bkvp_{bkv_p}{layout_tag}"
     if pass_topk_impl == TOPK_IMPL_SELECT:
-      name += "-sel"
+      unsorted = _use_unsorted_select(
+          sorted_flag=sorted,
+          use_select=True,
+          num_partitions=_num_partitions(bq_sz, bkv_p, seq_batch_size),
+          need_scores=return_scores,
+      )
+      name += "-unsorted" if unsorted else "-sel"
     return name, _PassConfig(
         k=k,
         need_scores=return_scores,
@@ -2550,6 +2752,7 @@ def tc_streamindex_topk(
         end_bound=end_bound,
         chunk_start=chunk_token_start,
         complete_blocks_only=complete_blocks_only,
+        sorted=sorted,
     )
 
   def run_fused_passes(

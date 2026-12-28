@@ -397,6 +397,40 @@ class ApiTest(parameterized.TestCase):
         atol=1e-6,
     )
 
+  @parameterized.product(
+      kv_layout=(KVLayout.HEAD_ALONG_SUBLANE, KVLayout.SEQ_ALONG_LANE),
+      relu_ties=(False, True),
+  )
+  def test_unsorted_mosaic_matches_sorted_xla(self, kv_layout, relu_ties):
+    q_lens = [1] * 8 + [128, 4]
+    seq_lens = [8192, 100, 2047, 2048, 3000, 8191, 7, 900, 8192, 1000]
+    inputs = test_base.make_test_inputs(
+        q_lens,
+        seq_lens,
+        page_size=256,
+        pages_per_seq=8,
+        kv_layout=kv_layout,
+        seed=41,
+        cache_dtype=jnp.bfloat16,
+        q_dtype=jnp.bfloat16,
+        uniform_weights=True,
+        relu_ties=relu_ties,
+    )
+    kwargs: dict[str, Any] = dict(
+        **inputs,
+        k=512,
+        compression_ratio=4,
+        kv_layout=kv_layout,
+    )
+    got = np.asarray(
+        api.lightning_indexer(**kwargs, sorted=False, implementation="mosaic")
+    )
+    want = np.asarray(api.lightning_indexer(**kwargs, implementation="xla"))
+    np.testing.assert_array_equal(np.sort(got, -1), np.sort(want, -1))
+    n = np.sum(got >= 0, axis=-1)
+    for row in range(got.shape[0]):
+      self.assertTrue(np.all(got[row, n[row] :] == -1))
+
   def _assert_topk_matches_reference(
       self,
       tpu_idxs: np.ndarray,

@@ -21,6 +21,8 @@ all-tied inputs.
 """
 
 import itertools
+import math
+import re
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -139,26 +141,45 @@ def _make_bf16(
     q_len,
     pages_per_seq,
     seed,
+    page=_BF16_PAGE,
 ):
-  """Returns `tc_streamindex_topk` args and the bf16 keys for the reference."""
+  """Returns `tc_streamindex_topk` args and the bf16 keys for the reference.
+
+  Args:
+    mode: Key distribution: "random", "ties", "sparse" or "zero".
+    kv_layout: Cache layout.
+    seq_lens: Raw (uncompressed) sequence lengths.
+    q_len: Queries per sequence.
+    pages_per_seq: Cache pages per sequence.
+    seed: Random seed.
+    page: Compressed positions per page of the compact cache.
+
+  Returns:
+    `(args, keys)`: the kernel arguments and the `[num_pages, page, D]` bf16
+    keys for the reference.
+  """
   rng = np.random.default_rng(seed)
   num_seqs = len(seq_lens)
   num_tokens = num_seqs * q_len
   num_pages = num_seqs * pages_per_seq
   q = rng.standard_normal((num_tokens, _BF16_H, _D))
-  keys = rng.standard_normal((num_pages, _BF16_PAGE, _D))
-  if mode == "ties":
-    # ~90% of the keys have `q . k < 0` for every head and score exactly 0.
+  keys = rng.standard_normal((num_pages, page, _D))
+  if mode in ("ties", "sparse"):
+    # Most keys have `q . k < 0` for every head and score exactly 0 (~90%,
+    # or ~99.5% for "sparse", where fewer than k keys score above 0).
     sign = np.where(rng.random(_D) < 0.5, -1.0, 1.0)
     q = np.abs(q) * sign
-    against = rng.random((num_pages, _BF16_PAGE, 1)) < 0.9
+    frac = 0.9 if mode == "ties" else 0.995
+    against = rng.random((num_pages, page, 1)) < frac
     keys = np.where(against, -np.abs(keys) * sign, keys)
+  elif mode == "zero":
+    keys = np.zeros_like(keys)
   q = jnp.asarray(q, jnp.bfloat16)
   keys = jnp.asarray(keys, jnp.bfloat16)
   if kv_layout == tck.KVLayout.SEQ_ALONG_LANE:
-    cache_kv = keys.swapaxes(1, 2).reshape(num_pages, _D // 2, 2, _BF16_PAGE)
+    cache_kv = keys.swapaxes(1, 2).reshape(num_pages, _D // 2, 2, page)
   else:
-    cache_kv = keys.reshape(num_pages, _BF16_PAGE // 2, 2, _D)
+    cache_kv = keys.reshape(num_pages, page // 2, 2, _D)
   page_indices = jnp.asarray(rng.permutation(num_pages).astype(np.int32))
   cu_q_lens = jnp.arange(num_seqs + 1, dtype=jnp.int32) * q_len
   if q_len == 1:
@@ -443,6 +464,243 @@ class CompleteBlocksOnlyTest(parameterized.TestCase):
       want = list(range(last, max(-1, last - k), -1))
       np.testing.assert_array_equal(idx[pos], want + [-1] * (k - len(want)))
       np.testing.assert_array_equal(sc[pos][len(want) :], tck.BITS_NEG_INF)
+
+
+def _assert_same_sets(test, unsorted_idx, sorted_idx):
+  """Same index set per row, valid entries first, then `-1` padding."""
+  unsorted_idx, sorted_idx = np.asarray(unsorted_idx), np.asarray(sorted_idx)
+  test.assertEqual(unsorted_idx.shape, sorted_idx.shape)
+  np.testing.assert_array_equal(
+      np.sort(unsorted_idx, axis=-1), np.sort(sorted_idx, axis=-1)
+  )
+  n = np.sum(unsorted_idx >= 0, axis=-1)
+  for row in range(unsorted_idx.shape[0]):
+    test.assertTrue(np.all(unsorted_idx[row, : n[row]] >= 0))
+    test.assertTrue(np.all(unsorted_idx[row, n[row] :] == -1))
+
+
+class UnsortedTopkTest(parameterized.TestCase):
+  """`sorted=False`: the same Top-K sets as `sorted=True`, unordered."""
+
+  def setUp(self):
+    super().setUp()
+    if jax.default_backend() != "tpu":
+      self.skipTest("Only supported on TPUs.")
+    if pltpu.get_tpu_info().generation < 7:
+      self.skipTest("Requires TPU v7 or newer.")
+
+  @parameterized.product(
+      kv_layout=(tck.KVLayout.HEAD_ALONG_SUBLANE, tck.KVLayout.SEQ_ALONG_LANE),
+      mode=("random", "ties", "sparse", "zero"),
+      case=("decode_b16", "decode_b4", "verify", "prefill"),
+      k=(64, 512),
+  )
+  def test_bf16_matches_sorted(self, kv_layout, mode, case, k):
+    q_len, seq_lens, bq, dec_bs = {
+        "decode_b16": (
+            1, [8192, 100, 2047, 2048, 4000, 6000, 8191, 7] * 2, 1, 16
+        ),
+        "decode_b4": (1, [8192, 3000, 1500, 64], 1, 4),
+        "verify": (4, [8192, 1000, 4096, 3000, 8192, 6, 2048, 7000], 4, 8),
+        "prefill": (64, [8192, 64], 64, 1),
+    }[case]
+    args, _ = _make_bf16(mode, kv_layout, seq_lens, q_len, 8, seed=k)
+    kw = dict(
+        k=k,
+        compression_ratio=_BF16_CR,
+        kv_layout=kv_layout,
+        num_kv_pages_per_block=2,
+        num_queries_per_block=bq,
+        decode_req_batch_size=dec_bs,
+        uniform_q_len=None if q_len == 1 else q_len,
+        topk_impl="select",
+    )
+    got = tck.tc_streamindex_topk(*args, sorted=False, **kw)
+    want = tck.tc_streamindex_topk(*args, sorted=True, **kw)
+    _assert_same_sets(self, got, want)
+
+  @parameterized.product(
+      # (kv_layout, compressed positions per page, pages per sequence).
+      pages=(
+          (tck.KVLayout.HEAD_ALONG_SUBLANE, 32, 64),
+          (tck.KVLayout.HEAD_ALONG_SUBLANE, 128, 16),
+          (tck.KVLayout.SEQ_ALONG_LANE, 128, 16),
+          (tck.KVLayout.SEQ_ALONG_LANE, 256, 8),
+      ),
+      mode=("random", "sparse"),
+      case=("decode", "verify", "prefill"),
+  )
+  def test_complete_blocks_only_matches_sorted(self, pages, mode, case):
+    kv_layout, page, pages_per_seq = pages
+    # Tokens at `pos < compression_ratio - 1` have no completed block.
+    q_len, seq_lens, bq, dec_bs = {
+        "decode": (
+            1,
+            [8192, 100, 2047, 2048, 4000, 6000, 8191, 7]
+            + [3, 300, 1, 2048, 2, 5000, 4, 8000],
+            1,
+            16,
+        ),
+        "verify": (4, [8192, 1000, 4096, 3000, 8192, 6, 2048, 7000], 4, 8),
+        "prefill": (64, [8192, 64], 64, 1),
+    }[case]
+    args, keys = _make_bf16(
+        mode, kv_layout, seq_lens, q_len, pages_per_seq, seed=5, page=page
+    )
+    kw = dict(
+        k=512,
+        compression_ratio=_BF16_CR,
+        kv_layout=kv_layout,
+        num_kv_pages_per_block=512 // page,
+        num_queries_per_block=bq,
+        decode_req_batch_size=dec_bs,
+        uniform_q_len=None if q_len == 1 else q_len,
+        complete_blocks_only=True,
+    )
+    got = np.asarray(tck.tc_streamindex_topk(*args, sorted=False, **kw))
+    want = tck.tc_streamindex_topk(*args, sorted=True, **kw)
+    _assert_same_sets(self, got, want)
+    ref = _bf16_reference(args, keys, 512, complete_blocks_only=True)
+    _assert_same_sets(self, got, ref)
+    num_empty = 0
+    for s, seq_len in enumerate(seq_lens):
+      for j in range(q_len):
+        if seq_len - q_len + j < _BF16_CR - 1:
+          np.testing.assert_array_equal(got[s * q_len + j], -1)
+          num_empty += 1
+    self.assertGreater(num_empty, 0)
+
+  @parameterized.parameters("random", "ties", "zero")
+  def test_return_scores_match_indices(self, mode):
+    args, _ = _make_bf16(
+        mode, tck.KVLayout.HEAD_ALONG_SUBLANE, [8192, 3000], 64, 8, seed=9
+    )
+    kw = dict(
+        k=512,
+        compression_ratio=_BF16_CR,
+        num_kv_pages_per_block=2,
+        num_queries_per_block=64,
+        return_scores=True,
+        topk_impl="select",
+    )
+    u_idx, u_sc = map(
+        np.asarray, tck.tc_streamindex_topk(*args, sorted=False, **kw)
+    )
+    s_idx, s_sc = map(
+        np.asarray, tck.tc_streamindex_topk(*args, sorted=True, **kw)
+    )
+    _assert_same_sets(self, u_idx, s_idx)
+    for row in range(u_idx.shape[0]):
+      self.assertEqual(
+          dict(zip(u_idx[row].tolist(), u_sc[row].tolist())),
+          dict(zip(s_idx[row].tolist(), s_sc[row].tolist())),
+      )
+
+  @parameterized.named_parameters(
+      # (q_len, seq_lens, pages_per_seq, bkv_p, return_scores, suffix)
+      ("unsorted", 64, [8192, 3000], 8, 2, False, "-unsorted"),
+      # Returning scores keeps the sorted `select` path.
+      ("return_scores", 64, [8192, 3000], 8, 2, True, "-sel"),
+      # 4 query rows over 4096-key blocks partition each row across two
+      # sublanes, which also keeps the sorted `select` path.
+      ("partitioned_verify", 4, [8192, 1000, 4096], 16, 16, False, "-sel"),
+  )
+  def test_kernel_name_marks_unsorted_selection(
+      self, q_len, seq_lens, pages_per_seq, bkv_p, return_scores, suffix
+  ):
+    args, _ = _make_bf16(
+        "random",
+        tck.KVLayout.HEAD_ALONG_SUBLANE,
+        seq_lens,
+        q_len,
+        pages_per_seq,
+        seed=11,
+    )
+    hlo = tck.tc_streamindex_topk.lower(
+        *args,
+        k=512,
+        compression_ratio=_BF16_CR,
+        num_kv_pages_per_block=bkv_p,
+        num_queries_per_block=q_len,
+        uniform_q_len=q_len,
+        return_scores=return_scores,
+        topk_impl="select",
+        sorted=False,
+    )
+    names = re.findall(r"StreamIdxFusedTC-[^\"]*", hlo.as_text())
+    self.assertNotEmpty(names)
+    for name in names:
+      self.assertEndsWith(name, suffix)
+
+  @parameterized.parameters("random", "ties")
+  def test_uint8_matches_sorted(self, mode):
+    args = _make(mode, 1, 64, 8192, seed=3)
+    kw = dict(
+        k=512,
+        compression_ratio=1,
+        num_kv_pages_per_block=4,
+        num_queries_per_block=32,
+        topk_impl="select",
+    )
+    got = tck.tc_streamindex_topk(*args, sorted=False, **kw)
+    want = tck.tc_streamindex_topk(*args, sorted=True, **kw)
+    _assert_same_sets(self, got, want)
+
+
+class UnsortedVmemBudgetTest(parameterized.TestCase):
+  """`sorted=False` plans count the selection's bitmaps against VMEM."""
+
+  def setUp(self):
+    super().setUp()
+    if jax.default_backend() != "tpu":
+      self.skipTest("Only supported on TPUs.")
+    if pltpu.get_tpu_info().generation < 7:
+      self.skipTest("Requires TPU v7 or newer.")
+
+  @parameterized.named_parameters(
+      # `bq = 32` keys fit but not with the bitmaps; `bq = 16` fits both.
+      ("shrinks_query_block", 65536, 20, 32, 16, True),
+      # `bq = 8` keys fit but never with the bitmaps: streaming Top-K.
+      ("falls_back_to_stream", 131072, 10, 8, 8, False),
+  )
+  def test_bitmaps_fit_vmem_budget(
+      self, n, vmem_mib, keys_fit_bq, plan_bq, unsorted
+  ):
+    k, bkv_p = 512, 4
+    budget = (vmem_mib << 20) // 2
+
+    def _bytes(bq):
+      # `(key bytes, unsorted scratch bytes)` of one `bq`-query block: three
+      # bitmaps of one word (8 key tiles) per KV block and 32 emit rounds.
+      groups = bq // 8
+      num_kv_blocks = n // (bkv_p * _PAGE)
+      rows = 8 * math.gcd(groups, 8)
+      scratch_rows = 3 * num_kv_blocks + 32
+      return groups * n * 8 * 4, scratch_rows * rows * 128 * 4
+
+    key_bytes, scratch_bytes = _bytes(keys_fit_bq)
+    self.assertLessEqual(key_bytes, budget)
+    self.assertLess(budget, key_bytes + scratch_bytes)
+    if unsorted:
+      self.assertLessEqual(sum(_bytes(plan_bq)), budget)
+
+    args = _make("random", 1, 64, n, seed=7)
+    kw = dict(k=k, compression_ratio=1, num_kv_pages_per_block=bkv_p)
+    got_kw = dict(
+        kw, num_queries_per_block=32, vmem_limit_bytes=vmem_mib << 20
+    )
+    hlo = tck.tc_streamindex_topk.lower(*args, sorted=False, **got_kw)
+    names = re.findall(r"StreamIdxFusedTC-[^\"]*", hlo.as_text())
+    self.assertNotEmpty(names)
+    suffix = f"-bq_{plan_bq}-bkvp_{bkv_p}" + ("-unsorted" if unsorted else "")
+    for name in names:
+      self.assertEndsWith(name, suffix)
+    got = tck.tc_streamindex_topk(*args, sorted=False, **got_kw)
+    # Same query block (so the same scores) with the default VMEM limit.
+    want = tck.tc_streamindex_topk(
+        *args, sorted=True, num_queries_per_block=plan_bq, **kw
+    )
+    _assert_same_sets(self, got, want)
 
 
 if __name__ == "__main__":

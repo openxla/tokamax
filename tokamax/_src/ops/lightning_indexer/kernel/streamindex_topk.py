@@ -1002,6 +1002,7 @@ def _effective_row_lengths(
         "uniform_q_len",
         "tc_topk",
         "complete_blocks_only",
+        "sorted",
     ),
 )
 def streamindex_topk(
@@ -1035,6 +1036,7 @@ def streamindex_topk(
     uniform_q_len: int | None = None,
     tc_topk: bool = False,
     complete_blocks_only: bool = False,
+    sorted: bool = True,  # pylint: disable=redefined-builtin
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
   """StreamIndex Top-K retrieval.
 
@@ -1109,6 +1111,10 @@ def streamindex_topk(
     complete_blocks_only: whether a query token at position `pos` only sees
       the completed blocks `[0, (pos + 1) // compression_ratio)`. Requires
       `tc_topk=True`.
+    sorted: whether each row's Top-K must be in descending score order. With
+      False the order of the selected indices is unspecified (the `-1`
+      padding still comes last), which lets the TensorCore kernel skip
+      sorting; the SparseCore path always sorts.
 
   Returns:
     Top-K indices in this rank's local compressed space, or
@@ -1142,8 +1148,10 @@ def streamindex_topk(
         return_scores=return_scores,
         uniform_q_len=uniform_q_len,
         complete_blocks_only=complete_blocks_only,
+        sorted=sorted,
     )
 
+  del sorted  # The SparseCore Top-K is always sorted.
   if complete_blocks_only:
     raise NotImplementedError(
         "complete_blocks_only is only supported with tc_topk=True."

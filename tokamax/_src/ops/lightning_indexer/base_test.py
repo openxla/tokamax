@@ -167,6 +167,22 @@ class LightningIndexerBaseTest(test_base.LightningIndexerTestBase):
         )
         self.assertTrue(np.all(np.isneginf(scores[t, num_valid:])))
 
+  def test_unsorted_reference_is_index_ordered(self):
+    inputs = test_base.make_test_inputs(
+        [1, 1, 8], [512, 40, 512], seed=4, uniform_weights=True
+    )
+    op = base.LightningIndexer()
+    kwargs = dict(k=64, compression_ratio=1, return_scores=True)
+    s_idx, s_bits = map(np.asarray, op(**inputs, **kwargs))
+    u_idx, u_bits = map(np.asarray, op(**inputs, **kwargs, sorted=False))
+    for row in range(s_idx.shape[0]):
+      n = int(np.sum(s_idx[row] >= 0))
+      order = np.argsort(s_idx[row][:n])
+      np.testing.assert_array_equal(u_idx[row][:n], s_idx[row][:n][order])
+      np.testing.assert_array_equal(u_bits[row][:n], s_bits[row][:n][order])
+      np.testing.assert_array_equal(u_idx[row][n:], -1)
+      np.testing.assert_array_equal(u_bits[row][n:], test_base.BITS_NEG_INF)
+
   def test_uniform_weights_equal_explicit_unit_weights(self):
     inputs = test_base.make_test_inputs(
         [1, 1, 4], [512, 300, 512], seed=3, uniform_weights=True

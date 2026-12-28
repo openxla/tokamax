@@ -312,6 +312,7 @@ class PallasTpuLightningIndexer(base.LightningIndexer[Config]):
       return_scores: bool = False,
       uniform_q_len: int | None = None,
       complete_blocks_only: bool = False,
+      sorted: bool = True,  # pylint: disable=redefined-builtin
       return_residuals: bool = False,
       config: Config,
   ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], None]:
@@ -345,6 +346,7 @@ class PallasTpuLightningIndexer(base.LightningIndexer[Config]):
         return_scores=return_scores,
         uniform_q_len=uniform_q_len,
         complete_blocks_only=complete_blocks_only,
+        sorted=sorted,
         tc_topk=_use_tc_topk(cache_kv, complete_blocks_only),
     )
     return out, None
