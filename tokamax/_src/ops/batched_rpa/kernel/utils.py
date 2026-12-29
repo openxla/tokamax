@@ -161,3 +161,30 @@ def has_bank_conflicts(stride: int, distance=24, num_banks=32) -> bool:
       return True
     banks.add(bank)
   return False
+
+
+# On TPU 8i, XLA reserves 16 KiB at the top of VMEM for memory-barrier scratch
+# in addition to the SparseCore VMEM carve-out (2 MiB), leaving 199,213,056 B
+# (189.984 MiB) allocatable to scoped Pallas kernels.
+_TPU_8I_EXTRA_RESERVED_VMEM_BYTES = 16 * 1024
+
+
+def get_usable_vmem_bytes(tpu_info: pltpu.TpuInfo | None = None) -> int:
+  """Returns allocatable TensorCore VMEM bytes after runtime reserves."""
+  info = tpu_info or pltpu.get_tpu_info()
+  if info.generation < 8:
+    return info.vmem_capacity_bytes
+  sc = info.sparse_core
+  sc_reserved = (
+      sc.num_cores * sc.num_subcores * sc.vmem_capacity_bytes
+      if sc is not None
+      else 0
+  )
+  tpu_8i = getattr(pltpu.ChipVersion, "TPU_8I", None)
+  extra_reserved = (
+      _TPU_8I_EXTRA_RESERVED_VMEM_BYTES
+      if tpu_8i is not None and info.chip_version == tpu_8i
+      else 0
+  )
+  return max(0, info.vmem_capacity_bytes - sc_reserved - extra_reserved)
+
