@@ -448,6 +448,7 @@ class AttendTest(parameterized.TestCase):
     self.assertTrue(kwargs["decode_only"])
     self.assertTrue(kwargs["skip_kv_update"])
     self.assertEqual(kwargs["sm_scale"], config.sm_scale)
+    self.assertIs(pool, main_pool)
     self.assertEqual(pool.shape, main_pool.shape)
     self.assertLen(fake.chunks, len(expected_active))
     seen = []
@@ -733,6 +734,7 @@ class AttendTest(parameterized.TestCase):
     )
     jax.effects_barrier()
 
+    self.assertIs(pool, main_pool)
     self.assertEqual(pool.shape, main_pool.shape)
     prefill = config.effective_prefill_block_sizes
     want_unused_decode = dataclasses.replace(

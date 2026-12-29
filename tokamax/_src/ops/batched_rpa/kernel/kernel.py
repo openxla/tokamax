@@ -406,7 +406,8 @@ def rpa_kernel(
     schedule_hbm: Output of `scheduler.generate_rpa_metadata`.
     q_hbm: Packed queries, aliased to the output.
     new_kv_hbm: Packed new KV tokens.
-    kv_cache_hbm: Paged KV cache, aliased to the output.
+    kv_cache_hbm: Paged KV cache, aliased to the output unless
+      `cfgs.serve.skip_kv_update`.
     lse_hbm: Log-sum-exp buffer aliased to the output, or `None`.
     attention_sink_hbm: Per q head sink logits, or `None`.
     cfgs: Configuration of the kernel.
@@ -422,6 +423,9 @@ def rpa_kernel(
     `cfgs.serve.return_lse`.
   """
   return_lse = cfgs.serve.return_lse
+  update_kv = not cfgs.serve.skip_kv_update
+  if cfgs.serve.skip_kv_update:
+    assert cfgs.bkv_p_new == 0
   has_page_bitmask = cfgs.serve.has_page_bitmask
   if has_page_bitmask:
     assert page_bitmask_hbm is not None
@@ -440,7 +444,7 @@ def rpa_kernel(
       page_bitmask_hbm_ref: jax.Ref | None,
       # Outputs.
       o_hbm_ref: jax.Ref,
-      o_kv_cache_hbm_ref: jax.Ref,
+      o_kv_cache_hbm_ref: jax.Ref | None,
       o_lse_hbm_ref: jax.Ref | None,
       o_schedule_smem_ref: schedule.RpaSchedule,
   ):
@@ -504,9 +508,10 @@ def rpa_kernel(
           )
 
       def run_schedule_pipeline(schedule_ref, total_steps, *, is_first):
+        kv_refs = (kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref)
         kv_bound = kv_cache_alloc.bind(
-            src_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
-            dst_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
+            src_ref=kv_refs,
+            dst_ref=kv_refs if update_kv else None,
         )
         q_bound = q_alloc.bind(src_ref=(q_hbm_ref, schedule_ref))
         o_bound = o_alloc.bind(dst_ref=(o_hbm_ref, schedule_ref))
@@ -607,7 +612,7 @@ def rpa_kernel(
   ).scratch_shapes()
   out_shape = [
       q_hbm,
-      kv_cache_hbm,
+      kv_cache_hbm if update_kv else None,
       lse_hbm if return_lse else None,
       schedule_smem_out_shape,
   ]
@@ -617,16 +622,17 @@ def rpa_kernel(
   assert schedule_smem_leaves == schedule_leaves
   # Flat input order: SMEM schedule, HBM schedule, q, new_kv, kv_cache, lse.
   q_idx = schedule_smem_leaves + schedule_leaves
-  input_output_aliases = {
-      q_idx: 0,
-      q_idx + 2: 1,
-  }
+  input_output_aliases = {q_idx: 0}
+  next_out_idx = 1
+  if update_kv:
+    input_output_aliases[q_idx + 2] = next_out_idx
+    next_out_idx += 1
   if return_lse:
-    input_output_aliases[q_idx + 3] = 2
+    input_output_aliases[q_idx + 3] = next_out_idx
+    next_out_idx += 1
   # The SMEM schedule outputs follow the HBM outputs.
-  num_hbm_outs = 3 if return_lse else 2
   for j in range(schedule_smem_leaves):
-    input_output_aliases[j] = num_hbm_outs + j
+    input_output_aliases[j] = next_out_idx + j
 
   o_out, kv_out, lse_out, _ = pl.pallas_call(
       ragged_paged_attention_pipeline,
@@ -654,7 +660,7 @@ def rpa_kernel(
           ],
           out_specs=[
               pl.BlockSpec(memory_space=pltpu.HBM),
-              pl.BlockSpec(memory_space=pltpu.HBM),
+              pl.BlockSpec(memory_space=pltpu.HBM) if update_kv else None,
               pl.BlockSpec(memory_space=pltpu.HBM) if return_lse else None,
               jax.tree.map(
                   lambda _: pl.BlockSpec(memory_space=pltpu.SMEM),
@@ -685,4 +691,4 @@ def rpa_kernel(
       smem_prefetch.sem,
       page_bitmask_hbm if has_page_bitmask else None,
   )
-  return o_out, kv_out, lse_out
+  return o_out, kv_out if update_kv else kv_cache_hbm, lse_out

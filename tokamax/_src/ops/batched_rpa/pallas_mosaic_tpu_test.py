@@ -481,6 +481,104 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
         np.asarray(ref_kv.astype(jnp.float32)),
     )
 
+  @parameterized.product(decode_only=[True, False], return_lse=[False, True])
+  def test_skip_kv_update_omits_kv_cache_output(self, decode_only, return_lse):
+    num_pages, page_size = 37, 128
+    kv_shape = wrapper.get_kv_cache_shape(
+        num_pages,
+        page_size,
+        1,
+        128,
+        jnp.bfloat16,
+        chip_version=pltpu.get_tpu_info().chip_version,
+    )
+    k1, k2, k3 = jax.random.split(jax.random.key(7), 3)
+    q = jax.random.normal(k1, (8, 8, 128), jnp.bfloat16) * 0.1
+    kv_init = jax.random.normal(k2, kv_shape, jnp.bfloat16) * 0.1
+    k_new = jax.random.normal(k3, (8, 1, 128), jnp.bfloat16) * 0.1
+    v_new = k_new * 0.5
+    page_indices = jnp.arange(16, dtype=jnp.int32)
+    kv_lens = jnp.array([64, 130, 200, 16], dtype=jnp.int32)
+    cu_q_lens = jnp.array(
+        [0, 1, 2, 3, 4] if decode_only else [0, 1, 5, 6, 8], dtype=jnp.int32
+    )
+    dist = jnp.array(
+        [4, 4, 4] if decode_only else [1, 1, 4], dtype=jnp.int32
+    )
+
+    upd = wrapper.ragged_paged_attention(
+        q,
+        k_new,
+        v_new,
+        jnp.array(kv_init, copy=True),
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        dist,
+        skip_kv_update=False,
+        decode_only=decode_only,
+        return_lse=return_lse,
+    )
+    kv_after_np = np.asarray(upd[1].astype(jnp.float32))
+    dummy = jnp.full_like(k_new, jnp.nan)
+    compiled = wrapper.ragged_paged_attention.lower(
+        q,
+        dummy,
+        dummy,
+        upd[1],
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        dist,
+        skip_kv_update=True,
+        decode_only=decode_only,
+        return_lse=return_lse,
+    ).compile()
+    hlo = compiled.as_text()
+    assert hlo is not None
+    rpa_calls = [
+        line
+        for line in hlo.splitlines()
+        if 'custom_call_target="tpu_custom_call"' in line
+        and ("RPAd-" in line or "RPAm-" in line)
+    ]
+    self.assertLen(rpa_calls, 1 if decode_only else 2)
+    kv_prefix = f"[{num_pages},{page_size},"
+    self.assertIn(kv_prefix, hlo)
+    for line in rpa_calls:
+      self.assertNotIn(kv_prefix, line.split("custom-call(")[0])
+
+    ro = compiled(
+        q,
+        dummy,
+        dummy,
+        jnp.array(upd[1], copy=True),
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        dist,
+    )
+    n_tok = int(cu_q_lens[-1])
+    np.testing.assert_allclose(
+        np.asarray(ro[0][:n_tok].astype(jnp.float32)),
+        np.asarray(upd[0][:n_tok].astype(jnp.float32)),
+        rtol=1e-2,
+        atol=2e-2,
+        equal_nan=False,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(ro[1].astype(jnp.float32)), kv_after_np
+    )
+    if return_lse:
+      assert len(upd) == 3 and len(ro) == 3
+      np.testing.assert_allclose(
+          np.asarray(ro[2][:n_tok].astype(jnp.float32)),
+          np.asarray(upd[2][:n_tok].astype(jnp.float32)),
+          rtol=1e-2,
+          atol=2e-2,
+          equal_nan=False,
+      )
+
 
 class PallasMosaicTpuSchedulerContractTest(parameterized.TestCase):
 

@@ -16,6 +16,7 @@
 
 from collections.abc import Mapping
 import dataclasses
+import inspect
 from typing import Any
 
 from absl.testing import absltest
@@ -528,6 +529,158 @@ class QsaLayerTest(parameterized.TestCase):
         prefill_group_size=prefill_group_size,
         prefill_chunk_groups=prefill_chunk_groups,
     )
+
+  def test_sequential_qsa_attention_does_not_copy_main_pool(self):
+    config = config_lib.QsaConfig(
+        num_q_heads=4,
+        num_kv_heads=1,
+        head_dim=_HEAD_DIM,
+        index_num_heads=4,
+        index_head_dim=128,
+        rope_dim=64,
+        compress_ratio=4,
+        topk_blocks=16,
+        prefill_group_size=16,
+    )
+    case = _make_case(config, ((10, 2), (20, 2)), num_tokens=4)
+    main_pool, index_pool, raw_ring = _seed_pools(
+        case, config, jnp.bfloat16, {}, case.hist
+    )
+    s1 = _step_inputs(case, config, case.hist, np.array([1, 1]), seed=1)
+    s2 = _step_inputs(case, config, case.hist + 1, np.array([1, 1]), seed=2)
+    dist = jnp.array([2, 2, 2], dtype=jnp.int32)
+    raw_qsa = inspect.unwrap(qsa.qsa_attention)
+
+    ref_out1, ref_mp, ref_ip, ref_rr = qsa.qsa_attention(
+        s1["q"],
+        s1["k"],
+        s1["v"],
+        s1["index_q"],
+        s1["index_k"],
+        jnp.array(main_pool, copy=True),
+        jnp.array(index_pool, copy=True),
+        jnp.array(raw_ring, copy=True),
+        s1["seq_lens"],
+        s1["query_start_loc"],
+        case.block_tables,
+        dist,
+        config=config,
+    )
+    ref_out2, ref_mp, _, _ = qsa.qsa_attention(
+        s2["q"] + ref_out1 * 0.01,
+        s2["k"] + ref_out1[:, :1] * 0.01,
+        s2["v"] + ref_out1[:, :1] * 0.01,
+        s2["index_q"],
+        s2["index_k"],
+        ref_mp,
+        ref_ip,
+        ref_rr,
+        s2["seq_lens"],
+        s2["query_start_loc"],
+        case.block_tables,
+        dist,
+        config=config,
+    )
+
+    @jax.jit(donate_argnums=(0, 1, 2))
+    def two_step(
+        mp,
+        ip,
+        rr,
+        q1,
+        k1,
+        v1,
+        iq1,
+        ik1,
+        sl1,
+        qsl1,
+        q2,
+        k2,
+        v2,
+        iq2,
+        ik2,
+        sl2,
+        qsl2,
+        bt,
+        dist_in,
+    ):
+      out1, mp, ip, rr = raw_qsa(
+          q1, k1, v1, iq1, ik1, mp, ip, rr, sl1, qsl1, bt, dist_in,
+          config=config,
+      )
+      out2, mp, ip, rr = raw_qsa(
+          q2 + out1 * 0.01,
+          k2 + out1[:, :1] * 0.01,
+          v2 + out1[:, :1] * 0.01,
+          iq2,
+          ik2,
+          mp,
+          ip,
+          rr,
+          sl2,
+          qsl2,
+          bt,
+          dist_in,
+          config=config,
+      )
+      return out1, out2, mp, ip, rr
+
+    args = (
+        main_pool,
+        index_pool,
+        raw_ring,
+        s1["q"],
+        s1["k"],
+        s1["v"],
+        s1["index_q"],
+        s1["index_k"],
+        s1["seq_lens"],
+        s1["query_start_loc"],
+        s2["q"],
+        s2["k"],
+        s2["v"],
+        s2["index_q"],
+        s2["index_k"],
+        s2["seq_lens"],
+        s2["query_start_loc"],
+        case.block_tables,
+        dist,
+    )
+    compiled = two_step.lower(*args).compile()
+    hlo = compiled.as_text()
+    assert hlo is not None
+    lines = hlo.splitlines()
+    cond_lines = [line for line in lines if " conditional(" in line]
+    q_tag = f"[{','.join(str(d) for d in s1['q'].shape)}]"
+    dispatch_conds = [
+        line for line in cond_lines if q_tag in line.split(" conditional(")[0]
+    ]
+    self.assertLen(dispatch_conds, 2)
+    virt_pages = case.num_pages * (_PAGE_SIZE // config.compress_ratio)
+    main_tag = f"[{','.join(str(d) for d in main_pool.shape)}]"
+    self.assertIn(main_tag, hlo)
+    virt_tag = (
+        f"[{virt_pages},{config.compress_ratio},"
+        f"{','.join(str(d) for d in main_pool.shape[2:])}]"
+    )
+    for line in cond_lines:
+      lhs = line.split(" conditional(")[0]
+      self.assertNotIn(main_tag, lhs)
+      self.assertNotIn(virt_tag, lhs)
+    for line in lines:
+      if " copy(" in line:
+        self.assertNotIn(main_tag, line)
+        self.assertNotIn(virt_tag, line)
+
+    out1, out2, out_mp, _, _ = compiled(*args)
+    for got, ref in ((out1, ref_out1), (out2, ref_out2), (out_mp, ref_mp)):
+      np.testing.assert_allclose(
+          np.asarray(got, np.float32),
+          np.asarray(ref, np.float32),
+          rtol=1e-2,
+          atol=2e-2,
+          equal_nan=False,
+      )
 
   def _run_case(
       self,

@@ -366,9 +366,8 @@ def _attend(
   Each chunk holds at most `config.chunk_size` rows. This bounds the number of
   schedule steps per RPA call, which is capped at a fixed multiple of the
   per-call capacity, until schedule storage is sized dynamically. The main
-  pool is threaded through the chunks as the RPA `kv_cache` carry. Every row
-  is a `q_len = 1` decode row, so only the decode kernel is compiled and run
-  (`decode_only=True`).
+  pool is read-only (`skip_kv_update=True`). Every row is a `q_len = 1` decode
+  row, so only the decode kernel is compiled and run (`decode_only=True`).
 
   Args:
     q: `[num_tokens, num_q_heads, head_dim]` queries.
@@ -409,9 +408,8 @@ def _attend(
 
   @jax.named_scope("run_chunk")
   def run_chunk(
-      cache: jax.Array,
       xs: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
-  ) -> tuple[jax.Array, jax.Array]:
+  ) -> jax.Array:
     q_c, pages_c, lens_c, n_active = xs
     active = row_ids < n_active
     # Rows past `n_active` (outside `distribution`, which must cover a
@@ -426,11 +424,11 @@ def _attend(
         has_kv[:, None], jnp.clip(pages_c, 0, num_virtual_pages - 1), 0
     )
     distribution = jnp.array([n_active, n_active, n_active], jnp.int32)
-    out_c, cache = rpa_wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
+    out_c, _ = rpa_wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         q_c,
         dummy_kv,
         dummy_kv,
-        cache,
+        virtual_cache,
         lens_c,
         pages_c.reshape(-1),
         cu_q_lens,
@@ -446,17 +444,14 @@ def _attend(
         decode_only=True,
         kv_layout=config.kv_layout,
     )
-    out_c = jnp.where(has_kv[:, None, None], out_c, 0)
-    return cache, out_c
+    return jnp.where(has_kv[:, None, None], out_c, 0)
 
   if num_chunks == 1:
-    virtual_cache, out = run_chunk(
-        virtual_cache, (q, page_indices, kv_lens, active_per_chunk[0])
-    )
+    out = run_chunk((q, page_indices, kv_lens, active_per_chunk[0]))
   else:
-    virtual_cache, out = jax.lax.scan(
-        run_chunk,
-        virtual_cache,
+    _, out = jax.lax.scan(
+        lambda _, xs: (None, run_chunk(xs)),
+        None,
         (
             q.reshape(num_chunks, rows, num_q_heads, head_dim),
             page_indices.reshape(num_chunks, rows, -1),
@@ -465,7 +460,7 @@ def _attend(
         ),
     )
     out = out.reshape(num_chunks * rows, num_q_heads, head_dim)
-  return out[:num_tokens], virtual_cache.reshape(main_pool.shape)
+  return out[:num_tokens], main_pool
 
 
 @jax.named_scope("qsa_attend_grouped")
@@ -528,23 +523,22 @@ def _attend_grouped(
   )
 
   def run_call(
-      cache: jax.Array,
       q_c: jax.Array,
       pages_c: jax.Array,
       bitmask_c: jax.Array,
       kv_lens_c: jax.Array,
       cu_q_lens_c: jax.Array,
       n_active: jax.Array,
-  ) -> tuple[jax.Array, jax.Array]:
+  ) -> jax.Array:
     q_lens_c = cu_q_lens_c[1:] - cu_q_lens_c[:-1]
     dummy_kv = jnp.zeros(
         (q_c.shape[0], config.num_kv_heads, config.head_dim), main_pool.dtype
     )
-    out_c, cache = rpa_wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
+    out_c, _ = rpa_wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking] # https://github.com/jax-ml/jax/pull/14688
         q_c,
         dummy_kv,
         dummy_kv,
-        cache,
+        virtual_cache,
         # The kernel needs `kv_len >= q_len` and does not bounds-check pages.
         jnp.maximum(kv_lens_c, q_lens_c),
         jnp.clip(pages_c, 0, num_virtual_pages - 1).reshape(-1),
@@ -564,11 +558,10 @@ def _attend_grouped(
         kv_layout=config.kv_layout,
         page_bitmask=bitmask_c.reshape(-1),
     )
-    return cache, out_c
+    return out_c
 
   if num_chunks == 1:
-    virtual_cache, out = run_call(
-        virtual_cache,
+    out = run_call(
         q,
         page_indices,
         page_bitmask,
@@ -613,24 +606,21 @@ def _attend_grouped(
 
     @jax.named_scope("run_grouped_chunk")
     def run_chunk(
-        carry: tuple[jax.Array, jax.Array],
+        out_acc: jax.Array,
         xs: tuple[jax.Array, ...],
-    ) -> tuple[tuple[jax.Array, jax.Array], None]:
-      cache, out_acc = carry
+    ) -> tuple[jax.Array, None]:
       pages_c, bitmask_c, kv_lens_c, cu_q_c, tok_start, n_active = xs
       q_c = jax.lax.dynamic_slice(
           q_padded, (tok_start, 0, 0), (chunk_tokens, num_q_heads, head_dim)
       )
-      cache, out_c = run_call(
-          cache, q_c, pages_c, bitmask_c, kv_lens_c, cu_q_c, n_active
-      )
+      out_c = run_call(q_c, pages_c, bitmask_c, kv_lens_c, cu_q_c, n_active)
       # Rows past its tokens are rewritten by later chunks or zeroed below.
       out_acc = jax.lax.dynamic_update_slice(out_acc, out_c, (tok_start, 0, 0))
-      return (cache, out_acc), None
+      return out_acc, None
 
-    (virtual_cache, out_padded), _ = jax.lax.scan(
+    out_padded, _ = jax.lax.scan(
         run_chunk,
-        (virtual_cache, out_padded),
+        out_padded,
         (
             pages_p.reshape(num_chunks, chunk_groups, -1),
             bitmask_p.reshape(num_chunks, chunk_groups, -1),
@@ -644,7 +634,7 @@ def _attend_grouped(
 
   active_tok = jnp.arange(num_tokens, dtype=jnp.int32) < num_active_tokens
   out = jnp.where(active_tok[:, None, None], out, 0)
-  return out, virtual_cache.reshape(main_pool.shape)
+  return out, main_pool
 
 
 @functools.partial(
@@ -796,7 +786,7 @@ def qsa_attention(
       index_weights=index_weights,
   )
 
-  def run_decode(pool: jax.Array) -> tuple[jax.Array, jax.Array]:
+  def run_decode(pool: jax.Array) -> jax.Array:
     req_tables = tables[tokens.req_ids]
     page_indices, kv_lens = virtual_pages.build_virtual_page_table(
         blocks,
@@ -805,7 +795,7 @@ def qsa_attention(
         config=config,
         page_size=main_pool.shape[1],
     )
-    return _attend(
+    out, _ = _attend(
         q,
         page_indices,
         kv_lens,
@@ -817,9 +807,10 @@ def qsa_attention(
         q_scale=q_scale,
         quantize_p=quantize_p,
     )
+    return out
 
   if config.prefill_group_size == 1 or q.shape[0] == 1:
-    out, main_pool = run_decode(main_pool)
+    out = run_decode(main_pool)
   else:
     groups = batch_lib.group_metadata(
         query_start_loc,
@@ -829,7 +820,7 @@ def qsa_attention(
         group_size=config.prefill_group_size,
     )
 
-    def run_grouped(pool: jax.Array) -> tuple[jax.Array, jax.Array]:
+    def run_grouped(pool: jax.Array) -> jax.Array:
       # Selected blocks of each group's tokens: `[num_groups, BQ, topk_blocks]`.
       offsets = jnp.arange(config.prefill_group_size, dtype=jnp.int32)
       rows = jnp.clip(groups.cu_q_lens[:-1, None] + offsets, 0, q.shape[0] - 1)
@@ -847,7 +838,7 @@ def qsa_attention(
           page_size=main_pool.shape[1],
           compress_ratio=config.compress_ratio,
       )
-      return _attend_grouped(
+      out, _ = _attend_grouped(
           q,
           page_indices,
           union.page_bitmask,
@@ -861,8 +852,7 @@ def qsa_attention(
           q_scale=q_scale,
           quantize_p=quantize_p,
       )
+      return out
 
-    out, main_pool = jax.lax.cond(
-        groups.all_decode, run_decode, run_grouped, main_pool
-    )
+    out = jax.lax.cond(groups.all_decode, run_decode, run_grouped, main_pool)
   return out, main_pool, index_pool, raw_ring
