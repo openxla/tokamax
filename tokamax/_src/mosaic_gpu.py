@@ -177,8 +177,10 @@ def _bar_operation(
     barrier_id: int | jax.Array,
     num_threads: int,
     predicate: bool | jax.Array | None = None,
+    *,
+    aligned: bool = True,
 ):
-  """Performs a PTX CTA barrier operation."""
+  """Performs a PTX CTA barrier op (`bar.*` if aligned, else `barrier.*`)."""
   if isinstance(predicate, (bool, np.bool_)):
     if not predicate:
       return
@@ -192,12 +194,14 @@ def _bar_operation(
   if predicate is not None:
     args.append(predicate)
 
+  instr = "bar" if aligned else "barrier"
+
   @plgpu.inline_mgpu(arg_types=(plgpu.Layout.WG_SPLAT,) * len(args))
   def bar_op(_, *args):
     args = [a.registers[()] for a in args]
     pred = None if predicate is None else args.pop()
     mgpu.utils.inline_ptx(
-        f"bar.{operation} {bar_id}, {num_threads};",
+        f"{instr}.{operation} {bar_id}, {num_threads};",
         *args,
         predicate=pred,
         convergent=True,

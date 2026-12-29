@@ -210,7 +210,8 @@ class PallasMosaicGpuUtilsTest(parameterized.TestCase):
     expected = x + jnp.array([[[10], [100]]], dtype=jnp.int32)
     np.testing.assert_array_equal(actual, expected)
 
-  def test_bar_operation_emits_convergent_inline_ptx(self):
+  @parameterized.parameters(True, False)
+  def test_bar_operation_emits_convergent_inline_ptx(self, aligned):
     @functools.partial(
         plgpu.kernel,
         out_type=jax.ShapeDtypeStruct((1,), jnp.int32),
@@ -223,18 +224,19 @@ class PallasMosaicGpuUtilsTest(parameterized.TestCase):
 
       @pl.when(wg == 0)
       def _():
-        common.bar_arrive(4, num_threads=256)
+        common.bar_arrive(4, num_threads=256, aligned=aligned)
         out_ref[0] = jnp.int32(1)
 
       @pl.when(wg == 1)
       def _():
-        common.bar_sync(4, num_threads=256)
+        common.bar_sync(4, num_threads=256, aligned=aligned)
 
     debug_out = io.StringIO()
     with contextlib.redirect_stdout(debug_out):
       lowered = jax.jit(kernel).lower()
     mlir_lines = debug_out.getvalue().splitlines()
-    for ptx in ("bar.arrive 4, 256;", "bar.sync 4, 256;"):
+    instr = "bar" if aligned else "barrier"
+    for ptx in (f"{instr}.arrive 4, 256;", f"{instr}.sync 4, 256;"):
       matching = [line for line in mlir_lines if f'"{ptx}"' in line]
       self.assertNotEmpty(matching, msg=f"Missing {ptx!r} in lowered MLIR.")
       for line in matching:
