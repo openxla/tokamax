@@ -725,7 +725,7 @@ class RopeNormTest(absltest.TestCase):
   def test_rms_norm_of_zeros_is_zero(self):
     y = update.rms_norm(jnp.zeros((2, 16)), eps=1e-6)
     np.testing.assert_array_equal(y, 0)
-    self.assertTrue(np.all(np.isfinite(y)))
+    self.assertTrue(np.all(np.isfinite(y)))  # pyrefly: ignore[no-matching-overload]  # NumPy 2.6.0
 
 
 # Per-block compressed-key scores on channels 0 and 1 (10 blocks).

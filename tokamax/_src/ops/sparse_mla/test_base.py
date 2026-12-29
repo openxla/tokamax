@@ -80,7 +80,7 @@ def make_inputs(
       perm = rng.permutation(kv_len_i)
       indices = list(perm[:topk])
       if len(indices) < topk:
-        indices.extend([-1] * (topk - len(indices)))
+        indices.extend([-1] * (topk - len(indices)))  # pyrefly: ignore[bad-argument-type]
       topk_indices_list.append(indices)
   for _ in range(total_tokens - actual_tokens):
     topk_indices_list.append([-1] * topk)

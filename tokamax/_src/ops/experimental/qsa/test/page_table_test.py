@@ -760,7 +760,7 @@ class VirtualPageTableTest(parameterized.TestCase):
       tail = length % 4
       if tail:
         self.assertEqual(
-            pages[row, 512], _virtual_page(tables[row], length // 4, 4)
+            pages[row, 512], _virtual_page(tables[row], length // 4, 4)  # pyrefly: ignore[bad-argument-type]  # NumPy 2.6.0
         )
         np.testing.assert_array_equal(pages[row, 513:], 0)
       else:
@@ -914,7 +914,7 @@ class VirtualPageTableTest(parameterized.TestCase):
         compress_ratio=4,
     )
     expected = [
-        [_virtual_page(tables[r], b, 4) for b in blocks[r]] for r in range(3)
+        [_virtual_page(tables[r], b, 4) for b in blocks[r]] for r in range(3)  # pyrefly: ignore[bad-argument-type]  # NumPy 2.6.0
     ]
     np.testing.assert_array_equal(got, expected)
 
@@ -1011,7 +1011,7 @@ class VirtualPageTableTest(parameterized.TestCase):
     np.testing.assert_array_equal(kv_lens, [0, 8 * 4 + 2])
     pages = np.asarray(pages)
     np.testing.assert_array_equal(pages[0], 0)
-    expected = [_virtual_page(tables[1], max(b, 0), 4) for b in blocks[1]]
+    expected = [_virtual_page(tables[1], max(b, 0), 4) for b in blocks[1]]  # pyrefly: ignore[bad-argument-type]  # NumPy 2.6.0
     expected.append(_virtual_page(tables[1], 10, 4))
     np.testing.assert_array_equal(pages[1, :9], expected)
     np.testing.assert_array_equal(pages[1, 9:], 0)

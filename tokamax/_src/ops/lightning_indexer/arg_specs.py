@@ -37,7 +37,7 @@ class _HashableNPArray(np.ndarray):
   def __hash__(self) -> int:
     return hash((self.tobytes(), self.shape, self.dtype))
 
-  def __eq__(self, other: Any) -> bool:
+  def __eq__(self, other: Any) -> bool:  # pyrefly: ignore[bad-override]
     return (
         isinstance(other, np.ndarray)
         and self.shape == other.shape

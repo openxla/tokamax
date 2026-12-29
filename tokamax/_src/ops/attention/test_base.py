@@ -56,19 +56,19 @@ def _create_inputs(
   q = jax.ShapeDtypeStruct(q_shape, dtype=dtype)
   k = jax.ShapeDtypeStruct(kv_shape, dtype=dtype)
   v = jax.ShapeDtypeStruct(kv_shape, dtype=dtype)
-  q, k, v = numerics.random_initialize((q, k, v), seed=seeds.pop())
+  q, k, v = numerics.random_initialize((q, k, v), seed=seeds.pop())  # pyrefly: ignore[bad-argument-type]
 
   if bias_shape is None:
     bias = None
   else:
     bias = jax.ShapeDtypeStruct(bias_shape, dtype=dtype)
-    bias = numerics.random_initialize(bias, seed=seeds.pop())
+    bias = numerics.random_initialize(bias, seed=seeds.pop())  # pyrefly: ignore[bad-argument-type]
 
   if mask_shape is None:
     mask = None
   else:
     mask = jax.ShapeDtypeStruct(shape=mask_shape, dtype=jnp.bool)
-    mask = numerics.random_initialize(mask, seed=seeds.pop())
+    mask = numerics.random_initialize(mask, seed=seeds.pop())  # pyrefly: ignore[bad-argument-type]
 
   return q, k, v, bias, mask, ss.spawn(n_children=1)[0]
 
@@ -158,7 +158,7 @@ def _run_test(
 
   (seed,) = seed_seq.generate_state(n_words=1)
   dout = jax.ShapeDtypeStruct(expected.shape, dtype=actual.dtype)
-  dout = numerics.random_initialize(dout, seed=seed)
+  dout = numerics.random_initialize(dout, seed=seed)  # pyrefly: ignore[bad-argument-type]
   ref_dout = dout.astype(expected.dtype)
   del actual  # Free device memory.
 
