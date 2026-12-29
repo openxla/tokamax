@@ -586,7 +586,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         in_size=1024,
         out_size=1024,
         dtype=jnp.dtype(jnp.float8_e5m2),
-        quant=spec.BlockScaledQuantSpec(scale_rows=64),
+        quant=spec.BlockScaledQuantSpec(scale_rows=64, decontiguize=False),
         has_bias=False,
         has_global_scale=False,
         fused_gate_up=False,
@@ -627,7 +627,8 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     )
     self.assertIsNone(cfg.compute.dynamic_quant)
     self.assertEqual(
-        cfg.compute.w_quant, spec.BlockScaledQuantSpec(scale_rows=64)
+        cfg.compute.w_quant,
+        spec.BlockScaledQuantSpec(scale_rows=64, decontiguize=False),
     )
     self.assertIsNone(cfg.compute2)
     self.assertEqual(cfg.compute.matmul_dtype, jnp.dtype(jnp.float8_e5m2))
@@ -639,7 +640,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         in_size=512,
         out_size=1024,
         dtype=jnp.dtype(jnp.float8_e5m2),
-        quant=spec.BlockScaledQuantSpec(scale_rows=32),
+        quant=spec.BlockScaledQuantSpec(scale_rows=32, decontiguize=False),
         has_bias=False,
         has_global_scale=False,
         fused_gate_up=False,
@@ -660,7 +661,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     self.assertIsNone(up_down_cfg.compute.dynamic_quant)
     self.assertEqual(
         up_down_cfg.compute.w_quant,
-        spec.BlockScaledQuantSpec(scale_rows=64),
+        spec.BlockScaledQuantSpec(scale_rows=64, decontiguize=False),
     )
     assert up_down_cfg.compute2 is not None
     self.assertEqual(
@@ -669,7 +670,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     self.assertIsNone(up_down_cfg.compute2.dynamic_quant)
     self.assertEqual(
         up_down_cfg.compute2.w_quant,
-        spec.BlockScaledQuantSpec(scale_rows=32),
+        spec.BlockScaledQuantSpec(scale_rows=32, decontiguize=False),
     )
 
   @parameterized.named_parameters(
@@ -794,7 +795,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         w=dataclasses.replace(
             gmm_spec.w,
             in_size=192,
-            quant=spec.BlockScaledQuantSpec(scale_rows=64),
+            quant=spec.BlockScaledQuantSpec(scale_rows=64, decontiguize=False),
         ),
     )
     unaligned_k_plan = dataclasses.replace(plan_8t, tile_k=192)
@@ -812,7 +813,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         in_size=192,
         out_size=1024,
         dtype=jnp.dtype(jnp.float8_e5m2),
-        quant=spec.BlockScaledQuantSpec(scale_rows=64),
+        quant=spec.BlockScaledQuantSpec(scale_rows=64, decontiguize=False),
         has_bias=False,
         has_global_scale=False,
         fused_gate_up=False,
@@ -839,7 +840,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         w=dataclasses.replace(
             gmm_spec.w,
             in_size=1536,
-            quant=spec.BlockScaledQuantSpec(scale_rows=64),
+            quant=spec.BlockScaledQuantSpec(scale_rows=64, decontiguize=False),
         ),
     )
     bad_w_plan = gmm_plan.ResolvedGmmPlan.create(
@@ -859,7 +860,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         in_size=1536,
         out_size=1024,
         dtype=jnp.dtype(jnp.float8_e5m2),
-        quant=spec.BlockScaledQuantSpec(scale_rows=64),
+        quant=spec.BlockScaledQuantSpec(scale_rows=64, decontiguize=False),
         has_bias=False,
         has_global_scale=False,
         fused_gate_up=False,
@@ -887,6 +888,75 @@ class OutSpecAndValidationTest(parameterized.TestCase):
           spec=bad_k_spec,
           out_format=resolved_fmt,
           plan=bad_k_plan,
+          tpu_info=tpu_8t,
+      )
+
+  def test_block_scaled_config_decontiguize_mixed_and_alignment(self):
+    gmm_spec, resolved_fmt, _, tpu_8t = self._block_scaled_fixture()
+    w1_quant = spec.BlockScaledQuantSpec(scale_rows=64, decontiguize=True)
+    w2_quant = spec.BlockScaledQuantSpec(scale_rows=32, decontiguize=False)
+    w1 = dataclasses.replace(gmm_spec.w, quant=w1_quant, fused_gate_up=True)
+    w2 = spec.WeightSpec(
+        group_size=8,
+        in_size=512,
+        out_size=1024,
+        dtype=jnp.dtype(jnp.float8_e5m2),
+        quant=w2_quant,
+        has_bias=False,
+        has_global_scale=False,
+        fused_gate_up=False,
+    )
+    mixed_spec = dataclasses.replace(gmm_spec, w=w1, w2=w2, fuse_act="silu")
+    mixed_plan = gmm_plan.ResolvedGmmPlan.create(
+        None, spec=mixed_spec, out_format=resolved_fmt, tpu_info=tpu_8t
+    )
+    cfg = gmm_config.RoutingGmmConfig.create(
+        spec=mixed_spec,
+        out_format=resolved_fmt,
+        plan=mixed_plan,
+        tpu_info=tpu_8t,
+    )
+    self.assertEqual(cfg.compute.w_quant, w1_quant)
+    assert cfg.compute2 is not None
+    self.assertEqual(cfg.compute2.w_quant, w2_quant)
+
+    bad_w_spec = dataclasses.replace(
+        gmm_spec,
+        x=dataclasses.replace(gmm_spec.x, col_size=128),
+        w=dataclasses.replace(
+            gmm_spec.w,
+            in_size=128,
+            quant=spec.BlockScaledQuantSpec(scale_rows=16, decontiguize=True),
+        ),
+    )
+    bad_w_plan = gmm_plan.ResolvedGmmPlan.create(
+        None, spec=bad_w_spec, out_format=resolved_fmt, tpu_info=tpu_8t
+    )
+    with self.assertRaisesRegex(ValueError, "multiple of 256"):
+      gmm_config.RoutingGmmConfig.create(
+          spec=bad_w_spec,
+          out_format=resolved_fmt,
+          plan=bad_w_plan,
+          tpu_info=tpu_8t,
+      )
+
+    bad_w2_spec = dataclasses.replace(
+        mixed_spec,
+        w=dataclasses.replace(w1, out_size=256),
+        w2=dataclasses.replace(
+            w2,
+            in_size=128,
+            quant=spec.BlockScaledQuantSpec(scale_rows=16, decontiguize=True),
+        ),
+    )
+    bad_w2_plan = gmm_plan.ResolvedGmmPlan.create(
+        None, spec=bad_w2_spec, out_format=resolved_fmt, tpu_info=tpu_8t
+    )
+    with self.assertRaisesRegex(ValueError, "multiple of 256"):
+      gmm_config.RoutingGmmConfig.create(
+          spec=bad_w2_spec,
+          out_format=resolved_fmt,
+          plan=bad_w2_plan,
           tpu_info=tpu_8t,
       )
 
@@ -957,7 +1027,9 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     w_spec = dataclasses.replace(
         gmm_spec.w,
         in_size=in_size,
-        quant=spec.BlockScaledQuantSpec(scale_rows=scale_rows),
+        quant=spec.BlockScaledQuantSpec(
+            scale_rows=scale_rows, decontiguize=False
+        ),
     )
     x_spec = dataclasses.replace(gmm_spec.x, col_size=in_size)
     cur_spec = dataclasses.replace(gmm_spec, x=x_spec, w=w_spec)
@@ -979,7 +1051,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     w_spec = dataclasses.replace(
         gmm_spec.w,
         in_size=1536,
-        quant=spec.BlockScaledQuantSpec(scale_rows=96),
+        quant=spec.BlockScaledQuantSpec(scale_rows=96, decontiguize=False),
     )
     x_spec = dataclasses.replace(gmm_spec.x, col_size=1536)
     cur_spec = dataclasses.replace(gmm_spec, x=x_spec, w=w_spec)
@@ -1003,7 +1075,7 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         in_size=512,
         out_size=1024,
         dtype=fp4,
-        quant=spec.BlockScaledQuantSpec(scale_rows=32),
+        quant=spec.BlockScaledQuantSpec(scale_rows=32, decontiguize=False),
         has_bias=False,
         has_global_scale=False,
         fused_gate_up=False,
@@ -1393,7 +1465,10 @@ class PrequantizedXConfigTest(parameterized.TestCase):
       bad_spec = dataclasses.replace(
           bad_spec,
           w=dataclasses.replace(
-              bad_spec.w, quant=spec.BlockScaledQuantSpec(scale_rows=128)
+              bad_spec.w,
+              quant=spec.BlockScaledQuantSpec(
+                  scale_rows=128, decontiguize=False
+              ),
           ),
       )
       gmm_plan.ResolvedGmmPlan.create(

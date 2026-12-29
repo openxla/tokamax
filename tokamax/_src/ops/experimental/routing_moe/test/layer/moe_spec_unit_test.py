@@ -33,7 +33,9 @@ def _quant_from_scale_shape(
   if scale_shape is None:
     return None
   if len(scale_shape) == 3:
-    return tensor_spec.BlockScaledQuantSpec(scale_rows=scale_shape[1])
+    return tensor_spec.BlockScaledQuantSpec(
+        scale_rows=scale_shape[1], decontiguize=False
+    )
   if len(scale_shape) == 4:
     return tensor_spec.SubchannelQuantSpec(
         block_size=in_size // scale_shape[1],
@@ -459,7 +461,9 @@ class RoutingMoESpecTest(parameterized.TestCase):
               mesh_shape=(2, 2),
               axis_names=("tp0", "tp1"),
               w_dtype=jnp.dtype(jnp.float8_e4m3fn),
-              w2_quant=tensor_spec.BlockScaledQuantSpec(scale_rows=6),
+              w2_quant=tensor_spec.BlockScaledQuantSpec(
+                  scale_rows=6, decontiguize=False
+              ),
           ),
           exc=ValueError,
           regex="w2 block scale_rows .* must divide evenly across tp_size",

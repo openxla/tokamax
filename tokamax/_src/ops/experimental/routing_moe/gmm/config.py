@@ -320,7 +320,9 @@ def _validate_block_scaled_weight(
 ) -> None:
   """Validates contracting size and scale_rows for a block-scaled weight."""
   assert isinstance(w_spec.quant, tensor_spec.BlockScaledQuantSpec)
-  block_scaled.check_contracting_size(w_spec.in_size, lhs_dtype)
+  block_scaled.check_contracting_size(
+      w_spec.in_size, lhs_dtype, decontiguize=w_spec.quant.decontiguize
+  )
   compact_rows = block_scaled.scale_rows(w_spec.in_size, dtype=lhs_dtype)
   padded_rows = block_scaled.kernel_scale_rows(w_spec.in_size, dtype=lhs_dtype)
   if w_spec.quant.scale_rows not in (compact_rows, padded_rows):

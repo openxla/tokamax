@@ -367,6 +367,51 @@ def block_scaled_quantize(
   )
 
 
+def block_scaled_quantize_contiguous(
+    x: jax.Array,
+    quant_dtype: jax.typing.DTypeLike,
+    *,
+    block_size: int = 32,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Quantizes `x` in contiguous `block_size` blocks; returns `(q, s, deq)`."""
+  del x, quant_dtype, block_size
+  raise NotImplementedError(
+      "Block-scaled matmul is not available in this build."
+  )
+
+
+def block_scaled_decontiguize_weight(
+    w_q: jax.Array,
+    w_scale: jax.Array,
+    *,
+    lhs_dtype: jax.typing.DTypeLike,
+    fused_gate_up: bool = False,
+    permute_output: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+  """Converts contiguous `(w_q, w_scale)` via `decontiguize_rhs` (and output)."""
+  w_q, w_scale = block_scaled_lib.decontiguize_rhs(
+      w_q, w_scale, lhs_dtype=lhs_dtype
+  )
+  if not permute_output:
+    return w_q, w_scale
+  if not fused_gate_up:
+    return block_scaled_lib.decontiguize_rhs_output(
+        w_q, w_scale, lhs_dtype=lhs_dtype
+    )
+  parts = [
+      block_scaled_lib.decontiguize_rhs_output(q, s, lhs_dtype=lhs_dtype)
+      for q, s in zip(
+          jnp.split(w_q, 2, axis=-1),
+          jnp.split(w_scale, 2, axis=-1),
+          strict=True,
+      )
+  ]
+  return (
+      jnp.concatenate([p[0] for p in parts], axis=-1),
+      jnp.concatenate([p[1] for p in parts], axis=-1),
+  )
+
+
 @jax.jit(static_argnames=("shape", "dtype"))
 def _random_normal(
     key: jax.Array,

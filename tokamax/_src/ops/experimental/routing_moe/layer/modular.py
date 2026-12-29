@@ -78,7 +78,6 @@ def _routing_moe_local(
     ep_shard_idx: jax.Array | None,
     *,
     cfg: config.RoutingMoEConfig,
-    logical_weight_dtype: jax.typing.DTypeLike | None = None,
 ) -> jax.Array:
   """MPMD MoE function that invokes io kernels and routing gmm."""
 
@@ -142,11 +141,16 @@ def _routing_moe_local(
           w1,
           w1_scale,
           w1_bias,
+          decontiguize=cfg.spec.w1.decontiguize,
           fused_gate_up=True,
-          logical_weight_dtype=logical_weight_dtype,
+          logical_weight_dtype=cfg.spec.w1.dtype,
       ),
       w2=arg.SingleWeightWrapper.create(
-          w2, w2_scale, w2_bias, logical_weight_dtype=logical_weight_dtype
+          w2,
+          w2_scale,
+          w2_bias,
+          decontiguize=cfg.spec.w2.decontiguize,
+          logical_weight_dtype=cfg.spec.w2.dtype,
       ),
       group_sizes=group_sizes,
       gather=arg.RoutingWrapper.create(topk_argsort_indices // topk),
@@ -208,6 +212,8 @@ def _routing_moe_local(
         "reduce_output",
         "plan",
         "logical_weight_dtype",
+        "w1_decontiguize",
+        "w2_decontiguize",
     )
 )
 def routing_moe(
@@ -230,6 +236,8 @@ def routing_moe(
     ep_shard_idx: jax.Array | None = None,
     *,
     logical_weight_dtype: jax.typing.DTypeLike | None = None,
+    w1_decontiguize: bool = False,
+    w2_decontiguize: bool = False,
 ) -> jax.Array:
   """Route tokens in hidden_states into each expert based on routing.
 
@@ -256,6 +264,10 @@ def routing_moe(
     logical_weight_dtype: optional logical weight dtype to bitcast w1 and w2 to
       inside the kernel without an HBM copy. Storage bitwidth must be an integer
       multiple of logical bitwidth, with packed elements along axis 1.
+    w1_decontiguize: whether to permute `w1` activations online for
+      decontiguized block-scaled `w1`.
+    w2_decontiguize: whether to permute `w2` activations online for
+      decontiguized block-scaled `w2`.
 
   Returns:
     Output of moe operation. [num_tokens, hidden_size] if reduce_output=True,
@@ -286,11 +298,16 @@ def routing_moe(
       w1,
       w1_scale,
       w1_bias,
+      decontiguize=w1_decontiguize,
       fused_gate_up=True,
       logical_weight_dtype=logical_weight_dtype,
   ).spec
   w2_spec = arg.SingleWeightWrapper.create(
-      w2, w2_scale, w2_bias, logical_weight_dtype=logical_weight_dtype
+      w2,
+      w2_scale,
+      w2_bias,
+      decontiguize=w2_decontiguize,
+      logical_weight_dtype=logical_weight_dtype,
   ).spec
   moe_spec = moe_spec_lib.RoutingMoESpec.create(
       x=x_spec,
@@ -314,11 +331,7 @@ def routing_moe(
 
   # PartitionSpec leaves match None inputs because None has no PyTree leaves.
   return jax.shard_map(
-      functools.partial(
-          _routing_moe_local,
-          cfg=cfg,
-          logical_weight_dtype=logical_weight_dtype,
-      ),
+      functools.partial(_routing_moe_local, cfg=cfg),
       mesh=mesh,
       in_specs=(
           moe_spec.act_pspec,

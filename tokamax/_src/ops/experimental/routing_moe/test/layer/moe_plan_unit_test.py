@@ -270,7 +270,9 @@ class MoEPlanTest(parameterized.TestCase):
       ),
       dict(
           testcase_name="mxfp8_block_scaled_weights",
-          w1_quant=tensor_spec.BlockScaledQuantSpec(scale_rows=32),
+          w1_quant=tensor_spec.BlockScaledQuantSpec(
+              scale_rows=32, decontiguize=False
+          ),
           expected_fp8=False,
       ),
       dict(
@@ -439,7 +441,9 @@ class MoEPlanTest(parameterized.TestCase):
       ),
       dict(
           testcase_name="mxfp8_block_scaled",
-          w2_quant=tensor_spec.BlockScaledQuantSpec(scale_rows=32),
+          w2_quant=tensor_spec.BlockScaledQuantSpec(
+              scale_rows=32, decontiguize=False
+          ),
           expected=_FP8_SCATTER,
       ),
       dict(

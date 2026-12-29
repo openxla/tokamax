@@ -144,7 +144,10 @@ class SubchannelQuantSpecTest(absltest.TestCase):
       )
 
   def test_weight_rejects_global_scale_without_subchannel_quant(self):
-    for quant in (None, spec.BlockScaledQuantSpec(scale_rows=32)):
+    for quant in (
+        None,
+        spec.BlockScaledQuantSpec(scale_rows=32, decontiguize=False),
+    ):
       with self.assertRaisesRegex(ValueError, "has_global_scale"):
         spec.WeightSpec(
             group_size=4,
@@ -169,7 +172,9 @@ def _block_scaled_weight_spec(
       in_size=in_size,
       out_size=64,
       dtype=jnp.dtype(dtype),
-      quant=spec.BlockScaledQuantSpec(scale_rows=scale_rows),
+      quant=spec.BlockScaledQuantSpec(
+          scale_rows=scale_rows, decontiguize=False
+      ),
       has_bias=False,
       has_global_scale=False,
       fused_gate_up=False,
@@ -192,7 +197,7 @@ class BlockScaledWeightSpecTest(absltest.TestCase):
   def test_rejects_non_positive_scale_rows(self):
     for bad_rows in (0, -4):
       with self.assertRaisesRegex(ValueError, "scale_rows must be positive"):
-        spec.BlockScaledQuantSpec(scale_rows=bad_rows)
+        spec.BlockScaledQuantSpec(scale_rows=bad_rows, decontiguize=False)
 
   def test_rejects_unsupported_dtype(self):
     for bad_dtype in (jnp.bfloat16, jnp.int4, jnp.int8):
@@ -223,13 +228,16 @@ class BlockScaledWeightSpecTest(absltest.TestCase):
       scale = _e8m0((4, rows, 64))
       wrapped = arg.SingleWeightWrapper.create(weight, scale)
       self.assertEqual(
-          wrapped.spec.quant, spec.BlockScaledQuantSpec(scale_rows=rows)
+          wrapped.spec.quant,
+          spec.BlockScaledQuantSpec(scale_rows=rows, decontiguize=False),
       )
       self.assertEqual(wrapped.spec.scale_shape, (4, rows, 64))
 
   def test_wrapper_create_with_explicit_quant_validates_shape(self):
     weight = jnp.zeros((4, 512, 64), dtype=jnp.float8_e4m3fn)
-    explicit_quant = spec.BlockScaledQuantSpec(scale_rows=32)
+    explicit_quant = spec.BlockScaledQuantSpec(
+        scale_rows=32, decontiguize=False
+    )
     wrapped = arg.SingleWeightWrapper.create(
         weight, _e8m0((4, 32, 64)), quant=explicit_quant
     )
@@ -250,6 +258,29 @@ class BlockScaledWeightSpecTest(absltest.TestCase):
     weight = jnp.zeros((4, 512, 64), dtype=jnp.float8_e4m3fn)
     with self.assertRaisesRegex(ValueError, "must be 3D .* or 4D"):
       arg.SingleWeightWrapper.create(weight, _e8m0((4, 64)))
+
+  def test_wrapper_decontiguize_validation(self):
+    weight = jnp.zeros((4, 512, 64), dtype=jnp.float8_e4m3fn)
+    wrapped = arg.SingleWeightWrapper.create(
+        weight, _e8m0((4, 32, 64)), decontiguize=True
+    )
+    self.assertEqual(
+        wrapped.spec.quant,
+        spec.BlockScaledQuantSpec(scale_rows=32, decontiguize=True),
+    )
+    with self.assertRaisesRegex(ValueError, "3D block-scaled scales"):
+      arg.SingleWeightWrapper.create(weight, decontiguize=True)
+    with self.assertRaisesRegex(ValueError, "3D block-scaled scales"):
+      arg.SingleWeightWrapper.create(
+          weight, jnp.ones((4, 4, 1, 64), jnp.float32), decontiguize=True
+      )
+    with self.assertRaisesRegex(ValueError, "cannot be set when quant"):
+      arg.SingleWeightWrapper.create(
+          weight,
+          _e8m0((4, 32, 64)),
+          quant=spec.BlockScaledQuantSpec(scale_rows=32, decontiguize=False),
+          decontiguize=True,
+      )
 
 
 def _e4m3_quant() -> spec.SubchannelQuantSpec:

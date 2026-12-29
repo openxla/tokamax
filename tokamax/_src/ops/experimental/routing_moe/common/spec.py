@@ -124,10 +124,13 @@ class BlockScaledQuantSpec:
   Unlike contiguous `SubchannelQuantSpec` or single-element
   `LaneStridedQuantSpec`, each `float8_e8m0fnu` scale groups strided
   multi-element segments along `in_size`, and `scale_rows` may include hardware
-  alignment padding.
+  alignment padding. When `decontiguize` is True, the weight's contracting axis
+  was permuted from contiguous blocks and activations are permuted online to
+  match.
   """
 
   scale_rows: int
+  decontiguize: bool
 
   def __post_init__(self) -> None:
     if self.scale_rows <= 0:
@@ -285,6 +288,12 @@ class WeightSpec:
   @property
   def has_scale(self) -> bool:
     return self.quant is not None
+
+  @property
+  def decontiguize(self) -> bool:
+    return (
+        isinstance(self.quant, BlockScaledQuantSpec) and self.quant.decontiguize
+    )
 
   @property
   def shape(self) -> tuple[int, int, int]:

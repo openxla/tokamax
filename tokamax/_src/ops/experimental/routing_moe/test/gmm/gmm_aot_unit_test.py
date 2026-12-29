@@ -151,7 +151,11 @@ def _resolve_config(
 
 
 def _weight_spec(
-    w: _WeightTuple, *, ep: int, fused_gate_up: bool = False
+    w: _WeightTuple,
+    *,
+    ep: int,
+    fused_gate_up: bool = False,
+    decontiguize: bool = False,
 ) -> tensor_spec.WeightSpec:
   """Derives the per-shard `WeightSpec` from global weight structs."""
 
@@ -163,7 +167,7 @@ def _weight_spec(
   weight, scale, bias = w
   return jax.eval_shape(
       lambda q, s, b: arg.SingleWeightWrapper.create(
-          q, s, b, fused_gate_up=fused_gate_up
+          q, s, b, decontiguize=decontiguize, fused_gate_up=fused_gate_up
       ),
       _local(weight),
       _local(scale),
@@ -259,6 +263,8 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
       remote_scatter: bool,
       out_format: out_format_lib.ActivationFormat | None,
       custom_plan: gmm_plan.RoutingGmmPlan | None,
+      w_decontiguize: bool = False,
+      w2_decontiguize: bool = False,
   ) -> tuple[gmm_config.RoutingGmmConfig, jax.stages.Compiled]:
     """AOT-compiles one `routing_gmm` call and returns `(cfg, compiled)`."""
     ep = case.sharding.ep
@@ -275,8 +281,14 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
       )
     gmm_spec = gmm_spec_lib.RoutingGmmSpec(
         x=x.spec,
-        w=_weight_spec(w, ep=ep, fused_gate_up=fused_gate_up),
-        w2=None if w2 is None else _weight_spec(w2, ep=ep),
+        w=_weight_spec(
+            w, ep=ep, fused_gate_up=fused_gate_up, decontiguize=w_decontiguize
+        ),
+        w2=(
+            None
+            if w2 is None
+            else _weight_spec(w2, ep=ep, decontiguize=w2_decontiguize)
+        ),
         gather=gather_spec,
         scatter=scatter_spec,
         num_global_groups=case.shape.num_experts,
@@ -298,11 +310,13 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
 
       def _run(x_in, w_in, w2_in, routing_in, offset_in):
         w_wrap = arg.SingleWeightWrapper.create(
-            *w_in, fused_gate_up=fused_gate_up
+            *w_in, decontiguize=w_decontiguize, fused_gate_up=fused_gate_up
         )
         w2_wrap = None
         if w2_in is not None:
-          w2_wrap = arg.SingleWeightWrapper.create(*w2_in)
+          w2_wrap = arg.SingleWeightWrapper.create(
+              *w2_in, decontiguize=w2_decontiguize
+          )
         gather_wrap = routing_in.gather if gather else None
         scatter_wrap = None
         if scatter:
@@ -356,6 +370,8 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
       custom_plan: gmm_plan.RoutingGmmPlan | None,
       max_underestimate: float,
       max_overestimate: float,
+      w_decontiguize: bool = False,
+      w2_decontiguize: bool = False,
   ) -> None:
     """AOT-compiles one `routing_gmm` kernel and validates its VMEM estimate."""
     cfg, compiled = self._compile_single_kernel(
@@ -372,6 +388,8 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         remote_scatter=remote_scatter,
         out_format=out_format,
         custom_plan=custom_plan,
+        w_decontiguize=w_decontiguize,
+        w2_decontiguize=w2_decontiguize,
     )
 
     vmem_bytes_tuple = helper_hlo.extract_tpu_custom_call_vmem_bytes(
@@ -484,6 +502,8 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
       custom_plan: gmm_plan.RoutingGmmPlan | None = None,
       max_underestimate: float = 0.02,
       max_overestimate: float = 0.04,
+      w_decontiguize: bool = False,
+      w2_decontiguize: bool = False,
   ) -> None:
     """Checks VMEM estimate for fused gate/up + down `routing_gmm`."""
     if (
@@ -522,6 +542,8 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         custom_plan=fused_plan,
         max_underestimate=max_underestimate,
         max_overestimate=max_overestimate,
+        w_decontiguize=w_decontiguize,
+        w2_decontiguize=w2_decontiguize,
     )
 
   @parameterized.product(
@@ -863,6 +885,27 @@ class RoutingGmmAotVmemTest(parameterized.TestCase):
         topology="tpu8t=2x2x1",
         out_format=out_format,
         remote_scatter=remote_scatter,
+    )
+
+  @parameterized.parameters(False, True)
+  def test_block_scaled_decontiguize_fused(self, w2_decontiguize: bool):
+    case = helper_cases.Case(
+        "basic_block_scaled_decontiguize_256_ep4",
+        dataclasses.replace(
+            helper_shapes.BASIC,
+            name="basic_block_scaled_decontiguize",
+            hidden_size=2048,
+            w_dtype=jnp.dtype(jnp.float8_e4m3fn),
+            w_block_scaled=True,
+        ),
+        256,
+        helper_cases.MoESharding(ep=4),
+    )
+    self._check_fused(
+        case,
+        topology="tpu8t=2x2x1",
+        w_decontiguize=True,
+        w2_decontiguize=w2_decontiguize,
     )
 
   @parameterized.product(

@@ -1486,14 +1486,16 @@ class SmemIndicesTest(parameterized.TestCase):
     w = dataclasses.replace(
         base.w,
         quant=spec.BlockScaledQuantSpec(
-            scale_rows=block_scaled.scale_rows(base.w.in_size)
+            scale_rows=block_scaled.scale_rows(base.w.in_size),
+            decontiguize=False,
         ),
     )
     assert base.w2 is not None
     w2 = dataclasses.replace(
         base.w2,
         quant=spec.BlockScaledQuantSpec(
-            scale_rows=block_scaled.scale_rows(base.w2.in_size)
+            scale_rows=block_scaled.scale_rows(base.w2.in_size),
+            decontiguize=False,
         ),
     )
     bs_spec = dataclasses.replace(base, w=w, w2=w2)
@@ -1619,7 +1621,8 @@ class SmemIndicesTest(parameterized.TestCase):
         w=dataclasses.replace(
             base.w,
             quant=spec.BlockScaledQuantSpec(
-                scale_rows=block_scaled.scale_rows(base.w.in_size)
+                scale_rows=block_scaled.scale_rows(base.w.in_size),
+                decontiguize=False,
             ),
         ),
     )
@@ -1853,7 +1856,9 @@ class VmemEstimateTest(parameterized.TestCase):
     def estimate(use_block_scaled: bool) -> int:
       base = _make_spec(8, with_down=with_down)
       quant = (
-          spec.BlockScaledQuantSpec(scale_rows=64) if use_block_scaled else None
+          spec.BlockScaledQuantSpec(scale_rows=64, decontiguize=False)
+          if use_block_scaled
+          else None
       )
       w = dataclasses.replace(base.w, quant=quant)
       w2 = None
@@ -2476,7 +2481,7 @@ _SUBCHANNEL_512 = spec.SubchannelQuantSpec(
 _SUBCHANNEL_64 = spec.SubchannelQuantSpec(
     block_size=64, is_replicated_scale=False, scale_dtype=jnp.dtype(jnp.float32)
 )
-_BLOCK_SCALED = spec.BlockScaledQuantSpec(scale_rows=32)
+_BLOCK_SCALED = spec.BlockScaledQuantSpec(scale_rows=32, decontiguize=False)
 
 
 class PreferredMatmulXDtypeTest(parameterized.TestCase):

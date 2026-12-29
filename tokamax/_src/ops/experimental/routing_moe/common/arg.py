@@ -93,6 +93,45 @@ def carrier_packing_factor(
   return s_bits // l_bits
 
 
+def _resolve_weight_quant_spec(
+    scale: jax.Array | None,
+    *,
+    in_size: int,
+    quant: spec_lib.WeightQuantSpec | None,
+    decontiguize: bool,
+) -> spec_lib.WeightQuantSpec | None:
+  """Validates `decontiguize` and infers `WeightQuantSpec` from `scale`."""
+  if decontiguize:
+    if quant is not None:
+      raise ValueError(
+          "decontiguize cannot be set when quant is provided; set it on"
+          " BlockScaledQuantSpec instead."
+      )
+    if scale is None or scale.ndim != 3:
+      raise ValueError("decontiguize requires 3D block-scaled scales.")
+  if quant is not None or scale is None:
+    return quant
+  match scale.ndim:
+    case 3:
+      return spec_lib.BlockScaledQuantSpec(
+          scale_rows=scale.shape[1], decontiguize=decontiguize
+      )
+    case 4:
+      _, num_words, packing, _ = scale.shape
+      num_blocks = num_words * packing
+      block_size = 0 if num_blocks == 0 else in_size // num_blocks
+      return spec_lib.SubchannelQuantSpec(
+          block_size=block_size,
+          is_replicated_scale=False,
+          scale_dtype=scale.dtype,
+      )
+    case _:
+      raise ValueError(
+          "Weight scale must be 3D (block-scaled) or 4D (subchannel) when"
+          f" quant is not specified. Got shape {scale.shape}."
+      )
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class SingleWeightWrapper[T]:
@@ -189,6 +228,7 @@ class SingleWeightWrapper[T]:
       *,
       global_scale: jax.Array | None = None,  # [group, 1, out]
       quant: spec_lib.WeightQuantSpec | None = None,
+      decontiguize: bool = False,
       fused_gate_up: bool = False,
       logical_weight_dtype: jax.typing.DTypeLike | None = None,
   ) -> Self:
@@ -205,24 +245,12 @@ class SingleWeightWrapper[T]:
     )
     weight_packing = carrier_packing_factor(weight.dtype, resolved_dtype)
     in_size = storage_in_size * weight_packing
-    if quant is None and scale is not None:
-      match scale.ndim:
-        case 3:
-          quant = spec_lib.BlockScaledQuantSpec(scale_rows=scale.shape[1])
-        case 4:
-          _, num_words, packing, _ = scale.shape
-          num_blocks = num_words * packing
-          block_size = 0 if num_blocks == 0 else in_size // num_blocks
-          quant = spec_lib.SubchannelQuantSpec(
-              block_size=block_size,
-              is_replicated_scale=False,
-              scale_dtype=scale.dtype,
-          )
-        case _:
-          raise ValueError(
-              "Weight scale must be 3D (block-scaled) or 4D (subchannel) when"
-              f" quant is not specified. Got shape {scale.shape}."
-          )
+    quant = _resolve_weight_quant_spec(
+        scale,
+        in_size=in_size,
+        quant=quant,
+        decontiguize=decontiguize,
+    )
     weight_spec = spec_lib.WeightSpec(
         group_size=group_size,
         in_size=in_size,

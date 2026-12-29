@@ -343,12 +343,14 @@ def matmul(
       acc = _quantized_matmul(cfg, x, w, _unpack_w_scale(w_scale), x_scale)
     case config.MatmulMode.BLOCK_SCALED:
       assert w_scale is not None
+      assert isinstance(cfg.w_quant, tensor_spec.BlockScaledQuantSpec)
       acc = block_scaled.matmul(
           x,
           w,
           w_scale,
           matmul_dtype=cfg.matmul_dtype,
           acc_dtype=cfg.acc_dtype,
+          decontiguize=cfg.w_quant.decontiguize,
       )
     case config.MatmulMode.WEIGHT_ONLY_SCALE_AFTER:
       assert w_scale is not None

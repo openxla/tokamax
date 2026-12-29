@@ -20,10 +20,16 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
+import numpy as np
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
+from tokamax._src.ops.experimental.routing_moe.layer import modular
+from tokamax._src.ops.experimental.routing_moe.layer import monolithic
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 from tokamax._src.ops.experimental.routing_moe.test.layer import moe_test_lib
@@ -263,6 +269,91 @@ class MoEBlockScaledTest(parameterized.TestCase):
         layout=layout,
         num_tokens=num_tokens,
         reduce_output=False,
+    )
+
+  @parameterized.product(
+      mode=["modular", "monolithic"],
+      w2_decontiguize=[False, True],
+  )
+  def test_decontiguize_single_device(
+      self, mode: moe_test_lib.Mode, w2_decontiguize: bool
+  ):
+    dtype = jnp.float8_e4m3fn
+    shape = helper_shapes.MoEShape(
+        "block_scaled_decontig",
+        num_experts=4,
+        top_k=2,
+        hidden_size=512,
+        intermediate_size=256,
+    )
+    inputs = helper_inputs.MoEInputs.generate(shape, 16)
+    w1_q_c, w1_s_c, w1_deq = helper_inputs.block_scaled_quantize_contiguous(
+        inputs.w1, dtype
+    )
+    w2_q_c, w2_s_c, w2_deq = helper_inputs.block_scaled_quantize_contiguous(
+        inputs.w2, dtype
+    )
+    w1_q, w1_s = helper_inputs.block_scaled_decontiguize_weight(
+        w1_q_c,
+        w1_s_c,
+        lhs_dtype=dtype,
+        fused_gate_up=True,
+        permute_output=not w2_decontiguize,
+    )
+    w2_q, w2_s = helper_inputs.block_scaled_decontiguize_weight(
+        w2_q_c, w2_s_c, lhs_dtype=dtype
+    )
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("ep",))
+    if mode == "modular":
+      topk_w, topk_i = helper_inputs.top_k(
+          inputs.gating_output, shape.top_k, renormalize=shape.renormalize
+      )
+      actual = modular.routing_moe(
+          inputs.hidden_states,
+          topk_w,
+          topk_i,
+          w1_q,
+          w2_q,
+          w1_s,
+          w2_s,
+          None,
+          None,
+          mesh,
+          shape.activation,
+          tp_axis=None,
+          ep_axis="ep",
+          w1_decontiguize=True,
+          w2_decontiguize=w2_decontiguize,
+      )
+    else:
+      actual = monolithic.gated_routing_moe(
+          inputs.hidden_states,
+          inputs.gating_output,
+          w1_q,
+          w2_q,
+          w1_s,
+          w2_s,
+          None,
+          None,
+          shape.top_k,
+          shape.renormalize,
+          mesh,
+          shape.activation,
+          "softmax",
+          tp_axis=None,
+          ep_axis="ep",
+          w1_decontiguize=True,
+          w2_decontiguize=w2_decontiguize,
+      )
+    ref_inputs = dataclasses.replace(
+        inputs,
+        w1=w1_deq.astype(jnp.bfloat16),
+        w2=w2_deq.astype(jnp.bfloat16),
+    )
+    expected = helper_reference.reference_moe(ref_inputs, shape)
+    atol = 0.08 * max(float(np.abs(np.asarray(expected)).max()), 1e-6)
+    helper_assert.assert_close(
+        np.asarray(actual), np.asarray(expected), rtol=0.0, atol=atol
     )
 
 

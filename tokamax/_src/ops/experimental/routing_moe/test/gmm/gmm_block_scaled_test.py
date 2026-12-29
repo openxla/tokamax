@@ -417,6 +417,155 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
     )
     helper_assert.assert_bit_exact(native.data, carrier.data)
 
+  @parameterized.product(prepare_scales=[False, True])
+  def test_decontiguize_gather_gmm_fused_act(self, prepare_scales: bool):
+    dtype = jnp.float8_e4m3fn
+    shape = helper_shapes.MoEShape(
+        name="block_scaled_decontig",
+        num_experts=4,
+        top_k=2,
+        hidden_size=512,
+        intermediate_size=256,
+    )
+    inputs = helper_inputs.MoEInputs.generate(shape, 16, force_expert=0)
+    _, topk_indices = helper_inputs.top_k(inputs.gating_output, shape.top_k)
+    routing = helper_inputs.Routing.make_routing(
+        topk_indices, shape.num_experts
+    )
+    w1_q_c, w1_s_c, w1_deq = helper_inputs.block_scaled_quantize_contiguous(
+        inputs.w1, dtype
+    )
+    w1_q, w1_s = helper_inputs.block_scaled_decontiguize_weight(
+        w1_q_c, w1_s_c, lhs_dtype=dtype
+    )
+    if prepare_scales:
+      w1_s = block_scaled.prepare_scales(w1_s, shape.hidden_size, dtype=dtype)
+    w1 = arg.SingleWeightWrapper.create(
+        w1_q, w1_s, decontiguize=True, fused_gate_up=True
+    )
+    w1_no_decontig = arg.SingleWeightWrapper.create(
+        w1_q, w1_s, decontiguize=False, fused_gate_up=True
+    )
+    w1_ref = arg.SingleWeightWrapper.create(
+        w1_deq.astype(jnp.bfloat16), fused_gate_up=True
+    )
+    x_compact = helper_reference.reference_input_pack(inputs.hidden_states)
+    out = kernel.routing_gmm(
+        x_compact,
+        w1,
+        gather=routing.gather,
+        fuse_act="silu",
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+    )
+    out_wrong = kernel.routing_gmm(
+        x_compact,
+        w1_no_decontig,
+        gather=routing.gather,
+        fuse_act="silu",
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+    )
+    ref = helper_reference.reference_routing_gmm(
+        x_compact,
+        w1_ref,
+        gather=routing.gather,
+        fuse_act="silu",
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+    )
+    ref_from_wrapper = helper_reference.reference_routing_gmm(
+        x_compact,
+        w1,
+        gather=routing.gather,
+        fuse_act="silu",
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+    )
+    actual = np.asarray(gmm_test_lib.to_large_layout(out)[routing.sorted_rows])
+    wrong = np.asarray(
+        gmm_test_lib.to_large_layout(out_wrong)[routing.sorted_rows]
+    )
+    expected = np.asarray(
+        gmm_test_lib.to_large_layout(ref)[routing.sorted_rows]
+    )
+    expected_wrap = np.asarray(
+        gmm_test_lib.to_large_layout(ref_from_wrapper)[routing.sorted_rows]
+    )
+    np.testing.assert_array_equal(expected_wrap, expected)
+    _assert_close(actual, expected, 0.06)
+    atol = 0.06 * max(float(np.abs(expected).max()), 1e-6)
+    self.assertFalse(np.allclose(wrong, expected, rtol=0.0, atol=atol))
+
+  @parameterized.product(
+      fuse_up_and_down=[True, False],
+      prefuse_w1_output=[True, False],
+  )
+  def test_decontiguize_up_down_prefused(
+      self, fuse_up_and_down: bool, prefuse_w1_output: bool
+  ):
+    dtype = jnp.float8_e4m3fn
+    shape = helper_shapes.MoEShape(
+        name="block_scaled_decontig_up_down",
+        num_experts=4,
+        top_k=2,
+        hidden_size=512,
+        intermediate_size=256,
+    )
+    inputs = helper_inputs.MoEInputs.generate(shape, 16, force_expert=0)
+    _, topk_indices = helper_inputs.top_k(inputs.gating_output, shape.top_k)
+    routing = helper_inputs.Routing.make_routing(
+        topk_indices, shape.num_experts
+    )
+    w1_q_c, w1_s_c, w1_deq = helper_inputs.block_scaled_quantize_contiguous(
+        inputs.w1, dtype
+    )
+    w2_q_c, w2_s_c, w2_deq = helper_inputs.block_scaled_quantize_contiguous(
+        inputs.w2, dtype
+    )
+    w1_q, w1_s = helper_inputs.block_scaled_decontiguize_weight(
+        w1_q_c,
+        w1_s_c,
+        lhs_dtype=dtype,
+        fused_gate_up=True,
+        permute_output=prefuse_w1_output,
+    )
+    w2_q, w2_s = helper_inputs.block_scaled_decontiguize_weight(
+        w2_q_c, w2_s_c, lhs_dtype=dtype
+    )
+    w1 = arg.SingleWeightWrapper.create(
+        w1_q, w1_s, decontiguize=True, fused_gate_up=True
+    )
+    w2 = arg.SingleWeightWrapper.create(
+        w2_q, w2_s, decontiguize=not prefuse_w1_output
+    )
+    w1_ref = arg.SingleWeightWrapper.create(
+        w1_deq.astype(jnp.bfloat16), fused_gate_up=True
+    )
+    w2_ref = arg.SingleWeightWrapper.create(w2_deq.astype(jnp.bfloat16))
+    x_compact = helper_reference.reference_input_pack(inputs.hidden_states)
+    out = kernel.routing_gmm(
+        x_compact,
+        w1,
+        w2=w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        custom_plan=gmm_plan.RoutingGmmPlan(fuse_up_and_down=fuse_up_and_down),
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+    )
+    ref = helper_reference.reference_routing_gmm(
+        x_compact,
+        w1_ref,
+        w2=w2_ref,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+    )
+    rows = routing.scattered_rows
+    _assert_close(
+        np.asarray(gmm_test_lib.to_large_layout(out))[rows],
+        np.asarray(gmm_test_lib.to_large_layout(ref))[rows],
+        0.08,
+    )
+
 
 if __name__ == "__main__":
   absltest.main()
