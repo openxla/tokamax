@@ -15,8 +15,8 @@
 """Causal Conv1D Gated Delta Rule benchmark argument specifications.
 
 Covers representative model architectures and execution scenarios:
-- Qwen 3.5 (397B-A17B, 35B-A3B) and Qwen 3.8-Max configs across TP8,
-  ATTN_DP4+EP8, and ATTN_DP8+EP8 sharding strategies.
+- Qwen 3.5 (397B-A17B, 35B-A3B), Qwen 3.8-Max, and Qwen 3.8-Flash-Next configs
+  across TP2, TP4, TP8, ATTN_DP4+EP8, and ATTN_DP8+EP8 sharding strategies.
 - Prefill, decode, and mixed continuous batching scenarios.
 - Long-context continuation prefill with prior context state and concurrent
   multi-sequence decode batches.
@@ -199,6 +199,39 @@ def make_gdn_spec(
       name=name,
       tags=tags,
   )
+
+
+def _qwen3_8_flash_next_specs() -> tuple[arg_spec.ArgSpec, ...]:
+  """Returns Qwen 3.8-Flash-Next (16 QK, 48 V; bf16 state) TP2/TP4 specs."""
+  shapes: tuple[tuple[str, tuple[int, ...], int, bool], ...] = (
+      ("decode_16_ctx65536", (1,) * 16, 0, True),
+      ("decode_32_ctx65536", (1,) * 32, 0, False),
+      ("spec3_decode_8_ctx65536", (4,) * 8, 3, False),
+      ("spec3_decode_16_ctx65536", (4,) * 16, 3, True),
+      ("mixed_spec3x8_prefill128_ctx65536", (4,) * 8 + (128,), 3, True),
+      ("mixed_spec3x15_prefill2048_ctx65536", (4,) * 15 + (2048,), 3, False),
+      ("prefill_2x2048_ctx65536", (2048, 2048), 0, True),
+      ("prefill_4096_nst3_ctx65536", (4096,), 3, False),
+  )
+  specs: list[arg_spec.ArgSpec] = []
+  for tp in (2, 4):
+    for name, lengths, num_spec_tokens, is_primary in shapes:
+      tags: tuple[arg_spec.Tag, ...] = (
+          ("primary", "forward_only") if is_primary else ("forward_only",)
+      )
+      specs.append(
+          make_gdn_spec(
+              project="qwen3_8_flash_next",
+              name=f"tp{tp}_{name}",
+              lengths=lengths,
+              context_lens=65536,
+              n_kq=16 // tp,
+              n_v=48 // tp,
+              num_spec_tokens=num_spec_tokens,
+              tags=tags,
+          )
+      )
+  return tuple(specs)
 
 
 ARG_SPECS: Final[tuple[arg_spec.ArgSpec, ...]] = (
@@ -1108,4 +1141,5 @@ ARG_SPECS: Final[tuple[arg_spec.ArgSpec, ...]] = (
         conv_state_dtype=jnp.float32,
         conv_weight_dtype=jnp.bfloat16,
     ),
+    *_qwen3_8_flash_next_specs(),
 )
