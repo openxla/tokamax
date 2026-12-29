@@ -89,6 +89,13 @@ def check_rotation(rotation: str, k: int | None = None) -> None:
   _layout().check_rotation(rotation, k)
 
 
+def lhs_scale_cols(
+    k: int, *, dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn
+) -> int:
+  """Returns `quantize_lhs` scale columns for `k` (`dtype` is the LHS dtype)."""
+  return _layout().lhs_scale_cols(k, dtype)
+
+
 def scale_rows(
     k: int,
     *,
@@ -266,6 +273,43 @@ def quantize_lhs_tile(
       matmul_dtype=matmul_dtype,
       max_blended_vregs=max_blended_vregs,
       decontiguize=decontiguize,
+  )
+
+
+def quantize_lhs(
+    x: jax.Array,
+    *,
+    matmul_dtype: jax.typing.DTypeLike,
+    decontiguize: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+  """Dynamically quantizes `[m, k]` `x` for repeated `dot_quantized_lhs` calls.
+
+  Args:
+    x: Activation tile, with `k` a multiple of the coarse block size.
+    matmul_dtype: LHS dtype in `DTYPES`.
+    decontiguize: Whether to permute `x` to match `decontiguize_rhs` weights.
+
+  Returns:
+    `(x_q, x_scale)`, where row `i` of the
+    `[m, lhs_scale_cols(k, dtype=matmul_dtype)]` `e8m0` scales belongs to
+    row `i` of `x_q`, so both can be gathered by row.
+  """
+  return _pallas().quantize_lhs(
+      x, matmul_dtype=matmul_dtype, decontiguize=decontiguize
+  )
+
+
+def dot_quantized_lhs(
+    x_q: jax.Array,
+    x_scale: jax.Array,
+    w: jax.Array,
+    w_scale: jax.Array,
+    *,
+    acc_dtype: jax.typing.DTypeLike = jnp.float32,
+) -> jax.Array:
+  """Computes a block-scaled dot from `quantize_lhs` outputs."""
+  return _pallas().dot_quantized_lhs(
+      x_q, x_scale, w, w_scale, acc_dtype=acc_dtype
   )
 
 
