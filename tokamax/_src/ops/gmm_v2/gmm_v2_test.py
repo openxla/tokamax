@@ -6911,6 +6911,11 @@ class GmmV2Fp8AndRowScaleTest(parameterized.TestCase):
 class GmmV2ContractScaleTest(parameterized.TestCase):
   """Tests for LHS-side contracting-axis `rhs_contract_scale` in `gmm_v2`."""
 
+  def setUp(self):
+    if jax.default_backend() != "tpu":
+      self.skipTest("Only supported on TPUs.")
+    super().setUp()
+
   @staticmethod
   def _supported_fp8_dtype() -> jnp.dtype | None:
     tpu_info = pltpu.get_tpu_info()
@@ -7602,6 +7607,11 @@ class GmmV2ContractScaleTest(parameterized.TestCase):
 
 class GmmV2OutScaleTest(parameterized.TestCase):
   """Tests for dedicated post-matmul `out_scale` in `gmm_v2`."""
+
+  def setUp(self):
+    if jax.default_backend() != "tpu":
+      self.skipTest("Only supported on TPUs.")
+    super().setUp()
 
   @staticmethod
   def _supported_fp8_dtype() -> jnp.dtype:
