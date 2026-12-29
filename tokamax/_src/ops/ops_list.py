@@ -878,6 +878,24 @@ OPS: tuple[Op, ...] = (
         ),
     ),
     Op(
+        name="causal_conv1d",
+        apis=("tokamax.ops.experimental.causal_conv1d",),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module="_src/ops/experimental/causal_conv1d/base.py",
+            ),
+            Impl(
+                name="mosaic_tpu",
+                backend=MOSAIC_TPU,
+                module=(
+                    "_src/ops/experimental/causal_conv1d/pallas_mosaic_tpu.py"
+                ),
+            ),
+        ),
+    ),
+    Op(
         name="fused_fp8_matmul",
         apis=(),
         impls=(

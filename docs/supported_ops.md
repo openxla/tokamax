@@ -344,6 +344,13 @@ table.ops-table code {
       <td>Computes the triangle multiplicative update on 2D pair representations for structure prediction models such as <a href="https://www.nature.com/articles/s41586-021-03819-2">AlphaFold 2</a> and AlphaFold 3.</td>
     </tr>
     <tr>
+      <td><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/causal_conv1d"><code>causal_conv1d</code></a> (experimental)</td>
+      <td>TPU</td>
+      <td align="center" style="text-align: center;"></td>
+      <td align="center" style="text-align: center;">✅</td>
+      <td>Computes row-major causal depthwise 1D convolution with optional fused SiLU activation, direct channel splitting, and post-convolution token masking (forward pass uses Mosaic TPU Pallas kernel; backward pass runs via XLA).</td>
+    </tr>
+    <tr>
       <td><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/fused_fp8_matmul"><code>fused_fp8_matmul</code></a> (experimental)</td>
       <td>TPU</td>
       <td align="center" style="text-align: center;"></td>
