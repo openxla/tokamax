@@ -913,6 +913,17 @@ OPS: tuple[Op, ...] = (
         ),
     ),
     Op(
+        name="gated_residual",
+        apis=(),
+        impls=(
+            Impl(
+                name="mosaic_tpu",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/gated_residual/gated_residual.py",
+            ),
+        ),
+    ),
+    Op(
         name="ple",
         apis=(),
         impls=(
