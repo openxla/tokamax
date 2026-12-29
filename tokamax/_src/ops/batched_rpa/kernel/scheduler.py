@@ -41,6 +41,9 @@ class BaseScheduler:
       kv_new_lens, q_offsets)`.
     - `page_ownership`: Kernel-side `paging.PageOwnership(group_size, rank)`
       describing which logical pages reside on this device.
+    - `get_logical_bkv_sz` / `get_kv_window_start`: Optional logical KV
+      partition width and page-aligned physical window origin per tile.
+    - `adjust_auto_block_sizes`: Optional refinement of auto-tuned block sizes.
   """
 
   scope: ClassVar[configs.AttentionScope] = configs.AttentionScope.FULL
@@ -53,6 +56,23 @@ class BaseScheduler:
   ) -> paging.PageOwnership:
     del extra_refs
     return paging.PageOwnership()
+
+  def adjust_auto_block_sizes(
+      self,
+      blocks: configs.BlockSizes,
+      *,
+      model_cfgs: configs.ModelConfigs,
+      serve_cfgs: configs.ServingConfigs,
+      vmem_limit_bytes: int,
+      mode: configs.RpaCase,
+  ) -> configs.BlockSizes:
+    """Optionally refines auto-tuned block sizes for this scheduler."""
+    del model_cfgs, serve_cfgs, vmem_limit_bytes, mode
+    return blocks
+
+  def get_logical_bkv_sz(self, cfgs: configs.RpaConfigs) -> int:
+    """Returns the logical KV partition width used for K-tile indexing."""
+    return cfgs.bkv_sz
 
   def get_kv_lens(
       self,
@@ -84,6 +104,17 @@ class BaseScheduler:
     """Returns within-sequence logical token position for KV block `k_idx`."""
     del extra_refs
     return k_idx * cfgs.bkv_sz
+
+  def get_kv_window_start(
+      self,
+      k_idx: jax.Array,
+      kv_cache_len: jax.Array,
+      cfgs: configs.RpaConfigs,
+      extra_refs: Sequence[jax.Ref] = (),
+  ) -> jax.Array:
+    """Returns the page-aligned KV window origin for logical tile `k_idx`."""
+    del kv_cache_len
+    return self.get_kv_start(k_idx, cfgs, extra_refs)
 
 
 def generate_rpa_metadata(
@@ -538,6 +569,7 @@ def _build_schedule(
 ) -> LoopCarry:
   """Walks active `(seq, q_tile, k_tile)` tuples and writes each tape slot."""
   start_seq_idx, end_seq_idx = cfgs.seq_range(distribution_ref)
+  logical_bkv = scheduler.get_logical_bkv_sz(cfgs)
   page_buf.start_window(
       page_buf.window_idx(start_seq_idx), start_seq_idx < end_seq_idx
   )
@@ -552,7 +584,7 @@ def _build_schedule(
     kv_new_len = kv_new_lens_ref[s_idx]
     kv_len = kv_cache_len + kv_new_len
     num_q = pl.cdiv(q_len, cfgs.bq_sz)
-    num_k = pl.cdiv(kv_len, cfgs.bkv_sz)
+    num_k = pl.cdiv(kv_len, logical_bkv)
     seq_page_offset = page_buf.enter_seq(s_idx, start_seq_idx, end_seq_idx)
 
     @jax.named_scope("q_loop")
@@ -560,7 +592,13 @@ def _build_schedule(
       q_hbm_src = q_hbm_start + q_idx * cfgs.bq_sz
       q_tokens = jnp.clip(q_hbm_end - q_hbm_src, 0, cfgs.bq_sz)
       start_k_idx, end_k_idx = _k_tile_range(
-          q_idx, q_tokens, q_offset, kv_cache_len, num_k, cfgs=cfgs
+          q_idx,
+          q_tokens,
+          q_offset,
+          kv_cache_len,
+          num_k,
+          cfgs=cfgs,
+          logical_bkv=logical_bkv,
       )
 
       @jax.named_scope("k_loop")
@@ -568,7 +606,9 @@ def _build_schedule(
         step = k_carry.step
         lane = 0 if cfgs.batch_size == 1 else k_carry.lane
         q_seq_pos = scheduler.get_q_start(q_idx, q_offset, cfgs)
-        k_seq_pos = scheduler.get_kv_start(k_idx, cfgs, extra_refs)
+        k_seq_pos = scheduler.get_kv_window_start(
+            k_idx, kv_cache_len, cfgs, extra_refs
+        )
 
         # 1. Split KV tile [k_seq_pos, +bkv_sz) into cached prefix + new tokens.
         kv_left = kv_len - k_seq_pos
@@ -619,7 +659,7 @@ def _build_schedule(
             schedule_ref,
             step=step,
             lane=lane,
-            k_idx=k_idx,
+            k_seq_pos=k_seq_pos,
             kv_left_cache=kv_left_cache,
             num_cached=num_cached,
             num_new=num_new,
@@ -655,6 +695,10 @@ def _build_schedule(
       uses_default_pos_hooks = (
           type(scheduler).get_q_start is BaseScheduler.get_q_start
           and type(scheduler).get_kv_start is BaseScheduler.get_kv_start
+          and type(scheduler).get_logical_bkv_sz
+          is BaseScheduler.get_logical_bkv_sz
+          and type(scheduler).get_kv_window_start
+          is BaseScheduler.get_kv_window_start
       )
       can_fast_interior = (
           not cfgs.is_seq_along_lane
@@ -755,12 +799,14 @@ def _k_tile_range(
     num_k: jax.Array,
     *,
     cfgs: configs.RpaConfigs,
+    logical_bkv: int | None = None,
 ) -> tuple[int | jax.Array, jax.Array]:
   """Returns the active KV block range `[start_k_idx, end_k_idx)` for `q_idx`."""
+  bkv = cfgs.bkv_sz if logical_bkv is None else logical_bkv
   start_k_idx: int | jax.Array = 0
   if (sliding_window := cfgs.model.sliding_window) is not None:
     sw_start_idx = q_offset + q_idx * cfgs.bq_sz - sliding_window + 1
-    start_k_idx = jnp.maximum(0, sw_start_idx) // cfgs.bkv_sz
+    start_k_idx = jnp.maximum(0, sw_start_idx) // bkv
 
   end_k_idx = get_end_k_idx(
       q_offset=q_offset,
@@ -768,10 +814,11 @@ def _k_tile_range(
       q_tokens=q_tokens,
       num_k=num_k,
       cfgs=cfgs,
+      logical_bkv=bkv,
   )
 
   if cfgs.serve.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
-    start_k_idx = jnp.maximum(start_k_idx, kv_cache_len // cfgs.bkv_sz)
+    start_k_idx = jnp.maximum(start_k_idx, kv_cache_len // bkv)
 
   return start_k_idx, end_k_idx
 
@@ -783,6 +830,7 @@ def get_end_k_idx(
     q_tokens: jax.Array | int,
     num_k: jax.Array | int,
     cfgs: configs.RpaConfigs,
+    logical_bkv: int | None = None,
 ) -> jax.Array:
   """Returns one past the last KV block a Q block attends to.
 
@@ -791,9 +839,8 @@ def get_end_k_idx(
   """
   if not cfgs.model.causal:
     return jnp.asarray(num_k)
-  end_k_idx_causal = (
-      q_offset + q_idx * cfgs.bq_sz + q_tokens - 1
-  ) // cfgs.bkv_sz + 1
+  bkv = cfgs.bkv_sz if logical_bkv is None else logical_bkv
+  end_k_idx_causal = (q_offset + q_idx * cfgs.bq_sz + q_tokens - 1) // bkv + 1
   return jnp.minimum(num_k, end_k_idx_causal)
 
 
@@ -870,7 +917,7 @@ def _write_kv_seq_along_lane(
     *,
     step: Any,
     lane: Any,
-    k_idx: Any,
+    k_seq_pos: jax.Array,
     kv_left_cache: jax.Array,
     num_cached: jax.Array,
     num_new: jax.Array,
@@ -885,8 +932,7 @@ def _write_kv_seq_along_lane(
   second count on `do_writeback`.
   """
   align = cfgs.kv_token_align
-  k_seq_pos = k_idx * cfgs.bkv_sz
-  kv_p_start = k_idx * cfgs.bkv_p
+  kv_p_start = k_seq_pos >> cfgs.serve.page_size_log2
   staged_vmem = utils.align_to(num_cached, align)
 
   # 1. Cached page fetches (kept under NEW_TOKENS_ONLY on owned pages for RMW).
@@ -948,7 +994,7 @@ def _write_kv_head_along_sublane(
     *,
     step: Any,
     lane: Any,
-    k_idx: Any,
+    k_seq_pos: jax.Array,
     kv_left_cache: jax.Array,
     num_cached: jax.Array,
     num_new: jax.Array,
@@ -962,8 +1008,7 @@ def _write_kv_head_along_sublane(
   Returns `(kv_in_tokens, unmasked_kv_wb_tokens)`, where the caller gates the
   second count on `do_writeback`.
   """
-  k_seq_pos = k_idx * cfgs.bkv_sz
-  kv_p_start = k_idx * cfgs.bkv_p
+  kv_p_start = k_seq_pos >> cfgs.serve.page_size_log2
 
   # 1. Per-page KV-cache fetches.
   kv_in_tokens = jnp.int32(0)
