@@ -327,6 +327,18 @@ def _scale_scores(
   return (qk * (cfgs.score_scale * log_scale)).astype(score_dtype)
 
 
+def _split_chunks(x: jax.Array, n: int, axis: int = -1) -> jax.Array:
+  """Splits `axis` into `n` chunks along a new axis 1."""
+  if n == 1:
+    return x[:, jnp.newaxis]
+  axis %= x.ndim
+  u = x.shape[axis] // n
+  return jnp.stack(
+      [lax.slice_in_dim(x, c * u, (c + 1) * u, axis=axis) for c in range(n)],
+      axis=1,
+  )
+
+
 def qk_softmax_step(
     q: jax.Array,  # [B, H_kv, TQ, D]
     k: jax.Array,  # [B, H_kv, D, S] (SEQ) or [B, H_kv, S, D] (HEAD)
@@ -394,8 +406,17 @@ def qk_softmax_step(
     ]
     qk = jnp.stack(qk_masked, axis=0)
 
+  u = s if cfgs.serve.kv_compute_size is None else cfgs.serve.kv_compute_size
+  if u <= 0 or s % u:
+    raise ValueError(f"kv tile of {s} is not a multiple of kv_compute_size={u}.")
+  n = s // u
+  qk = _split_chunks(qk, n)
+  if mask_stacked is not None:
+    mask_stacked = _split_chunks(mask_stacked, n)
+
   m_curr = jnp.max(qk, axis=-1, keepdims=True).astype(softmax_acc_dtype)
   alpha_list = []
+  m_chunk_list = []
   m_next_list = []
   m_reset = (
       -jnp.inf
@@ -404,40 +425,43 @@ def qk_softmax_step(
   )
 
   for b_idx in range(cfgs.block.batch_size):
-    m_curr_b = m_curr[b_idx]
-    m_next_b = jnp.maximum(m_prev, m_curr_b)
-    if cfgs.serve.has_page_bitmask:
-      valid_alpha = (m_prev > -jnp.inf) & (m_next_b > -jnp.inf)
-      alpha_b = jnp.where(
-          valid_alpha,
-          exp(jnp.where(valid_alpha, m_prev - m_next_b, 0.0)),
-          0.0,
-      )
-    else:
-      alpha_b = exp(m_prev - m_next_b)
-    alpha_list.append(alpha_b)
-    m_next_list.append(m_next_b)
-    m_prev = jnp.where(is_last_k[b_idx], m_reset, m_next_b)
+    for c_idx in range(n):
+      m_next_b = jnp.maximum(m_prev, m_curr[b_idx, c_idx])
+      if cfgs.serve.has_page_bitmask:
+        valid_alpha = (m_prev > -jnp.inf) & (m_next_b > -jnp.inf)
+        alpha_b = jnp.where(
+            valid_alpha,
+            exp(jnp.where(valid_alpha, m_prev - m_next_b, 0.0)),
+            0.0,
+        )
+      else:
+        alpha_b = exp(m_prev - m_next_b)
+      alpha_list.append(alpha_b)
+      m_chunk_list.append(m_next_b)
+      m_prev = m_next_b
+    m_next_list.append(m_prev)
+    m_prev = jnp.where(is_last_k[b_idx], m_reset, m_prev)
 
+  m_chunk = jnp.stack(m_chunk_list, axis=0).reshape(b, n, *m_prev.shape)
   m_next = jnp.stack(m_next_list, axis=0)
-  # Keep the full [B, H_kv, TQ, S] score tile and its `exp` in `score_dtype`
+  # Keep the full [B, N, H_kv, TQ, U] score tile and its `exp` in `score_dtype`
   # to avoid doubling score-tile VREGs; `m`/`l`/`acc` and `alpha` stay in
   # `softmax_acc_dtype`.
-  m_next_score = m_next.astype(qk.dtype)
+  m_chunk_score = m_chunk.astype(qk.dtype)
   if mask_stacked is not None:
     p = jnp.where(
         mask_stacked,
         exp(
             jnp.where(
                 mask_stacked,
-                qk - utils.broadcast_minor(m_next_score, qk.shape),
+                qk - utils.broadcast_minor(m_chunk_score, qk.shape),
                 0.0,
             )
         ),
         0.0,
     )
   else:
-    p = exp(qk - utils.broadcast_minor(m_next_score, qk.shape))
+    p = exp(qk - utils.broadcast_minor(m_chunk_score, qk.shape))
   if cfgs.use_fp8_p_scaling:
     # Scales P and l by 256x to avoid FP8 underflow; cancels in o / l.
     p = p * jnp.asarray(cfgs.fp8_p_scale, dtype=p.dtype)
@@ -446,19 +470,41 @@ def qk_softmax_step(
   l_next_list = []
   l_reset = 0.0 if attention_sink is None else cfgs.fp8_p_scale
   for b_idx in range(cfgs.block.batch_size):
-    l_next_b = alpha_list[b_idx] * l_prev + p_rowsum[b_idx]
-    l_next_list.append(l_next_b)
+    for c_idx in range(n):
+      l_prev = alpha_list[b_idx * n + c_idx] * l_prev + p_rowsum[b_idx, c_idx]
+    l_next_list.append(l_prev)
     if cfgs.fuse_accum or attention_sink is not None:
-      l_prev = jnp.where(is_last_k[b_idx], l_reset, l_next_b)
-    else:
-      l_prev = l_next_b
+      l_prev = jnp.where(is_last_k[b_idx], l_reset, l_prev)
 
   l_next = jnp.stack(l_next_list, axis=0)
   return p, alpha_list, m_next, l_next, m_prev, l_prev
 
 
+def _padded_pv_dot(
+    p: jax.Array,
+    v: jax.Array,
+    *,
+    is_seq_along_lane: bool,
+    pad_to: int | None,
+) -> jax.Array:
+  """Computes `p @ v`, tiling `v` along head_dim to `pad_to` if set."""
+  h_axis = -2 if is_seq_along_lane else -1
+  h_size = v.shape[h_axis]
+  if pad_to is not None:
+    v = jnp.concatenate([v] * pl.cdiv(pad_to, h_size), axis=h_axis)
+    v = lax.slice_in_dim(v, 0, pad_to, axis=h_axis)
+  v_c_dim = 2 if is_seq_along_lane else 1
+  pv = lax.dot(
+      p,
+      v,
+      dimension_numbers=(([2], [v_c_dim]), ([0], [0])),
+      preferred_element_type=jnp.float32,
+  )
+  return pv[..., :h_size] if pad_to is not None else pv
+
+
 def pv_step(
-    p: jax.Array,  # [B, H_kv, TQ, S]
+    p: jax.Array,  # [B, N, H_kv, TQ, U]
     v: jax.Array,  # [B, H_kv, D, S] (SEQ) or [B, H_kv, S, D] (HEAD)
     alpha_list: list[jax.Array],
     o_prev: jax.Array,  # [H_kv, TQ, D]
@@ -469,47 +515,54 @@ def pv_step(
     attention_sink: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
   """Computes `PV` and rescales/accumulates into `o_prev` across batch lanes."""
-  b, k_heads, tq, s = p.shape
+  _, n, _, tq, _ = p.shape
   softmax_acc_dtype = cfgs.layout.softmax_acc_dtype
+  v = _split_chunks(v, n, axis=-1 if cfgs.is_seq_along_lane else -2)
 
   if cfgs.serve.per_token_scale:
     assert isinstance(v_scale, jax.Array)
-    v_sc = v_scale[:, :, jnp.newaxis, :]
+    v_sc = _split_chunks(v_scale[:, :, jnp.newaxis, :], n)
     p = p.astype(v_sc.dtype) * v_sc
 
   if cfgs.serve.quantize_p:
     p = p.astype(v.dtype)
 
-  if cfgs.is_seq_along_lane:
-    h_size = v.shape[-2]
-    pv = lax.dot(
-        p.reshape(-1, tq, s),
-        v.reshape(-1, h_size, s),
-        dimension_numbers=(([2], [2]), ([0], [0])),
-        preferred_element_type=jnp.float32,
-    )
-  else:
-    h_size = v.shape[-1]
-    pv = lax.dot(
-        p.reshape(-1, tq, s),
-        v.reshape(-1, s, h_size),
-        dimension_numbers=(([2], [1]), ([0], [0])),
-        preferred_element_type=jnp.float32,
-    )
-  pv = pv.astype(softmax_acc_dtype).reshape(b, k_heads, tq, h_size)
-
-  if not cfgs.serve.per_token_scale and cfgs.serve.scale_v is not None:
-    pv *= cfgs.serve.scale_v
+  pad_to = None
+  if cfgs.serve.is_zero_tim:
+    # When both `tq < mxu_col` and `h_size < mxu_col`, Mosaic may rotate `p @ v`
+    # into `(v.T @ p.T).T` to maximize MXU utilization, changing the reduction
+    # order vs. prefill/Splash Attention. Pad `h_size` to `mxu_col` to prevent
+    # rotations.
+    mxu_col = pltpu.get_tpu_info().mxu_column_size
+    h_size = v.shape[-2 if cfgs.is_seq_along_lane else -1]
+    if h_size < mxu_col and tq < mxu_col:
+      pad_to = mxu_col
 
   o_next_list = []
   for b_idx in range(cfgs.block.batch_size):
-    alpha_b = utils.broadcast_minor(alpha_list[b_idx], o_prev.shape)
-    o_next_b = alpha_b * o_prev + pv[b_idx]
-    o_next_list.append(o_next_b)
+    for c_idx in range(n):
+      pv_c = _padded_pv_dot(
+          p[b_idx, c_idx],
+          v[b_idx, c_idx],
+          is_seq_along_lane=cfgs.is_seq_along_lane,
+          pad_to=pad_to,
+      ).astype(softmax_acc_dtype)
+
+      if not cfgs.serve.per_token_scale and cfgs.serve.scale_v is not None:
+        pv_c *= cfgs.serve.scale_v
+
+      alpha_b = utils.broadcast_minor(
+          alpha_list[b_idx * n + c_idx], o_prev.shape
+      )
+      o_prev = alpha_b * o_prev + pv_c
+
+    o_next_list.append(o_prev)
+
+    # Reset `o_prev` once per KV tile (after all `n` sub-chunks of the
+    # sequence).
     if cfgs.fuse_accum or attention_sink is not None:
-      o_prev = jnp.where(is_last_k[b_idx], 0.0, o_next_b)
-    else:
-      o_prev = o_next_b
+      o_prev = jnp.where(is_last_k[b_idx], 0.0, o_prev)
+
   o_next = jnp.stack(o_next_list, axis=0)
   return o_next, o_prev
 
@@ -521,6 +574,14 @@ def normalize_out(
     cfgs: configs.RpaConfigs,
 ) -> jax.Array:
   """Divides accumulated `PV` sum `batch_acc` by softmax denominator `batch_l`."""
+  if cfgs.serve.is_zero_tim:
+    # Match Splash Attention's exact `o * (1.0 / l)` normalization. The path
+    # below uses `reciprocal(..., approx=True)` or `lax.div`, both of which
+    # differ in rounding from `o * (1.0 / l)`.
+    l_inv = utils.broadcast_minor(
+        jnp.where(batch_l == 0.0, 0.0, 1.0 / batch_l), batch_acc.shape
+    )
+    return (batch_acc * l_inv).astype(cfgs.serve.dtype_out)
   batch_l_bcast = utils.broadcast_minor(batch_l, batch_acc.shape)
   if cfgs.serve.has_page_bitmask:
     # A query with zero selected pages across all KV tiles has `batch_acc == 0`

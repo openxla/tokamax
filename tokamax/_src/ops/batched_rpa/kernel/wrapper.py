@@ -56,6 +56,8 @@ from tokamax._src.ops.batched_rpa.kernel import utils
         "quantize_p",
         "return_raw_output",
         "decode_only",
+        "kv_compute_size",
+        "is_zero_tim",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -104,6 +106,8 @@ def ragged_paged_attention(
     return_raw_output: bool = False,
     decode_only: bool = False,
     page_bitmask: jax.Array | None = None,
+    kv_compute_size: int | None = None,
+    is_zero_tim: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
   """Perform batched ragged paged attention.
 
@@ -183,6 +187,13 @@ def ragged_paged_attention(
       applies, with query `t` at KV position `kv_len - q_len + t`, so it trims
       the page each query is still filling. If `None` (default), page
       bitmasking is disabled and all causally valid pages are attended.
+    kv_compute_size: If set, the online softmax is updated every
+      `kv_compute_size` kv tokens from the start of the sequence. Defaults to
+      the KV tile size (`bkv_sz`).
+    is_zero_tim: If True, aligns attention computation with Splash Attention for
+      bit-exact parity (requires `kv_compute_size`, `quantize_p=False`,
+      `use_per_token_scale=False`, and `softmax_acc_dtype` of `None` or
+      `float32`).
 
   Returns:
     out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -209,9 +220,24 @@ def ragged_paged_attention(
   if out_dtype is None:
     out_dtype = queries.dtype
   if softmax_acc_dtype is None:
-    softmax_acc_dtype = jnp.dtype(out_dtype)
+    softmax_acc_dtype = jnp.dtype(jnp.float32 if is_zero_tim else out_dtype)
   else:
     softmax_acc_dtype = jnp.dtype(softmax_acc_dtype)
+    if is_zero_tim and softmax_acc_dtype != jnp.float32:
+      raise ValueError(
+          "is_zero_tim requires float32 softmax_acc_dtype, got"
+          f" {softmax_acc_dtype}."
+      )
+
+  if kv_compute_size is not None:
+    if kv_compute_size <= 0 or kv_compute_size % 128:
+      raise ValueError(
+          f"Expected kv_compute_size={kv_compute_size} to be a positive"
+          " multiple of 128."
+      )
+
+  if is_zero_tim and kv_compute_size is None:
+    raise ValueError("is_zero_tim=True requires kv_compute_size.")
   if mask_value is None:
     mask_value = jnp.finfo(out_dtype).min
   if vmem_limit_bytes is None:
@@ -275,6 +301,8 @@ def ragged_paged_attention(
           page_bitmask is not None
           and (not decode_only or decode_query_size > 1)
       ),
+      kv_compute_size=kv_compute_size,
+      is_zero_tim=is_zero_tim,
   )
   layout = configs.LayoutConfig.from_configs(model_cfgs, serve_cfgs)
 

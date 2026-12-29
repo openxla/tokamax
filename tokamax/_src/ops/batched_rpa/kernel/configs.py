@@ -202,6 +202,8 @@ class ServingConfigs:
   skip_kv_update: bool = False
   quantize_p: bool = False
   has_page_bitmask: bool = False
+  kv_compute_size: int | None = None
+  is_zero_tim: bool = False
 
   @property
   def matmuls_are_8bit(self) -> bool:
@@ -273,6 +275,7 @@ class LayoutConfig:
   kv_layout: KVLayout = KVLayout.HEAD_ALONG_SUBLANE
   per_token_scale: bool = False
   per_token_scale_dtype: jnp.dtype | None = None
+  is_zero_tim: bool = False
   _num_lanes: int | None = None
   _num_sublanes: int | None = None
   _dtype_softmax_acc: jnp.dtype | None = None
@@ -319,6 +322,7 @@ class LayoutConfig:
         kv_layout=serve.kv_layout,
         per_token_scale=bool(serve.per_token_scale),
         per_token_scale_dtype=serve.per_token_scale_dtype,
+        is_zero_tim=serve.is_zero_tim,
         _num_lanes=num_lanes,
         _num_sublanes=num_sublanes,
         _dtype_softmax_acc=serve.dtype_softmax_acc,
@@ -342,10 +346,14 @@ class LayoutConfig:
 
   @property
   def score_dtype(self) -> jnp.dtype:
+    if self.is_zero_tim:
+      return jnp.dtype(jnp.float32)
     return jnp.dtype(self.dtype_out)
 
   @property
   def softmax_acc_dtype(self) -> jnp.dtype:
+    if self.is_zero_tim:
+      return jnp.dtype(jnp.float32)
     return jnp.dtype(
         self._dtype_softmax_acc
         if self._dtype_softmax_acc is not None
@@ -743,7 +751,7 @@ class RpaConfigs:
     With a 16-bit qk the bf16 rounding of the score is the largest error, and
     base-2 scores in bf16 make it larger.
     """
-    return self.serve.qk_is_8bit
+    return self.serve.qk_is_8bit and not self.serve.is_zero_tim
 
   @property
   def softmax_log_scale(self) -> float:
@@ -986,6 +994,25 @@ class RpaConfigs:
             "Non-causal attention only supports AttentionScope.FULL."
         )
 
+    if self.serve.kv_compute_size is not None:
+      kv_c = self.serve.kv_compute_size
+      if kv_c <= 0 or kv_c % self.layout.num_lanes:
+        raise ValueError(
+            f"Expected kv_compute_size={kv_c} to be a positive multiple of"
+            f" {self.layout.num_lanes}."
+        )
+      if self.block.bkv_sz % kv_c:
+        raise ValueError(
+            f"Expected bkv_sz={self.block.bkv_sz} to be a multiple of"
+            f" kv_compute_size={kv_c}."
+        )
+    if self.serve.is_zero_tim:
+      if self.serve.kv_compute_size is None:
+        raise ValueError("is_zero_tim=True requires kv_compute_size.")
+      if self.serve.quantize_p:
+        raise ValueError("is_zero_tim is incompatible with quantize_p.")
+      if self.serve.per_token_scale:
+        raise ValueError("is_zero_tim is incompatible with per_token_scale.")
     bkv_sz = self.block.bkv_sz
     page_size = self.serve.page_size
     # Tokens map to pages and page offsets by shifting and masking with

@@ -222,6 +222,19 @@ def _select_block_sizes(
     max_bkv_size = min(max_bkv_size, layout.num_lanes * serve_cfgs.page_size)
     if max_bkv_size < bkv_step:
       bkv_step = math.lcm(layout.num_lanes, serve_cfgs.page_size)
+  if serve_cfgs.kv_compute_size is not None:
+    kv_c = serve_cfgs.kv_compute_size
+    if kv_c <= 0 or kv_c % layout.num_lanes:
+      raise ValueError(
+          f"Expected kv_compute_size={kv_c} to be a positive multiple of"
+          f" {layout.num_lanes}."
+      )
+    bkv_step = math.lcm(bkv_step, kv_c)
+    if bkv_step > max_bkv_size:
+      raise ValueError(
+          f"kv_compute_size={kv_c} requires bkv_sz >= {bkv_step}, which"
+          f" exceeds max_bkv_size={max_bkv_size}."
+      )
   max_bkv = min(max_bkv_size, utils.align_to(kv_len, bkv_step))
   bkv_sizes = range(bkv_step, max(bkv_step, max_bkv) + 1, bkv_step)
   mode = configs.RpaCase.DECODE if is_decode else configs.RpaCase.MIXED
@@ -359,6 +372,7 @@ def estimate_vmem_bytes(
   )
   q_rows = num_chunks * q_chunk_rows
   aligned_bkv = utils.align_to(block.bkv_sz, layout.num_lanes)
+  kv_chunks = block.bkv_sz // (serve_cfgs.kv_compute_size or block.bkv_sz)
 
   # `_attend_subchunks` unrolls `num_chunks` iterations, so all `num_chunks`
   # `qk` tiles plus 1 pipelined `prev_p` tile can be live in VMEM at once.
@@ -369,6 +383,16 @@ def estimate_vmem_bytes(
       * q_chunk_rows
       * aligned_bkv
       * score_bits
+  ) // 8
+  # `qk_softmax_step` keeps `alpha_list` and `m_chunk` live across `kv_chunks`,
+  # and `_attend_subchunks` overlaps `prev_alpha_list` with the next Q chunk.
+  alpha_bytes = (
+      (3 if kv_chunks > 1 else 0)
+      * layout.num_kv_heads
+      * kv_chunks
+      * q_chunk_rows
+      * layout.num_lanes
+      * sm_bits
   ) // 8
   acc_out_bytes = (
       layout.num_kv_heads * q_rows * layout.aligned_q_head_dim * sm_bits
@@ -386,7 +410,12 @@ def estimate_vmem_bytes(
       else 0
   )
   workspace_per_lane = (
-      qk_bytes + acc_out_bytes + q_tile_bytes + kv_tile_bytes + page_bitmask_ws
+      qk_bytes
+      + alpha_bytes
+      + acc_out_bytes
+      + q_tile_bytes
+      + kv_tile_bytes
+      + page_bitmask_ws
   )
   return _persistent_vmem_bytes(layout, serve_cfgs, block) + (
       block.batch_size * workspace_per_lane
