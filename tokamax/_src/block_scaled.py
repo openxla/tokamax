@@ -48,6 +48,13 @@ def _layout() -> types.ModuleType:
   )
 
 
+def check_dtype_combo(
+    lhs_dtype: jax.typing.DTypeLike, rhs_dtype: jax.typing.DTypeLike
+) -> tuple[jnp.dtype, jnp.dtype]:
+  """Validates `(lhs_dtype, rhs_dtype)` for TPU8t `block_scaled_dot`."""
+  return _layout().check_dtype_combo(lhs_dtype, rhs_dtype)
+
+
 def check_contracting_size(
     k: int, dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn
 ) -> None:
@@ -62,6 +69,11 @@ def check_tile_k(
 ) -> None:
   """Raises `ValueError` if `tile_k` is invalid (`dtype` is the LHS dtype)."""
   _layout().check_tile_k(tile_k, k, dtype)
+
+
+def tile_k_step(dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn) -> int:
+  """Returns the required `tile_k` alignment step when `tile_k < k`."""
+  return _layout().tile_k_step(dtype)
 
 
 def rotation_span() -> int:
@@ -90,6 +102,40 @@ def kernel_scale_rows(
 ) -> int:
   """Returns kernel scale axis size after `prepare_scales` (`dtype` is LHS)."""
   return _layout().padded_rhs_scale_rows(k, dtype)
+
+
+def lhs_scale_vreg_rows() -> int:
+  """Returns the VREG row count for one packed LHS scale block."""
+  return _layout().LHS_SCALE_VREG_ROWS
+
+
+def packed_lhs_scale_m_group() -> int:
+  """Returns the LHS row count covered by one packed LHS scale block."""
+  return _layout().PACKED_LHS_SCALE_M_GROUP
+
+
+def packed_lhs_scale_rows(m: int) -> int:
+  """Returns packed LHS scale rows along `m`."""
+  return _layout().padded_lhs_scale_rows(m)
+
+
+def packed_lhs_scale_cols(
+    k: int,
+    *,
+    dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
+) -> int:
+  """Returns packed hardware-layout LHS scale columns along `k`."""
+  return _layout().packed_lhs_scale_cols(k, dtype)
+
+
+def packed_lhs_scale_shape(
+    m: int,
+    k: int,
+    *,
+    dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
+) -> tuple[int, int]:
+  """Returns `(m_scales, k_scales)` for packed pre-quantized LHS scales."""
+  return _layout().packed_lhs_scale_shape(m, k, dtype)
 
 
 def activation_scale_vmem_bytes(
@@ -154,6 +200,22 @@ def rotate_activations(x: jax.Array, *, rotation: str) -> jax.Array:
   return _pallas().rotate_activations(x, rotation=rotation)
 
 
+def quantize_lhs_tile(
+    x: jax.Array,
+    *,
+    matmul_dtype: jax.typing.DTypeLike,
+    max_blended_vregs: int = 2,
+    decontiguize: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+  """Dynamically quantizes a 2D LHS tile into `(lhs_q, lhs_scale)`."""
+  return _pallas().quantize_lhs_tile(
+      x,
+      matmul_dtype=matmul_dtype,
+      max_blended_vregs=max_blended_vregs,
+      decontiguize=decontiguize,
+  )
+
+
 def matmul(
     x: jax.Array,
     w: jax.Array,
@@ -162,8 +224,9 @@ def matmul(
     matmul_dtype: jax.typing.DTypeLike,
     acc_dtype: jax.typing.DTypeLike = jnp.float32,
     rotation: str | None = None,
+    x_scale: jax.Array | None = None,
 ) -> jax.Array:
-  """Computes a 2D block-scaled matmul with dynamic activation quantization."""
+  """Computes a 2D block-scaled matmul (dynamic or pre-quantized LHS)."""
   return _pallas().matmul(
       x,
       w,
@@ -171,4 +234,5 @@ def matmul(
       matmul_dtype=matmul_dtype,
       acc_dtype=acc_dtype,
       rotation=rotation,
+      x_scale=x_scale,
   )
