@@ -147,8 +147,8 @@ def ragged_paged_attention(
     chunk_prefill_size: Not used.
     decode_block_sizes: Kernel block size to use during decode.
     prefill_block_sizes: Kernel block size to use during prefill.
-    vmem_limit_bytes: VMEM size limit of the kernel. Defaults to maximum VMEM
-      size of the hardware.
+    vmem_limit_bytes: VMEM size limit of the kernel. Defaults to allocatable
+      TensorCore VMEM after runtime reserves.
     debug_mode: Not used.
     out_dtype: Dtype of output. Defaults to dtype of queries.
     softmax_acc_dtype: Dtype of online softmax accumulators (m, l, acc) and
@@ -174,15 +174,15 @@ def ragged_paged_attention(
     return_raw_output: If True, return the kernel's output in its packed
       [kv_heads, max_tokens, q_per_kv // q_packing, q_packing, d] layout.
     decode_only: If True, skip the RpaCase.MIXED kernel call.
-    page_bitmask: Optional int32[max_num_seqs * pages_per_seq] bitmask laid
-      out like `page_indices`, for grouped sparse queries. Bit `t` of a page
-      entry lets query `t` of that sequence (at most 32 queries per sequence)
-      attend the page. Skipped for the `RpaCase.DECODE` pass when
-      `decode_query_size == 1` (single-token decode queries do not share a
-      union page table). Requires `use_causal_mask=True`: the causal mask still
-      applies, with query `t` at KV position `kv_len - q_len + t`, so it trims
-      the page each query is still filling. If `None` (default), page
-      bitmasking is disabled and all causally valid pages are attended.
+    page_bitmask: Optional int32[max_num_seqs * pages_per_seq] bitmask laid out
+      like `page_indices`, for grouped sparse queries. Bit `t` of a page entry
+      lets query `t` of that sequence (at most 32 queries per sequence) attend
+      the page. Skipped for the `RpaCase.DECODE` pass when `decode_query_size ==
+      1` (single-token decode queries do not share a union page table). Requires
+      `use_causal_mask=True`: the causal mask still applies, with query `t` at
+      KV position `kv_len - q_len + t`, so it trims the page each query is still
+      filling. If `None` (default), page bitmasking is disabled and all causally
+      valid pages are attended.
 
   Returns:
     out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -215,7 +215,7 @@ def ragged_paged_attention(
   if mask_value is None:
     mask_value = jnp.finfo(out_dtype).min
   if vmem_limit_bytes is None:
-    vmem_limit_bytes = pltpu.get_tpu_info().vmem_capacity_bytes
+    vmem_limit_bytes = utils.get_usable_vmem_bytes()
 
   max_num_seqs = kv_lens.shape[0]
   if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
