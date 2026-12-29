@@ -39,6 +39,7 @@ from tokamax._src.ops.experimental.qsa.common import config as config_lib
 from tokamax._src.ops.experimental.qsa.group_union import pallas_tc as group_union_lib
 from tokamax._src.ops.experimental.qsa.index_cache import update as index_lib
 from tokamax._src.ops.experimental.qsa.page_table import virtual_pages
+from tokamax._src.ops.lightning_indexer import api as lightning_indexer_api
 
 
 def _quantize(x: jax.Array, scale: float, dtype: jnp.dtype) -> jax.Array:
@@ -187,15 +188,14 @@ def select_blocks(
   `sum_h w[h] * relu(rope(index_q[h], L - 1) . compressed_k[b])` and the
   `topk_blocks` best are returned, breaking ties towards lower block IDs.
 
-  The pure-JAX scoring and `lax.top_k` below are a correctness-only v1
-  placeholder. They are meant to be replaced by a fused `lightning_indexer`
-  kernel, without changing this signature. `index_pool` already uses that
-  kernel's `HEAD_ALONG_SUBLANE` bfloat16 key layout (`[num_index_pages,
-  blocks_per_page // 2, 2, index_head_dim]`), so such a backend consumes it as
-  is, together with the per-request `(seq_lens, query_start_loc,
-  block_tables.reshape(-1), distribution)`, `index_q` with RoPE applied,
-  `page_size = blocks_per_page`, `complete_blocks_only=True` and
-  `sorted=False`.
+  The pure-JAX fallback runs only when `lightning_indexer` is not a direct
+  match (`bfloat16` `index_q` and pool, `index_head_dim % 128 == 0`, positive
+  `default_index_scale` when `index_weights is None`). Otherwise this calls
+  `lightning_indexer` with `complete_blocks_only=True` and `sorted=False`
+  over `index_pool`'s `HEAD_ALONG_SUBLANE` layout. Returned block IDs have
+  unspecified order, and callers must keep index page IDs for active completed
+  blocks in range because `lightning_indexer` clamps out-of-range page IDs
+  instead of masking them.
 
   Args:
     index_q: `[num_tokens, index_num_heads, index_head_dim]` indexer queries
@@ -205,10 +205,11 @@ def select_blocks(
     seq_lens: `int32[max_num_seqs]` total KV length of each request.
     query_start_loc: `int32[max_num_seqs + 1]` cumulative query lengths.
     block_tables: `int32` index page tables, `[max_num_seqs,
-      index_pages_per_seq]` or flattened.
+      index_pages_per_seq]` or flattened. Active entries covering completed
+      blocks must be in `[0, num_index_pages)` on the `lightning_indexer` path.
     tokens: Per-token metadata of this step.
     distribution: Optional `int32[3]` Batched RPA distribution, for fused
-      backends. The v1 placeholder ignores it, so `None` is accepted.
+      backends. Defaults to all requests when `None`.
     config: Static `QsaConfig`.
     index_weights: Optional `[num_tokens, index_num_heads]` per-head weights.
       `None` uses `config.default_index_scale` for every head.
@@ -216,9 +217,6 @@ def select_blocks(
   Returns:
     `int32[num_tokens, topk_blocks]` block IDs, `-1` padded.
   """
-  # Per-request metadata is consumed by fused backends; the v1 placeholder
-  # works on per-token rows.
-  del query_start_loc, distribution
   tables = batch_lib.reshape_block_tables(block_tables, seq_lens.shape[0])
   lengths = jnp.maximum(tokens.query_lengths, 0)
   cr = config.compress_ratio
@@ -230,6 +228,45 @@ def select_blocks(
   num_blocks = tables.shape[1] * 2 * index_pool.shape[1]
   if num_blocks <= topk:
     return dense
+
+  def fused(_) -> jax.Array:
+    max_num_seqs = seq_lens.shape[0]
+    raw_n_active = max_num_seqs if distribution is None else distribution[2]
+    n_active = jnp.clip(jnp.asarray(raw_n_active, jnp.int32), 0, max_num_seqs)
+    seq_idx = jnp.arange(max_num_seqs, dtype=jnp.int32)
+    q_lens = query_start_loc[1:] - query_start_loc[:-1]
+    # `lightning_indexer` runs `[0, distribution[0])` through `static_q_len=1`
+    # decode, so stop the decode prefix before any multi-token verify window.
+    is_unit_decode = (seq_idx < n_active) & (q_lens == 1)
+    n_unit = jnp.min(jnp.where(is_unit_decode, n_active, seq_idx))
+    li_dist = jnp.array([n_unit, n_unit, n_active], jnp.int32)
+    q_rot = index_lib.apply_rope(
+        index_q,
+        jnp.maximum(lengths - 1, 0)[:, None],
+        rope_dim=config.rope_dim,
+        theta=config.rope_theta,
+    ).astype(index_q.dtype)
+    weights = (
+        None if index_weights is None else index_weights.astype(jnp.float32)
+    )
+    out = lightning_indexer_api.lightning_indexer(
+        q=q_rot,
+        indexer_weights=weights,
+        cache_kv=index_pool,
+        seq_lens=seq_lens,
+        page_indices=tables.reshape(-1),
+        cu_q_lens=query_start_loc,
+        distribution=li_dist,
+        k=topk,
+        compression_ratio=cr,
+        kv_layout="head_along_sublane",
+        uniform_q_len=None,
+        complete_blocks_only=True,
+        sorted=False,
+    )
+    assert isinstance(out, jax.Array)
+    out = jnp.where(tokens.valid[:, None], out, -1)
+    return jnp.where((complete <= topk)[:, None], dense, out)
 
   def score_row(
       req_keys: jax.Array,
@@ -280,8 +317,15 @@ def select_blocks(
     )
     return jnp.where((complete <= topk)[:, None], dense, sparse)
 
+  use_lightning_indexer = (
+      index_q.dtype == jnp.bfloat16
+      and index_pool.dtype == jnp.bfloat16
+      and config.index_head_dim % 128 == 0
+      and (index_weights is not None or config.default_index_scale > 0)
+  )
+  select_fn = fused if use_lightning_indexer else scored
   return jax.lax.cond(
-      jnp.all(complete <= topk), lambda _: dense, scored, None
+      jnp.all(complete <= topk), lambda _: dense, select_fn, None
   )
 
 

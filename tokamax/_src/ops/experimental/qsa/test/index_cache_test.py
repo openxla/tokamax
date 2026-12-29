@@ -16,6 +16,7 @@
 
 from collections.abc import Sequence
 import functools
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -867,6 +868,147 @@ class SelectBlocksTest(parameterized.TestCase):
         config, pool, tables, index_q, jnp.array([41], jnp.int32)
     )
     np.testing.assert_array_equal(blocks, [[9, 8, 7, 6]])
+
+  def test_fused_lightning_indexer_matches_reference_set_and_padding(self):
+    config = _config(
+        topk_blocks=4, index_num_heads=2, index_head_dim=128, rope_dim=64
+    )
+    rng = np.random.default_rng(7)
+    num_index_pages = 4
+    blocks_per_page = 4
+    pool = jnp.asarray(
+        rng.normal(
+            size=update.index_pool_shape(
+                num_index_pages, blocks_per_page, 128
+            )
+        ),
+        jnp.bfloat16,
+    )
+    tables = jnp.array([[2, 0, 3], [1, 2, 0], [0, 0, 0]], jnp.int32)
+    # Req 0: q_len=1 (len 41, sparse), Req 1: q_len=4 verify (lens 38..41,
+    # sparse), Req 2: inactive padded slot; 2 trailing padding token rows.
+    seq_lens = jnp.array([41, 41, 0], jnp.int32)
+    query_start_loc = jnp.array([0, 1, 5, 0], jnp.int32)
+    distribution = jnp.array([2, 2, 2], jnp.int32)
+    tokens = batch_lib.token_metadata(query_start_loc, seq_lens, 7, num_seqs=2)
+    index_q = jnp.asarray(rng.normal(size=(7, 2, 128)), jnp.bfloat16)
+    got = qsa.select_blocks(
+        index_q,
+        pool,
+        seq_lens,
+        query_start_loc,
+        tables.reshape(-1),
+        tokens,
+        distribution,
+        config=config,
+    )
+    self.assertEqual(got.shape, (7, 4))
+    np.testing.assert_array_equal(got[5:], -1)
+    # Compare selected sets against pure-JAX scoring using the same bf16 q_rot.
+    keys = update.gather_compressed_keys(pool, tables, config=config).astype(
+        jnp.float32
+    )
+    q_rot = update.apply_rope(
+        index_q,
+        jnp.maximum(tokens.query_lengths - 1, 0)[:, None],
+        rope_dim=config.rope_dim,
+        theta=config.rope_theta,
+    ).astype(jnp.bfloat16)
+    for t in range(5):
+      req = int(tokens.req_ids[t])
+      complete = int(tokens.query_lengths[t]) // config.compress_ratio
+      dots = np.asarray(q_rot[t], np.float32) @ np.asarray(
+          keys[req], np.float32
+      ).T
+      scores = np.maximum(dots, 0.0).sum(axis=0)
+      scores[complete:] = -np.inf
+      _, want_ids = jax.lax.top_k(jnp.asarray(scores), 4)
+      self.assertEqual(set(np.asarray(got[t])), set(np.asarray(want_ids)))
+
+  @parameterized.named_parameters(
+      ("verify_inside_dist0", (1, 1, 4, 1), (3, 3, 4), 2, 4),
+      ("verify_first", (4, 1, 1), (3, 3, 3), 0, 3),
+      ("distribution_none", (1, 1), None, 2, 2),
+      ("inactive_slots", (1, 1, 0), (2, 2, 2), 2, 2),
+  )
+  def test_fused_li_dist_stops_before_multi_token_requests(
+      self, q_lens, dist, expected_unit, expected_active
+  ):
+    config = _config(
+        topk_blocks=4, index_num_heads=2, index_head_dim=128, rope_dim=64
+    )
+    max_num_seqs = len(q_lens)
+    qsl = jnp.concatenate(
+        [jnp.zeros((1,), jnp.int32), jnp.cumsum(jnp.array(q_lens, jnp.int32))]
+    )
+    seq_lens = jnp.full((max_num_seqs,), 41, jnp.int32)
+    num_tokens = max(1, sum(q_lens))
+    tokens = batch_lib.token_metadata(
+        qsl, seq_lens, num_tokens, None if dist is None else dist[2]
+    )
+    pool = jnp.zeros(update.index_pool_shape(4, 4, 128), jnp.bfloat16)
+    tables = jnp.zeros((max_num_seqs, 3), jnp.int32)
+    index_q = jnp.zeros((num_tokens, 2, 128), jnp.bfloat16)
+    distribution = None if dist is None else jnp.array(dist, jnp.int32)
+
+    def capture_dist(**kwargs):
+      # Return `distribution` through row 0 so the traced cond value is concrete
+      # on return.
+      return jnp.zeros((num_tokens, 4), jnp.int32).at[0, :3].set(
+          kwargs["distribution"]
+      )
+
+    with mock.patch.object(
+        qsa.lightning_indexer_api,
+        "lightning_indexer",
+        side_effect=capture_dist,
+    ) as mock_li:
+      got = qsa.select_blocks(
+          index_q,
+          pool,
+          seq_lens,
+          qsl,
+          tables.reshape(-1),
+          tokens,
+          distribution,
+          config=config,
+      )
+    mock_li.assert_called_once()
+    kwargs = mock_li.call_args.kwargs
+    np.testing.assert_array_equal(
+        got[0, :3],
+        [expected_unit, expected_unit, expected_active],
+    )
+    self.assertTrue(kwargs["complete_blocks_only"])
+    self.assertFalse(kwargs["sorted"])
+    self.assertIsNone(kwargs["uniform_q_len"])
+    self.assertIsNone(kwargs["indexer_weights"])
+    self.assertEqual(kwargs["kv_layout"], "head_along_sublane")
+
+  def test_non_bfloat16_index_q_uses_fallback(self):
+    config = _config(
+        topk_blocks=4, index_num_heads=2, index_head_dim=128, rope_dim=64
+    )
+    qsl = jnp.array([0, 1], jnp.int32)
+    seq_lens = jnp.array([41], jnp.int32)
+    tokens = batch_lib.token_metadata(qsl, seq_lens, 1, 1)
+    pool = jnp.zeros(update.index_pool_shape(4, 4, 128), jnp.bfloat16)
+    tables = jnp.zeros((1, 3), jnp.int32)
+    index_q = jnp.zeros((1, 2, 128), jnp.float32)
+    with mock.patch.object(
+        qsa.lightning_indexer_api, "lightning_indexer"
+    ) as mock_li:
+      qsa.select_blocks(
+          index_q,
+          pool,
+          seq_lens,
+          qsl,
+          tables.reshape(-1),
+          tokens,
+          jnp.array([1, 1, 1], jnp.int32),
+          config=config,
+      )
+    mock_li.assert_not_called()
 
 
 class ReferenceTest(absltest.TestCase):

@@ -171,6 +171,7 @@ def _attend_one_token(
     seq_v: jax.Array,
     block_keys: jax.Array,
     config: config_lib.QsaConfig,
+    index_q_dtype: jax.typing.DTypeLike | None = None,
 ) -> jax.Array:
   """Selects blocks for one query token and attends over them."""
   q_row, index_q_row, w_row, req, pos, valid = args
@@ -183,6 +184,8 @@ def _attend_one_token(
 
   # Block scoring with ReLU-weighted heads; lowest block ID wins ties.
   q_rot = _rope(index_q_row, pos, config.rope_dim, config.rope_theta)
+  if index_q_dtype is not None:
+    q_rot = q_rot.astype(index_q_dtype).astype(jnp.float32)
   logits = jnp.einsum(
       "hd,gd->hg",
       q_rot,
@@ -233,6 +236,7 @@ def qsa_reference(
     index_norm_weight: jax.Array | None = None,
     *,
     config: config_lib.QsaConfig,
+    index_q_dtype: jax.typing.DTypeLike | None = None,
 ) -> jax.Array:
   """Float32 reference of `qsa_attention`'s output.
 
@@ -253,6 +257,9 @@ def qsa_reference(
     index_norm_weight: Optional `[index_head_dim]` RMSNorm weight. `None`
       applies no weight.
     config: Static `QsaConfig`.
+    index_q_dtype: Optional dtype to round rotated `index_q` to before scoring
+      (matching kernels that cast `q_rot` before the dot product). `None` keeps
+      float32 precision.
 
   Returns:
     Float32 `[num_tokens, num_q_heads, head_dim]` output (zero for padding).
@@ -289,6 +296,7 @@ def qsa_reference(
       seq_v=seq_v.astype(jnp.float32),
       block_keys=block_keys,
       config=config,
+      index_q_dtype=index_q_dtype,
   )
   return jax.lax.map(
       fn,

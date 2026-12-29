@@ -484,6 +484,14 @@ class QsaLayerTest(parameterized.TestCase):
           prefill_group_size=4,
       ),
       dict(
+          testcase_name="verify_in_decode_distribution",
+          requests=((2051, 1), (3000, 4), (4095, 4)),
+          kv_dtype=jnp.bfloat16,
+          num_kv_heads=1,
+          num_decode=3,
+          prefill_group_size=4,
+      ),
+      dict(
           testcase_name="mixed_multi_chunk_grouped",
           requests=((100, 1), (2999, 1), (2040, 35), (3000, 20)),
           kv_dtype=jnp.bfloat16,
@@ -649,6 +657,8 @@ class QsaLayerTest(parameterized.TestCase):
     if q_scale is not None:
       # The kernel quantizes queries to the KV dtype as `clip(q / q_scale)`.
       q_ref = _dequantize(case.q, q_scale, kv_dtype)
+    # Match `select_blocks` casting rotated `index_q` to its input dtype
+    # before `lightning_indexer` scores blocks.
     expected = reference.qsa_reference(
         q_ref,
         case.index_q,
@@ -661,6 +671,7 @@ class QsaLayerTest(parameterized.TestCase):
         index_weights=case.index_weights,
         index_norm_weight=case.index_norm_weight,
         config=config,
+        index_q_dtype=case.index_q.dtype,
     )
 
     num_real = case.num_real_tokens
@@ -687,7 +698,9 @@ class QsaLayerTest(parameterized.TestCase):
         for t in worst
     ]
     self.assertLess(
-        rel_l2, rel_l2_bound, msg=f"{rel_l2=}; worst rows: {detail}"
+        rel_l2,
+        rel_l2_bound,
+        msg=f"{rel_l2=}; worst rows: {detail}",
     )
     np.testing.assert_allclose(got, want, atol=abs_tol, rtol=abs_tol)
 
