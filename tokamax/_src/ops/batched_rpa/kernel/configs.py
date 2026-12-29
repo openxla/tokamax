@@ -22,6 +22,7 @@ import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.batched_rpa.kernel import utils
 
 
@@ -202,6 +203,13 @@ class ServingConfigs:
   skip_kv_update: bool = False
   quantize_p: bool = False
   has_page_bitmask: bool = False
+
+  @property
+  def kv_compute_dtype(self) -> jnp.dtype:
+    """Effective KV compute dtype after unpacking packed FP4 (`uint8`)."""
+    if jnp.dtype(self.dtype_kv) == jnp.uint8:
+      return jnp.dtype(jnp.float4_e2m1fn)
+    return jnp.dtype(self.dtype_kv)
 
   @property
   def matmuls_are_8bit(self) -> bool:
@@ -717,6 +725,25 @@ class RpaConfigs:
         self.mode != RpaCase.DECODE
         and self.block.bq_sz > 1
         and not self.serve.has_page_bitmask
+    )
+
+  @property
+  def use_mxu_k_scale(self) -> bool:
+    """Whether per-token `e8m0` `k_scale` is applied on the TPU8t+ MXU."""
+    if (
+        not block_scaled.is_available()
+        or not self.serve.per_token_scale
+        or self.serve.per_token_scale_dtype is None
+        or jnp.dtype(self.serve.per_token_scale_dtype) != jnp.float8_e8m0fnu
+        or not self.is_seq_along_lane
+        or self.layout.num_sublanes != 16
+    ):
+      return False
+    if self.serve.kv_compute_dtype not in block_scaled.DTYPES:
+      return False
+    return (
+        self.compute_kv_head_dim % self.layout.num_lanes == 0
+        and self.bkv_sz % self.layout.num_lanes == 0
     )
 
   @property
