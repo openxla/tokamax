@@ -56,10 +56,13 @@ def check_dtype_combo(
 
 
 def check_contracting_size(
-    k: int, dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn
+    k: int,
+    dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
+    *,
+    decontiguize: bool = False,
 ) -> None:
   """Raises `ValueError` if `k` is invalid (`dtype` is the LHS/matmul dtype)."""
-  _layout().check_contracting_size(k, dtype)
+  _layout().check_contracting_size(k, dtype, decontiguize=decontiguize)
 
 
 def check_tile_k(
@@ -162,6 +165,56 @@ def prepare_scales(
   return _layout().prepare_rhs_scales(scale, k, dtype)
 
 
+def decontiguize_rhs(
+    rhs: jax.Array,
+    rhs_scale: jax.Array,
+    *,
+    lhs_dtype: jax.typing.DTypeLike,
+    k_axis: int = -2,
+) -> tuple[jax.Array, jax.Array]:
+  """Permutes contiguous-block `(rhs, rhs_scale)` into the strided layout.
+
+  Args:
+    rhs: Quantized weights with contiguous blocks along `k_axis`.
+    rhs_scale: Unpadded `float8_e8m0fnu` scales along `k_axis`; call
+      `prepare_scales` afterwards if padded scales are needed.
+    lhs_dtype: LHS dtype selecting the block-scale layout.
+    k_axis: Contracting axis of `rhs` and `rhs_scale`.
+
+  Returns:
+    `(rhs, rhs_scale)` permuted into the strided layout.
+  """
+  return _layout().decontiguize_rhs(
+      rhs, rhs_scale, lhs_dtype=lhs_dtype, k_axis=k_axis
+  )
+
+
+def decontiguize_rhs_output(
+    rhs: jax.Array,
+    rhs_scale: jax.Array,
+    *,
+    lhs_dtype: jax.typing.DTypeLike,
+    n_axis: int = -1,
+) -> tuple[jax.Array, jax.Array]:
+  """Permutes upstream `(rhs, rhs_scale)` along `n_axis` for a downstream op.
+
+  Permute fused gate/up halves separately so each half is aligned without mixing
+  columns, and permute any upstream bias along the same axis.
+
+  Args:
+    rhs: Upstream quantized weights.
+    rhs_scale: Upstream `float8_e8m0fnu` scales matching `rhs` on `n_axis`.
+    lhs_dtype: Downstream matmul's LHS dtype selecting the layout.
+    n_axis: Output (non-contracting) axis of `rhs` and `rhs_scale`.
+
+  Returns:
+    `(rhs, rhs_scale)` permuted along `n_axis`.
+  """
+  return _layout().decontiguize_rhs_output(
+      rhs, rhs_scale, lhs_dtype=lhs_dtype, n_axis=n_axis
+  )
+
+
 def quantize(
     x: jax.Array,
     dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
@@ -223,6 +276,7 @@ def matmul(
     *,
     matmul_dtype: jax.typing.DTypeLike,
     acc_dtype: jax.typing.DTypeLike = jnp.float32,
+    decontiguize: bool = False,
     rotation: str | None = None,
     x_scale: jax.Array | None = None,
 ) -> jax.Array:
@@ -233,6 +287,7 @@ def matmul(
       w_scale,
       matmul_dtype=matmul_dtype,
       acc_dtype=acc_dtype,
+      decontiguize=decontiguize,
       rotation=rotation,
       x_scale=x_scale,
   )
