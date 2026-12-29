@@ -21,6 +21,7 @@ from jax import lax
 import jax.experimental.pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.batched_rpa.kernel import configs
 from tokamax._src.ops.batched_rpa.kernel import utils
 
@@ -314,7 +315,7 @@ def _scale_scores(
   score tile; the extra rounding is small next to the 8-bit quantization error.
   """
   score_dtype = cfgs.layout.score_dtype
-  if cfgs.serve.per_token_scale:
+  if cfgs.serve.per_token_scale and not cfgs.use_mxu_k_scale:
     assert isinstance(k_scale, jax.Array)
     qk *= k_scale
   log_scale = cfgs.softmax_log_scale
@@ -325,6 +326,54 @@ def _scale_scores(
   if cfgs.serve.qk_is_8bit:
     return qk.astype(score_dtype) * (cfgs.score_scale * log_scale)
   return (qk * (cfgs.score_scale * log_scale)).astype(score_dtype)
+
+
+def _qk_block_scaled_with_k_scale(
+    q: jax.Array,
+    k: jax.Array,
+    k_scale: jax.Array,
+) -> jax.Array:
+  """Computes `Q @ K^T` with per-token `e8m0` `k_scale` applied on the MXU."""
+  b, k_heads, m, d = q.shape
+  s = k.shape[-1]
+  pad_m = (-m) % 16
+  m_padded = m + pad_m
+  q_dt = jnp.dtype(q.dtype)
+  if q_dt in block_scaled.DTYPES:
+    matmul_dtype = q_dt
+    x_scale_shape = block_scaled.packed_lhs_scale_shape(
+        m_padded, d, dtype=matmul_dtype
+    )
+    x_scale = pltpu.bitcast(
+        jnp.full(x_scale_shape, 127, dtype=jnp.uint8),
+        jnp.float8_e8m0fnu,
+    )
+  else:
+    matmul_dtype = jnp.dtype(jnp.float8_e4m3fn)
+    x_scale = None
+  scale_rows = block_scaled.kernel_scale_rows(d, dtype=matmul_dtype)
+
+  out_b = []
+  for b_idx in range(b):
+    out_h = []
+    for h_idx in range(k_heads):
+      q_2d = q[b_idx, h_idx]
+      if pad_m:
+        q_2d = jnp.pad(q_2d, ((0, pad_m), (0, 0)))
+      w_scale = jnp.broadcast_to(k_scale[b_idx, h_idx], (scale_rows, s))
+      prod = block_scaled.matmul(
+          q_2d,
+          k[b_idx, h_idx],
+          w_scale,
+          matmul_dtype=matmul_dtype,
+          acc_dtype=jnp.float32,
+          x_scale=x_scale,
+      )
+      if pad_m:
+        prod = prod[:m]
+      out_h.append(prod)
+    out_b.append(jnp.stack(out_h, axis=0))
+  return jnp.stack(out_b, axis=0)
 
 
 def qk_softmax_step(
@@ -358,14 +407,17 @@ def qk_softmax_step(
       q = jnp.clip(q, min=float(dtype_info.min), max=float(dtype_info.max))
     q = q.astype(k.dtype)
 
-  if cfgs.is_seq_along_lane:
+  if cfgs.use_mxu_k_scale:
+    assert isinstance(k_scale, jax.Array)
+    qk = _qk_block_scaled_with_k_scale(q, k, k_scale)
+  elif cfgs.is_seq_along_lane:
     s = k.shape[-1]
     qk = lax.dot(
         q.reshape(-1, tq, h_size),
         k.reshape(-1, h_size, s),
         dimension_numbers=(([2], [1]), ([0], [0])),
         preferred_element_type=jnp.float32,
-    )
+    ).reshape(b, k_heads, tq, s)
   else:
     s = k.shape[-2]
     qk = lax.dot(
@@ -373,8 +425,7 @@ def qk_softmax_step(
         k.reshape(-1, s, h_size),
         dimension_numbers=(([2], [2]), ([0], [0])),
         preferred_element_type=jnp.float32,
-    )
-  qk = qk.reshape(b, k_heads, tq, s)
+    ).reshape(b, k_heads, tq, s)
 
   qk = _scale_scores(qk, k_scale, cfgs=cfgs)
   exp = jnp.exp2 if cfgs.use_base2_softmax else jnp.exp

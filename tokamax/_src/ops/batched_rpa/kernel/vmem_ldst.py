@@ -272,16 +272,21 @@ def _extract_per_token_scales(
       :, :, cfgs.model.head_dim : cfgs.model.head_dim + scale_channels, :
   ]
 
-  if scale_channels > 1:
+  if scale_channels > 1 or jnp.dtype(scale_dtype) != jnp.dtype(k.dtype):
     k_scale = pltpu.bitcast(k_scale_slice, scale_dtype)
     v_scale = pltpu.bitcast(v_scale_slice, scale_dtype)
   else:
     k_scale = k_scale_slice.astype(scale_dtype)
     v_scale = v_scale_slice.astype(scale_dtype)
 
-  k_scale = k_scale.reshape(b, num_heads, cfgs.bkv_sz).astype(jnp.float32)
-  k_scale = k_scale[:, :, jnp.newaxis, :]
+  if cfgs.use_mxu_k_scale:
+    k_scale = k_scale.reshape(b, num_heads, 1, cfgs.bkv_sz)
+  else:
+    k_scale = k_scale.reshape(b, num_heads, cfgs.bkv_sz).astype(jnp.float32)
+    k_scale = k_scale[:, :, jnp.newaxis, :]
   v_scale = v_scale.reshape(b, num_heads, cfgs.bkv_sz)
+  if jnp.dtype(scale_dtype) == jnp.float8_e8m0fnu:
+    v_scale = v_scale.astype(jnp.bfloat16)
 
   k = k[:, :, : cfgs.compute_kv_head_dim, :]
   v = v[:, :, : cfgs.compute_kv_head_dim, :]

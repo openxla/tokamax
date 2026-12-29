@@ -21,6 +21,7 @@ from absl.testing import parameterized
 import immutabledict
 import jax
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.batched_rpa import api
 from tokamax._src.ops.batched_rpa import arg_specs
 from tokamax._src.ops.batched_rpa import base
@@ -1073,6 +1074,75 @@ class BatchedRpaBaseTest(parameterized.TestCase):
       self.assertTrue(
           jnp.allclose(out, out_unscaled_v * v_scale, atol=1e-5, rtol=1e-5)
       )
+
+  def test_use_mxu_k_scale_config(self):
+    block = configs.BlockSizes(
+        bq_sz=16, bq_c_sz=16, bkv_sz=256, batch_size=1
+    )
+
+    def _make_cfgs(
+        *,
+        dtype_kv=jnp.float8_e4m3fn,
+        per_token_scale=True,
+        per_token_scale_dtype=jnp.float8_e8m0fnu,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        head_dim=128,
+    ):
+      model = configs.ModelConfigs(
+          num_q_heads=16,
+          num_kv_heads=2,
+          head_dim=head_dim,
+          mask_value=-1e30,
+      )
+      serve = configs.ServingConfigs(
+          num_seqs=1,
+          page_size=128,
+          total_q_tokens=16,
+          num_page_indices=2,
+          dtype_q=jnp.dtype(jnp.bfloat16),
+          dtype_kv=jnp.dtype(dtype_kv),
+          dtype_out=jnp.dtype(jnp.bfloat16),
+          per_token_scale=per_token_scale,
+          per_token_scale_dtype=(
+              None
+              if per_token_scale_dtype is None
+              else jnp.dtype(per_token_scale_dtype)
+          ),
+          kv_layout=kv_layout,
+      )
+      return configs.RpaConfigs(
+          block=block,
+          model=model,
+          serve=serve,
+          mode=configs.RpaCase.MIXED,
+          vmem_limit_bytes=64 * 1024 * 1024,
+      )
+
+    def _check(cfgs_obj, *, num_sublanes=16) -> bool:
+      layout = configs.LayoutConfig.from_configs(
+          cfgs_obj.model, cfgs_obj.serve, num_lanes=128, num_sublanes=num_sublanes
+      )
+      with mock.patch.object(
+          configs.RpaConfigs,
+          "layout",
+          new_callable=mock.PropertyMock,
+          return_value=layout,
+      ):
+        return cfgs_obj.use_mxu_k_scale
+
+    avail = block_scaled.is_available()
+    self.assertEqual(_check(_make_cfgs(), num_sublanes=16), avail)
+    self.assertEqual(
+        _check(_make_cfgs(dtype_kv=jnp.uint8), num_sublanes=16), avail
+    )
+    self.assertFalse(_check(_make_cfgs(), num_sublanes=8))
+    self.assertFalse(
+        _check(_make_cfgs(per_token_scale_dtype=jnp.bfloat16), num_sublanes=16)
+    )
+    self.assertFalse(
+        _check(_make_cfgs(per_token_scale=False), num_sublanes=16)
+    )
+    self.assertFalse(_check(_make_cfgs(head_dim=64), num_sublanes=16))
 
 
 if __name__ == "__main__":
