@@ -425,6 +425,11 @@ def ragged_paged_attention(
         else x,
         schedule_hbm,
     )
+    # Tie the schedule to this call's queries so XLA CSE cannot merge the
+    # prefetches of calls with identical metadata (e.g. layers of one step).
+    schedule_hbm, o_hbm_alias_q_hbm = jax.lax.optimization_barrier(
+        (schedule_hbm, o_hbm_alias_q_hbm)
+    )
     smem_prefetch = schedule.smem_prefetch_start(schedule_hbm, cfgs=cfgs)
     result = kernel.rpa_kernel(
         schedule_hbm,
