@@ -19,6 +19,7 @@ import dataclasses
 from absl.testing import absltest
 import jax
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.pack import spec as pack_spec_lib
@@ -147,7 +148,9 @@ class InputPackSpecTest(absltest.TestCase):
           ),
       )
     with self.assertRaisesRegex(
-        NotImplementedError, "no output quantization or SubChannelQuantSpec"
+        NotImplementedError,
+        "no output quantization, SubchannelQuantSpec, or"
+        " CompactBlockScaledQuantSpec",
     ):
       _make_spec(
           32,
@@ -156,6 +159,46 @@ class InputPackSpecTest(absltest.TestCase):
           out_format=out_format_lib.ActivationFormat(
               dtype=jnp.float8_e4m3fn,
               quant=out_format_lib.LaneStrided(block_col_size=1024),
+          ),
+      )
+
+  def test_block_scaled_spec_validation(self):
+    if not block_scaled.is_available():
+      self.skipTest("Block-scaled matmul is not available in this build.")
+    for decontiguize in (False, True):
+      pack_spec = _make_spec(
+          64,
+          5120,
+          in_dtype=jnp.bfloat16,
+          out_format=out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn,
+              quant=out_format_lib.BlockScaled(decontiguize=decontiguize),
+          ),
+      )
+      self.assertEqual(
+          pack_spec.out_quant,
+          tensor_spec.CompactBlockScaledQuantSpec(decontiguize=decontiguize),
+      )
+      self.assertEqual(pack_spec.out_spec.num_logical_chunks, 10)
+      self.assertEqual(pack_spec.out_spec.num_scale_chunks, 1)
+    with self.assertRaisesRegex(NotImplementedError, "block-scale quantizes"):
+      _make_spec(
+          64,
+          512,
+          in_dtype=jnp.float32,
+          out_format=out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn,
+              quant=out_format_lib.BlockScaled(decontiguize=False),
+          ),
+      )
+    with self.assertRaisesRegex(ValueError, "multiple of 512"):
+      _make_spec(
+          64,
+          768,
+          in_dtype=jnp.bfloat16,
+          out_format=out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn,
+              quant=out_format_lib.BlockScaled(decontiguize=False),
           ),
       )
 

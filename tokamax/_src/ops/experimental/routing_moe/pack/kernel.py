@@ -15,12 +15,14 @@
 """Input relayout helper from large to compact layout."""
 
 import functools
+import typing
 
 import jax
 from jax.experimental import hijax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
@@ -133,24 +135,32 @@ def _input_pack_kernel(
 
     val = in_scratch_ref.at[slot][...]
     out_spec = cfg.spec.out_spec
-    if (quant := cfg.spec.out_quant) is not None:
-      val, scales = _quantize_rows(
-          val,
-          dtype=cfg.spec.out_dtype,
-          quant=quant,
-          num_lanes=cfg.tpu_info.num_lanes,
-      )
-      scale_chunks = jnp.split(
-          scales, out_spec.num_scale_chunks, axis=-1
-      )
-      for i, scale_chunk in enumerate(scale_chunks):
-        scale_u32 = pltpu.bitcast(scale_chunk, jnp.uint32)
-        layout_util.store_compact_chunk(
-            out_scratch_ref.at[slot],
-            0,
-            out_spec.num_logical_chunks + i,
-            scale_u32,
+    match cfg.spec.out_quant:
+      case None:
+        pass
+      case tensor_spec.CompactBlockScaledQuantSpec(decontiguize=decontiguize):
+        val, scales = block_scaled.quantize_lhs(
+            val, matmul_dtype=cfg.spec.out_dtype, decontiguize=decontiguize
         )
+        val = jnp.concat([val, pltpu.bitcast(scales, val.dtype)], axis=-1)
+      case tensor_spec.SubchannelQuantSpec() as quant:
+        val, scales = _quantize_rows(
+            val,
+            dtype=cfg.spec.out_dtype,
+            quant=quant,
+            num_lanes=cfg.tpu_info.num_lanes,
+        )
+        scale_chunks = jnp.split(scales, out_spec.num_scale_chunks, axis=-1)
+        for i, scale_chunk in enumerate(scale_chunks):
+          scale_u32 = pltpu.bitcast(scale_chunk, jnp.uint32)
+          layout_util.store_compact_chunk(
+              out_scratch_ref.at[slot],
+              0,
+              out_spec.num_logical_chunks + i,
+              scale_u32,
+          )
+      case _:
+        typing.assert_never(cfg.spec.out_quant)
 
     layout_util.store_large_to_compact(out_scratch_ref.at[slot], val)
     copy_out(tile_idx, slot).start(priority=1)

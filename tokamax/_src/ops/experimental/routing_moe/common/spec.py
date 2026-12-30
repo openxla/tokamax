@@ -113,7 +113,17 @@ class LaneStridedQuantSpec:
       )
 
 
-type QuantSpec = SubchannelQuantSpec | LaneStridedQuantSpec
+@dataclass_util.require_no_default
+@dataclasses.dataclass(frozen=True)
+class CompactBlockScaledQuantSpec:
+  """Embedded e8m0 block scales for pre-quantized block-scaled activations."""
+
+  decontiguize: bool
+
+
+type QuantSpec = (
+    SubchannelQuantSpec | LaneStridedQuantSpec | CompactBlockScaledQuantSpec
+)
 
 
 @dataclass_util.require_no_default
@@ -177,6 +187,18 @@ class ActivationSpec:
               f"quant block_col_size ({block_col_size}) must be a multiple of"
               f" compact chunk width ({chunk_cols})."
           )
+      case CompactBlockScaledQuantSpec():
+        if self.dtype not in block_scaled.FP8_DTYPES:
+          raise ValueError(
+              "CompactBlockScaledQuantSpec requires dtype in"
+              f" {block_scaled.FP8_DTYPES}. Got {self.dtype}."
+          )
+        chunk_cols = layout_util.get_packing(self.dtype) * 128
+        if self.col_size % chunk_cols != 0:
+          raise ValueError(
+              f"col_size ({self.col_size}) must be a multiple of {chunk_cols}"
+              " for CompactBlockScaledQuantSpec."
+          )
       case _:
         raise NotImplementedError(f"Not supported QuantSpec {self.quant}.")
 
@@ -195,6 +217,8 @@ class ActivationSpec:
       case LaneStridedQuantSpec(block_col_size=block_col_size):
         num_blocks = self.col_size // block_col_size
         return num_blocks * lanes * layout_util.get_packing(self.dtype)
+      case CompactBlockScaledQuantSpec():
+        return block_scaled.lhs_scale_cols(self.col_size, dtype=self.dtype)
       case _:
         raise NotImplementedError(f"Not supported QuantSpec {self.quant}.")
 

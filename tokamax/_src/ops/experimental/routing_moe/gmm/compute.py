@@ -205,6 +205,30 @@ def _quantized_matmul(
   return jnp.concat(list_acc, axis=1)
 
 
+def _block_scaled_matmul(
+    cfg: config.ComputeConfig,
+    x: jax.Array,
+    w: jax.Array,
+    w_scale: jax.Array,
+    x_scale: list[jax.Array] | None = None,
+) -> jax.Array:
+  """Computes block-scaled matrix multiplication for a single tile."""
+  if x_scale is not None:
+    assert len(x_scale) == 1
+    return block_scaled.dot_quantized_lhs(
+        x, x_scale[0], w, w_scale, acc_dtype=cfg.acc_dtype
+    )
+  assert isinstance(cfg.w_quant, tensor_spec.BlockScaledQuantSpec)
+  return block_scaled.matmul(
+      x,
+      w,
+      w_scale,
+      matmul_dtype=cfg.matmul_dtype,
+      acc_dtype=cfg.acc_dtype,
+      decontiguize=cfg.w_quant.decontiguize,
+  )
+
+
 def _scale_after_matmul(
     cfg: config.ComputeConfig,
     x: jax.Array,
@@ -343,15 +367,7 @@ def matmul(
       acc = _quantized_matmul(cfg, x, w, _unpack_w_scale(w_scale), x_scale)
     case config.MatmulMode.BLOCK_SCALED:
       assert w_scale is not None
-      assert isinstance(cfg.w_quant, tensor_spec.BlockScaledQuantSpec)
-      acc = block_scaled.matmul(
-          x,
-          w,
-          w_scale,
-          matmul_dtype=cfg.matmul_dtype,
-          acc_dtype=cfg.acc_dtype,
-          decontiguize=cfg.w_quant.decontiguize,
-      )
+      acc = _block_scaled_matmul(cfg, x, w, w_scale, x_scale)
     case config.MatmulMode.WEIGHT_ONLY_SCALE_AFTER:
       assert w_scale is not None
       acc = _scale_after_matmul(cfg, x, w, _unpack_w_scale(w_scale))

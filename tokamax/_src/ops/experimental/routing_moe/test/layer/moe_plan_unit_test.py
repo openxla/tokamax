@@ -269,7 +269,7 @@ class MoEPlanTest(parameterized.TestCase):
           expected_fp8=False,
       ),
       dict(
-          testcase_name="mxfp8_block_scaled_weights",
+          testcase_name="mxfp8_block_scaled_unsupported_chip",
           w1_quant=tensor_spec.BlockScaledQuantSpec(
               scale_rows=32, decontiguize=False
           ),
@@ -421,6 +421,67 @@ class MoEPlanTest(parameterized.TestCase):
           dtype=jnp.dtype(resolved_dtype), quant=None
       )
     self.assertEqual(resolved.gather_format, expected)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="fp8_strided",
+          w1_dtype=jnp.float8_e4m3fn,
+          decontiguize=False,
+          expected_dtype=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="e5m2_strided",
+          w1_dtype=jnp.float8_e5m2,
+          decontiguize=False,
+          expected_dtype=jnp.float8_e5m2,
+      ),
+      dict(
+          testcase_name="fp4_w4a8_decontiguize",
+          w1_dtype=jnp.float4_e2m1fn,
+          decontiguize=True,
+          expected_dtype=jnp.float8_e4m3fn,
+      ),
+  )
+  def test_auto_fp8_gather_format_block_scaled_8t(
+      self,
+      *,
+      w1_dtype: jax.typing.DTypeLike,
+      decontiguize: bool,
+      expected_dtype: jax.typing.DTypeLike,
+  ):
+    spec = _make_spec(
+        hidden_size=5120,
+        local_num_tokens=256,
+        num_gather_shards=4,
+        w1_dtype=w1_dtype,
+        w1_quant=tensor_spec.BlockScaledQuantSpec(
+            scale_rows=320, decontiguize=decontiguize
+        ),
+    )
+    resolved = moe_plan.ResolvedMoEPlan.create(
+        None, spec=spec, tpu_info=_tpu_info(pltpu.ChipVersion.TPU_8T)
+    )
+    self.assertEqual(
+        resolved.gather_format,
+        out_format_lib.ResolvedActivationFormat(
+            dtype=jnp.dtype(expected_dtype),
+            quant=out_format_lib.ResolvedBlockScaled(decontiguize=decontiguize),
+        ),
+    )
+    # Below the 1024 global token threshold stays unquantized.
+    small_spec = _make_spec(
+        hidden_size=5120,
+        local_num_tokens=64,
+        num_gather_shards=4,
+        w1_dtype=w1_dtype,
+        w1_quant=tensor_spec.BlockScaledQuantSpec(
+            scale_rows=320, decontiguize=decontiguize
+        ),
+    )
+    small_resolved = moe_plan.ResolvedMoEPlan.create(
+        None, spec=small_spec, tpu_info=_tpu_info(pltpu.ChipVersion.TPU_8T)
+    )
+    self.assertIsNone(small_resolved.gather_format.quant)
 
   def test_invalid_quant_gather_min_global_tokens_raises(self):
     with self.assertRaisesRegex(

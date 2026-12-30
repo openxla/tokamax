@@ -88,8 +88,26 @@ class ResolvedLaneStrided:
     _validate_block_col_size(self.block_col_size)
 
 
-type QuantFormat = AutoQuant | Subchannel | LaneStrided
-type ResolvedQuantFormat = ResolvedSubchannel | ResolvedLaneStrided
+@dataclass_util.require_none_default
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class BlockScaled:
+  """User-provided block-scaled quantization format where None uses defaults."""
+
+  decontiguize: bool | None = None
+
+
+@dataclass_util.resolves_from(BlockScaled)
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ResolvedBlockScaled:
+  """Block-scaled quantization format with None fields resolved by defaults."""
+
+  decontiguize: bool
+
+
+type QuantFormat = AutoQuant | Subchannel | LaneStrided | BlockScaled
+type ResolvedQuantFormat = (
+    ResolvedSubchannel | ResolvedLaneStrided | ResolvedBlockScaled
+)
 
 
 @dataclass_util.require_none_default
@@ -189,6 +207,15 @@ def _resolve_quant(
           )
         block_col_size = default_quant.block_col_size
       return ResolvedLaneStrided(block_col_size=block_col_size)
+    case BlockScaled(decontiguize=decontiguize):
+      if decontiguize is None:
+        if not isinstance(default_quant, ResolvedBlockScaled):
+          raise ValueError(
+              "BlockScaled.decontiguize must be set when default quant is"
+              f" {type(default_quant).__name__}."
+          )
+        decontiguize = default_quant.decontiguize
+      return ResolvedBlockScaled(decontiguize=decontiguize)
 
 
 def _resolve_tile_size(size: int | TileSize, tile_col_size: int) -> int:
@@ -216,3 +243,5 @@ def to_quant_spec(
       return spec.LaneStridedQuantSpec(
           block_col_size=_resolve_tile_size(block_col_size, tile_col_size)
       )
+    case ResolvedBlockScaled(decontiguize=decontiguize):
+      return spec.CompactBlockScaledQuantSpec(decontiguize=decontiguize)

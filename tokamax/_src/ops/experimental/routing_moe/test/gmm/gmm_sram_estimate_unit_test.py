@@ -309,9 +309,11 @@ class SramEstimateUnitTest(parameterized.TestCase):
         tpu_info=tpu_info,
         w_is_block_scaled=True,
     )
+    # Activation scales are counted whether `x` is pre-quantized or not.
     self.assertEqual(
         bs_same - base,
-        2 * block_scaled.kernel_scale_rows(k_tile, dtype=lhs_dtype) * n_tile,
+        2 * block_scaled.kernel_scale_rows(k_tile, dtype=lhs_dtype) * n_tile
+        + block_scaled.activation_scale_vmem_bytes(tile_m, k_tile, lhs_dtype),
     )
     bs_dyn = sram_estimate.matmul_vmem_bytes(
         w_dtype=jnp.dtype(jnp.float8_e4m3fn),
@@ -326,10 +328,7 @@ class SramEstimateUnitTest(parameterized.TestCase):
         tpu_info=tpu_info,
         w_is_block_scaled=True,
     )
-    expected_dyn = tile_m * k_tile + block_scaled.activation_scale_vmem_bytes(
-        tile_m, k_tile, lhs_dtype
-    )
-    self.assertEqual(bs_dyn - bs_same, expected_dyn)
+    self.assertEqual(bs_dyn - bs_same, tile_m * k_tile)
 
   def test_fused_out_acc_vmem_bytes(self):
     self.assertEqual(

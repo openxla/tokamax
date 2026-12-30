@@ -26,6 +26,7 @@ from typing import Self
 from jax.experimental import pallas as pl
 from tokamax._src.ops.experimental.routing_moe.common import dataclass_util
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
+from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
 from tokamax._src.ops.experimental.routing_moe.pack import plan as plan_lib
 from tokamax._src.ops.experimental.routing_moe.pack import spec as spec_lib
 
@@ -46,13 +47,22 @@ class InputPackConfig:
           f"dim_size ({self.spec.dim_size}) must be divisible by num_lanes"
           f" ({num_lanes})."
       )
-    if (quant := self.spec.out_quant) is not None:
-      if quant.block_size % num_lanes != 0:
-        raise NotImplementedError(
-            "input_pack requires SubchannelQuantSpec.block_size to be a"
-            f" multiple of num_lanes ({num_lanes}). Got"
-            f" block_size={quant.block_size}."
-        )
+    match self.spec.out_quant:
+      case None:
+        pass
+      case tensor_spec.SubchannelQuantSpec(block_size=block_size):
+        if block_size % num_lanes != 0:
+          raise NotImplementedError(
+              "input_pack requires SubchannelQuantSpec.block_size to be a"
+              f" multiple of num_lanes ({num_lanes}). Got"
+              f" block_size={block_size}."
+          )
+      case tensor_spec.CompactBlockScaledQuantSpec():
+        if not self.tpu_info.supports_block_scaled:
+          raise NotImplementedError(
+              "Block-scaled quantization requires TPU_8T or newer. Got"
+              f" {self.tpu_info.chip_version}."
+          )
 
   @classmethod
   def create(
@@ -99,8 +109,11 @@ class InputPackConfig:
         f"input_pack_b{self.spec.batch_size}_d{self.spec.dim_size}"
         f"_t{self.plan.tile_rows}"
     )
-    if (quant := self.spec.out_quant) is not None:
-      name += f"_q{self.spec.out_dtype}_bs{quant.block_size}"
+    match self.spec.out_quant:
+      case tensor_spec.SubchannelQuantSpec(block_size=block_size):
+        name += f"_q{self.spec.out_dtype}_bs{block_size}"
+      case tensor_spec.CompactBlockScaledQuantSpec(decontiguize=decontiguize):
+        name += f"_q{self.spec.out_dtype}_mx{'_dc' if decontiguize else ''}"
     return name
 
   @property

@@ -435,7 +435,8 @@ class BranchlessBufferedRef(RoutingBufferedRef):
   ) -> Self:
     assert act_cfg.memory_space == pltpu.HBM
     assert act_cfg.spec.quant is None or isinstance(
-        act_cfg.spec.quant, spec_lib.SubchannelQuantSpec
+        act_cfg.spec.quant,
+        (spec_lib.SubchannelQuantSpec, spec_lib.CompactBlockScaledQuantSpec),
     )
     return super().input(*args, act_cfg=act_cfg, **kwargs)
 
@@ -598,7 +599,8 @@ class VmemGatherBufferedRef(BranchlessBufferedRef):
     assert act_cfg.mode == config.RoutingMode.LOCAL
     assert act_cfg.memory_space == pltpu.VMEM
     assert act_cfg.spec.quant is None or isinstance(
-        act_cfg.spec.quant, spec_lib.SubchannelQuantSpec
+        act_cfg.spec.quant,
+        (spec_lib.SubchannelQuantSpec, spec_lib.CompactBlockScaledQuantSpec),
     )
     bref = super(BranchlessBufferedRef, cls).input(
         *args, act_cfg=act_cfg, **kwargs

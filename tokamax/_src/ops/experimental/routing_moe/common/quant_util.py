@@ -58,6 +58,10 @@ def compute_scale(
       assert x.shape[-1] == block_col_size
       chunks = jnp.split(x, block_col_size // lanes, axis=-1)
       absmax = functools.reduce(jnp.maximum, [jnp.abs(c) for c in chunks])
+    case spec.CompactBlockScaledQuantSpec():
+      raise NotImplementedError(
+          "CompactBlockScaledQuantSpec uses block_scaled.quantize_lhs."
+      )
     case _:
       typing.assert_never(quant)
   scale = absmax / dtype_max(dtype)

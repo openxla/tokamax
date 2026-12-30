@@ -57,33 +57,43 @@ def load_x(
 
   Returns:
     A tuple `(act, act_scales)` with `act` in `[rows, tile_k]` large layout
-    and split/broadcast static quantization scales `act_scales`, or None when
-    `cfg.compute.static_quant` is None.
+    and static quantization scales `act_scales` (a single-element list holding
+    `[rows, scale_cols]` `float8_e8m0fnu` scales for
+    `CompactBlockScaledQuantSpec`, or split/broadcast scales for
+    `SubchannelQuantSpec`), or None when `cfg.compute.static_quant` is None.
   """
   vmem_ref = pltpu.annotate(vmem_ref, no_hazard_no_deps=True)
-  act = layout_util.load_compact_to_large(vmem_ref, cfg.plan.tile_k)
-  if cfg.compute.static_quant is None:
-    return act, None
-  assert cfg.num_k == 1
-  quant = cfg.x.spec.quant
-  assert isinstance(quant, spec_lib.SubchannelQuantSpec)
-  # Cast before splitting so packed dtype can share a single lane broadcast.
-  raw_scale = _load_compact_scale_chunks(
-      vmem_ref,
-      num_logical_chunks=cfg.x.spec.num_logical_chunks,
-      num_scale_chunks=cfg.x.spec.num_scale_chunks,
-      lanes=cfg.tpu_info.num_lanes,
-  ).astype(cfg.compute.acc_dtype)
-  n_tile = cfg.plan.w_tile_n * (2 if cfg.spec.is_fused_act else 1)
-  num_split = pl.cdiv(cfg.plan.tile_k, quant.block_size)
-  act_scales = layout_util.split_along_lane(
-      raw_scale,
-      num_split,
-      is_replicated=quant.is_replicated_scale,
-      broadcast_size=min(n_tile, cfg.tpu_info.mxu_column_size),
-      lanesize=cfg.tpu_info.num_lanes,
-  )
-  return act, act_scales
+  tile_k = cfg.plan.tile_k
+  match cfg.compute.static_quant:
+    case None:
+      return layout_util.load_compact_to_large(vmem_ref, tile_k), None
+    case spec_lib.CompactBlockScaledQuantSpec():
+      assert cfg.num_k == 1
+      scale_cols = cfg.x.spec.quant_col_size
+      act = layout_util.load_compact_to_large(vmem_ref, tile_k + scale_cols)
+      act_scale = pltpu.bitcast(act[:, tile_k:], jnp.float8_e8m0fnu)
+      return act[:, :tile_k], [act_scale]
+    case spec_lib.SubchannelQuantSpec() as quant:
+      assert cfg.num_k == 1
+      act = layout_util.load_compact_to_large(vmem_ref, tile_k)
+      # Cast before splitting so packed dtype can share a single lane broadcast.
+      raw_scale = _load_compact_scale_chunks(
+          vmem_ref,
+          num_logical_chunks=cfg.x.spec.num_logical_chunks,
+          num_scale_chunks=cfg.x.spec.num_scale_chunks,
+          lanes=cfg.tpu_info.num_lanes,
+      ).astype(cfg.compute.acc_dtype)
+      n_tile = cfg.plan.w_tile_n * (2 if cfg.spec.is_fused_act else 1)
+      act_scales = layout_util.split_along_lane(
+          raw_scale,
+          pl.cdiv(tile_k, quant.block_size),
+          is_replicated=quant.is_replicated_scale,
+          broadcast_size=min(n_tile, cfg.tpu_info.mxu_column_size),
+          lanesize=cfg.tpu_info.num_lanes,
+      )
+      return act, act_scales
+    case _:
+      typing.assert_never(cfg.compute.static_quant)
 
 
 def store_out(vmem_ref: hijax.TransformedRef, value: jax.Array) -> None:

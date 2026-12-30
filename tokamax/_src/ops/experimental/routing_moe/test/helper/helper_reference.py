@@ -209,6 +209,8 @@ def _quantize_activation(
       )
       q, scales = _quantize_and_get_scales(grouped, dtype)
       q = q.swapaxes(2, 3)
+    case _:
+      raise NotImplementedError(f"Unsupported quant spec: {quant}")
 
   q_x = q.reshape(rows, -1)[:, :cols]
   scales = scales.astype(jnp.float32).reshape(rows, -1, lanes)
@@ -341,6 +343,8 @@ def _unpack_activation(x: arg.ActivationWrapper[jax.Array]) -> jax.Array:
       block_scales = scales.reshape(rows, -1)[:, :num_blocks]
       col_scales = jnp.repeat(block_scales, block_size, axis=1)[:, :cols]
       return payload_f32 * col_scales
+    case _:
+      raise NotImplementedError(f"Unsupported quant spec: {spec.quant}")
 
 
 def _topk_reduce(

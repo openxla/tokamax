@@ -1238,6 +1238,31 @@ class PostInitValidationTest(parameterized.TestCase):
           expected_regex="SubchannelQuantSpec weights",
       ),
       dict(
+          testcase_name="compact_block_scaled_wrong_mode",
+          updates=dict(
+              static_quant=spec.CompactBlockScaledQuantSpec(decontiguize=False),
+              w_quant=spec.BlockScaledQuantSpec(
+                  scale_rows=32, decontiguize=False
+              ),
+          ),
+          exc=ValueError,
+          expected_regex=(
+              "CompactBlockScaledQuantSpec requires MatmulMode.BLOCK_SCALED"
+          ),
+      ),
+      dict(
+          testcase_name="compact_block_scaled_non_block_scaled_w",
+          updates=dict(
+              matmul_mode=gmm_config.MatmulMode.BLOCK_SCALED,
+              static_quant=spec.CompactBlockScaledQuantSpec(decontiguize=False),
+              w_quant=None,
+          ),
+          exc=ValueError,
+          expected_regex=(
+              "CompactBlockScaledQuantSpec x requires BlockScaledQuantSpec w"
+          ),
+      ),
+      dict(
           testcase_name="static_quant_unaligned_block_size",
           updates=dict(
               static_quant=spec.SubchannelQuantSpec(
@@ -1445,6 +1470,78 @@ class PrequantizedXConfigTest(parameterized.TestCase):
     )
     self.assertEqual(sub_row_cfg.compute.static_quant, sub_row_quant)
     self.assertIsNone(sub_row_cfg.compute.dynamic_quant)
+
+  def test_compact_block_scaled_prequant_config(self):
+    if not block_scaled.is_available():
+      self.skipTest("Block-scaled matmul is not available in this build.")
+    out_fmt = out_format_lib.ResolvedActivationFormat.create(
+        None,
+        default_dtype=jnp.bfloat16,
+        default_quant=out_format_lib.ResolvedLaneStrided(
+            block_col_size=out_format_lib.tile_size
+        ),
+    )
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
+    bs_x_quant = spec.CompactBlockScaledQuantSpec(decontiguize=True)
+    with self.assertRaisesRegex(ValueError, "requires BlockScaledQuantSpec w"):
+      bad_spec = self._make_prequant_spec(16, x_quant=bs_x_quant)
+      gmm_plan.ResolvedGmmPlan.create(
+          None, spec=bad_spec, out_format=out_fmt, tpu_info=tpu_8t
+      )
+    bs_spec = dataclasses.replace(
+        self._make_prequant_spec(64, x_quant=bs_x_quant),
+        w=dataclasses.replace(
+            self._make_prequant_spec(64).w,
+            dtype=jnp.dtype(jnp.float4_e2m1fn),
+            quant=spec.BlockScaledQuantSpec(scale_rows=160, decontiguize=True),
+        ),
+    )
+    bs_plan = gmm_plan.ResolvedGmmPlan.create(
+        None, spec=bs_spec, out_format=out_fmt, tpu_info=tpu_8t
+    )
+    bs_cfg = gmm_config.RoutingGmmConfig.create(
+        spec=bs_spec, out_format=out_fmt, plan=bs_plan, tpu_info=tpu_8t
+    )
+    self.assertEqual(
+        bs_cfg.compute.matmul_mode, gmm_config.MatmulMode.BLOCK_SCALED
+    )
+    self.assertEqual(bs_cfg.compute.static_quant, bs_x_quant)
+    self.assertIsNone(bs_cfg.compute.lhs_quant)
+    mismatch_spec = dataclasses.replace(
+        bs_spec,
+        w=dataclasses.replace(
+            bs_spec.w,
+            quant=spec.BlockScaledQuantSpec(scale_rows=160, decontiguize=False),
+        ),
+    )
+    mismatch_plan = gmm_plan.ResolvedGmmPlan.create(
+        None, spec=mismatch_spec, out_format=out_fmt, tpu_info=tpu_8t
+    )
+    with self.assertRaisesRegex(ValueError, "must match weight decontiguize"):
+      gmm_config.RoutingGmmConfig.create(
+          spec=mismatch_spec,
+          out_format=out_fmt,
+          plan=mismatch_plan,
+          tpu_info=tpu_8t,
+      )
+    with self.assertRaisesRegex(ValueError, "must match pre-quantized x dtype"):
+      dataclasses.replace(
+          bs_cfg,
+          plan=dataclasses.replace(
+              bs_cfg.plan, matmul_dtype=jnp.dtype(jnp.float8_e5m2)
+          ),
+      )
+    with self.assertRaisesRegex(ValueError, "must match weight decontiguize"):
+      dataclasses.replace(bs_cfg, spec=mismatch_spec)
+    with self.assertRaisesRegex(ValueError, "requires BlockScaledQuantSpec w"):
+      dataclasses.replace(
+          bs_cfg,
+          spec=dataclasses.replace(
+              bs_spec, w=dataclasses.replace(bs_spec.w, quant=None)
+          ),
+      )
 
   def test_invalid_prequant_configs_raise(self):
     tpu = _tpu_info()

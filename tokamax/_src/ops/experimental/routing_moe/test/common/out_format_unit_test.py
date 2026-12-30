@@ -104,6 +104,29 @@ class OutFormatTest(parameterized.TestCase):
               block_col_size=out_format_lib.tile_size
           ),
       )
+    bs_fmt = out_format_lib.ActivationFormat(
+        dtype=jnp.float8_e4m3fn,
+        quant=out_format_lib.BlockScaled(),
+    )
+    resolved_bs = out_format_lib.ResolvedActivationFormat.create(
+        bs_fmt,
+        default_dtype=jnp.bfloat16,
+        default_quant=out_format_lib.ResolvedBlockScaled(decontiguize=True),
+    )
+    self.assertEqual(
+        resolved_bs.quant,
+        out_format_lib.ResolvedBlockScaled(decontiguize=True),
+    )
+    with self.assertRaisesRegex(
+        ValueError, "BlockScaled.decontiguize must be"
+    ):
+      out_format_lib.ResolvedActivationFormat.create(
+          bs_fmt,
+          default_dtype=jnp.bfloat16,
+          default_quant=out_format_lib.ResolvedLaneStrided(
+              block_col_size=out_format_lib.tile_size
+          ),
+      )
 
   @parameterized.parameters(
       (None, None),
@@ -134,6 +157,14 @@ class OutFormatTest(parameterized.TestCase):
       (
           out_format_lib.ResolvedLaneStrided(block_col_size=512),
           spec.LaneStridedQuantSpec(block_col_size=512),
+      ),
+      (
+          out_format_lib.ResolvedBlockScaled(decontiguize=False),
+          spec.CompactBlockScaledQuantSpec(decontiguize=False),
+      ),
+      (
+          out_format_lib.ResolvedBlockScaled(decontiguize=True),
+          spec.CompactBlockScaledQuantSpec(decontiguize=True),
       ),
   )
   def test_to_quant_spec_materializes_all_variants(

@@ -116,6 +116,11 @@ def _should_use_quant_gather(
   gather_dtype = gmm_plan_lib.preferred_prequant_x_dtype(
       plan.gmm_plan, x_dtype=spec.x.dtype, w=spec.w1, tpu_info=tpu_info
   )
+  if gather_dtype is not None and isinstance(
+      spec.w1.quant, tensor_spec.BlockScaledQuantSpec
+  ):
+    chunk_cols = layout_util.get_packing(gather_dtype) * tpu_info.num_lanes
+    return gather_dtype if spec.w1.in_size % chunk_cols == 0 else None
   fp8_dtype = jnp.dtype(jnp.float8_e4m3fn)
   # pack.input_pack currently quantizes only to float8_e4m3fn.
   if gather_dtype != fp8_dtype:
@@ -136,6 +141,17 @@ def _should_use_quant_gather(
     if max(block_sizes) % min(block_sizes) != 0:
       return None
   return fp8_dtype
+
+
+def _default_gather_quant(
+    w1: tensor_spec.WeightSpec,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo | None,
+) -> out_format.ResolvedQuantFormat:
+  """Returns the quantization of `gather_format` when it is set to auto."""
+  if isinstance(w1.quant, tensor_spec.BlockScaledQuantSpec):
+    return out_format.ResolvedBlockScaled(decontiguize=w1.quant.decontiguize)
+  defaults = gmm_plan_lib.GmmPlanDefaults.create(tpu_info)
+  return out_format.ResolvedSubchannel(block_size=defaults.x_quant_block_size)
 
 
 @dataclass_util.resolves_from(
@@ -203,11 +219,7 @@ class ResolvedMoEPlan:
     gather_format = out_format.ResolvedActivationFormat.create(
         raw_gather_format,
         default_dtype=spec.x.dtype,
-        default_quant=out_format.ResolvedSubchannel(
-            block_size=gmm_plan_lib.GmmPlanDefaults.create(
-                tpu_info
-            ).x_quant_block_size
-        ),
+        default_quant=_default_gather_quant(spec.w1, tpu_info),
     )
     raw_scatter_format = plan.scatter_format
     if (raw_scatter_format is None or raw_scatter_format.dtype is None) and (

@@ -19,6 +19,7 @@ import dataclasses
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax.experimental import pallas as pl
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src import block_scaled
@@ -26,6 +27,7 @@ from tokamax._src.ops.experimental.routing_moe.common import arg
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
+from tokamax._src.ops.experimental.routing_moe.pack import kernel as pack_kernel
 from tokamax._src.ops.experimental.routing_moe.test.gmm import gmm_test_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
@@ -564,6 +566,206 @@ class RoutingGmmBlockScaledTest(parameterized.TestCase):
         np.asarray(gmm_test_lib.to_large_layout(out))[rows],
         np.asarray(gmm_test_lib.to_large_layout(ref))[rows],
         0.08,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="m16_k512_e4m3_strided",
+          num_tokens=16,
+          hidden_size=512,
+          dtype=jnp.float8_e4m3fn,
+          decontiguize=False,
+      ),
+      dict(
+          testcase_name="m96_k2560_e4m3_decontig",
+          num_tokens=96,
+          hidden_size=2560,
+          dtype=jnp.float8_e4m3fn,
+          decontiguize=True,
+      ),
+      dict(
+          testcase_name="m512_k8704_e5m2_strided",
+          num_tokens=512,
+          hidden_size=8704,
+          dtype=jnp.float8_e5m2,
+          decontiguize=False,
+      ),
+      dict(
+          testcase_name="m256_k5120_e4m3_decontig",
+          num_tokens=256,
+          hidden_size=5120,
+          dtype=jnp.float8_e4m3fn,
+          decontiguize=True,
+      ),
+      dict(
+          testcase_name="m576_k1536_e4m3_padded_stride",
+          num_tokens=576,
+          hidden_size=1536,
+          dtype=jnp.float8_e4m3fn,
+          decontiguize=False,
+      ),
+  )
+  def test_input_pack_block_scaled_bit_exact(
+      self,
+      *,
+      num_tokens: int,
+      hidden_size: int,
+      dtype: jax.typing.DTypeLike,
+      decontiguize: bool,
+  ):
+    x = jax.random.normal(
+        jax.random.key(num_tokens + hidden_size),
+        (num_tokens, hidden_size),
+        dtype=jnp.bfloat16,
+    )
+    preq = pack_kernel.input_pack(
+        x,
+        out_format.ActivationFormat(
+            dtype=dtype,
+            quant=out_format.BlockScaled(decontiguize=decontiguize),
+        ),
+    )
+    scale_cols = block_scaled.lhs_scale_cols(hidden_size, dtype=dtype)
+
+    def _quantize_kernel(x_ref, x_q_ref, x_scale_ref):
+      x_q_ref[...], x_scale_ref[...] = block_scaled.quantize_lhs(
+          x_ref[...], matmul_dtype=dtype, decontiguize=decontiguize
+      )
+
+    x_q, x_scale = pl.pallas_call(
+        _quantize_kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((num_tokens, hidden_size), dtype),
+            jax.ShapeDtypeStruct((num_tokens, scale_cols), jnp.float8_e8m0fnu),
+        ),
+    )(x)
+    packed = np.asarray(preq.data).view(np.uint8).reshape(num_tokens, -1)
+    np.testing.assert_array_equal(
+        packed[:, :hidden_size], np.asarray(x_q).view(np.uint8)
+    )
+    # Scale lanes past the last coarse block are unused.
+    cols = np.arange(scale_cols)
+    used = cols[8 * (cols // 128) + cols % 8 < hidden_size // 256]
+    np.testing.assert_array_equal(
+        packed[:, hidden_size + used],
+        np.asarray(x_scale).view(np.uint8)[:, used],
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="fp8_e4m3_strided",
+          w_dtype=jnp.float8_e4m3fn,
+          matmul_dtype=jnp.float8_e4m3fn,
+          decontiguize=False,
+          hidden_size=512,
+      ),
+      dict(
+          testcase_name="fp8_e4m3_decontiguize",
+          w_dtype=jnp.float8_e4m3fn,
+          matmul_dtype=jnp.float8_e4m3fn,
+          decontiguize=True,
+          hidden_size=512,
+      ),
+      dict(
+          testcase_name="fp4_strided",
+          w_dtype=jnp.float4_e2m1fn,
+          matmul_dtype=jnp.float8_e4m3fn,
+          decontiguize=False,
+          hidden_size=512,
+      ),
+      dict(
+          testcase_name="fp4_decontiguize",
+          w_dtype=jnp.float4_e2m1fn,
+          matmul_dtype=jnp.float8_e4m3fn,
+          decontiguize=True,
+          hidden_size=512,
+      ),
+      dict(
+          testcase_name="fp8_e5m2_k1536_padded_stride",
+          w_dtype=jnp.float8_e5m2,
+          matmul_dtype=jnp.float8_e5m2,
+          decontiguize=False,
+          hidden_size=1536,
+      ),
+  )
+  def test_prequantized_block_scaled_gmm_matches_dynamic(
+      self,
+      *,
+      w_dtype: jax.typing.DTypeLike,
+      matmul_dtype: jax.typing.DTypeLike,
+      decontiguize: bool,
+      hidden_size: int,
+  ):
+    shape = helper_shapes.MoEShape(
+        "bs_prequant_gmm",
+        num_experts=4,
+        top_k=2,
+        hidden_size=hidden_size,
+        intermediate_size=256,
+    )
+    inputs = helper_inputs.MoEInputs.generate(shape, 80)
+    _, topk_indices = helper_inputs.top_k(inputs.gating_output, shape.top_k)
+    routing = helper_inputs.Routing.make_routing(
+        topk_indices, shape.num_experts
+    )
+    if decontiguize:
+      w1_q_c, w1_s_c, _ = helper_inputs.block_scaled_quantize_contiguous(
+          inputs.w1, w_dtype
+      )
+      w1_q, w1_s = helper_inputs.block_scaled_decontiguize_weight(
+          w1_q_c,
+          w1_s_c,
+          lhs_dtype=matmul_dtype,
+          fused_gate_up=True,
+          permute_output=True,
+      )
+      w2_q_c, w2_s_c, _ = helper_inputs.block_scaled_quantize_contiguous(
+          inputs.w2, w_dtype
+      )
+      w2_q, w2_s = helper_inputs.block_scaled_decontiguize_weight(
+          w2_q_c, w2_s_c, lhs_dtype=matmul_dtype
+      )
+    else:
+      w1_q, w1_s = block_scaled.quantize(
+          inputs.w1, w_dtype, lhs_dtype=matmul_dtype
+      )
+      w2_q, w2_s = block_scaled.quantize(
+          inputs.w2, w_dtype, lhs_dtype=matmul_dtype
+      )
+    w1 = arg.SingleWeightWrapper.create(
+        w1_q, w1_s, decontiguize=decontiguize, fused_gate_up=True
+    )
+    w2 = arg.SingleWeightWrapper.create(w2_q, w2_s, decontiguize=False)
+    x_bf16 = pack_kernel.input_pack(inputs.hidden_states)
+    x_fp8 = pack_kernel.input_pack(
+        inputs.hidden_states,
+        out_format.ActivationFormat(
+            dtype=matmul_dtype,
+            quant=out_format.BlockScaled(decontiguize=decontiguize),
+        ),
+    )
+    out_preq = kernel.routing_gmm(
+        x_fp8,
+        w1,
+        w2=w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+    )
+    out_dyn = kernel.routing_gmm(
+        x_bf16,
+        w1,
+        w2=w2,
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        **routing.kernel_kwargs,  # pyrefly: ignore[bad-argument-type] # https://github.com/jax-ml/jax/pull/14688
+    )
+    rows = routing.scattered_rows
+    np.testing.assert_array_equal(
+        np.asarray(gmm_test_lib.to_large_layout(out_preq))[rows],
+        np.asarray(gmm_test_lib.to_large_layout(out_dyn))[rows],
     )
 
 

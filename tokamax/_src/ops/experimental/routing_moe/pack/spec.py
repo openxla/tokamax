@@ -66,10 +66,17 @@ class InputPackSpec:
               "input_pack only quantizes bfloat16 or float32 to"
               f" float8_e4m3fn. Got {self.in_dtype} to {self.out_spec.dtype}."
           )
+      case tensor_spec.CompactBlockScaledQuantSpec():
+        if self.in_dtype != jnp.bfloat16:
+          raise NotImplementedError(
+              "input_pack only block-scale quantizes bfloat16. Got"
+              f" {self.in_dtype}."
+          )
       case _:
         raise NotImplementedError(
-            "input_pack only supports no output quantization or"
-            f" SubChannelQuantSpec. Got {self.out_spec.quant}."
+            "input_pack only supports no output quantization,"
+            " SubchannelQuantSpec, or CompactBlockScaledQuantSpec. Got"
+            f" {self.out_spec.quant}."
         )
 
   @classmethod
@@ -103,7 +110,14 @@ class InputPackSpec:
     return self.out_spec.dtype
 
   @property
-  def out_quant(self) -> tensor_spec.SubchannelQuantSpec | None:
+  def out_quant(
+      self,
+  ) -> (
+      tensor_spec.SubchannelQuantSpec
+      | tensor_spec.CompactBlockScaledQuantSpec
+      | None
+  ):
+    """Returns the output quantization spec, if any."""
     quant = self.out_spec.quant
-    assert quant is None or isinstance(quant, tensor_spec.SubchannelQuantSpec)
+    assert not isinstance(quant, tensor_spec.LaneStridedQuantSpec)
     return quant

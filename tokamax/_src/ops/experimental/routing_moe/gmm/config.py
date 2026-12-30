@@ -154,7 +154,11 @@ class ComputeConfig:
   acc_dtype: jnp.dtype
   tpu_info: extended_tpu_info.ExtendedTpuInfo
   dynamic_quant: tensor_spec.SubchannelQuantSpec | None
-  static_quant: tensor_spec.SubchannelQuantSpec | None
+  static_quant: (
+      tensor_spec.SubchannelQuantSpec
+      | tensor_spec.CompactBlockScaledQuantSpec
+      | None
+  )
   w_quant: tensor_spec.WeightQuantSpec | None
 
   def __post_init__(self) -> None:
@@ -172,7 +176,9 @@ class ComputeConfig:
   def lhs_quant(self) -> tensor_spec.SubchannelQuantSpec | None:
     if self.dynamic_quant is not None:
       return self.dynamic_quant
-    return self.static_quant
+    if isinstance(self.static_quant, tensor_spec.SubchannelQuantSpec):
+      return self.static_quant
+    return None
 
   @property
   def needs_w_cast(self) -> bool:
@@ -191,6 +197,23 @@ class ComputeConfig:
   def _validate_static_quant(self) -> None:
     """Validates pre-quantized LHS and weight quantization invariants."""
     assert self.static_quant is not None
+    if isinstance(self.static_quant, tensor_spec.CompactBlockScaledQuantSpec):
+      if self.matmul_mode != MatmulMode.BLOCK_SCALED:
+        raise ValueError(
+            "CompactBlockScaledQuantSpec requires MatmulMode.BLOCK_SCALED. Got"
+            f" {self.matmul_mode}."
+        )
+      if not isinstance(self.w_quant, tensor_spec.BlockScaledQuantSpec):
+        raise ValueError(
+            "CompactBlockScaledQuantSpec x requires BlockScaledQuantSpec w."
+        )
+      if self.static_quant.decontiguize != self.w_quant.decontiguize:
+        raise ValueError(
+            "Pre-quantized x decontiguize"
+            f" ({self.static_quant.decontiguize}) must match weight"
+            f" decontiguize ({self.w_quant.decontiguize})."
+        )
+      return
     if self.matmul_mode != MatmulMode.QUANTIZED:
       raise ValueError(
           "static_quant requires MatmulMode.QUANTIZED. Got"
@@ -247,17 +270,23 @@ def _make_compute_config(
 ) -> ComputeConfig:
   """Builds the `ComputeConfig` for one projection from its LHS dtype."""
   if x_quant is not None:
-    if not isinstance(x_quant, tensor_spec.SubchannelQuantSpec):
-      raise NotImplementedError(
-          "Only Subchannel pre-quantization is supported for x."
-      )
+    match x_quant:
+      case tensor_spec.CompactBlockScaledQuantSpec():
+        matmul_mode = MatmulMode.BLOCK_SCALED
+      case tensor_spec.SubchannelQuantSpec():
+        matmul_mode = MatmulMode.QUANTIZED
+      case _:
+        raise NotImplementedError(
+            "Only Subchannel or CompactBlockScaled pre-quantization is"
+            " supported for x."
+        )
     if matmul_dtype != x_dtype:
       raise ValueError(
           f"matmul_dtype ({matmul_dtype}) must match pre-quantized x dtype"
           f" ({x_dtype})."
       )
     return ComputeConfig(
-        matmul_mode=MatmulMode.QUANTIZED,
+        matmul_mode=matmul_mode,
         matmul_dtype=matmul_dtype,
         w_dtype=w.dtype,
         acc_dtype=acc_dtype,
@@ -511,6 +540,22 @@ class RoutingGmmConfig:
     if x_quant is None:
       return
     w = self.spec.w
+    if isinstance(x_quant, tensor_spec.CompactBlockScaledQuantSpec):
+      if not isinstance(w.quant, tensor_spec.BlockScaledQuantSpec):
+        raise ValueError(
+            "CompactBlockScaledQuantSpec x requires BlockScaledQuantSpec w."
+        )
+      if self.plan.matmul_dtype != self.spec.x.dtype:
+        raise ValueError(
+            f"matmul_dtype ({self.plan.matmul_dtype}) must match pre-quantized"
+            f" x dtype ({self.spec.x.dtype})."
+        )
+      if x_quant.decontiguize != w.quant.decontiguize:
+        raise ValueError(
+            f"Pre-quantized x decontiguize ({x_quant.decontiguize}) must match"
+            f" weight decontiguize ({w.quant.decontiguize})."
+        )
+      return
     if not isinstance(w.quant, tensor_spec.SubchannelQuantSpec):
       raise NotImplementedError(
           "Pre-quantized x requires SubchannelQuantSpec weights."
@@ -544,7 +589,7 @@ class RoutingGmmConfig:
           "Block-scaled quantization requires TPU_8T or newer. Got"
           f" {self.tpu_info.chip_version}."
       )
-    if self.x.spec.dtype != jnp.bfloat16.dtype:
+    if self.x.spec.quant is None and self.x.spec.dtype != jnp.bfloat16.dtype:
       raise NotImplementedError(
           "Block-scaled dynamic quantization requires bfloat16 x. Got"
           f" {self.x.spec.dtype}."

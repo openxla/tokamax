@@ -20,6 +20,7 @@ from absl.testing import absltest
 import jax
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
 from tokamax._src.ops.experimental.routing_moe.pack import config as pack_config
@@ -34,10 +35,9 @@ def _make_config(
     *,
     in_dtype: jax.typing.DTypeLike = jnp.bfloat16,
     out_format: out_format_lib.ActivationFormat | None = None,
+    chip: pltpu.ChipVersion = pltpu.ChipVersion.TPU_7X,
 ) -> pack_config.InputPackConfig:
-  tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
-      pltpu.ChipVersion.TPU_7X
-  )
+  tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
   resolved_format = out_format_lib.ResolvedActivationFormat.create(
       out_format,
       default_dtype=in_dtype,
@@ -136,6 +136,32 @@ class InputPackConfigTest(absltest.TestCase):
     )
     with self.assertRaisesRegex(NotImplementedError, "multiple of num_lanes"):
       dataclasses.replace(q_cfg, spec=bad_block_spec)
+
+  def test_block_scaled_config_requires_8t_and_names_kernel(self):
+    if not block_scaled.is_available():
+      self.skipTest("Block-scaled layout is not available in this build.")
+    fmt = out_format_lib.ActivationFormat(
+        dtype=jnp.float8_e4m3fn,
+        quant=out_format_lib.BlockScaled(decontiguize=True),
+    )
+    with self.assertRaisesRegex(NotImplementedError, "requires TPU_8T"):
+      _make_config(
+          64, 5120, out_format=fmt, chip=pltpu.ChipVersion.TPU_8I
+      )
+    cfg_dc = _make_config(
+        64, 5120, out_format=fmt, chip=pltpu.ChipVersion.TPU_8T
+    )
+    self.assertEndsWith(cfg_dc.kernel_name, "_qfloat8_e4m3fn_mx_dc")
+    cfg_str = _make_config(
+        64,
+        5120,
+        out_format=out_format_lib.ActivationFormat(
+            dtype=jnp.float8_e4m3fn,
+            quant=out_format_lib.BlockScaled(decontiguize=False),
+        ),
+        chip=pltpu.ChipVersion.TPU_8T,
+    )
+    self.assertEndsWith(cfg_str.kernel_name, "_qfloat8_e4m3fn_mx")
 
 
 if __name__ == "__main__":

@@ -822,14 +822,21 @@ def preferred_prequant_x_dtype(
   """
   if (
       w is None
+      or w.quant is None
       or (plan is not None and plan.x_quant_block_size is not None)
-      or not isinstance(w.quant, tensor_spec.SubchannelQuantSpec)
       or not tpu_info.is_dtype_supported(w.dtype)
   ):
     return None
   matmul_dtype = preferred_matmul_x_dtype(
       plan, x_dtype=x_dtype, w=w, tpu_info=tpu_info
   )
+  if isinstance(w.quant, tensor_spec.BlockScaledQuantSpec):
+    is_supported = (
+        tpu_info.supports_block_scaled
+        and jnp.dtype(x_dtype) == jnp.bfloat16.dtype
+        and matmul_dtype in block_scaled.FP8_DTYPES
+    )
+    return matmul_dtype if is_supported else None
   if (
       matmul_dtype == jnp.dtype(x_dtype)
       or jax.dtypes.itemsize_bits(matmul_dtype) != 8
@@ -889,9 +896,15 @@ def _resolve_dtypes(
   if x.quant is not None:
     if w.quant is None:
       raise NotImplementedError("Pre-quantized x requires a quantized w.")
-    if isinstance(w.quant, tensor_spec.BlockScaledQuantSpec):
+    if isinstance(x.quant, tensor_spec.CompactBlockScaledQuantSpec):
+      if not isinstance(w.quant, tensor_spec.BlockScaledQuantSpec):
+        raise ValueError(
+            "CompactBlockScaledQuantSpec x requires BlockScaledQuantSpec w."
+        )
+    elif isinstance(w.quant, tensor_spec.BlockScaledQuantSpec):
       raise NotImplementedError(
-          "Pre-quantized x is not supported with BlockScaledQuantSpec."
+          f"{type(x.quant).__name__} pre-quantized x is not supported with"
+          " BlockScaledQuantSpec."
       )
   x_quant_block_size = plan.x_quant_block_size
   if (

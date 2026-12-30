@@ -310,7 +310,7 @@ def matmul_vmem_bytes(
     vreg_spill_vmem += (
         num_x_blocks * tile_m * tpu_info.num_lanes * acc_bits // 8
     )
-  if lhs_dtype != x_dtype and w_is_block_scaled:
+  if w_is_block_scaled:
     vreg_spill_vmem += block_scaled.activation_scale_vmem_bytes(
         tile_m, k_tile, lhs_dtype
     )

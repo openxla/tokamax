@@ -21,6 +21,7 @@ from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 import numpy as np
+from tokamax._src import block_scaled
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import modular
@@ -355,6 +356,113 @@ class MoEBlockScaledTest(parameterized.TestCase):
     helper_assert.assert_close(
         np.asarray(actual), np.asarray(expected), rtol=0.0, atol=atol
     )
+
+  @parameterized.product(
+      ep=[1, 2],
+      w_dtype=[jnp.float8_e4m3fn, jnp.float4_e2m1fn],
+      w1_decontiguize=[False, True],
+  )
+  def test_prequant_fp8_gather(
+      self, ep: int, w_dtype: jax.typing.DTypeLike, w1_decontiguize: bool
+  ):
+    if jax.device_count() < ep:
+      self.skipTest(f"Requires at least {ep} devices.")
+    matmul_dtype = jnp.float8_e4m3fn
+    shape = helper_shapes.MoEShape(
+        f"block_scaled_prequant_ep{ep}",
+        num_experts=4,
+        top_k=2,
+        hidden_size=512,
+        intermediate_size=256,
+    )
+    inputs = helper_inputs.MoEInputs.generate(shape, 32)
+    if w1_decontiguize:
+      w1_q_c, w1_s_c, _ = helper_inputs.block_scaled_quantize_contiguous(
+          inputs.w1, w_dtype
+      )
+      w1_q, w1_s = helper_inputs.block_scaled_decontiguize_weight(
+          w1_q_c,
+          w1_s_c,
+          lhs_dtype=matmul_dtype,
+          fused_gate_up=True,
+          permute_output=True,
+      )
+      w2_q_c, w2_s_c, _ = helper_inputs.block_scaled_quantize_contiguous(
+          inputs.w2, w_dtype
+      )
+      w2_q, w2_s = helper_inputs.block_scaled_decontiguize_weight(
+          w2_q_c, w2_s_c, lhs_dtype=matmul_dtype
+      )
+    else:
+      w1_q, w1_s = block_scaled.quantize(
+          inputs.w1, w_dtype, lhs_dtype=matmul_dtype
+      )
+      w2_q, w2_s = block_scaled.quantize(
+          inputs.w2, w_dtype, lhs_dtype=matmul_dtype
+      )
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:ep]), ("ep",))
+    pspec = jax.sharding.PartitionSpec
+    sharding = jax.sharding.NamedSharding
+    use_sp = ep > 1
+    act_spec = pspec("ep", None) if use_sp else pspec(None, None)
+    x = jax.device_put(inputs.hidden_states, sharding(mesh, act_spec))
+    gating = jax.device_put(inputs.gating_output, sharding(mesh, act_spec))
+    w_spec = pspec("ep", None, None)
+    w1_q = jax.device_put(w1_q, sharding(mesh, w_spec))
+    w1_s = jax.device_put(w1_s, sharding(mesh, w_spec))
+    w2_q = jax.device_put(w2_q, sharding(mesh, w_spec))
+    w2_s = jax.device_put(w2_s, sharding(mesh, w_spec))
+    plan_fp8 = moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=use_sp,
+        gather_format=out_format.ActivationFormat(
+            dtype=matmul_dtype, quant=out_format.auto_quant
+        ),
+    )
+    plan_bf16 = moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=use_sp,
+        gather_format=out_format.ActivationFormat(dtype=jnp.bfloat16),
+    )
+    actual = monolithic.gated_routing_moe(
+        x,
+        gating,
+        w1_q,
+        w2_q,
+        w1_s,
+        w2_s,
+        None,
+        None,
+        shape.top_k,
+        shape.renormalize,
+        mesh,
+        shape.activation,
+        "softmax",
+        tp_axis=None,
+        ep_axis="ep",
+        use_sp=use_sp,
+        plan=plan_fp8,
+        w1_decontiguize=w1_decontiguize,
+    )
+    expected = monolithic.gated_routing_moe(
+        x,
+        gating,
+        w1_q,
+        w2_q,
+        w1_s,
+        w2_s,
+        None,
+        None,
+        shape.top_k,
+        shape.renormalize,
+        mesh,
+        shape.activation,
+        "softmax",
+        tp_axis=None,
+        ep_axis="ep",
+        use_sp=use_sp,
+        plan=plan_bf16,
+        w1_decontiguize=w1_decontiguize,
+    )
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
 
 
 if __name__ == "__main__":
