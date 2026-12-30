@@ -14,6 +14,7 @@
 # ==============================================================================
 """Routing MoE base operator class."""
 
+import math
 from typing import Any, TypeVar
 import jax
 from jaxtyping import Array
@@ -51,6 +52,7 @@ class RoutingMoe(op.Op[Any, jax.Array, None, _Config, Any]):
       ep_axis: tensor_spec.AxisSpec = None,
       use_sp: bool = False,
       reduce_output: bool = True,
+      ep_shard_idx: Int[Array | AbstractArray, "S"] | None = None,
       *,
       return_residuals: bool = False,
   ) -> op.BoundArguments:
@@ -64,6 +66,19 @@ class RoutingMoe(op.Op[Any, jax.Array, None, _Config, Any]):
           f"topk_weights tokens {topk_weights.shape[0]} does not match"
           f" hidden_states tokens {hidden_states.shape[0]}."
       )
+    ep_axes = tensor_spec.normalize_axis(ep_axis)
+    if (
+        ep_shard_idx is not None
+        and ep_axes
+        and mesh is not None
+        and all(ax in mesh.shape for ax in ep_axes)
+    ):
+      ep_size = math.prod(mesh.shape[ax] for ax in ep_axes)
+      if ep_shard_idx.shape[0] != ep_size:
+        raise ValueError(
+            f"ep_shard_idx length {ep_shard_idx.shape[0]} does not match"
+            f" mesh axis {ep_axis!r} size {ep_size}."
+        )
     return super().bind(
         hidden_states=hidden_states,
         topk_weights=topk_weights,
@@ -80,6 +95,7 @@ class RoutingMoe(op.Op[Any, jax.Array, None, _Config, Any]):
         ep_axis=ep_axis,
         use_sp=use_sp,
         reduce_output=reduce_output,
+        ep_shard_idx=ep_shard_idx,
         return_residuals=return_residuals,
     )
 
@@ -102,6 +118,7 @@ class RoutingMoe(op.Op[Any, jax.Array, None, _Config, Any]):
       ep_axis: tensor_spec.AxisSpec = None,
       use_sp: bool = False,
       reduce_output: bool = True,
+      ep_shard_idx: Int[Array, "S"] | None = None,
       *,
       return_residuals: bool = False,
       config: _Config | None = None,
@@ -124,6 +141,7 @@ class RoutingMoe(op.Op[Any, jax.Array, None, _Config, Any]):
             ep_axis=ep_axis,
             use_sp=use_sp,
             reduce_output=reduce_output,
+            ep_shard_idx=ep_shard_idx,
         ),
         None,
     )
