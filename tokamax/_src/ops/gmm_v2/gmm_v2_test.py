@@ -3949,12 +3949,15 @@ def _mock_tpu_info(
     num_cores: int,
     generation: int = 5,
     chip_version: gmm_v2.pltpu.ChipVersion | None = None,
+    mxu_column_size: int = 128,
+    num_sublanes: int = 8,
 ) -> mock.Mock:
   mock_tpu_info = mock.create_autospec(
       gmm_v2.pltpu.TpuInfo, instance=True, spec_set=False
   )
   mock_tpu_info.num_lanes = 128
-  mock_tpu_info.mxu_column_size = 128
+  mock_tpu_info.num_sublanes = num_sublanes
+  mock_tpu_info.mxu_column_size = mxu_column_size
   mock_tpu_info.generation = generation
   mock_tpu_info.num_cores = num_cores
   mock_tpu_info.chip_version = chip_version
@@ -3989,6 +3992,7 @@ class GmmV2CalculateTilingTest(parameterized.TestCase):
   ):
     mock_tpu_info = mock.MagicMock()
     mock_tpu_info.num_lanes = 128
+    mock_tpu_info.num_sublanes = 8
     mock_tpu_info.mxu_column_size = 128
     mock_get_tpu_info.return_value = mock_tpu_info
 
@@ -4033,6 +4037,7 @@ class GmmV2CalculateTilingTest(parameterized.TestCase):
         gmm_v2.pltpu.TpuInfo, instance=True, spec_set=False
     )
     mock_tpu_info.num_lanes = 128
+    mock_tpu_info.num_sublanes = 8
     mock_tpu_info.mxu_column_size = 128
     mock.seal(mock_tpu_info)
     mock_get_tpu_info.return_value = mock_tpu_info
@@ -4105,6 +4110,7 @@ class GmmV2CalculateTilingTest(parameterized.TestCase):
         gmm_v2.pltpu.TpuInfo, instance=True, spec_set=False
     )
     mock_tpu_info.num_lanes = 128
+    mock_tpu_info.num_sublanes = 8
     mock_tpu_info.mxu_column_size = 128
     mock_tpu_info.generation = 8
     mock.seal(mock_tpu_info)
@@ -4462,7 +4468,10 @@ class GmmV2CalculateTilingTest(parameterized.TestCase):
     self.assertEqual(size_k % tiles.tile_k, 0)
     self.assertEqual(size_n % tiles.tile_n, 0)
 
-  def test_calculate_tiling_lhs_contract_scale_uses_f32_acc_vmem(self) -> None:
+  @parameterized.parameters(8, 16)
+  def test_calculate_tiling_lhs_contract_scale_uses_f32_acc_vmem(
+      self, num_sublanes: int
+  ) -> None:
     tm, tk, tn = 128, 512, 1024
     dims = _make_dims(size_m=tm, size_k=tk, size_n=tn)
     lhs_cfgs = gmm_v2.InputConfigs(
@@ -4476,10 +4485,13 @@ class GmmV2CalculateTilingTest(parameterized.TestCase):
         quant_block_size=tk,
         is_transposed=False,
     )
+    tpu_info = _mock_tpu_info(
+        num_cores=1, generation=7, num_sublanes=num_sublanes
+    )
     # Exact VMEM estimate for (tm=128, tn=1024, tk=512) with lhs_buffer_count=2.
     lhs_vmem = 2 * tm * tk * 2 + tm * tk * 1
     rhs_weight_vmem = 3 * tk * tn * 1
-    rhs_scale_vmem = 2 * (8 * tk * 4)
+    rhs_scale_vmem = 2 * (tpu_info.num_sublanes * tk * 4)
     out_vmem = 2 * tm * tn * 2
     vmem_with_bf16_acc = (
         lhs_vmem + rhs_weight_vmem + rhs_scale_vmem + tm * tn * 2 + out_vmem
@@ -4493,7 +4505,7 @@ class GmmV2CalculateTilingTest(parameterized.TestCase):
     with mock.patch.object(
         gmm_v2.pltpu,
         "get_tpu_info",
-        return_value=_mock_tpu_info(num_cores=1, generation=7),
+        return_value=tpu_info,
     ):
       tiles_none = gmm_v2.calculate_tiling(
           dims=dims,
@@ -4617,6 +4629,96 @@ class GmmV2CalculateTilingTest(parameterized.TestCase):
     self.assertEqual((tiles.tile_k, tiles.tile_n), (size_k, size_n))
     self.assertEqual(tiles.bucket_base, 128)
     self.assertEqual(tiles.tile_m, v5e_tile_m if chip_version else 512)
+
+  @parameterized.parameters(8, 16)
+  def test_calculate_tiling_rhs_scale_sublane_padding(
+      self, num_sublanes: int
+  ) -> None:
+    dims = gmm_v2.Dimensions(
+        size_m=98304,
+        size_k=7168,
+        size_n=6144,
+        size_group=24,
+        size_lhs_group=24,
+        size_lhs_sublane=8,
+    )
+    lhs_cfgs = gmm_v2.InputConfigs(
+        dtype=jnp.dtype(jnp.bfloat16),
+        quant_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        has_scale=False,
+        has_bias=False,
+        quant_block_size=None,
+    )
+    rhs_cfgs = gmm_v2.InputConfigs(
+        dtype=jnp.dtype(jnp.float8_e4m3fn),
+        quant_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        has_scale=True,
+        has_bias=False,
+        quant_block_size=512,
+        is_transposed=False,
+    )
+    tpu_info = _mock_tpu_info(
+        num_cores=1,
+        generation=7,
+        mxu_column_size=256,
+        num_sublanes=num_sublanes,
+    )
+    # Exact VMEM estimate for (tm=256, tk=7168, tn=1024, lhs_buffer_count=3)
+    # with 14 f32 scale blocks padded to tpu_info.num_sublanes sublanes each.
+    tm, tk, tn = 256, 7168, 1024
+    num_blocks = tk // 512
+    vmem_3buf_padded = (
+        (3 * tm * tk * 2 + tm * tk)
+        + 2 * (3 * tk * tn + 2 * num_blocks * tpu_info.num_sublanes * tn * 4)
+        + tm * (2 * tn) * 2
+        + 2 * tm * tn * 2
+    )
+    with mock.patch.object(
+        gmm_v2.pltpu,
+        "get_tpu_info",
+        return_value=tpu_info,
+    ):
+      tiles = gmm_v2.calculate_tiling(
+          dims=dims,
+          lhs_cfgs=lhs_cfgs,
+          rhs_cfgs=rhs_cfgs,
+          vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+          fuse_act="silu",
+      )
+      tiles_below_3buf = gmm_v2.calculate_tiling(
+          dims=dims,
+          lhs_cfgs=lhs_cfgs,
+          rhs_cfgs=rhs_cfgs,
+          vmem_limit_bytes=vmem_3buf_padded - 1,
+          fuse_act="silu",
+      )
+      tiles_exact_3buf = gmm_v2.calculate_tiling(
+          dims=dims,
+          lhs_cfgs=lhs_cfgs,
+          rhs_cfgs=rhs_cfgs,
+          vmem_limit_bytes=vmem_3buf_padded,
+          fuse_act="silu",
+      )
+    self.assertEqual((tiles.tile_m, tiles.tile_k, tiles.tile_n), (tm, tk, tn))
+    self.assertEqual(tiles.lhs_buffer_count, 2)
+    self.assertEqual(
+        (
+            tiles_below_3buf.tile_m,
+            tiles_below_3buf.tile_k,
+            tiles_below_3buf.tile_n,
+        ),
+        (tm, tk, tn),
+    )
+    self.assertEqual(tiles_below_3buf.lhs_buffer_count, 2)
+    self.assertEqual(
+        (
+            tiles_exact_3buf.tile_m,
+            tiles_exact_3buf.tile_k,
+            tiles_exact_3buf.tile_n,
+        ),
+        (tm, tk, tn),
+    )
+    self.assertEqual(tiles_exact_3buf.lhs_buffer_count, 3)
 
 
 class SplitForCoresTest(parameterized.TestCase):
@@ -4831,6 +4933,7 @@ class TgmmV2CalculateTilingTest(parameterized.TestCase):
     mock_tpu_info = mock.MagicMock()
     mock_tpu_info.generation = generation
     mock_tpu_info.num_lanes = 128
+    mock_tpu_info.num_sublanes = 8
     mock_tpu_info.mxu_column_size = 256
     mock_get_tpu_info.return_value = mock_tpu_info
 

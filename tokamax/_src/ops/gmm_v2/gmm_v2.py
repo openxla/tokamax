@@ -2467,10 +2467,15 @@ def calculate_tiling(
           if rhs_cfgs.quant_block_size == dims.size_k
           else pl.cdiv(tk, rhs_cfgs.quant_block_size)
       )
-      rhs_scale_vmem = num_quant_blocks_per_tile_k * tn * 4
+      # Mosaic pads the 1-sublane `(None, num_blocks, 1, tn)` f32 scale block
+      # to `num_sublanes` sublanes per block.
+      rhs_scale_vmem = (
+          num_quant_blocks_per_tile_k * tpu_info.num_sublanes * tn * 4
+      )
     elif contract_scale_mode is not ContractScaleMode.NONE:
-      # Mosaic pads the 1-sublane `(None, 1, tk)` f32 scale block to 8 sublanes.
-      rhs_scale_vmem = 8 * tk * 4
+      # Mosaic pads the 1-sublane `(None, 1, tk)` f32 scale block to
+      # `num_sublanes` sublanes.
+      rhs_scale_vmem = tpu_info.num_sublanes * tk * 4
     rhs_bias_vmem = 0
     if rhs_cfgs.has_bias:
       rhs_bias_vmem = tn * 4
