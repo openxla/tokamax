@@ -20,6 +20,8 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import chex
 import jax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import mosaic_gpu as plgpu
 import jax.numpy as jnp
 
 from tokamax._src.ops.ragged_dot import base
@@ -312,6 +314,216 @@ class GroupInfoTest(parameterized.TestCase):
     self.assertEqual(
         seen_vjp_group_sizes, [base.GroupSizes, base.GroupSizes]
     )
+
+
+class LoadGroupInfoI32Test(parameterized.TestCase):
+
+  def setUp(self):
+    if jax.default_backend() != "gpu":
+      self.skipTest("Requires GPU backend.")
+    super().setUp()
+
+  @parameterized.named_parameters(
+      dict(testcase_name="default", bypass_l1=False, use_slice=False),
+      dict(testcase_name="bypass_l1", bypass_l1=True, use_slice=False),
+      dict(testcase_name="bypass_l1_0d_slice", bypass_l1=True, use_slice=True),
+  )
+  def test_scalar_gmem_load(self, bypass_l1: bool, use_slice: bool):
+    def kernel(x_ref, out_ref):
+      target = x_ref.at[2] if use_slice else x_ref
+      out_ref[...] = common.load_group_info_i32(target, bypass_l1=bypass_l1)
+
+    if use_slice:
+      x = jnp.array([10, 20, 42, 50], dtype=jnp.int32)
+      expected = jnp.array(42, dtype=jnp.int32)
+    else:
+      x = jnp.array(42, dtype=jnp.int32)
+      expected = x
+    actual = plgpu.kernel(
+        kernel,
+        out_type=jax.ShapeDtypeStruct((), jnp.int32),
+        grid=(1,),
+        grid_names=("cta",),
+    )(x)
+    chex.assert_trees_all_equal(actual, expected)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="default_int32",
+          bypass_l1=False,
+          idx_dtype=jnp.int32,
+          use_slice=False,
+      ),
+      dict(
+          testcase_name="bypass_l1_int32",
+          bypass_l1=True,
+          idx_dtype=jnp.int32,
+          use_slice=False,
+      ),
+      dict(
+          testcase_name="default_uint32",
+          bypass_l1=False,
+          idx_dtype=jnp.uint32,
+          use_slice=False,
+      ),
+      dict(
+          testcase_name="bypass_l1_uint32_cast",
+          bypass_l1=True,
+          idx_dtype=jnp.uint32,
+          use_slice=False,
+      ),
+      dict(
+          testcase_name="bypass_l1_contiguous_slice",
+          bypass_l1=True,
+          idx_dtype=jnp.int32,
+          use_slice=True,
+      ),
+  )
+  def test_1d_gmem_load(
+      self, bypass_l1: bool, idx_dtype: jax.typing.DTypeLike, use_slice: bool
+  ):
+    def kernel(x_ref, out_ref):
+      target = x_ref.at[pl.ds(2, 4)] if use_slice else x_ref
+      idx = jnp.array(1 if use_slice else 3, dtype=idx_dtype)
+      self.assertEqual(idx.dtype, jnp.dtype(idx_dtype))
+      out_ref[...] = common.load_group_info_i32(
+          target, idx, bypass_l1=bypass_l1
+      )
+
+    x = jnp.array([10, 20, 30, 40, 50, 60], dtype=jnp.int32)
+    actual = plgpu.kernel(
+        kernel,
+        out_type=jax.ShapeDtypeStruct((), jnp.int32),
+        grid=(1,),
+        grid_names=("cta",),
+    )(x)
+    chex.assert_trees_all_equal(actual, jnp.array(40, dtype=jnp.int32))
+
+  @parameterized.named_parameters(
+      dict(testcase_name="float32_scalar", dtype=jnp.float32, use_idx=False),
+      dict(testcase_name="float32_1d", dtype=jnp.float32, use_idx=True),
+      dict(testcase_name="uint32_1d", dtype=jnp.uint32, use_idx=True),
+  )
+  def test_bypass_l1_rejects_non_int32_dtype(
+      self, dtype: jax.typing.DTypeLike, use_idx: bool
+  ):
+    def kernel(x_ref, out_ref):
+      idx = jnp.array(0, dtype=jnp.int32) if use_idx else None
+      out_ref[...] = common.load_group_info_i32(x_ref, idx, bypass_l1=True)
+
+    x = jnp.zeros((4,) if use_idx else (), dtype=dtype)
+    with self.assertRaisesRegex(ValueError, "Expected int32 GroupInfo ref"):
+      plgpu.kernel(
+          kernel,
+          out_type=jax.ShapeDtypeStruct((), jnp.int32),
+          grid=(1,),
+          grid_names=("cta",),
+      )(x)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="scalar_slice", use_idx=False),
+      dict(testcase_name="1d_ref", use_idx=True),
+  )
+  def test_bypass_l1_rejects_smem_ref(self, use_idx: bool):
+    def kernel(out_ref, smem_ref):
+      target = smem_ref if use_idx else smem_ref.at[0]
+      idx = jnp.array(0, dtype=jnp.int32) if use_idx else None
+      out_ref[...] = common.load_group_info_i32(target, idx, bypass_l1=True)
+
+    with self.assertRaisesRegex(ValueError, "Expected GMEM GroupInfo ref"):
+      plgpu.kernel(
+          kernel,
+          out_type=jax.ShapeDtypeStruct((), jnp.int32),
+          scratch_types=[plgpu.SMEM((4,), jnp.int32)],
+          grid=(1,),
+          grid_names=("cta",),
+      )()
+
+  @parameterized.named_parameters(
+      dict(testcase_name="raw_2d_no_idx", slice_mode="raw"),
+      dict(testcase_name="0d_slice_no_idx", slice_mode="scalar"),
+      dict(testcase_name="1d_slice_with_idx", slice_mode="1d"),
+  )
+  def test_bypass_l1_rejects_tmem_ref(self, slice_mode: str):
+    def kernel(out_ref, tmem_ref):
+      if slice_mode == "raw":
+        target, idx = tmem_ref, None
+      elif slice_mode == "scalar":
+        target, idx = tmem_ref.at[0, 0], None
+      else:
+        target, idx = tmem_ref.at[0], jnp.array(0, dtype=jnp.int32)
+      out_ref[...] = common.load_group_info_i32(target, idx, bypass_l1=True)
+
+    with self.assertRaisesRegex(ValueError, "Expected GMEM GroupInfo ref"):
+      plgpu.kernel(
+          kernel,
+          out_type=jax.ShapeDtypeStruct((), jnp.int32),
+          scratch_types=[plgpu.TMEM((128, 8), jnp.int32)],
+          grid=(1,),
+          grid_names=("cta",),
+      )()
+
+  @parameterized.named_parameters(
+      dict(testcase_name="1d", shape=(4,)),
+      dict(testcase_name="2d", shape=(2, 4)),
+  )
+  def test_bypass_l1_rejects_non_scalar_when_idx_is_none(
+      self, shape: tuple[int, ...]
+  ):
+    def kernel(x_ref, out_ref):
+      out_ref[...] = common.load_group_info_i32(x_ref, bypass_l1=True)
+
+    x = jnp.zeros(shape, dtype=jnp.int32)
+    with self.assertRaisesRegex(
+        ValueError, r"Expected scalar \(0D\) GroupInfo ref when idx is None"
+    ):
+      plgpu.kernel(
+          kernel,
+          out_type=jax.ShapeDtypeStruct((), jnp.int32),
+          grid=(1,),
+          grid_names=("cta",),
+      )(x)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="0d", shape=()),
+      dict(testcase_name="2d", shape=(2, 4)),
+  )
+  def test_bypass_l1_rejects_non_1d_when_idx_is_provided(
+      self, shape: tuple[int, ...]
+  ):
+    def kernel(x_ref, out_ref):
+      out_ref[...] = common.load_group_info_i32(
+          x_ref, jnp.array(0, dtype=jnp.int32), bypass_l1=True
+      )
+
+    x = jnp.zeros(shape, dtype=jnp.int32)
+    with self.assertRaisesRegex(
+        ValueError, "Expected 1D GroupInfo ref when idx is provided"
+    ):
+      plgpu.kernel(
+          kernel,
+          out_type=jax.ShapeDtypeStruct((), jnp.int32),
+          grid=(1,),
+          grid_names=("cta",),
+      )(x)
+
+  def test_bypass_l1_rejects_non_contiguous_1d_slice(self):
+    def kernel(x_ref, out_ref):
+      # Column slice of a 2D row-major ref lowers to a 1D memref with stride 2.
+      strided = x_ref.at[:, 0]
+      out_ref[...] = common.load_group_info_i32(
+          strided, jnp.array(0, dtype=jnp.int32), bypass_l1=True
+      )
+
+    with self.assertRaisesRegex(
+        ValueError, r"Expected contiguous 1D GroupInfo ref, got \[2\]"
+    ):
+      plgpu.kernel(
+          kernel,
+          out_type=jax.ShapeDtypeStruct((), jnp.int32),
+          grid=(1,),
+          grid_names=("cta",),
+      )(jnp.arange(8, dtype=jnp.int32).reshape(4, 2))
 
 
 if __name__ == "__main__":

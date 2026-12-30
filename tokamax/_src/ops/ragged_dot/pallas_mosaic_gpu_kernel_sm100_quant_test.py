@@ -1235,6 +1235,65 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
         r"griddepcontrol\.wait;\s*griddepcontrol\.launch_dependents;",
     )
 
+  def test_pdl_weight_prefetch_group_info_uses_gpu_acquire_loads_in_ptx(self):
+    # Distinct shape so Mosaic GPU compiles fresh PTX rather than hitting the
+    # in-process kernel cache from other tests.
+    num_groups, m, k, n = 8, 512, 384, 640
+    a, b, _ = self._create_inputs(
+        num_groups,
+        m,
+        k,
+        n,
+        jnp.bfloat16,
+        use_as_qarray=False,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, 128),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, 128, 1),
+    )
+    gs = jnp.array((32, 0, 64, 16, 48, 0, 24, 40), jnp.int32)
+    count = int(gs.sum())
+    config = dataclasses.replace(_CONFIG, block_m=16, block_n=128, block_k=128)
+    kernel = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel
+
+    def compile_and_dump(pdl_weight_prefetch: bool):
+      dump_dir = self.create_tempdir().full_path
+      jit_fn = jax.jit(
+          functools.partial(
+              kernel,
+              out_dtype=jnp.bfloat16,
+              config=config,
+              activation=None,
+              pdl_weight_prefetch=pdl_weight_prefetch,
+          )
+      )
+      with (
+          self._precomputed_group_info(),
+          mock.patch.dict(os.environ, {"MOSAIC_GPU_DUMP_TO": dump_dir}),
+      ):
+        compiled = jit_fn.lower(a, b, gs).compile()
+        out = jax.block_until_ready(compiled(a, b, gs))
+      ptx_files = sorted(
+          f
+          for f in os.listdir(dump_dir)
+          if "ragged_dot_fp8_quant_sm100" in f and f.endswith(".ptx")
+      )
+      self.assertNotEmpty(ptx_files)
+      with open(os.path.join(dump_dir, ptx_files[-1]), encoding="utf-8") as f:
+        return out, f.read()
+
+    out_ref, ptx_ref = compile_and_dump(False)
+    out_pdl, ptx_pdl = compile_and_dump(True)
+    chex.assert_trees_all_equal(out_pdl[:count], out_ref[:count])
+
+    # Default non-PDL path emits no GPU-acquire loads; `pdl_weight_prefetch`
+    # emits 6: `m_iters_gmem` (1), `group_id_gmem` + `block_start_gmem` in
+    # `_mma_tma_wg` (2), and `start_within_block_gmem` + `actual_size_gmem` +
+    # `block_start_gmem` in `_store_wg` (3).
+    acquire_re = re.compile(r"ld\.acquire\.gpu\.global\.s32\b")
+    self.assertEmpty(acquire_re.findall(ptx_ref))
+    self.assertLen(acquire_re.findall(ptx_pdl), 6)
+
   @parameterized.parameters(False, True)
   def test_pdl_direct_handoff_chain(self, collective: bool):
     # m=2048, n=2048 gives >=1024 tiles (>> num SMs -> local_index >= 1), and

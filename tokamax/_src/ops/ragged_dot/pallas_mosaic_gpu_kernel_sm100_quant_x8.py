@@ -480,8 +480,10 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
       precomputed=precomputed_group_info,
   )
   if pdl_weight_prefetch and group_info.cached_num_non_empty_blocks is None:
-    # Group info is read before the wait as well. It is known to be complete by
-    # then only if a kernel that makes no early PDL launch computed it.
+    # Group info is loaded via GPU-acquire loads (`ld.acquire.gpu.global.s32`),
+    # keeping reads before `griddepcontrol.wait` coherent with an earlier kernel
+    # or an early-PDL producer that flushed GroupInfo to L2 before
+    # `griddepcontrol.launch_dependents`.
     raise NotImplementedError(
         "`pdl_weight_prefetch` requires group info that a custom kernel"
         " computed."
@@ -532,7 +534,9 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
         acc_ready_barrier,
         acc_consumed_barrier,
     ) = barriers
-    m_iters = plgpu.load(m_iters_gmem, layout=plgpu.Layout.WG_SPLAT)
+    m_iters = common.load_group_info_i32(
+        m_iters_gmem, bypass_l1=pdl_weight_prefetch
+    )
     linear_grid = m_iters * n_iters
     m, k = x_gmem.shape
     num_k_iters = pl.cdiv(k, block_k)
@@ -553,8 +557,15 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
       slice_n = pl.ds(tid_n * cluster_block_n + cluster_idx * block_n, block_n)
 
       def _mma_tma_wg():
-        group_id = group_id_gmem[tid_m]
-        block_start = pl.multiple_of(block_start_gmem[tid_m], align_tile)
+        group_id = common.load_group_info_i32(
+            group_id_gmem, tid_m, bypass_l1=pdl_weight_prefetch
+        )
+        block_start = pl.multiple_of(
+            common.load_group_info_i32(
+                block_start_gmem, tid_m, bypass_l1=pdl_weight_prefetch
+            ),
+            align_tile,
+        )
         slice_m = pl.ds(block_start, cluster_block_m)
 
         @plgpu.warp_map
@@ -821,9 +832,18 @@ def ragged_dot_gpu_quant_x8_blackwell_kernel(
         if activation is not None:
           acc_carry = activation(acc_carry)
 
-        start_within_block = start_within_block_gmem[tid_m]
-        actual_size = actual_size_gmem[tid_m]
-        block_start = pl.multiple_of(block_start_gmem[tid_m], align_tile)
+        start_within_block = common.load_group_info_i32(
+            start_within_block_gmem, tid_m, bypass_l1=pdl_weight_prefetch
+        )
+        actual_size = common.load_group_info_i32(
+            actual_size_gmem, tid_m, bypass_l1=pdl_weight_prefetch
+        )
+        block_start = pl.multiple_of(
+            common.load_group_info_i32(
+                block_start_gmem, tid_m, bypass_l1=pdl_weight_prefetch
+            ),
+            align_tile,
+        )
 
         with jax.named_scope("acc -> SMEM"):
           if out_scales_smem is None:

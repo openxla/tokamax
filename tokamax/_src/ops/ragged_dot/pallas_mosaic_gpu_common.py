@@ -24,9 +24,11 @@ from absl import logging
 import jax
 from jax import lax
 from jax.experimental import pallas as pl
+from jax.experimental.mosaic import gpu as mgpu
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend import backend
 import jax.numpy as jnp
+from jaxlib.mlir import ir
 import numpy as np
 import pydantic
 from tokamax._src import mosaic_gpu as mgpu_lib
@@ -330,6 +332,144 @@ def resolve_group_info(
       tid_size=tid_size,
       align_tile=align_tile,
   )
+
+
+_READ_ONLY_REF = (
+    plgpu.RefType(write=False)
+    if hasattr(plgpu.RefType, "write")
+    else plgpu.RefType()
+)
+
+
+def _load_acquire_i32(ptr: ir.Value) -> mgpu.FragmentedArray:
+  val = mgpu.utils.inline_ptx(
+      "ld.acquire.gpu.global.s32 $0, [$1];",
+      ptr,
+      result_types=ir.IntegerType.get_signless(32),
+      has_side_effects=True,
+  )
+  return mgpu.FragmentedArray.splat(
+      val, shape=(), layout=mgpu.WGSplatFragLayout(), is_signed=True
+  )
+
+
+def _check_gmem_memref(
+    ref_ir: ir.Value, *, expected_rank: int
+) -> ir.MemRefType:
+  """Verifies an MLIR memref points to GMEM and has the expected rank."""
+  memref_ty = ir.MemRefType(ref_ir.type)
+  mem_space = memref_ty.memory_space
+  if (
+      mem_space is not None
+      and str(mem_space) != "#gpu.address_space<global>"
+      and not (isinstance(mem_space, ir.IntegerAttr) and mem_space.value == 1)
+  ):
+    raise ValueError(
+        f"Expected GMEM GroupInfo ref, got MLIR memory space {mem_space}."
+    )
+  if len(memref_ty.shape) != expected_rank:
+    raise ValueError(
+        f"Expected rank-{expected_rank} GroupInfo ref, got shape"
+        f" {tuple(memref_ty.shape)}."
+    )
+  return memref_ty
+
+
+@plgpu.inline_mgpu(
+    arg_types=(_READ_ONLY_REF,),
+    return_type=plgpu.ShapeDtypeStruct(
+        (), jnp.dtype(jnp.int32), layout=plgpu.Layout.WG_SPLAT
+    ),
+)
+def _load_group_info_scalar_i32(_, ref_ir):
+  """Loads a 0D int32 GroupInfo ref via `ld.acquire.gpu.global.s32`."""
+  _check_gmem_memref(ref_ir, expected_rank=0)
+  return _load_acquire_i32(mgpu.utils.memref_ptr(ref_ir))
+
+
+@plgpu.inline_mgpu(
+    arg_types=(_READ_ONLY_REF, plgpu.Layout.WG_SPLAT),
+    return_type=plgpu.ShapeDtypeStruct(
+        (), jnp.dtype(jnp.int32), layout=plgpu.Layout.WG_SPLAT
+    ),
+)
+def _load_group_info_elem_i32(_, ref_ir, idx_fa):
+  """Loads an element of a 1D int32 GroupInfo ref via GPU-acquire PTX."""
+  i32 = ir.IntegerType.get_signless(32)
+  memref_ty = _check_gmem_memref(ref_ir, expected_rank=1)
+  strides, _ = memref_ty.get_strides_and_offset()
+  if strides != [1]:
+    raise ValueError(f"Expected contiguous 1D GroupInfo ref, got {strides}.")
+  ptr = mgpu.utils.getelementptr(
+      mgpu.utils.memref_ptr(ref_ir), [idx_fa.registers.item()], i32
+  )
+  return _load_acquire_i32(ptr)
+
+
+_GMEM_MEMORY_SPACES = (None, pl.ANY, pl.MemorySpace.DEFAULT, plgpu.GMEM)
+
+
+def _ref_memory_space(ref: Any) -> Any:
+  """Returns the Pallas memory space of a ref or transformed ref."""
+  if isinstance(ref, jax.core.Tracer):
+    return getattr(jax.typeof(ref), "memory_space", None)
+  return getattr(ref, "memory_space", None)
+
+
+def load_group_info_i32(
+    ref: Any,
+    idx: jax.Array | None = None,
+    *,
+    bypass_l1: bool,
+) -> jax.Array:
+  """Loads a scalar int32 from a GroupInfo GMEM ref.
+
+  An early-PDL producer must publish the metadata before signaling. The
+  launch signal alone does not invalidate cached lines on the consumer SM.
+
+  Args:
+    ref: Contiguous scalar or 1D int32 GMEM ref.
+    idx: Element index for 1D refs, or None for scalar refs.
+    bypass_l1: Whether to emit `ld.acquire.gpu.global.s32` to bypass stale
+      consumer SM L1 lines for early-PDL producers.
+
+  Returns:
+    Loaded scalar int32 value in WG_SPLAT layout.
+
+  Raises:
+    ValueError: If `bypass_l1` is enabled and `ref` is not an `int32` GMEM ref
+      of the expected rank (0D when `idx is None`, contiguous 1D otherwise).
+  """
+  if not bypass_l1:
+    if idx is None:
+      return plgpu.load(ref, layout=plgpu.Layout.WG_SPLAT)
+    return ref[idx]
+
+  if jnp.dtype(ref.dtype) != jnp.dtype(jnp.int32):
+    raise ValueError(f"Expected int32 GroupInfo ref, got {ref.dtype}.")
+
+  memory_space = _ref_memory_space(ref)
+  if memory_space not in _GMEM_MEMORY_SPACES:
+    raise ValueError(
+        f"Expected GMEM GroupInfo ref, got memory space {memory_space}."
+    )
+
+  if idx is None:
+    if len(ref.shape) != 0:
+      raise ValueError(
+          "Expected scalar (0D) GroupInfo ref when idx is None, got shape"
+          f" {ref.shape}."
+      )
+    return _load_group_info_scalar_i32(ref)
+
+  if len(ref.shape) != 1:
+    raise ValueError(
+        "Expected 1D GroupInfo ref when idx is provided, got shape"
+        f" {ref.shape}."
+    )
+
+  idx_i32 = idx if idx.dtype == jnp.int32 else idx.astype(jnp.int32)
+  return _load_group_info_elem_i32(ref, idx_i32)
 
 
 def tiled_swizzled_smem(
