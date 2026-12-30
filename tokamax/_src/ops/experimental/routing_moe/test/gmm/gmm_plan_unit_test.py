@@ -18,6 +18,7 @@ The planner only does arithmetic on shapes and TPU info, so these tests run on
 CPU against a fixed TPU generation.
 """
 
+from collections.abc import Callable
 import dataclasses
 import functools
 import math
@@ -38,6 +39,7 @@ from tokamax._src.ops.experimental.routing_moe.gmm import config as gmm_config
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import metadata
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
+from tokamax._src.ops.experimental.routing_moe.gmm import roofline
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
 from tokamax._src.ops.experimental.routing_moe.gmm.memory import sram_io
 
@@ -318,88 +320,97 @@ class TileMTest(parameterized.TestCase):
   def test_direct_tile_is_unchanged_from_256_tokens(self, num_tokens: int):
     self.assertEqual(_resolve(num_tokens, routed=False).tile_m, 256)
 
-  @parameterized.parameters(
-      (12, 16),
-      (64, 16),
-      (256, 16),
-      (512, 32),
-      (1024, 32),
-      (2048, 64),
-      (3072, 80),
-      (4096, 112),
-      (8192, 192),
-  )
-  def test_routed_single_bucket_tile_scales_with_mean_group_load(
-      self, num_tokens: int, expected_tile_m: int
-  ):
-    # With 512 experts, top_k=10, with_down=True, size_k2=256 (dma_floor=16),
-    # weights < 12 MiB so bucket_rows stays a single bucket up to 8192 tokens.
-    resolved = _resolve(num_tokens, with_down=True, size_k2=256)
-    self.assertEqual(resolved.tile_m, expected_tile_m)
-    self.assertEqual(resolved.bucket_rows, [expected_tile_m])
+  def test_routed_tile_scales_with_mean_group_load(self):
+    token_counts = (12, 64, 256, 512, 1024, 2048, 3072, 4096, 8192)
+    tile_ms = [
+        _resolve(n, with_down=True, size_k2=256).tile_m for n in token_counts
+    ]
+    self.assertEqual(tile_ms, sorted(tile_ms))
+    self.assertGreater(len(set(tile_ms)), 3)
+    self.assertEqual(tile_ms[0], 16)
+    self.assertEqual(tile_ms[-1], 256)
+    self.assertEqual(
+        _resolve(512, with_down=True, size_k2=256).bucket_rows, [32]
+    )
 
   def test_high_load_keeps_two_buckets_even_for_small_expert_weights(self):
-    # At 16,384 tokens (320 mean rows/expert -> target >= 2 * bucket_base=256),
-    # default small weights (< 12 MiB) still keep [128, 256] buckets so tail
-    # tiles <= 128 rows halve MXU/DMA work.
+    # At 16,384 tokens (320 mean rows/expert), small weights (< 12 MiB) still
+    # keep [128, 256] buckets so tail tiles <= 128 rows halve MXU/DMA work.
     resolved = _resolve(16384)
     self.assertEqual(resolved.tile_m, 256)
     self.assertEqual(resolved.bucket_rows, [128, 256])
 
-  @parameterized.parameters(
-      (8, 128),
-      (32, 32),
-  )
-  def test_dma_floor_divisor_scales_tile(
-      self, dma_floor_divisor: int, expected_tile_m: int
+  def test_large_weights_fuse_with_k2_slicing_at_low_load_and_unfuse_at_high(
+      self,
   ):
-    # With 256 tokens and size_k2=1024: mean_rows=5, so the floor
-    # 1024 // divisor binds (the default 16 gives 64).
-    custom_plan = gmm_plan.RoutingGmmPlan(dma_floor_divisor=dma_floor_divisor)
-    resolved = _resolve(256, custom_plan, with_down=True, size_k2=1024)
-    self.assertEqual(resolved.tile_m, expected_tile_m)
-
-  @parameterized.parameters(0, -16)
-  def test_non_positive_dma_floor_divisor_raises(self, dma_floor_divisor: int):
-    with self.assertRaisesRegex(
-        ValueError, "dma_floor_divisor must be positive"
-    ):
-      gmm_plan.RoutingGmmPlan(dma_floor_divisor=dma_floor_divisor)
-
-  def test_wide_intermediate_dma_floor(self):
-    # At num_tokens=256, num_experts=512:
-    # Fused with_down=True, size_k2=1024 -> dma_floor=64.
-    self.assertEqual(_resolve(256, with_down=True, size_k2=1024).tile_m, 64)
-    # Fused with_down=True, size_k2=2048 -> dma_floor=128.
-    self.assertEqual(_resolve(256, with_down=True, size_k2=2048).tile_m, 128)
-    # Unfused gated w1 (with_down=False, fused_gate_up=True, size_n=2048):
-    # i_local=1024, dma_floor=64.
-    self.assertEqual(
-        _resolve(256, with_down=False, fused_gate_up=True, size_n=2048).tile_m,
+    # Large weights (~36 MiB/expert) cannot fit fused untiled on TPU 7x. At low
+    # load (~1 tile/expert), fused k2-slicing avoids weight reloads and beats
+    # unfused; at high load (multi-tile/expert), k2-slicing reloads weights per
+    # m-tile so the roofline unfuses.
+    low_load = _resolve(
         64,
+        with_down=True,
+        size_k=6144,
+        size_k2=2048,
+        num_experts=256,
+        ep_size=8,
+        top_k=8,
+        w_q_block_size=512,
     )
-    # Unaligned dma_floor (with_down=False, size_n=1280): i_local=1280,
-    # dma_floor=80.
-    self.assertEqual(
-        _resolve(256, quantized=True, with_down=False, size_n=1280).tile_m,
-        80,
+    high_load = _resolve(
+        8192,
+        with_down=True,
+        size_k=6144,
+        size_k2=2048,
+        num_experts=256,
+        ep_size=8,
+        top_k=8,
+        w_q_block_size=512,
     )
-    self.assertEqual(
-        _resolve(256, quantized=False, with_down=False, size_n=1280).tile_m,
-        80,
+    self.assertTrue(low_load.fuse_up_and_down)
+    self.assertIsNotNone(low_load.tile_k2)
+    self.assertLess(low_load.tile_k2, 2048)
+    self.assertFalse(high_load.fuse_up_and_down)
+
+  def test_hardware_rates_and_larger_vmem_adapt_across_chips(self):
+    tpu_7x = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_7X
     )
-    # Unfused down-projection where I_local > H (size_k=3072 > size_n=2048).
-    self.assertEqual(
-        _resolve(
-            256,
-            with_down=False,
-            with_gather=False,
-            with_scatter=True,
-            size_k=3072,
-            size_n=2048,
-        ).tile_m,
-        192,
+    tpu_8i = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8I
     )
+    tpu_8t = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8T
+    )
+    for info in (tpu_7x, tpu_8i, tpu_8t):
+      self.assertGreater(info.mem_bw_bytes_per_second, 0)
+      self.assertGreater(
+          info.mxu_ops_per_second(
+              jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.bfloat16)
+          ),
+          0,
+      )
+      self.assertGreater(
+          info.mxu_ops_per_second(
+              jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e4m3fn)
+          ),
+          0,
+      )
+    # TPU 8i has larger VMEM than TPU 7x, so high-load 36 MiB experts fit fused
+    # untiled instead of unfusing.
+    plan_8i = _resolve(
+        8192,
+        with_down=True,
+        size_k=6144,
+        size_k2=2048,
+        num_experts=256,
+        ep_size=8,
+        top_k=8,
+        w_q_block_size=512,
+        tpu_info=tpu_8i,
+    )
+    self.assertTrue(plan_8i.fuse_up_and_down)
+    self.assertEqual(plan_8i.tile_k2, 2048)
 
   def test_large_expert_weights_keep_two_buckets_above_bucket_base(self):
     # 2,560 x 6,144 fp8 weights are 15 MiB per expert (>= 12 MiB threshold).
@@ -417,19 +428,18 @@ class TileMTest(parameterized.TestCase):
     self.assertEqual(_resolve(16384, with_down=True).tile_m, 256)
     self.assertEqual(_resolve(16384, with_down=False).tile_m, 256)
 
-  def test_max_tile_m_caps_single_routed_bucket(self):
-    # Without max_tile_m, i_local=3072 yields single-bucket dma_floor tile 192.
+  def test_max_tile_m_caps_routed_tile_m(self):
     unbounded = _resolve(
-        256,
+        8192,
         with_down=False,
         with_gather=False,
         with_scatter=True,
         size_k=3072,
         size_n=2048,
     )
-    self.assertEqual(unbounded.tile_m, 192)
+    self.assertGreater(unbounded.tile_m, 128)
     capped = _resolve(
-        256,
+        8192,
         gmm_plan.RoutingGmmPlan(max_tile_m=128),
         with_down=False,
         with_gather=False,
@@ -507,11 +517,12 @@ class TileMTest(parameterized.TestCase):
     )
 
   def test_forced_fusion_steps_tile_m_down_to_fit_vmem(self):
-    # At 16,384 tokens, unquantized bf16 fused weights need tile_m stepped down
-    # under a 30 MiB budget (tile_m=256 is 31.88 MiB, tile_m=128 is 27.19 MiB)
-    # when fusion is forced, while default plan unfuses.
+    # At 16,384 tokens with unquantized bf16 weights, a 22 MiB budget cannot
+    # fit untiled fused weights so default unfuses at tile_m=256 while forced
+    # fusion slices k2; with untiled k2 under 30 MiB (tile_m=256 is 31.88 MiB,
+    # tile_m=128 is 27.19 MiB), forced fusion steps tile_m down to 128.
     tight_budget = dict(
-        vmem_limit_bytes=30 * 1024 * 1024, vmem_usage_fraction=1.0
+        vmem_limit_bytes=22 * 1024 * 1024, vmem_usage_fraction=1.0
     )
     default_plan = _resolve(
         16384,
@@ -519,17 +530,30 @@ class TileMTest(parameterized.TestCase):
         quantized=False,
         with_down=True,
     )
-    forced_fused = _resolve(
+    forced_sliced = _resolve(
         16384,
         gmm_plan.RoutingGmmPlan(fuse_up_and_down=True, **tight_budget),
         quantized=False,
         with_down=True,
     )
+    forced_untiled = _resolve(
+        16384,
+        gmm_plan.RoutingGmmPlan(
+            fuse_up_and_down=True,
+            tile_k2=768,
+            vmem_limit_bytes=30 * 1024 * 1024,
+            vmem_usage_fraction=1.0,
+        ),
+        quantized=False,
+        with_down=True,
+    )
     self.assertFalse(default_plan.fuse_up_and_down)
     self.assertEqual(default_plan.tile_m, 256)
-    self.assertTrue(forced_fused.fuse_up_and_down)
-    self.assertEqual(forced_fused.tile_m, 128)
-    self.assertEqual(forced_fused.bucket_rows, [128])
+    self.assertTrue(forced_sliced.fuse_up_and_down)
+    self.assertIsNotNone(forced_sliced.tile_k2)
+    self.assertLess(forced_sliced.tile_k2, 768)
+    self.assertTrue(forced_untiled.fuse_up_and_down)
+    self.assertEqual(forced_untiled.tile_m, 128)
 
   def test_forced_fusion_step_down_aligns_non_power_of_two_tile_m(self):
     # At 200 direct tokens, default tile_m is clamped to 200 (25 * 8,
@@ -551,8 +575,8 @@ class TileMTest(parameterized.TestCase):
     self.assertEqual(cfg.plan.bucket_rows, [128])
 
   def test_forced_fusion_step_down_respects_explicit_bucket_base(self):
-    # Under a 26 MiB budget, tile_m=128 (~27.4 MiB) does not fit while tile_m=64
-    # (~25.0 MiB) does; an explicit bucket_base=128 bounds the step-down so
+    # Under a 26 MiB budget, tile_m=128 (~27.4 MiB) does not fit untiled while
+    # smaller tile_m does; an explicit bucket_base=128 bounds the step-down so
     # RoutingGmmConfig validation never sees tile_m < bucket_base.
     tighter_budget = dict(
         vmem_limit_bytes=26 * 1024 * 1024, vmem_usage_fraction=1.0
@@ -563,8 +587,7 @@ class TileMTest(parameterized.TestCase):
         quantized=False,
         with_down=True,
     )
-    self.assertEqual(unbounded.tile_m, 64)
-    self.assertEqual(unbounded.bucket_rows, [64])
+    self.assertLess(unbounded.tile_m, 128)
 
     cfg = _make_config(
         16384,
@@ -960,10 +983,12 @@ class QuantStashPlanTest(parameterized.TestCase):
     self.assertEqual(default_single.tile_m, 256)
     self.assertEqual(larger_stash_single.tile_m, 128)
 
-    # 13.4 MB fits fused up/down with 2 bf16 stash buffers (13,287,424 bytes),
-    # but unfuses with 3 buffers (13,500,416) or f32 stash dtype (13,680,640).
-    # 32 tokens give tile_m=32.
-    fused_budget = dict(vmem_limit_bytes=13_400_000, vmem_usage_fraction=1.0)
+    # 13.4 MB fits fused untiled up/down with tile_m=32 and 2 bf16 stash
+    # buffers (13,287,424 bytes), but must slice k2 with 3 buffers (13,500,416)
+    # or f32 stash dtype (13,680,640).
+    fused_budget = dict(
+        tile_m=32, vmem_limit_bytes=13_400_000, vmem_usage_fraction=1.0
+    )
     default_two_stage = _resolve(
         32,
         gmm_plan.RoutingGmmPlan(**fused_budget),
@@ -977,7 +1002,10 @@ class QuantStashPlanTest(parameterized.TestCase):
         out_format=fmt,
     )
     self.assertTrue(default_two_stage.fuse_up_and_down)
-    self.assertFalse(larger_stash_two_stage.fuse_up_and_down)
+    self.assertEqual(default_two_stage.tile_k2, 768)
+    self.assertTrue(larger_stash_two_stage.fuse_up_and_down)
+    self.assertIsNotNone(larger_stash_two_stage.tile_k2)
+    self.assertLess(larger_stash_two_stage.tile_k2, 768)
 
 
 def _shape_bytes(shape: tuple[int, ...], dtype: jax.typing.DTypeLike) -> int:
@@ -2954,11 +2982,629 @@ class GmmPlanDefaultsTest(parameterized.TestCase):
             max_num_xo_buffers=16,
             max_tile_m=256,
             max_num_buckets=2,
-            dma_floor_divisor=16,
             base_num_xo_buffers=3,
             base_num_w_buffers=2,
             delay_copy_out_min_tile_m=64,
+            roofline_params=roofline.RooflineModelParams.create(tpu_info),
         ),
+    )
+
+
+class PlannerContractTest(parameterized.TestCase):
+
+  def _quant_out_format(
+      self,
+      gmm_spec: gmm_spec_lib.RoutingGmmSpec,
+      *,
+      block_col_size: int | out_format_lib.TileSize | None = None,
+  ) -> out_format_lib.ResolvedActivationFormat:
+    col_size = (
+        out_format_lib.tile_size if block_col_size is None else block_col_size
+    )
+    return out_format_lib.ResolvedActivationFormat.create(
+        out_format_lib.ActivationFormat(
+            dtype=jnp.float8_e4m3fn,
+            quant=out_format_lib.LaneStrided(block_col_size=col_size),
+        ),
+        default_dtype=gmm_plan.inter_dtype(gmm_spec.x),
+        default_quant=out_format_lib.ResolvedLaneStrided(
+            block_col_size=out_format_lib.tile_size
+        ),
+    )
+
+  def test_fused_only_overrides_stay_fused_when_unfused_cheaper(self):
+    kwargs = dict(
+        with_down=True,
+        size_k=7168,
+        size_k2=3072,
+        num_experts=384,
+        ep_size=8,
+        top_k=6,
+        w_q_block_size=512,
+        remote_scatter=False,
+    )
+    self.assertFalse(_resolve(16384, **kwargs).fuse_up_and_down)
+    with_tk2 = _resolve(16384, gmm_plan.RoutingGmmPlan(tile_k2=512), **kwargs)
+    self.assertTrue(with_tk2.fuse_up_and_down)
+    self.assertEqual(with_tk2.tile_k2, 512)
+    with_w2_dt = _resolve(
+        16384, gmm_plan.RoutingGmmPlan(w2_matmul_dtype=jnp.bfloat16), **kwargs
+    )
+    self.assertTrue(with_w2_dt.fuse_up_and_down)
+    self.assertEqual(with_w2_dt.w2_matmul_dtype, jnp.dtype(jnp.bfloat16))
+
+  def test_unfused_plans_clears_cross_projection_and_unrouted_overrides(self):
+    gmm_spec = _make_spec(
+        16384,
+        with_down=True,
+        size_k=7168,
+        size_k2=3072,
+        num_experts=384,
+        ep_size=8,
+        top_k=6,
+        w_q_block_size=512,
+    )
+    explicit = gmm_plan.RoutingGmmPlan(
+        tile_k=7168, tile_n=7168, num_stash_buffers=2, stash_dtype=jnp.float32
+    )
+    w1_plan, w2_plan = gmm_plan.unfused_plans(explicit, gmm_spec)
+    self.assertEqual(w1_plan.tile_k, 7168)
+    self.assertIsNone(w1_plan.tile_n)
+    self.assertIsNone(w1_plan.num_stash_buffers)
+    self.assertIsNone(w1_plan.stash_dtype)
+    self.assertIsNone(w2_plan.tile_k)
+    self.assertEqual(w2_plan.tile_n, 7168)
+    self.assertEqual(w2_plan.num_stash_buffers, 2)
+    self.assertEqual(w2_plan.stash_dtype, jnp.float32)
+
+    # Full tile_k/tile_n must not alter unfused scoring vs default.
+    default_resolved = _resolve(
+        16384,
+        with_down=True,
+        size_k=7168,
+        size_k2=3072,
+        num_experts=384,
+        ep_size=8,
+        top_k=6,
+        w_q_block_size=512,
+    )
+    self.assertEqual(
+        _resolve(
+            16384,
+            gmm_plan.RoutingGmmPlan(tile_k=7168, tile_n=7168),
+            with_down=True,
+            size_k=7168,
+            size_k2=3072,
+            num_experts=384,
+            ep_size=8,
+            top_k=6,
+            w_q_block_size=512,
+        ),
+        default_resolved,
+    )
+
+    smem_plan = gmm_plan.RoutingGmmPlan(smem_indices=True)
+    w1_s, w2_s = gmm_plan.unfused_plans(
+        smem_plan,
+        _make_spec(256, with_down=True, with_gather=False, with_scatter=True),
+    )
+    self.assertIsNone(w1_s.smem_indices)
+    self.assertTrue(w2_s.smem_indices)
+    w1_g, w2_g = gmm_plan.unfused_plans(
+        smem_plan,
+        _make_spec(256, with_down=True, with_gather=True, with_scatter=False),
+    )
+    self.assertTrue(w1_g.smem_indices)
+    self.assertIsNone(w2_g.smem_indices)
+
+  def test_lane_strided_n_tiling_and_fusion_contract(self):
+    tpu_info = _tpu_info()
+    # tile_size quant allows N-tiling under tight VMEM.
+    single = _make_spec(1024, size_k=2048, size_n=4096)
+    tiled_fmt = self._quant_out_format(single)
+    tiled_plan = gmm_plan.ResolvedGmmPlan.create(
+        gmm_plan.RoutingGmmPlan(
+            tile_m=256,
+            vmem_limit_bytes=16 * 1024 * 1024,
+            vmem_usage_fraction=1.0,
+        ),
+        spec=single,
+        out_format=tiled_fmt,
+        tpu_info=tpu_info,
+    )
+    self.assertLess(
+        gmm_config.RoutingGmmConfig.create(
+            spec=single,
+            out_format=tiled_fmt,
+            plan=tiled_plan,
+            tpu_info=tpu_info,
+        ).plan.tile_n,
+        4096,
+    )
+
+    # Explicit full-row LaneStrided stays untiled in N (stepping tile_m first).
+    small = _make_spec(
+        16,
+        size_k=2048,
+        size_n=2048,
+        num_experts=16,
+        ep_size=4,
+        top_k=1,
+        quantized=False,
+    )
+    full_fmt = self._quant_out_format(small, block_col_size=2048)
+    vmem_8 = gmm_plan._vmem_estimate(
+        x=small.x,
+        w=small.w,
+        matmul_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=jnp.dtype(jnp.bfloat16),
+        out_dtype=full_fmt.dtype,
+        out_quant=full_fmt.quant,
+        tile_m=8,
+        tile_k=2048,
+        tile_n=2048,
+        num_xo_buffers=3,
+        num_w_buffers=2,
+        num_stash_buffers=2,
+        stash_dtype=jnp.dtype(jnp.bfloat16),
+        tpu_info=tpu_info,
+    )
+    small_resolved = gmm_plan.ResolvedGmmPlan.create(
+        gmm_plan.RoutingGmmPlan(
+            vmem_limit_bytes=vmem_8, vmem_usage_fraction=1.0
+        ),
+        spec=small,
+        out_format=full_fmt,
+        tpu_info=tpu_info,
+    )
+    self.assertEqual((small_resolved.tile_m, small_resolved.tile_n), (8, 2048))
+
+    # Explicit full-row LaneStrided stays fused when unfused w2 would slice N;
+    # explicit block_col_size < size_out_n skips fusion and runs unfused.
+    fused_spec = _make_spec(
+        8192,
+        with_down=True,
+        size_k=4096,
+        size_k2=2048,
+        num_experts=256,
+        ep_size=8,
+        top_k=8,
+        w_q_block_size=512,
+        remote_scatter=True,
+    )
+    tight = gmm_plan.RoutingGmmPlan(
+        vmem_limit_bytes=13 * 1024 * 1024, vmem_usage_fraction=1.0
+    )
+    unquant_fmt = out_format_lib.ResolvedActivationFormat.create(
+        None,
+        default_dtype=fused_spec.x.dtype,
+        default_quant=out_format_lib.ResolvedLaneStrided(
+            block_col_size=out_format_lib.tile_size
+        ),
+    )
+    self.assertFalse(
+        gmm_plan.ResolvedGmmPlan.create(
+            tight, spec=fused_spec, out_format=unquant_fmt, tpu_info=tpu_info
+        ).fuse_up_and_down
+    )
+    full_fused = gmm_plan.ResolvedGmmPlan.create(
+        tight,
+        spec=fused_spec,
+        out_format=self._quant_out_format(
+            fused_spec, block_col_size=fused_spec.size_out_n
+        ),
+        tpu_info=tpu_info,
+    )
+    self.assertTrue(full_fused.fuse_up_and_down)
+    self.assertEqual(full_fused.tile_n, fused_spec.size_out_n)
+    self.assertIsNotNone(full_fused.tile_k2)
+    assert full_fused.tile_k2 is not None
+    self.assertLess(full_fused.tile_k2, 2048)
+
+    half_fmt = self._quant_out_format(
+        fused_spec, block_col_size=fused_spec.size_out_n // 2
+    )
+    half_resolved = gmm_plan.ResolvedGmmPlan.create(
+        tight, spec=fused_spec, out_format=half_fmt, tpu_info=tpu_info
+    )
+    self.assertFalse(half_resolved.fuse_up_and_down)
+
+  def test_alignment_validation_and_vmem_bounds(self):
+    # Unaligned max_tile_m stays sublane-aligned; bucket_base > tile_m rejected.
+    cfg = _make_config(
+        1024, gmm_plan.RoutingGmmPlan(max_tile_m=20), with_down=True
+    )
+    self.assertEqual(cfg.plan.tile_m % _tpu_info().num_sublanes, 0)
+    self.assertLessEqual(cfg.plan.tile_m, 20)
+    with self.assertRaisesRegex(ValueError, "bucket_base"):
+      _make_config(1024, gmm_plan.RoutingGmmPlan(tile_m=64, bucket_base=128))
+
+    # Unaligned size_k2 cannot unfuse; odd lane multiples (128, 384) can.
+    for plan in (
+        gmm_plan.RoutingGmmPlan(fuse_up_and_down=False),
+        gmm_plan.RoutingGmmPlan(vmem_limit_bytes=1),
+    ):
+      with self.assertRaisesRegex(ValueError, "size_k2=64"):
+        _resolve(
+            1024,
+            plan,
+            with_down=True,
+            size_k=256,
+            size_k2=64,
+            w_q_block_size=64,
+        )
+    odd = _resolve(
+        1024,
+        gmm_plan.RoutingGmmPlan(fuse_up_and_down=False),
+        with_down=True,
+        size_k=256,
+        size_k2=384,
+        w_q_block_size=128,
+    )
+    self.assertFalse(odd.fuse_up_and_down)
+    self.assertEqual((odd.tile_k2, odd.tile_n), (384, 256))
+
+    # VMEM exhaustion errors and max_num_w_buffers=1 clamp to base.
+    tiny = gmm_plan.RoutingGmmPlan(
+        vmem_limit_bytes=1024, vmem_usage_fraction=1.0
+    )
+    with self.assertRaisesRegex(ValueError, "no fused tiling fits"):
+      _resolve(
+          256, dataclasses.replace(tiny, fuse_up_and_down=True), with_down=True
+      )
+    with self.assertRaisesRegex(ValueError, "exceed the VMEM budget"):
+      _resolve(256, tiny)
+    self.assertEqual(
+        _resolve(
+            256, gmm_plan.RoutingGmmPlan(max_num_w_buffers=1)
+        ).num_w_buffers,
+        2,
+    )
+
+  @parameterized.parameters(
+      ("tile_m", functools.partial(gmm_plan.RoutingGmmPlan, tile_m=0)),
+      ("tile_m", functools.partial(gmm_plan.RoutingGmmPlan, tile_m=-16)),
+      ("tile_k", functools.partial(gmm_plan.RoutingGmmPlan, tile_k=0)),
+      ("tile_k2", functools.partial(gmm_plan.RoutingGmmPlan, tile_k2=0)),
+      ("tile_n", functools.partial(gmm_plan.RoutingGmmPlan, tile_n=0)),
+      (
+          "bucket_base",
+          functools.partial(gmm_plan.RoutingGmmPlan, bucket_base=0),
+      ),
+      (
+          "max_num_w_buffers",
+          functools.partial(gmm_plan.RoutingGmmPlan, max_num_w_buffers=0),
+      ),
+      (
+          "max_num_w_buffers",
+          functools.partial(gmm_plan.RoutingGmmPlan, max_num_w_buffers=-1),
+      ),
+      (
+          "max_tile_m",
+          functools.partial(gmm_plan.RoutingGmmPlan, max_tile_m=0),
+      ),
+      (
+          "max_num_buckets",
+          functools.partial(gmm_plan.RoutingGmmPlan, max_num_buckets=0),
+      ),
+  )
+  def test_non_positive_plan_fields_raise_value_error(
+      self, field: str, make_plan: Callable[[], gmm_plan.RoutingGmmPlan]
+  ):
+    with self.assertRaisesRegex(ValueError, f"{field} must be positive"):
+      make_plan()
+
+  def test_slicing_and_direct_mode_tiling(self):
+    # Tight-VMEM single prefill slices N rather than crushing tile_m.
+    single_n = _resolve(
+        8192,
+        fused_gate_up=True,
+        size_k=7168,
+        size_n=4096,
+        num_experts=256,
+        ep_size=8,
+        top_k=8,
+        w_q_block_size=512,
+    )
+    self.assertLess(single_n.tile_n, 4096)
+    self.assertGreaterEqual(single_n.tile_m, 128)
+
+    # Direct mode without forced fusion keeps tile_m=256 and slices k2 first;
+    # forced fusion prefers larger tile_k2 before larger tile_m.
+    direct_spec = _make_spec(
+        512,
+        routed=False,
+        with_down=True,
+        size_k=2048,
+        size_k2=2048,
+        num_experts=8,
+        ep_size=1,
+        top_k=1,
+        w_q_block_size=512,
+    )
+    direct_fused = gmm_plan._fused_tiling(
+        gmm_plan.RoutingGmmPlan(),
+        defaults=gmm_plan.GmmPlanDefaults.create(_tpu_info()),
+        spec=direct_spec,
+        matmul_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        acc_dtype=jnp.dtype(jnp.bfloat16),
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        out_quant=None,
+        vmem_limit_bytes=20 * 1024 * 1024,
+        tpu_info=_tpu_info(),
+    )
+    self.assertIsNotNone(direct_fused)
+    assert direct_fused is not None
+    self.assertEqual(
+        (direct_fused[1].tile_m, direct_fused[1].tile_k2), (256, 512)
+    )
+
+    forced_direct = _resolve(
+        512,
+        gmm_plan.RoutingGmmPlan(
+            fuse_up_and_down=True,
+            vmem_limit_bytes=20 * 1024 * 1024,
+            vmem_usage_fraction=1.0,
+        ),
+        routed=False,
+        with_down=True,
+        size_k=2048,
+        size_k2=2048,
+        num_experts=8,
+        ep_size=1,
+        top_k=1,
+        w_q_block_size=512,
+    )
+    self.assertTrue(forced_direct.fuse_up_and_down)
+    self.assertEqual((forced_direct.tile_m, forced_direct.tile_k2), (128, 1024))
+
+    # Forced unfused with w2 uses roofline tiling at prefill.
+    forced_unfused = _resolve(
+        4096,
+        gmm_plan.RoutingGmmPlan(fuse_up_and_down=False),
+        with_down=True,
+        size_k=4096,
+        size_k2=1536,
+        num_experts=128,
+        ep_size=8,
+        top_k=8,
+    )
+    self.assertFalse(forced_unfused.fuse_up_and_down)
+    self.assertGreater(forced_unfused.tile_m, _tpu_info().num_sublanes)
+
+    # Fused k2 candidates respect e4m3 scale word packing.
+    spec_e4m3 = _make_spec(
+        8,
+        with_down=True,
+        size_k2=1024,
+        w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+        w_q_block_size=128,
+        e4m3_scale=True,
+    )
+    assert spec_e4m3.w2 is not None
+    self.assertEqual(
+        gmm_plan._fused_k2_candidates(
+            gmm_plan.RoutingGmmPlan(), 1024, spec_e4m3.w2, _tpu_info()
+        ),
+        [1024, 512],
+    )
+
+  def test_roofline_defaults_and_vmem_contention_drive_planner(self):
+    tpu_info = _tpu_info()
+    defaults = gmm_plan.GmmPlanDefaults.create(tpu_info)
+    vmem_limit = int(defaults.vmem_usage_fraction * tpu_info.vmem_budget_bytes)
+
+    # Raising kernel_launch_s in defaults switches high-load pick to fused.
+    large_spec = _make_spec(
+        8192,
+        with_down=True,
+        size_k=6144,
+        size_k2=2048,
+        num_experts=256,
+        ep_size=8,
+        top_k=8,
+        w_q_block_size=512,
+    )
+    common = dict(
+        spec=large_spec,
+        matmul_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        acc_dtype=jnp.dtype(jnp.bfloat16),
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        out_quant=None,
+        vmem_limit_bytes=vmem_limit,
+        tpu_info=tpu_info,
+    )
+    _, default_fused = gmm_plan.resolve_tiling_and_fusion(
+        gmm_plan.RoutingGmmPlan(), defaults=defaults, **common
+    )
+    self.assertFalse(default_fused)
+    high_launch = dataclasses.replace(
+        defaults,
+        roofline_params=dataclasses.replace(
+            defaults.roofline_params, kernel_launch_s=1.0
+        ),
+    )
+    _, high_launch_fused = gmm_plan.resolve_tiling_and_fusion(
+        gmm_plan.RoutingGmmPlan(), defaults=high_launch, **common
+    )
+    self.assertTrue(high_launch_fused)
+
+    # Shallow-buffered 12 MiB FP8 decode picks tile_m=64 to avoid VMEM bank
+    # contention; disabling contention drops it back to tile_m=16.
+    fp8_kwargs = dict(
+        with_down=True,
+        size_k=4096,
+        size_k2=1024,
+        num_experts=512,
+        ep_size=8,
+        top_k=10,
+    )
+    fp8_resolved = _resolve(256, **fp8_kwargs)
+    self.assertTrue(fp8_resolved.fuse_up_and_down)
+    self.assertEqual((fp8_resolved.tile_m, fp8_resolved.num_w_buffers), (64, 3))
+    no_cont = dataclasses.replace(
+        defaults,
+        roofline_params=dataclasses.replace(
+            defaults.roofline_params, vmem_bank_contention_penalty=0.0
+        ),
+    )
+    no_cont_tiling, _ = gmm_plan.resolve_tiling_and_fusion(
+        gmm_plan.RoutingGmmPlan(),
+        defaults=no_cont,
+        spec=_make_spec(256, **fp8_kwargs),
+        matmul_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        acc_dtype=jnp.dtype(jnp.bfloat16),
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        out_quant=None,
+        vmem_limit_bytes=vmem_limit,
+        tpu_info=tpu_info,
+    )
+    self.assertEqual(no_cont_tiling.tile_m, 16)
+
+    # 4-bit weights stay below the contention threshold across chips, while
+    # TPU 8i prequantized FP8 decode avoids tiny tiles.
+    for chip, w_dtype, expected_m in (
+        (pltpu.ChipVersion.TPU_7X, jnp.float4_e2m1fn, 16),
+        (pltpu.ChipVersion.TPU_8I, jnp.float4_e2m1fn, 16),
+        (pltpu.ChipVersion.TPU_8T, jnp.float4_e2m1fn, 32),
+        (pltpu.ChipVersion.TPU_V6E, jnp.int4, 16),
+    ):
+      with self.subTest(chip=chip, w_dtype=w_dtype):
+        res = _resolve(
+            256,
+            with_down=True,
+            size_k=5120,
+            size_k2=2304,
+            num_experts=384,
+            ep_size=8,
+            top_k=6,
+            w_dtype=jnp.dtype(w_dtype),
+            w_q_block_size=256,
+            tpu_info=extended_tpu_info.ExtendedTpuInfo.from_chip(chip),
+        )
+        self.assertEqual(res.tile_m, expected_m)
+
+    tpu_8i = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_8I
+    )
+    fp8_8i = _resolve(256, prequantized_x=True, tpu_info=tpu_8i, **fp8_kwargs)
+    self.assertGreaterEqual(fp8_8i.tile_m, 64)
+
+  def test_unfused_pair_w2_budget_asymmetric_quant_and_w1_acc_dtype(self):
+    tpu_info = _tpu_info()
+    defaults = gmm_plan.GmmPlanDefaults.create(tpu_info)
+    # 1. With prefetched_x=True and plan.vmem_limit_bytes=None, unfused w2 gets
+    # the un-reduced VMEM budget.
+    gmm_spec = _make_spec(
+        16,
+        with_down=True,
+        size_k=4096,
+        size_k2=2048,
+        num_experts=64,
+        ep_size=4,
+        top_k=4,
+        w_q_block_size=512,
+    )
+    tight_w1 = (
+        8 * 1024 * 1024
+    )  # fits w1 at tile_n=256, too small for w2 at 4096.
+    plan = gmm_plan.RoutingGmmPlan(tile_n=4096, vmem_usage_fraction=1.0)
+    common = dict(
+        defaults=defaults,
+        spec=gmm_spec,
+        matmul_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        acc_dtype=jnp.dtype(jnp.bfloat16),
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        out_quant=None,
+        num_stash_buffers=None,
+        stash_dtype=None,
+        vmem_limit_bytes=tight_w1,
+        tpu_info=tpu_info,
+    )
+    self.assertIsNone(
+        gmm_plan._unfused_pair_latency_s(plan, prefetched_x=False, **common)
+    )
+    self.assertIsNotNone(
+        gmm_plan._unfused_pair_latency_s(plan, prefetched_x=True, **common)
+    )
+
+    # 2. Asymmetric w2 quant evaluates unfused pair with quantized output.
+    base_spec = _make_spec(
+        1024, with_down=True, size_k=2048, size_k2=1024, w_q_block_size=512
+    )
+    assert base_spec.w2 is not None
+    asym = dataclasses.replace(
+        base_spec,
+        w2=dataclasses.replace(
+            base_spec.w2,
+            quant=spec.SubchannelQuantSpec(
+                block_size=128,
+                is_replicated_scale=False,
+                scale_dtype=jnp.dtype(jnp.float32),
+            ),
+        ),
+    )
+    resolved = gmm_plan.ResolvedGmmPlan.create(
+        None,
+        spec=asym,
+        out_format=self._quant_out_format(asym),
+        tpu_info=tpu_info,
+    )
+    self.assertIsNotNone(resolved.tile_k2)
+
+    # 3. Unfused w1 scoring uses w1's own acc_dtype (bf16), not outer f32.
+    w1_spec, _ = gmm_plan._unfused_specs(base_spec)
+    w1_bf16_vmem = gmm_plan._vmem_estimate(
+        x=w1_spec.x,
+        w=w1_spec.w,
+        matmul_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        acc_dtype=jnp.dtype(jnp.bfloat16),
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        out_quant=None,
+        tile_m=256,
+        tile_k=2048,
+        tile_n=w1_spec.size_out_n,
+        num_xo_buffers=3,
+        num_w_buffers=2,
+        is_fused_act=w1_spec.is_fused_act,
+        tpu_info=tpu_info,
+    )
+    f32_kwargs = dict(
+        defaults=defaults,
+        spec=base_spec,
+        matmul_dtype=jnp.dtype(jnp.float8_e4m3fn),
+        acc_dtype=jnp.dtype(jnp.float32),
+        out_dtype=jnp.dtype(jnp.float32),
+        out_quant=None,
+        num_stash_buffers=None,
+        stash_dtype=None,
+        prefetched_x=True,
+        vmem_limit_bytes=w1_bf16_vmem,
+        tpu_info=tpu_info,
+    )
+    f32_pair = gmm_plan._unfused_pair_latency_s(
+        gmm_plan.RoutingGmmPlan(tile_m=256, vmem_usage_fraction=1.0),
+        **f32_kwargs,
+    )
+    self.assertIsNotNone(f32_pair)
+    assert f32_pair is not None
+    self.assertEqual(f32_pair[1].tile_k2, w1_spec.size_out_n)
+    explicit_f32 = gmm_plan._unfused_pair_latency_s(
+        gmm_plan.RoutingGmmPlan(
+            tile_m=256, acc_dtype=jnp.float32, vmem_usage_fraction=1.0
+        ),
+        **f32_kwargs,
+    )
+    self.assertIsNotNone(explicit_f32)
+    assert explicit_f32 is not None
+    assert explicit_f32[1].tile_k2 is not None
+    self.assertLess(explicit_f32[1].tile_k2, w1_spec.size_out_n)
+    self.assertEqual(
+        gmm_plan.calculate_tiling(
+            gmm_plan.RoutingGmmPlan(tile_m=256, vmem_usage_fraction=1.0),
+            **f32_kwargs,
+        ).tile_k2,
+        w1_spec.size_out_n,
     )
 
 
