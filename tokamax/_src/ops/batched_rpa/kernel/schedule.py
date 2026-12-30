@@ -407,6 +407,67 @@ class RpaSchedule:
     return cls.smem_bytes(cfgs) <= cls.smem_budget_bytes()
 
   @classmethod
+  def max_kv_tokens_per_seq(cls, cfgs: configs.RpaConfigs) -> int:
+    """Returns the maximum logical KV tokens scheduled for one sequence."""
+    serve = cfgs.serve
+    cp_scale = (
+        1
+        if serve.attention_scope == configs.AttentionScope.CACHE_ONLY
+        else (serve.cp_group_size or 1)
+    )
+    return serve.pages_per_seq * serve.page_size * cp_scale
+
+  @classmethod
+  def num_hbm_chunks(cls, cfgs: configs.RpaConfigs) -> int:
+    """Returns how many SMEM chunks the HBM schedule holds.
+
+    Bounds the `(q_tile, kv_tile)` pairs any `DECODE` or `MIXED` batch within
+    `cfgs` can schedule, and never returns less than
+    `cfgs.max_schedule_size_multiplier`.
+
+    Args:
+      cfgs: Configuration of the kernel.
+    """
+    floor = cfgs.max_schedule_size_multiplier
+    serve = cfgs.serve
+    if serve.num_seqs == 0 or serve.total_q_tokens == 0:
+      return floor
+
+    active_seqs = min(serve.num_seqs, serve.total_q_tokens)
+    mixed_q_blocks = (
+        active_seqs + (serve.total_q_tokens - active_seqs) // cfgs.bq_sz
+    )
+    if cfgs.mode == configs.RpaCase.DECODE:
+      q_blocks = min(
+          serve.num_seqs * pl.cdiv(serve.decode_query_size, cfgs.bq_sz),
+          mixed_q_blocks,
+      )
+    else:
+      q_blocks = mixed_q_blocks
+
+    kv_tiles = pl.cdiv(cls.max_kv_tokens_per_seq(cfgs), cfgs.bkv_sz)
+    if serve.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
+      max_new_span = (
+          serve.decode_query_size
+          if cfgs.mode == configs.RpaCase.DECODE
+          else serve.total_q_tokens
+      )
+      new_tiles = pl.cdiv(max(max_new_span - 1, 0), cfgs.bkv_sz) + 1
+      kv_tiles = min(kv_tiles, new_tiles)
+    sliding_window = cfgs.model.sliding_window
+    # A non-causal Q tile reads through the last KV tile, so only causal
+    # attention is confined to the window span.
+    if cfgs.model.causal and sliding_window is not None:
+      sw_tiles = (
+          pl.cdiv(max(sliding_window + cfgs.bq_sz - 2, 0), cfgs.bkv_sz) + 1
+      )
+      kv_tiles = min(kv_tiles, sw_tiles)
+
+    max_steps = pl.cdiv(q_blocks * kv_tiles, cfgs.batch_size)
+    needed = pl.cdiv(max_steps, cls.max_steps_ub(cfgs))
+    return max(floor, needed)
+
+  @classmethod
   def create_shape_dtype(
       cls, cfgs: configs.RpaConfigs, multiplier: int = 1
   ) -> Self:
@@ -462,28 +523,51 @@ class RpaSchedule:
       num_steps: Any,
       dma_sem: jax.Ref,
   ) -> None:
-    """Writes `num_steps` of SMEM schedule (`self`) to `schedule_hbm_ref`."""
+    """Writes `num_steps` of SMEM schedule `data` (`self`) to `schedule_hbm_ref`."""
     hbm_offset_aligned = pl.multiple_of(
         jnp.asarray(hbm_offset), self.DMA_STEP_ALIGN
     )
     write_size = utils.align_to(
         num_steps * self.words_per_step, self.DMA_STEP_ALIGN
     )
-    output_offset = hbm_offset_aligned * self.words_per_step
-    copies = (
-        pltpu.make_async_copy(
-            self.data.at[pl.ds(0, write_size)],
-            schedule_hbm_ref.data.at[pl.ds(output_offset, write_size)],
-            dma_sem.at[0],
-        ),
-        pltpu.make_async_copy(
-            self.actual_steps.at[pl.ds(0, 1)],
-            schedule_hbm_ref.actual_steps.at[pl.ds(0, 1)],
-            dma_sem.at[0],
-        ),
+    hbm_words = schedule_hbm_ref.data.shape[0]
+    max_write_steps = self.data.shape[0] // self.words_per_step
+
+    @pl.when(
+        (hbm_offset_aligned >= 0)
+        & (num_steps > 0)
+        & (num_steps <= max_write_steps)
+        & (write_size > 0)
+        & (write_size <= self.data.shape[0])
+        & (write_size <= hbm_words)
+        & (
+            hbm_offset_aligned
+            <= (hbm_words - write_size) // self.words_per_step
+        )
     )
-    jax.tree.map(lambda x: x.start(), copies)
-    jax.tree.map(lambda x: x.wait(), copies)
+    def _write():
+      output_offset = hbm_offset_aligned * self.words_per_step
+      copy = pltpu.make_async_copy(
+          self.data.at[pl.ds(0, write_size)],
+          schedule_hbm_ref.data.at[pl.ds(output_offset, write_size)],
+          dma_sem.at[0],
+      )
+      copy.start()
+      copy.wait()
+
+  def write_actual_steps_to_hbm(
+      self,
+      schedule_hbm_ref: "RpaSchedule",
+      dma_sem: jax.Ref,
+  ) -> None:
+    """Copies the `actual_steps` header buffer from SMEM to HBM."""
+    copy = pltpu.make_async_copy(
+        self.actual_steps,
+        schedule_hbm_ref.actual_steps,
+        dma_sem.at[0],
+    )
+    copy.start()
+    copy.wait()
 
   def chunk_copies(
       self,
@@ -564,20 +648,24 @@ class RpaSchedule:
         concrete DMA slice sizes, so the full chunk is written).
     """
     cfgs = self.cfgs
-    aligned_slots = utils.align_to(count, cfgs.batch_size)
+    capacity = schedule_hbm_ref.data.shape[0] // self.words_per_step
 
-    @pl.loop(count, aligned_slots)
-    @jax.named_scope("mask_out_steps")
-    def _mask_trailing(idx):
-      step, b_idx = divmod(idx, cfgs.batch_size)
-      self.clear_slot(step, b_idx)
+    @pl.when((count > 0) & (hbm_offset < capacity))
+    def _flush():
+      aligned_slots = utils.align_to(count, cfgs.batch_size)
 
-    num_steps = (
-        self.max_steps_ub(cfgs)
-        if interpret
-        else aligned_slots // cfgs.batch_size
-    )
-    self.write_chunk_to_hbm(schedule_hbm_ref, hbm_offset, num_steps, dma_sem)
+      @pl.loop(count, aligned_slots)
+      @jax.named_scope("mask_out_steps")
+      def _mask_trailing(idx):
+        step, b_idx = divmod(idx, cfgs.batch_size)
+        self.clear_slot(step, b_idx)
+
+      num_steps = (
+          self.max_steps_ub(cfgs)
+          if interpret
+          else aligned_slots // cfgs.batch_size
+      )
+      self.write_chunk_to_hbm(schedule_hbm_ref, hbm_offset, num_steps, dma_sem)
 
 
 class SmemPrefetch(NamedTuple):

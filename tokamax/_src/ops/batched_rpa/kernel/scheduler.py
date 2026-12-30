@@ -21,6 +21,7 @@ import typing
 from typing import Any, ClassVar
 
 import jax
+from jax.experimental import checkify
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
@@ -105,9 +106,43 @@ def generate_rpa_metadata(
 
   schedule_smem = schedule.RpaSchedule.create_shape_dtype(cfgs)
   schedule_hbm = schedule.RpaSchedule.create_shape_dtype(
-      cfgs, multiplier=cfgs.max_schedule_size_multiplier
+      cfgs, multiplier=schedule.RpaSchedule.num_hbm_chunks(cfgs)
   )
+  hbm_bytes = schedule_hbm.data.size * schedule_hbm.data.dtype.itemsize
+  budget = cfgs.serve.max_schedule_hbm_bytes
+  if budget is not None and hbm_bytes > budget:
+    raise ValueError(
+        f"The {cfgs.mode.name} schedule needs {hbm_bytes} bytes of HBM, more"
+        f" than max_schedule_hbm_bytes={budget}. The schedule is never"
+        " truncated to fit, so raise the budget or shrink the batch."
+    )
   page_win_smem, page_win_sem = paging.PageWindowBuffer.scratch_shapes(cfgs)
+  start_seq, end_seq = cfgs.seq_range(distribution)
+  start_seq = jnp.asarray(start_seq)
+  end_seq = jnp.asarray(end_seq)
+  num_seqs = cfgs.serve.num_seqs
+  total_q_tokens = cfgs.serve.total_q_tokens
+  checkify.debug_check(
+      (start_seq >= 0) & (start_seq <= end_seq) & (end_seq <= num_seqs),
+      "distribution sequence range must satisfy 0 <= start <= end <= num_seqs.",
+  )
+  seq_idx = jnp.arange(num_seqs, dtype=jnp.int32)
+  active = (seq_idx >= start_seq) & (seq_idx < end_seq)
+  q_starts = cu_q_lens[:num_seqs]
+  q_ends = cu_q_lens[1 : num_seqs + 1]
+  checkify.debug_check(
+      jnp.all(
+          jnp.where(
+              active,
+              (q_starts >= 0)
+              & (q_starts <= q_ends)
+              & (q_ends <= total_q_tokens),
+              True,
+          )
+      ),
+      "active cu_q_lens entries must be non-decreasing within"
+      " [0, total_q_tokens].",
+  )
 
   return pl.pallas_call(
       functools.partial(
@@ -190,16 +225,31 @@ def rpa_metadata_schedule_kernel(
       if cfgs.batch_size == 1
       else carry.step * cfgs.batch_size + carry.lane
   )
-  schedule_ref.actual_steps[0] = (
-      pl.cdiv(count, cfgs.batch_size) + carry.hbm_offset
-  )
-  schedule_ref.flush_final_chunk_to_hbm(
-      count,
-      schedule_hbm_ref,
-      carry.hbm_offset,
-      dma_sem,
-      interpret=interpret,
-  )
+  capacity = schedule_hbm_ref.data.shape[0] // schedule_ref.words_per_step
+  raw_steps = pl.cdiv(count, cfgs.batch_size) + carry.hbm_offset
+  schedule_ref.actual_steps[0] = jnp.minimum(raw_steps, capacity)
+
+  # Only malformed runtime inputs exceed `num_hbm_chunks`. The schedule is
+  # truncated to `capacity` steps, so report it.
+  @pl.when(raw_steps > capacity)
+  def _report_overflow():
+    pl.debug_print(
+        "rpa_metadata_schedule: schedule overflow, {} steps truncated to {}",
+        raw_steps,
+        jnp.int32(capacity),
+    )
+
+  @pl.when((count > 0) & (carry.hbm_offset < capacity))
+  def _flush_remaining():
+    schedule_ref.flush_final_chunk_to_hbm(
+        count,
+        schedule_hbm_ref,
+        carry.hbm_offset,
+        dma_sem,
+        interpret=interpret,
+    )
+
+  schedule_ref.write_actual_steps_to_hbm(schedule_hbm_ref, dma_sem)
 
 
 @jax.tree_util.register_dataclass
@@ -538,19 +588,31 @@ def _build_schedule(
 ) -> LoopCarry:
   """Walks active `(seq, q_tile, k_tile)` tuples and writes each tape slot."""
   start_seq_idx, end_seq_idx = cfgs.seq_range(distribution_ref)
+  end_seq_idx = jnp.clip(end_seq_idx, 0, cfgs.serve.num_seqs)
+  start_seq_idx = jnp.clip(start_seq_idx, 0, end_seq_idx)
   page_buf.start_window(
       page_buf.window_idx(start_seq_idx), start_seq_idx < end_seq_idx
   )
+  max_kv_tokens = schedule.RpaSchedule.max_kv_tokens_per_seq(cfgs)
 
   @jax.named_scope("seq_loop")
   def for_each_seq(s_idx, seq_carry: LoopCarry) -> LoopCarry:
-    q_hbm_start = cu_q_lens_ref[s_idx]
-    q_hbm_end = cu_q_lens_ref[s_idx + 1]
+    q_hbm_start = jnp.clip(cu_q_lens_ref[s_idx], 0, cfgs.serve.total_q_tokens)
+    q_hbm_end = jnp.clip(
+        cu_q_lens_ref[s_idx + 1], q_hbm_start, cfgs.serve.total_q_tokens
+    )
+    if cfgs.mode == configs.RpaCase.DECODE:
+      q_hbm_end = jnp.minimum(
+          q_hbm_end, q_hbm_start + cfgs.serve.decode_query_size
+      )
     q_len = q_hbm_end - q_hbm_start
     q_offset = q_offsets_ref[s_idx]
-    kv_cache_len = kv_cache_lens_ref[s_idx]
-    kv_new_len = kv_new_lens_ref[s_idx]
-    kv_len = kv_cache_len + kv_new_len
+    min_kv_cache_len = -q_len if cfgs.serve.skip_kv_update else 0
+    kv_cache_len = jnp.clip(
+        kv_cache_lens_ref[s_idx], min_kv_cache_len, max_kv_tokens
+    )
+    kv_new_len = jnp.clip(kv_new_lens_ref[s_idx], 0, q_len)
+    kv_len = jnp.clip(kv_cache_len + kv_new_len, 0, max_kv_tokens)
     num_q = pl.cdiv(q_len, cfgs.bq_sz)
     num_k = pl.cdiv(kv_len, cfgs.bkv_sz)
     seq_page_offset = page_buf.enter_seq(s_idx, start_seq_idx, end_seq_idx)
