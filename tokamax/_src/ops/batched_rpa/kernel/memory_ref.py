@@ -185,14 +185,14 @@ class KVBufferedRefSeqAlongLane(BypassRef):
       total_steps: int | jax.Array,
   ):
     is_no_op, block_idx = _step_guard(step, total_steps)
-    kv_cache_hbm, new_kv_hbm, schedule_ref = self.src_ref
+    kv_cache_hbm, new_kv_hbm, schedule_ref, page_buf = self.src_ref
     sem = self.sem_recvs.at[slot]
     vmem_dst_lane = self.window_ref.at[slot]
     num_lanes = self.cfgs.layout.num_lanes
     for b in range(self.cfgs.batch_size):
       for i in range(self.cfgs.bkv_p_cache):
         cache_dma = schedule_ref.dma_kv_cache[block_idx, b, i]
-        hbm_p_idx = cache_dma.src_hbm
+        hbm_p_idx = page_buf.phys_page(cache_dma.page_smem)
         dst_off = i * self.cfgs.serve.page_size
         sz = pl.multiple_of(jnp.where(is_no_op, 0, cache_dma.length), num_lanes)
         pltpu.make_async_copy(
@@ -223,18 +223,19 @@ class KVBufferedRefSeqAlongLane(BypassRef):
     if self.cfgs.bkv_p_new == 0:
       return  # skip_kv_update: no KV writeback.
     is_no_op, block_idx = _step_guard(step, total_steps)
-    kv_out_ref, _, schedule_ref = self.dst_ref
+    kv_out_ref, _, schedule_ref, page_buf = self.dst_ref
     sem = self.sem_sends.at[slot]
     vmem_src_lane = self.window_ref.at[slot]
     num_lanes = self.cfgs.layout.num_lanes
+    page_shift = self.cfgs.serve.page_size_log2
     for b in range(self.cfgs.batch_size):
       do_writeback = schedule_ref.tile_meta[block_idx, b].has_writeback
       for i in range(self.cfgs.bkv_p_new):
         new_dma = schedule_ref.dma_kv_new[block_idx, b, i]
-        encoded_dst_hbm_off = new_dma.wb_hbm
-        hbm_p_idx = encoded_dst_hbm_off >> self.cfgs.serve.page_size_log2
+        wb_page_smem = new_dma.wb_page_smem
+        hbm_p_idx = page_buf.phys_page(wb_page_smem >> page_shift)
         dst_off = pl.multiple_of(
-            encoded_dst_hbm_off & self.cfgs.serve.page_size_mask, num_lanes
+            wb_page_smem & self.cfgs.serve.page_size_mask, num_lanes
         )
         src_vmem_off = pl.multiple_of(new_dma.wb_vmem, num_lanes)
         skip = jnp.logical_or(is_no_op, jnp.logical_not(do_writeback))
@@ -252,7 +253,7 @@ class KVBufferedRefSeqAlongLane(BypassRef):
       total_steps: int | jax.Array,
   ):
     is_no_op, block_idx = _step_guard(step, total_steps)
-    _, _, schedule_ref = self.src_ref
+    _, _, schedule_ref, _ = self.src_ref
     wait_lanes = jnp.where(is_no_op, 0, schedule_ref.waits[block_idx].kv_in)
     _wait_lanes(
         self.window_ref.at[slot],
@@ -270,7 +271,7 @@ class KVBufferedRefSeqAlongLane(BypassRef):
     if self.cfgs.bkv_p_new == 0:
       return  # skip_kv_update: no KV writeback.
     is_no_op, block_idx = _step_guard(step, total_steps)
-    _, _, schedule_ref = self.dst_ref
+    _, _, schedule_ref, _ = self.dst_ref
     wait_lanes = jnp.where(is_no_op, 0, schedule_ref.waits[block_idx].kv_out)
     _wait_lanes(
         self.window_ref.at[slot],
@@ -317,7 +318,7 @@ class KVBufferedRefHeadAlongSublane(BypassRef):
       total_steps: int | jax.Array,
   ):
     is_no_op, block_idx = _step_guard(step, total_steps)
-    kv_cache_hbm, new_kv_hbm, schedule_ref = self.src_ref
+    kv_cache_hbm, new_kv_hbm, schedule_ref, page_buf = self.src_ref
     sem = self.sem_recvs.at[slot]
     vmem_dst = self.window_ref.at[slot, :, :, : self.cfgs.kv_hbm_stride]
     kv_cache_hbm_flat = kv_cache_hbm.reshape(-1, *kv_cache_hbm.shape[2:])
@@ -325,7 +326,8 @@ class KVBufferedRefHeadAlongSublane(BypassRef):
     for b in range(self.cfgs.batch_size):
       for i in range(self.cfgs.bkv_p_cache):
         cache_dma = schedule_ref.dma_kv_cache[block_idx, b, i]
-        src_off = cache_dma.src_hbm * self.cfgs.serve.page_size
+        hbm_p_idx = page_buf.phys_page(cache_dma.page_smem)
+        src_off = hbm_p_idx * self.cfgs.serve.page_size
         dst_off = i * self.cfgs.serve.page_size
         sz = jnp.where(is_no_op, 0, cache_dma.length)
         pltpu.make_async_copy(
@@ -358,16 +360,21 @@ class KVBufferedRefHeadAlongSublane(BypassRef):
     if self.cfgs.bkv_p_new == 0:
       return  # skip_kv_update: no KV writeback.
     is_no_op, block_idx = _step_guard(step, total_steps)
-    kv_out_ref, _, schedule_ref = self.dst_ref
+    kv_out_ref, _, schedule_ref, page_buf = self.dst_ref
     sem = self.sem_sends.at[slot]
     kv_out_ref_flat = kv_out_ref.reshape(-1, *kv_out_ref.shape[2:])
     vmem_src = self.window_ref.at[slot, :, :, : self.cfgs.kv_hbm_stride]
+    page_shift = self.cfgs.serve.page_size_log2
 
     for b in range(self.cfgs.batch_size):
       do_writeback = schedule_ref.tile_meta[block_idx, b].has_writeback
       for i in range(self.cfgs.bkv_p_new):
         new_dma = schedule_ref.dma_kv_new[block_idx, b, i]
-        dst_hbm_off = new_dma.wb_hbm
+        wb_page_smem = new_dma.wb_page_smem
+        hbm_p_idx = page_buf.phys_page(wb_page_smem >> page_shift)
+        dst_hbm_off = (hbm_p_idx << page_shift) | (
+            wb_page_smem & self.cfgs.serve.page_size_mask
+        )
         src_vmem_off = new_dma.wb_vmem
         sz = jnp.where(
             jnp.logical_or(is_no_op, jnp.logical_not(do_writeback)),
@@ -387,7 +394,7 @@ class KVBufferedRefHeadAlongSublane(BypassRef):
       total_steps: int | jax.Array,
   ):
     is_no_op, block_idx = _step_guard(step, total_steps)
-    _, _, schedule_ref = self.src_ref
+    _, _, schedule_ref, _ = self.src_ref
     wait_lanes = jnp.where(is_no_op, 0, schedule_ref.waits[block_idx].kv_in)
     _wait_lanes(
         self.window_ref.at[slot],
@@ -405,7 +412,7 @@ class KVBufferedRefHeadAlongSublane(BypassRef):
     if self.cfgs.bkv_p_new == 0:
       return  # skip_kv_update: no KV writeback.
     is_no_op, block_idx = _step_guard(step, total_steps)
-    _, _, schedule_ref = self.dst_ref
+    _, _, schedule_ref, _ = self.dst_ref
     wait_lanes = jnp.where(is_no_op, 0, schedule_ref.waits[block_idx].kv_out)
     _wait_lanes(
         self.window_ref.at[slot],

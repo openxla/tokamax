@@ -194,7 +194,6 @@ class ServingConfigs:
   kv_layout: KVLayout = KVLayout.HEAD_ALONG_SUBLANE
   smem_fraction_limit_for_schedule_generation: float = 0.33
   max_schedule_size_multiplier: int = 16
-  page_indices_window_size: int = 2048
   decode_query_size: int = 1
   cp_group_size: int | None = None
   attention_scope: AttentionScope = AttentionScope.FULL
@@ -659,26 +658,37 @@ class RpaConfigs:
     raise ValueError(f"Batched RPA does not dispatch {self.mode}; use MIXED.")
 
   @property
-  def page_window_seqs(self) -> int:
-    """Sequences per page_indices DMA window: power of two dividing num_seqs."""
-    max_rows = max(
-        1, self.serve.page_indices_window_size // self.serve.pages_per_seq
-    )
-    rows = 1 << (max_rows.bit_length() - 1)
-    return math.gcd(rows, self.serve.num_seqs)
+  def page_buffer_lead(self) -> int:
+    """Steps a page window is issued ahead of the KV fetch that reads it."""
+    return 3
 
   @property
-  def page_window_entries(self) -> int:
-    """Flat page_indices entries covered by one window."""
-    return self.page_window_seqs * self.serve.pages_per_seq
+  def page_prefetch_steps(self) -> int:
+    """Leading steps whose page windows are fetched before the kernel starts."""
+    return 2
 
   @property
-  def page_window_slot_len(self) -> int:
-    """SMEM entries per window slot (lane-aligned, plus slack if unaligned)."""
+  def page_buffer_slots(self) -> int:
+    """Steps of page windows the attention kernel holds in SMEM."""
+    return 1 << (self.num_input_slots + self.page_buffer_lead - 1).bit_length()
+
+  @property
+  def page_window_len(self) -> int:
+    """`page_indices` entries streamed into SMEM per `(step, lane)`."""
     num_lanes = self.layout.num_lanes
-    entries = self.page_window_entries
-    return utils.align_to(entries, num_lanes) + (
-        num_lanes if entries % num_lanes else 0
+    return utils.align_to(self.bkv_p + num_lanes, num_lanes)
+
+  @property
+  def page_buffer_size(self) -> int:
+    """SMEM entries of the page buffer."""
+    return self.page_buffer_slots * self.batch_size * self.page_window_len
+
+  @property
+  def padded_num_page_indices(self) -> int:
+    """HBM `page_indices` length that lane-aligned page windows stay within."""
+    return max(
+        utils.align_to(self.serve.num_page_indices, self.layout.num_lanes),
+        self.page_window_len,
     )
 
   @property

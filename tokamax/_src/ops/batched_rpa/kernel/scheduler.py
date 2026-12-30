@@ -92,7 +92,6 @@ def generate_rpa_metadata(
     kv_cache_lens: jax.Array,
     kv_new_lens: jax.Array,
     distribution: jax.Array,
-    page_indices: jax.Array,
     cfgs: configs.RpaConfigs,
     *,
     scheduler: BaseScheduler,
@@ -100,14 +99,10 @@ def generate_rpa_metadata(
     interpret: bool = False,
 ) -> schedule.RpaSchedule:
   """Runs the scalar planner kernel and returns the `RpaSchedule` tape in HBM."""
-  if pad := cfgs.page_window_slot_len - cfgs.page_window_entries:
-    page_indices = jnp.pad(page_indices, (0, pad))
-
   schedule_smem = schedule.RpaSchedule.create_shape_dtype(cfgs)
   schedule_hbm = schedule.RpaSchedule.create_shape_dtype(
       cfgs, multiplier=cfgs.max_schedule_size_multiplier
   )
-  page_win_smem, page_win_sem = paging.PageWindowBuffer.scratch_shapes(cfgs)
 
   return pl.pallas_call(
       functools.partial(
@@ -119,13 +114,11 @@ def generate_rpa_metadata(
       out_shape=schedule_hbm,
       grid_spec=pltpu.PrefetchScalarGridSpec(
           num_scalar_prefetch=6,
-          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          in_specs=[],
           out_specs=schedule_hbm.out_specs(),
           scratch_shapes=[
               schedule_smem.scratch_shapes(),
               pltpu.SemaphoreType.DMA((1,)),
-              page_win_smem,
-              page_win_sem,
           ],
       ),
       interpret=interpret,
@@ -137,7 +130,6 @@ def generate_rpa_metadata(
       kv_new_lens,
       distribution,
       extra_scalars,
-      page_indices,
   )
 
 
@@ -148,32 +140,22 @@ def rpa_metadata_schedule_kernel(
     kv_new_lens_ref: jax.Ref,
     distribution_ref: jax.Ref,
     extra_scalars_ref: Sequence[jax.Ref],
-    page_indices_hbm_ref: jax.Ref,
     schedule_hbm_ref: schedule.RpaSchedule,
     schedule_ref: schedule.RpaSchedule,
     dma_sem: jax.Ref,
-    page_indices_ref: jax.Ref,
-    page_indices_sem: jax.Ref,
     *,
     cfgs: configs.RpaConfigs,
     scheduler: BaseScheduler,
     interpret: bool = False,
 ) -> None:
   """Builds `RpaSchedule` chunks in SMEM and flushes them to HBM."""
-  page_buf = paging.PageWindowBuffer(
-      hbm_ref=page_indices_hbm_ref,
-      smem_ref=page_indices_ref,
-      sem_ref=page_indices_sem,
-      cfgs=cfgs,
-      ownership=scheduler.page_ownership(extra_scalars_ref),
-  )
   carry = _build_schedule(
       cu_q_lens_ref=cu_q_lens_ref,
       q_offsets_ref=q_offsets_ref,
       kv_cache_lens_ref=kv_cache_lens_ref,
       kv_new_lens_ref=kv_new_lens_ref,
       distribution_ref=distribution_ref,
-      page_buf=page_buf,
+      ownership=scheduler.page_ownership(extra_scalars_ref),
       schedule_ref=schedule_ref,
       schedule_hbm_ref=schedule_hbm_ref,
       dma_sem=dma_sem,
@@ -380,8 +362,8 @@ class _QTileContext:
   kv_cache_len: Any
   kv_len: Any
   kv_end: Any
-  seq_page_offset: Any
-  page_buf: paging.PageWindowBuffer
+  page_row_start: Any
+  ownership: paging.PageOwnership
   schedule_ref: schedule.RpaSchedule
   schedule_hbm_ref: schedule.RpaSchedule
   dma_sem: jax.Ref
@@ -416,11 +398,18 @@ def _write_full_lane(
       cfgs=cfgs,
   )
   kv_p_start = k_idx * cfgs.bkv_p
+  page_win = paging.PageWindow.create(
+      step=step,
+      lane=lane,
+      row_start=ctx.page_row_start,
+      first_logical_page=kv_p_start,
+      ownership=ctx.ownership,
+      cfgs=cfgs,
+  )
+  ctx.schedule_ref.dma_page[step, lane].src_hbm = page_win.src_hbm
   for i in range(cfgs.bkv_p_cache):
     cache_dma = ctx.schedule_ref.dma_kv_cache[step, lane, i]
-    cache_dma.src_hbm = ctx.page_buf.phys_page_unclamped(
-        ctx.seq_page_offset, kv_p_start + i
-    )
+    cache_dma.page_smem = page_win.smem_idx_unclamped(kv_p_start + i)
     cache_dma.length = cfgs.serve.page_size
   for i in range(cfgs.bkv_p_new):
     ctx.schedule_ref.dma_kv_new[step, lane, i].clear()
@@ -450,8 +439,8 @@ def _schedule_bulk_interior(
   # Split [start_k_idx, end_k_idx) into guaranteed full cached interior tiles
   # [start_k_idx, full_end_k) and trailing boundary tiles
   # [full_end_k, end_k_idx). Interior tiles also stay inside the sequence's page
-  # row: the bulk path reads page ids unclamped, so tiles past the row go
-  # through `for_each_k_tile`, which clamps them via `phys_page`.
+  # row: the bulk path addresses pages unclamped, so tiles past the row go
+  # through `for_each_k_tile`, which clamps them via `smem_idx`.
   cache_avail = ctx.kv_len if cfgs.serve.skip_kv_update else ctx.kv_cache_len
   full_end_k = jnp.maximum(
       start_k_idx,
@@ -528,7 +517,7 @@ def _build_schedule(
     kv_cache_lens_ref: jax.Ref,
     kv_new_lens_ref: jax.Ref,
     distribution_ref: jax.Ref,
-    page_buf: paging.PageWindowBuffer,
+    ownership: paging.PageOwnership,
     schedule_ref: schedule.RpaSchedule,
     schedule_hbm_ref: schedule.RpaSchedule,
     dma_sem: jax.Ref,
@@ -538,9 +527,6 @@ def _build_schedule(
 ) -> LoopCarry:
   """Walks active `(seq, q_tile, k_tile)` tuples and writes each tape slot."""
   start_seq_idx, end_seq_idx = cfgs.seq_range(distribution_ref)
-  page_buf.start_window(
-      page_buf.window_idx(start_seq_idx), start_seq_idx < end_seq_idx
-  )
 
   @jax.named_scope("seq_loop")
   def for_each_seq(s_idx, seq_carry: LoopCarry) -> LoopCarry:
@@ -553,7 +539,7 @@ def _build_schedule(
     kv_len = kv_cache_len + kv_new_len
     num_q = pl.cdiv(q_len, cfgs.bq_sz)
     num_k = pl.cdiv(kv_len, cfgs.bkv_sz)
-    seq_page_offset = page_buf.enter_seq(s_idx, start_seq_idx, end_seq_idx)
+    page_row_start = s_idx * cfgs.serve.pages_per_seq
 
     @jax.named_scope("q_loop")
     def for_each_q_tile(q_idx, q_carry: LoopCarry) -> LoopCarry:
@@ -609,7 +595,18 @@ def _build_schedule(
             cfgs=cfgs,
         )
 
-        # 3. Write KV cache fetches, new-KV fetch/writebacks, & stitch offsets.
+        # 3. Place the page window the attention kernel streams for this tile.
+        page_win = paging.PageWindow.create(
+            step=step,
+            lane=lane,
+            row_start=page_row_start,
+            first_logical_page=k_idx * cfgs.bkv_p,
+            ownership=ownership,
+            cfgs=cfgs,
+        )
+        schedule_ref.dma_page[step, lane].src_hbm = page_win.src_hbm
+
+        # 4. Write KV cache fetches, new-KV fetch/writebacks, & stitch offsets.
         write_kv_fn = (
             _write_kv_seq_along_lane
             if cfgs.is_seq_along_lane
@@ -624,8 +621,7 @@ def _build_schedule(
             num_cached=num_cached,
             num_new=num_new,
             new_kv_row=new_kv_row,
-            seq_page_offset=seq_page_offset,
-            page_buf=page_buf,
+            page_win=page_win,
             cfgs=cfgs,
         )
         lane_kv_wb = jnp.where(do_writeback, lane_kv_wb_tokens, 0)
@@ -658,7 +654,7 @@ def _build_schedule(
       )
       can_fast_interior = (
           not cfgs.is_seq_along_lane
-          and not page_buf.ownership.is_striped
+          and not ownership.is_striped
           and cfgs.serve.attention_scope
           != configs.AttentionScope.NEW_TOKENS_ONLY
           and cfgs.bkv_p_cache == cfgs.bkv_p
@@ -679,8 +675,8 @@ def _build_schedule(
           kv_cache_len=kv_cache_len,
           kv_len=kv_len,
           kv_end=kv_cache_len if cfgs.model.causal else kv_len,
-          seq_page_offset=seq_page_offset,
-          page_buf=page_buf,
+          page_row_start=page_row_start,
+          ownership=ownership,
           schedule_ref=schedule_ref,
           schedule_hbm_ref=schedule_hbm_ref,
           dma_sem=dma_sem,
@@ -875,8 +871,7 @@ def _write_kv_seq_along_lane(
     num_cached: jax.Array,
     num_new: jax.Array,
     new_kv_row: jax.Array,
-    seq_page_offset: Any,
-    page_buf: paging.PageWindowBuffer,
+    page_win: paging.PageWindow,
     cfgs: configs.RpaConfigs,
 ) -> tuple[jax.Array, jax.Array]:
   """Writes `SEQ_ALONG_LANE` cache fetches, new-KV fetch, stitch, & writebacks.
@@ -895,11 +890,11 @@ def _write_kv_seq_along_lane(
     vmem_dst = i << cfgs.serve.page_size_log2
     dma_sz = jnp.clip(kv_left_cache - vmem_dst, 0, cfgs.serve.page_size)
     logical_p = kv_p_start + i
-    if page_buf.ownership.is_striped:
-      dma_sz = jnp.where(page_buf.owns(logical_p), dma_sz, 0)
+    if page_win.ownership.is_striped:
+      dma_sz = jnp.where(page_win.owns(logical_p), dma_sz, 0)
     aligned_sz = utils.align_to(dma_sz, align)
     cache_dma = schedule_ref.dma_kv_cache[step, lane, i]
-    cache_dma.src_hbm = page_buf.phys_page(seq_page_offset, logical_p)
+    cache_dma.page_smem = page_win.smem_idx(logical_p)
     cache_dma.length = aligned_sz
     kv_in_tokens = kv_in_tokens + aligned_sz
 
@@ -929,14 +924,14 @@ def _write_kv_seq_along_lane(
 
     tok_idx = k_seq_pos + vmem_dst
     logical_p = jnp.minimum(
-        tok_idx >> cfgs.serve.page_size_log2, page_buf.max_logical_page
+        tok_idx >> cfgs.serve.page_size_log2, page_win.max_logical_page
     )
     page_offset = tok_idx & cfgs.serve.page_size_mask
     dst, lead, wb_len = utils.align_span(page_offset, dma_sz, align)
-    phys_page = page_buf.phys_page(seq_page_offset, logical_p)
-    dma_entry.wb_hbm = (phys_page << cfgs.serve.page_size_log2) | dst
+    page_smem = page_win.smem_idx(logical_p)
+    dma_entry.wb_page_smem = (page_smem << cfgs.serve.page_size_log2) | dst
     dma_entry.wb_vmem = vmem_dst - lead
-    wb_cond = (dma_sz > 0) & page_buf.owns(logical_p)
+    wb_cond = (dma_sz > 0) & page_win.owns(logical_p)
     actual_wb = jnp.where(wb_cond, wb_len, 0)
     dma_entry.set_lens(fetch_len, actual_wb)
     kv_out_tokens = kv_out_tokens + actual_wb
@@ -953,8 +948,7 @@ def _write_kv_head_along_sublane(
     num_cached: jax.Array,
     num_new: jax.Array,
     new_kv_row: jax.Array,
-    seq_page_offset: Any,
-    page_buf: paging.PageWindowBuffer,
+    page_win: paging.PageWindow,
     cfgs: configs.RpaConfigs,
 ) -> tuple[jax.Array, jax.Array]:
   """Writes `HEAD_ALONG_SUBLANE` cache fetches and token-exact writebacks.
@@ -970,15 +964,14 @@ def _write_kv_head_along_sublane(
   for i in range(cfgs.bkv_p_cache):
     vmem_dst = i << cfgs.serve.page_size_log2
     logical_p = kv_p_start + i
-    src_hbm = page_buf.phys_page(seq_page_offset, logical_p)
     if cfgs.serve.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
       dma_sz = 0
     else:
       dma_sz = jnp.clip(kv_left_cache - vmem_dst, 0, cfgs.serve.page_size)
-      if page_buf.ownership.is_striped:
-        dma_sz = jnp.where(page_buf.owns(logical_p), dma_sz, 0)
+      if page_win.ownership.is_striped:
+        dma_sz = jnp.where(page_win.owns(logical_p), dma_sz, 0)
     cache_dma = schedule_ref.dma_kv_cache[step, lane, i]
-    cache_dma.src_hbm = src_hbm
+    cache_dma.page_smem = page_win.smem_idx(logical_p)
     cache_dma.length = dma_sz
     kv_in_tokens = kv_in_tokens + dma_sz
 
@@ -990,19 +983,19 @@ def _write_kv_head_along_sublane(
     dma_entry = schedule_ref.dma_kv_new[step, lane, i]
     tok_idx = k_seq_pos + vmem_dst
     logical_p = jnp.minimum(
-        tok_idx >> cfgs.serve.page_size_log2, page_buf.max_logical_page
+        tok_idx >> cfgs.serve.page_size_log2, page_win.max_logical_page
     )
     page_offset = tok_idx & cfgs.serve.page_size_mask
-    phys_page = page_buf.phys_page(seq_page_offset, logical_p)
-    dst_hbm = (phys_page << cfgs.serve.page_size_log2) | page_offset
-    if page_buf.ownership.is_striped:
-      wb_len = jnp.where(page_buf.owns(logical_p), dma_sz, jnp.int32(0))
+    page_smem = page_win.smem_idx(logical_p)
+    wb_page_smem = (page_smem << cfgs.serve.page_size_log2) | page_offset
+    if page_win.ownership.is_striped:
+      wb_len = jnp.where(page_win.owns(logical_p), dma_sz, jnp.int32(0))
     else:
       wb_len = dma_sz
 
     dma_entry.fetch_hbm = new_kv_row
     dma_entry.fetch_vmem = vmem_dst
-    dma_entry.wb_hbm = dst_hbm
+    dma_entry.wb_page_smem = wb_page_smem
     dma_entry.wb_vmem = vmem_dst
     dma_entry.set_lens(dma_sz, wb_len)
     kv_in_tokens = kv_in_tokens + dma_sz

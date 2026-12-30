@@ -159,11 +159,18 @@ class QFetchDma(StructView):
   length = FieldOffset(1)  # valid query token count in [0, bq_sz]
 
 
+class PageFetchDma(StructView):
+  """Per-`(step, lane)` page window fetch descriptor (1 `int32` word)."""
+
+  NUM_WORDS = 1
+  src_hbm = FieldOffset(0)  # lane-aligned window start in HBM page_indices
+
+
 class CacheFetchDma(StructView):
   """Per-`(step, lane, page_slot)` KV-cache fetch descriptor (2 words)."""
 
   NUM_WORDS = 2
-  src_hbm = FieldOffset(0)  # physical page ID in HBM kv_cache
+  page_smem = FieldOffset(0)  # page buffer SMEM index of the physical page ID
   length = FieldOffset(1)  # token count to fetch (lane-aligned for SEQ)
 
 
@@ -173,7 +180,7 @@ class NewKvDma(StructView):
   NUM_WORDS = 5
   fetch_hbm = FieldOffset(0)  # source token offset in new_kv_hbm
   fetch_vmem = FieldOffset(1)  # destination token offset in VMEM KV slot
-  wb_hbm = FieldOffset(2)  # packed (phys_page << page_size_log2) | page_offset
+  wb_page_smem = FieldOffset(2)
   wb_vmem = FieldOffset(3)  # source token offset in VMEM KV slot for writeback
   packed_lens = FieldOffset(4)  # (fetch_len & 0xFFFF) | (wb_len << 16)
 
@@ -249,10 +256,11 @@ class SmemStructArray:
 class RpaSchedule:
   """Self-contained schedule tape connecting planner and attention executor.
 
-  All per-step tables (`tile_meta`, `dma_q`, `dma_kv_cache`, `dma_kv_new`,
-  `waits`) are packed row-major by step into one flat `int32` buffer `data`, so
-  each chunk transfer is one contiguous DMA and empty tables (`bkv_p_cache == 0`
-  or `bkv_p_new == 0`) add zero words without creating zero-size buffers.
+  All per-step tables (`tile_meta`, `dma_q`, `dma_page`, `dma_kv_cache`,
+  `dma_kv_new`, `waits`) are packed row-major by step into one flat `int32`
+  buffer `data`, so each chunk transfer is one contiguous DMA and empty tables
+  (`bkv_p_cache == 0` or `bkv_p_new == 0`) add zero words without creating
+  zero-size buffers.
 
   Attributes:
     DMA_STEP_ALIGN: Step-offset alignment of HBM <-> SMEM chunk DMAs.
@@ -260,7 +268,8 @@ class RpaSchedule:
     SMEM_RESERVED_BYTES: Per-core SMEM held back from the schedule budget for
       compiler-managed scalars.
     data: Flat `int32[steps * words_per_step]` buffer of all per-step tables.
-    actual_steps: `int32[1]` number of populated steps.
+    actual_steps: `int32[header_words]` number of populated steps, followed by
+      the `dma_page` sources of the first `page_prefetch_steps` steps.
     cfgs: Static kernel configuration that sizes every table.
     tile_meta: `[steps, batch]` view of `TileMeta` (`SeqAlongLaneTileMeta` for
       `SEQ_ALONG_LANE`).
@@ -278,10 +287,11 @@ class RpaSchedule:
   SMEM_RESERVED_BYTES: ClassVar[int] = 32 * 1024
 
   data: Any  # int32[steps * words_per_step]
-  actual_steps: Any  # int32[1]
+  actual_steps: Any  # int32[header_words]
   cfgs: configs.RpaConfigs
   tile_meta: SmemStructArray  # [steps, batch] -> _tile_meta_cls(cfgs)
   dma_q: SmemStructArray  # [steps, batch] -> QFetchDma
+  dma_page: SmemStructArray  # [steps, batch] -> PageFetchDma
   dma_kv_cache: SmemStructArray  # [steps, batch, bkv_p_cache] -> CacheFetchDma
   dma_kv_new: SmemStructArray  # [steps, batch, bkv_p_new] -> NewKvDma
   waits: SmemStructArray  # [steps] -> StepWaits
@@ -294,6 +304,7 @@ class RpaSchedule:
     for view in (
         self.tile_meta,
         self.dma_q,
+        self.dma_page,
         self.dma_kv_cache,
         self.dma_kv_new,
         self.waits,
@@ -343,6 +354,7 @@ class RpaSchedule:
         cfgs=cfgs,
         tile_meta=_slice((batch,), meta_cls),
         dma_q=_slice((batch,), QFetchDma),
+        dma_page=_slice((batch,), PageFetchDma),
         dma_kv_cache=_slice((batch, cfgs.bkv_p_cache), CacheFetchDma),
         dma_kv_new=_slice((batch, cfgs.bkv_p_new), NewKvDma),
         waits=_slice((), StepWaits),
@@ -356,6 +368,7 @@ class RpaSchedule:
     lane_words = (
         meta_cls.NUM_WORDS
         + QFetchDma.NUM_WORDS
+        + PageFetchDma.NUM_WORDS
         + CacheFetchDma.NUM_WORDS * cfgs.bkv_p_cache
         + NewKvDma.NUM_WORDS * cfgs.bkv_p_new
     )
@@ -367,10 +380,10 @@ class RpaSchedule:
     fixed_words = (
         cfgs.serve.num_seqs  # kv_lens
         + (cfgs.serve.num_seqs + 1)  # cu_q_lens
-        + 2 * cfgs.page_window_slot_len  # page_indices windows
+        + cfgs.page_buffer_size  # page buffer
         + 3  # distribution
         + cfgs.batch_size  # lane_lengths
-        + 1  # actual_steps
+        + cls.header_words(cfgs)  # actual_steps
     )
     return fixed_words * 4
 
@@ -407,6 +420,11 @@ class RpaSchedule:
     return cls.smem_bytes(cfgs) <= cls.smem_budget_bytes()
 
   @classmethod
+  def header_words(cls, cfgs: configs.RpaConfigs) -> int:
+    """Returns the length of `actual_steps`."""
+    return 1 + cfgs.page_prefetch_steps * cfgs.batch_size
+
+  @classmethod
   def create_shape_dtype(
       cls, cfgs: configs.RpaConfigs, multiplier: int = 1
   ) -> Self:
@@ -415,7 +433,7 @@ class RpaSchedule:
     words_per_step = cls.bytes_per_step(cfgs) // 4
     return cls.from_buffers(
         jax.ShapeDtypeStruct((steps * words_per_step,), jnp.int32),
-        jax.ShapeDtypeStruct((1,), jnp.int32),
+        jax.ShapeDtypeStruct((cls.header_words(cfgs),), jnp.int32),
         cfgs,
     )
 
@@ -437,14 +455,25 @@ class RpaSchedule:
 
   def clear_slot(self, step: Any, b_idx: Any) -> None:
     """Masks out an unvisited `(step, b_idx)` schedule slot."""
+    cfgs = self.cfgs
     meta = self.tile_meta[step, b_idx]
     meta.clear()
     meta.s_idx = TileMeta.EMPTY_SEQ_IDX
     self.dma_q[step, b_idx].clear()
-    for i in range(self.cfgs.bkv_p_cache):
-      self.dma_kv_cache[step, b_idx, i].clear()
-    for i in range(self.cfgs.bkv_p_new):
-      self.dma_kv_new[step, b_idx, i].clear()
+    self.dma_page[step, b_idx].clear()
+    page_smem = (
+        (step & (cfgs.page_buffer_slots - 1)) * cfgs.batch_size + b_idx
+    ) * cfgs.page_window_len
+    wb_page_smem = page_smem << cfgs.serve.page_size_log2
+    for i in range(cfgs.bkv_p_cache):
+      dma = self.dma_kv_cache[step, b_idx, i]
+      dma.clear()
+      dma.page_smem = page_smem
+    for i in range(cfgs.bkv_p_new):
+      dma = self.dma_kv_new[step, b_idx, i]
+      dma.clear()
+      dma.wb_page_smem = wb_page_smem
+
   def step_is_interior(self, step: Any) -> Any:
     """Whether every lane of `step` is an interior tile."""
     if not self.cfgs.enable_interior_step:
@@ -463,6 +492,14 @@ class RpaSchedule:
       dma_sem: jax.Ref,
   ) -> None:
     """Writes `num_steps` of SMEM schedule (`self`) to `schedule_hbm_ref`."""
+    cfgs = self.cfgs
+
+    @pl.when(jnp.asarray(hbm_offset) == 0)
+    def _export_page_prefetch_sources():
+      for i in range(cfgs.page_prefetch_steps * cfgs.batch_size):
+        step, b_idx = divmod(i, cfgs.batch_size)
+        self.actual_steps[1 + i] = self.dma_page[step, b_idx].src_hbm
+
     hbm_offset_aligned = pl.multiple_of(
         jnp.asarray(hbm_offset), self.DMA_STEP_ALIGN
     )
@@ -477,8 +514,8 @@ class RpaSchedule:
             dma_sem.at[0],
         ),
         pltpu.make_async_copy(
-            self.actual_steps.at[pl.ds(0, 1)],
-            schedule_hbm_ref.actual_steps.at[pl.ds(0, 1)],
+            self.actual_steps,
+            schedule_hbm_ref.actual_steps,
             dma_sem.at[0],
         ),
     )
@@ -587,10 +624,15 @@ class SmemPrefetch(NamedTuple):
     schedule: One schedule chunk in SMEM, with the DMAs of the first chunk in
       flight. Its `actual_steps` is already set.
     sem: DMA semaphore signalled by those DMAs.
+    page_smem: Page buffer in SMEM, with the page window DMAs of the first
+      `page_prefetch_steps` steps in flight.
+    page_sem: DMA semaphore signalled by those page window DMAs.
   """
 
   schedule: RpaSchedule
   sem: jax.Array
+  page_smem: jax.Array
+  page_sem: jax.Array
 
 
 def smem_prefetch_copies(
@@ -609,10 +651,45 @@ def smem_prefetch_copies(
   return schedule_smem.chunk_copies(schedule_hbm, 0, actual_steps, sem)
 
 
+def page_prefetch_copies(
+    header_ref: jax.Ref,
+    page_indices_hbm_ref: jax.Ref,
+    page_smem_ref: jax.Ref,
+    sem: jax.Ref,
+    *,
+    cfgs: configs.RpaConfigs,
+) -> list[Any]:
+  """Builds the page window DMAs of the first `page_prefetch_steps` steps."""
+  batch = cfgs.batch_size
+  num_lanes = cfgs.layout.num_lanes
+  window_len = cfgs.page_window_len
+  assert cfgs.page_prefetch_steps <= cfgs.page_buffer_slots
+  actual_steps = header_ref[0]
+  copies = []
+  for step in range(cfgs.page_prefetch_steps):
+    block = jnp.where(step < actual_steps, step, 0)
+    for b in range(batch):
+      src = header_ref[1 + block * batch + b]
+      dst = (step * batch + b) * window_len
+      copies.append(
+          pltpu.make_async_copy(
+              page_indices_hbm_ref.at[
+                  pl.ds(pl.multiple_of(src, num_lanes), window_len)
+              ],
+              page_smem_ref.at[pl.ds(dst, window_len)],
+              sem,
+          )
+      )
+  return copies
+
+
 def smem_prefetch_start(
-    schedule_hbm: RpaSchedule, *, cfgs: configs.RpaConfigs
+    schedule_hbm: RpaSchedule,
+    page_indices_hbm: jax.Array,
+    *,
+    cfgs: configs.RpaConfigs,
 ) -> SmemPrefetch:
-  """Starts HBM->SMEM DMAs for the first schedule chunk.
+  """Starts HBM->SMEM DMAs for the first schedule chunk and page windows.
 
   This is the "start" half of a split-phase prefetch: DMAs are issued into an
   XLA-owned SMEM output buffer and the kernel returns without waiting. The RPA
@@ -621,14 +698,24 @@ def smem_prefetch_start(
 
   Args:
     schedule_hbm: Output of `scheduler.generate_rpa_metadata`.
+    page_indices_hbm: `page_indices`, padded to `padded_num_page_indices`.
     cfgs: Configuration of the kernel.
 
   Returns:
-    The SMEM schedule chunk and the DMA semaphore to wait on.
+    The SMEM schedule chunk, the SMEM page buffer, and the DMA semaphores to
+    wait on.
   """
   schedule_smem_shape = RpaSchedule.create_shape_dtype(cfgs).scratch_shapes()
+  page_smem_shape = pltpu.SMEM((cfgs.page_buffer_size,), jnp.int32)
 
-  def _kernel(schedule_hbm_ref, schedule_smem_ref, sem):
+  def _kernel(
+      schedule_hbm_ref,
+      page_indices_hbm_ref,
+      schedule_smem_ref,
+      sem,
+      page_smem_ref,
+      page_sem,
+  ):
     actual_steps = schedule_hbm_ref.actual_steps[0]
     schedule_smem_ref.actual_steps[0] = actual_steps
 
@@ -638,25 +725,38 @@ def smem_prefetch_start(
           schedule_hbm_ref, schedule_smem_ref, sem, actual_steps=actual_steps
       ):
         copy.start()  # Waited on by the RPA kernel.
+      for copy in page_prefetch_copies(
+          schedule_hbm_ref.actual_steps,
+          page_indices_hbm_ref,
+          page_smem_ref,
+          page_sem,
+          cfgs=cfgs,
+      ):
+        copy.start()  # Waited on by the RPA kernel.
 
-  schedule_smem, sem = pl.pallas_call(
+  schedule_smem, sem, page_smem, page_sem = pl.pallas_call(
       _kernel,
-      in_specs=[schedule_hbm.in_specs()],
+      in_specs=[schedule_hbm.in_specs(), pl.BlockSpec(memory_space=pltpu.HBM)],
       out_specs=(
           jax.tree.map(
               lambda _: pl.BlockSpec(memory_space=pltpu.SMEM),
               schedule_smem_shape,
           ),
           pl.BlockSpec(memory_space=pltpu.SEMAPHORE),
+          pl.BlockSpec(memory_space=pltpu.SMEM),
+          pl.BlockSpec(memory_space=pltpu.SEMAPHORE),
       ),
-      out_shape=(schedule_smem_shape, pltpu.SemaphoreType.DMA),
-      # The in-flight DMAs that `rpa_kernel` waits on look like a side effect
-      # (XLA must not dedupe or drop the call). PURE is still safe: each call
-      # has distinct inputs and its outputs are always consumed. Side-effecting
-      # calls also fail SPMD partitioning (e.g. torch_tpu) without a sharding.
+      out_shape=(
+          schedule_smem_shape,
+          pltpu.SemaphoreType.DMA,
+          page_smem_shape,
+          pltpu.SemaphoreType.DMA,
+      ),
       compiler_params=pltpu.CompilerParams(
           has_side_effects=pltpu.SideEffectType.PURE,
       ),
       name="rpa_smem_prefetch_start",
-  )(schedule_hbm)
-  return SmemPrefetch(schedule=schedule_smem, sem=sem)
+  )(schedule_hbm, page_indices_hbm)
+  return SmemPrefetch(
+      schedule=schedule_smem, sem=sem, page_smem=page_smem, page_sem=page_sem
+  )

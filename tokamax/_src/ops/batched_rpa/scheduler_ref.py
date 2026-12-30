@@ -50,7 +50,6 @@ def generate_rpa_metadata_ref(
     kv_cache_lens: jax.typing.ArrayLike,
     kv_new_lens: jax.typing.ArrayLike,
     distribution: jax.typing.ArrayLike,
-    page_indices: jax.typing.ArrayLike,
     cfgs: configs.RpaConfigs,
     *,
     scheduler: scheduler_lib.BaseScheduler,
@@ -61,7 +60,6 @@ def generate_rpa_metadata_ref(
   q_offs = _to_ints(q_offsets)
   kv_cache = _to_ints(kv_cache_lens)
   kv_new = _to_ints(kv_new_lens)
-  pages = _to_ints(page_indices)
   ownership = _cpu_ownership(scheduler, extra_scalars)
 
   tiles = _enumerate_tiles(cu_q, q_offs, kv_cache, kv_new, distribution, cfgs)
@@ -73,13 +71,13 @@ def generate_rpa_metadata_ref(
         step,
         lane,
         tile,
-        pages,
         ownership,
         scheduler,
         extra_scalars,
         cfgs,
     )
   _fill_step_waits(sched, cfgs)
+  _fill_page_prefetch_sources(sched, cfgs)
 
   return schedule.RpaSchedule.from_buffers(
       jnp.asarray(sched.data, dtype=jnp.int32),
@@ -162,7 +160,7 @@ def _active_k_range(
 
 
 # ---------------------------------------------------------------------------
-# 2. Populate one (step, lane) slot: metadata, Q DMA, cached KV, new KV
+# 2. Populate one (step, lane) slot: metadata, Q DMA, page window, KV DMAs
 # ---------------------------------------------------------------------------
 
 
@@ -171,7 +169,6 @@ def _fill_tile_slot(
     step: int,
     lane: int,
     tile: _Tile,
-    pages: list[int],
     ownership: paging.PageOwnership,
     scheduler: scheduler_lib.BaseScheduler,
     extra_scalars: Sequence[Any],
@@ -207,20 +204,21 @@ def _fill_tile_slot(
       do_writeback,
       cfgs,
   )
+  page_src, page_base = _page_window(step, lane, tile, ownership, cfgs)
+  sched.dma_page[step, lane].src_hbm = page_src
   _fill_cached_kv_dmas(
-      sched, step, lane, tile, kv_left_cache, pages, ownership, cfgs
+      sched, step, lane, tile, kv_left_cache, page_base, ownership, cfgs
   )
   if cfgs.is_seq_along_lane:
     _fill_new_kv_seq_along_lane(
         sched,
         step,
         lane,
-        tile,
         k_pos,
         num_cached,
         num_new,
         new_kv_row,
-        pages,
+        page_base,
         ownership,
         cfgs,
     )
@@ -229,12 +227,11 @@ def _fill_tile_slot(
         sched,
         step,
         lane,
-        tile,
         k_pos,
         num_cached,
         num_new,
         new_kv_row,
-        pages,
+        page_base,
         ownership,
         cfgs,
     )
@@ -285,13 +282,41 @@ def _fill_meta_and_q(
   q_dma.length = tile.q_tokens
 
 
+def _page_window(
+    step: int,
+    lane: int,
+    tile: _Tile,
+    ownership: paging.PageOwnership,
+    cfgs: configs.RpaConfigs,
+) -> tuple[int, int]:
+  """Returns the HBM start and SMEM row base of the page window of `tile`.
+
+  The attention kernel streams the window from `page_indices` at the HBM start.
+  The SMEM row base is the page buffer index where the sequence's page row would
+  start.
+  """
+  serve = cfgs.serve
+  num_lanes = cfgs.layout.num_lanes
+  window_len = cfgs.page_window_len
+  row_start = tile.seq_idx * serve.pages_per_seq
+  first = row_start + _local_page(tile.k_block * cfgs.bkv_p, ownership, serve)
+  src_hbm = min(
+      first // num_lanes * num_lanes, cfgs.padded_num_page_indices - window_len
+  )
+  # Page buffer slots rotate with the step inside each schedule chunk.
+  chunk_step = step % schedule.RpaSchedule.max_steps_ub(cfgs)
+  slot = chunk_step % cfgs.page_buffer_slots
+  window_base = (slot * cfgs.batch_size + lane) * window_len
+  return src_hbm, window_base + row_start - src_hbm
+
+
 def _fill_cached_kv_dmas(
     sched: schedule.RpaSchedule,
     step: int,
     lane: int,
     tile: _Tile,
     kv_left_cache: int,
-    pages: list[int],
+    page_base: int,
     ownership: paging.PageOwnership,
     cfgs: configs.RpaConfigs,
 ) -> None:
@@ -314,9 +339,7 @@ def _fill_cached_kv_dmas(
       length = int(utils.align_to(length, cfgs.kv_token_align))
 
     dma = sched.dma_kv_cache[step, lane, i]
-    dma.src_hbm = _phys_page(
-        pages, tile.seq_idx, logical_page, ownership, serve
-    )
+    dma.page_smem = _page_smem(page_base, logical_page, ownership, serve)
     dma.length = length
 
 
@@ -324,12 +347,11 @@ def _fill_new_kv_head_along_sublane(
     sched: schedule.RpaSchedule,
     step: int,
     lane: int,
-    tile: _Tile,
     k_pos: int,
     num_cached: int,
     num_new: int,
     new_kv_row: int,
-    pages: list[int],
+    page_base: int,
     ownership: paging.PageOwnership,
     cfgs: configs.RpaConfigs,
 ) -> None:
@@ -342,7 +364,7 @@ def _fill_new_kv_head_along_sublane(
     tok_pos = k_pos + vmem_dst
     logical_page = min(tok_pos // serve.page_size, max_page)
     page_offset = tok_pos % serve.page_size
-    phys = _phys_page(pages, tile.seq_idx, logical_page, ownership, serve)
+    page_smem = _page_smem(page_base, logical_page, ownership, serve)
     wb_len = (
         count
         if (not ownership.is_striped or ownership.owns(logical_page))
@@ -352,7 +374,7 @@ def _fill_new_kv_head_along_sublane(
     dma = sched.dma_kv_new[step, lane, i]
     dma.fetch_hbm = new_kv_row
     dma.fetch_vmem = vmem_dst
-    dma.wb_hbm = (phys << serve.page_size_log2) | page_offset
+    dma.wb_page_smem = (page_smem << serve.page_size_log2) | page_offset
     dma.wb_vmem = vmem_dst
     dma.set_lens(count, wb_len)
 
@@ -361,12 +383,11 @@ def _fill_new_kv_seq_along_lane(
     sched: schedule.RpaSchedule,
     step: int,
     lane: int,
-    tile: _Tile,
     k_pos: int,
     num_cached: int,
     num_new: int,
     new_kv_row: int,
-    pages: list[int],
+    page_base: int,
     ownership: paging.PageOwnership,
     cfgs: configs.RpaConfigs,
 ) -> None:
@@ -391,19 +412,19 @@ def _fill_new_kv_seq_along_lane(
     logical_page = min(tok_pos // serve.page_size, max_page)
     page_offset = tok_pos % serve.page_size
     wb_dst, lead, wb_len = utils.align_span(page_offset, count, align)
-    phys = _phys_page(pages, tile.seq_idx, logical_page, ownership, serve)
+    page_smem = _page_smem(page_base, logical_page, ownership, serve)
     wb_ok = count > 0 and bool(ownership.owns(logical_page))
 
     dma = sched.dma_kv_new[step, lane, i]
     dma.fetch_hbm = int(fetch_src) if i == 0 else 0
     dma.fetch_vmem = staged_vmem if i == 0 else 0
-    dma.wb_hbm = (phys << serve.page_size_log2) | int(wb_dst)
+    dma.wb_page_smem = (page_smem << serve.page_size_log2) | int(wb_dst)
     dma.wb_vmem = vmem_dst - int(lead)
     dma.set_lens(fetch_len if i == 0 else 0, int(wb_len) if wb_ok else 0)
 
 
 # ---------------------------------------------------------------------------
-# 3. Per-step DMA wait rows & small pure helpers
+# 3. Per-step DMA wait rows, header & small pure helpers
 # ---------------------------------------------------------------------------
 
 
@@ -440,6 +461,16 @@ def _fill_step_waits(
     )
 
 
+def _fill_page_prefetch_sources(
+    sched: schedule.RpaSchedule, cfgs: configs.RpaConfigs
+) -> None:
+  """Copies the page window sources of the prefetched steps into the header."""
+  steps = min(int(sched.actual_steps[0]), cfgs.page_prefetch_steps)
+  for i in range(steps * cfgs.batch_size):
+    step, lane = divmod(i, cfgs.batch_size)
+    sched.actual_steps[1 + i] = sched.dma_page[step, lane].src_hbm
+
+
 def _allocate_schedule(
     num_tiles: int, cfgs: configs.RpaConfigs
 ) -> schedule.RpaSchedule:
@@ -447,9 +478,9 @@ def _allocate_schedule(
   actual_steps = _cdiv(num_tiles, cfgs.batch_size)
   words_per_step = schedule.RpaSchedule.bytes_per_step(cfgs) // 4
   data = np.zeros((actual_steps * words_per_step,), dtype=np.int32)
-  sched = schedule.RpaSchedule.from_buffers(
-      data, np.array([actual_steps], dtype=np.int32), cfgs
-  )
+  header = np.zeros((schedule.RpaSchedule.header_words(cfgs),), dtype=np.int32)
+  header[0] = actual_steps
+  sched = schedule.RpaSchedule.from_buffers(data, header, cfgs)
   if actual_steps > 0 and (used := num_tiles % cfgs.batch_size) != 0:
     for lane in range(used, cfgs.batch_size):
       sched.clear_slot(actual_steps - 1, lane)
@@ -480,17 +511,23 @@ def _new_kv_spans(
   return spans
 
 
-def _phys_page(
-    pages: list[int],
-    seq_idx: int,
+def _local_page(
     logical_page: int,
     ownership: paging.PageOwnership,
     serve: configs.ServingConfigs,
 ) -> int:
-  local_page = min(
-      int(ownership.local_page(logical_page)), serve.pages_per_seq - 1
-  )
-  return pages[seq_idx * serve.pages_per_seq + local_page]
+  """Maps `logical_page` to its clamped slot in the sequence's page row."""
+  return min(int(ownership.local_page(logical_page)), serve.pages_per_seq - 1)
+
+
+def _page_smem(
+    page_base: int,
+    logical_page: int,
+    ownership: paging.PageOwnership,
+    serve: configs.ServingConfigs,
+) -> int:
+  """Returns the page buffer SMEM index holding `logical_page`'s page ID."""
+  return page_base + _local_page(logical_page, ownership, serve)
 
 
 def _q_start_pos(

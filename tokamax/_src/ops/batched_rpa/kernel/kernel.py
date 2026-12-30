@@ -25,6 +25,7 @@ import jax.numpy as jnp
 from tokamax._src.ops.batched_rpa.kernel import attention
 from tokamax._src.ops.batched_rpa.kernel import configs
 from tokamax._src.ops.batched_rpa.kernel import memory_ref
+from tokamax._src.ops.batched_rpa.kernel import paging
 from tokamax._src.ops.batched_rpa.kernel import pipeline
 from tokamax._src.ops.batched_rpa.kernel import schedule
 from tokamax._src.ops.batched_rpa.kernel import vmem_ldst
@@ -393,6 +394,7 @@ def rpa_kernel(
     q_hbm: jax.Array,
     new_kv_hbm: jax.Array,
     kv_cache_hbm: jax.Array,
+    page_indices_hbm: jax.Array,
     lse_hbm: jax.Array | None,
     attention_sink_hbm: jax.Array | None,
     *,
@@ -408,10 +410,13 @@ def rpa_kernel(
     new_kv_hbm: Packed new KV tokens.
     kv_cache_hbm: Paged KV cache, aliased to the output unless
       `cfgs.serve.skip_kv_update`.
+    page_indices_hbm: Page table of `kv_cache`, padded to
+      `padded_num_page_indices`. It stays in HBM: each step streams only the
+      entries its KV tiles address into SMEM.
     lse_hbm: Log-sum-exp buffer aliased to the output, or `None`.
     attention_sink_hbm: Per q head sink logits, or `None`.
     cfgs: Configuration of the kernel.
-    smem_prefetch: Outputs of `schedule.smem_prefetch_start(schedule_hbm)`. Its
+    smem_prefetch: Outputs of `schedule.smem_prefetch_start`. Its
       DMAs are started before this kernel and waited on inside it. The schedule
       chunk buffers hold the first schedule chunk on entry and are the kernel's
       only SMEM schedule buffers: later chunks are DMA'd into them in place.
@@ -433,6 +438,7 @@ def rpa_kernel(
   def ragged_paged_attention_pipeline(
       # Scalar prefetch.
       schedule_smem_ref: schedule.RpaSchedule,
+      page_smem_ref: jax.Ref,
       # Inputs.
       schedule_hbm_ref: schedule.RpaSchedule,
       q_hbm_ref: jax.Ref,
@@ -442,14 +448,17 @@ def rpa_kernel(
       attention_sink_ref: jax.Ref | None,
       prefetch_sem: jax.Ref,
       page_bitmask_hbm_ref: jax.Ref | None,
+      page_indices_hbm_ref: jax.Ref,
+      page_prefetch_sem: jax.Ref,
       # Outputs.
       o_hbm_ref: jax.Ref,
       o_kv_cache_hbm_ref: jax.Ref | None,
       o_lse_hbm_ref: jax.Ref | None,
       o_schedule_smem_ref: schedule.RpaSchedule,
+      o_page_smem_ref: jax.Ref,
   ):
     # The aliased outputs are the same buffers as their inputs.
-    del o_kv_cache_hbm_ref, o_lse_hbm_ref, o_schedule_smem_ref
+    del o_kv_cache_hbm_ref, o_lse_hbm_ref, o_schedule_smem_ref, o_page_smem_ref
 
     q_alloc, kv_cache_alloc, o_alloc, lse_alloc = memory_ref.create_allocs(
         kv_cache_hbm_ref, q_hbm_ref, lse_hbm_ref, cfgs
@@ -476,8 +485,9 @@ def rpa_kernel(
         ),
         dma_sem=pltpu.SemaphoreType.DMA((1,)),
         scratches=vmem_ldst.SoftmaxScratch.scratch_shapes(cfgs),
+        page_sem_ref=pltpu.SemaphoreType.DMA((cfgs.page_buffer_slots,)),
     )
-    def _run(final_allocs, dma_sem, scratches):
+    def _run(final_allocs, dma_sem, scratches, page_sem_ref):
       (
           q_alloc,
           kv_cache_alloc,
@@ -508,7 +518,16 @@ def rpa_kernel(
           )
 
       def run_schedule_pipeline(schedule_ref, total_steps, *, is_first):
-        kv_refs = (kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref)
+        page_buf = paging.PageIndexBuffer(
+            hbm_ref=page_indices_hbm_ref,
+            smem_ref=page_smem_ref,
+            sem_ref=page_sem_ref,
+            schedule_ref=schedule_ref,
+            cfgs=cfgs,
+            prefetch_sem_ref=page_prefetch_sem,
+            prefetched=is_first,
+        )
+        kv_refs = (kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref, page_buf)
         kv_bound = kv_cache_alloc.bind(
             src_ref=kv_refs,
             dst_ref=kv_refs if update_kv else None,
@@ -569,6 +588,7 @@ def rpa_kernel(
             kv_bound,
             lse_bref=lse_bound,
             page_bitmask_bref=page_bitmask_bound,
+            page_buf=page_buf,
             is_interior_step=schedule_ref.step_is_interior,
             init_slot_fn=lambda slot: zero_input_slot(slot, is_first),
             post_init_fn=lambda: post_init(is_first),
@@ -610,18 +630,21 @@ def rpa_kernel(
   schedule_smem_out_shape = schedule.RpaSchedule.create_shape_dtype(
       cfgs
   ).scratch_shapes()
+  page_smem_out_shape = pltpu.SMEM((cfgs.page_buffer_size,), jnp.int32)
   out_shape = [
       q_hbm,
       kv_cache_hbm if update_kv else None,
       lse_hbm if return_lse else None,
       schedule_smem_out_shape,
+      page_smem_out_shape,
   ]
 
   schedule_leaves = len(jax.tree_util.tree_leaves(schedule_hbm))
   schedule_smem_leaves = len(jax.tree_util.tree_leaves(schedule_smem))
   assert schedule_smem_leaves == schedule_leaves
-  # Flat input order: SMEM schedule, HBM schedule, q, new_kv, kv_cache, lse.
-  q_idx = schedule_smem_leaves + schedule_leaves
+  # Flat input order: SMEM schedule, SMEM page buffer, HBM schedule, q, new_kv,
+  # kv_cache, lse.
+  q_idx = schedule_smem_leaves + 1 + schedule_leaves
   input_output_aliases = {q_idx: 0}
   next_out_idx = 1
   if update_kv:
@@ -630,15 +653,17 @@ def rpa_kernel(
   if return_lse:
     input_output_aliases[q_idx + 3] = next_out_idx
     next_out_idx += 1
-  # The SMEM schedule outputs follow the HBM outputs.
-  for j in range(schedule_smem_leaves):
+  # The SMEM schedule and page buffer outputs follow the HBM outputs.
+  for j in range(schedule_smem_leaves + 1):
     input_output_aliases[j] = next_out_idx + j
 
-  o_out, kv_out, lse_out, _ = pl.pallas_call(
+  assert page_indices_hbm.shape[0] == cfgs.padded_num_page_indices
+
+  o_out, kv_out, lse_out, _, _ = pl.pallas_call(
       ragged_paged_attention_pipeline,
       out_shape=out_shape,
       grid_spec=pltpu.PrefetchScalarGridSpec(
-          num_scalar_prefetch=1,
+          num_scalar_prefetch=2,
           in_specs=[
               # `actual_steps` is read from the SMEM schedule instead, so keep
               # it in HBM to avoid an SMEM copy at kernel entry.
@@ -657,6 +682,8 @@ def rpa_kernel(
               pl.BlockSpec(memory_space=pltpu.HBM)
               if has_page_bitmask
               else None,
+              pl.BlockSpec(memory_space=pltpu.HBM),  # page_indices
+              pl.BlockSpec(memory_space=pltpu.SEMAPHORE),  # page_prefetch_sem
           ],
           out_specs=[
               pl.BlockSpec(memory_space=pltpu.HBM),
@@ -666,6 +693,7 @@ def rpa_kernel(
                   lambda _: pl.BlockSpec(memory_space=pltpu.SMEM),
                   schedule_smem_out_shape,
               ),
+              pl.BlockSpec(memory_space=pltpu.SMEM),  # page buffer
           ],
       ),
       compiler_params=pltpu.CompilerParams(
@@ -680,6 +708,7 @@ def rpa_kernel(
       metadata=typing.cast(typing.Any, get_kernel_metadata(cfgs)),
   )(
       schedule_smem,
+      smem_prefetch.page_smem,
       schedule_hbm,
       q_hbm,
       new_kv_hbm,
@@ -690,5 +719,7 @@ def rpa_kernel(
       else attention_sink_hbm.astype(cfgs.layout.softmax_acc_dtype),
       smem_prefetch.sem,
       page_bitmask_hbm if has_page_bitmask else None,
+      page_indices_hbm,
+      smem_prefetch.page_sem,
   )
   return o_out, kv_out if update_kv else kv_cache_hbm, lse_out

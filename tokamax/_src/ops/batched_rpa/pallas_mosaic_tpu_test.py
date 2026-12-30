@@ -15,6 +15,7 @@
 """Tests for Batched RPA Pallas Mosaic TPU operator."""
 
 import os
+import re
 from unittest import mock
 
 _LIBTPU_FLAG = "--xla_tpu_use_dynamic_smem_negotiation=true"
@@ -161,6 +162,82 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
 
     self.assertEqual(pallas_out.shape, ref_out.shape)
     chex.assert_trees_all_close(pallas_out, ref_out, atol=0.15, rtol=0.15)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="same_kv_lens", same_kv_lens=True, num_schedules=1),
+      dict(
+          testcase_name="different_kv_lens",
+          same_kv_lens=False,
+          num_schedules=2,
+      ),
+  )
+  def test_layers_with_different_page_tables_share_schedule(
+      self, same_kv_lens, num_schedules
+  ):
+    num_seqs, page_size, pages_per_seq = 4, 128, 2
+    num_q_heads, num_kv_heads, head_dim = 4, 2, 128
+    total_pages = num_seqs * pages_per_seq
+
+    def layer_inputs(seed):
+      k1, k2, k3, k4 = jax.random.split(jax.random.key(seed), 4)
+      q_shape = (num_seqs, num_q_heads, head_dim)
+      kv_shape = (num_seqs, num_kv_heads, head_dim)
+      cache_shape = (total_pages, page_size, num_kv_heads, 2, head_dim)
+      return (
+          jax.random.normal(k1, q_shape, dtype=jnp.bfloat16),
+          jax.random.normal(k2, kv_shape, dtype=jnp.bfloat16),
+          jax.random.normal(k3, kv_shape, dtype=jnp.bfloat16),
+          jax.random.normal(k4, cache_shape, dtype=jnp.bfloat16),
+      )
+
+    def two_layers(layer0, layer1, kv_lens, page_indices, cu_q_lens, dist):
+      layers = (
+          (layer0, kv_lens, page_indices),
+          (
+              layer1,
+              kv_lens if same_kv_lens else kv_lens + 64,
+              page_indices[::-1],
+          ),
+      )
+      outs = []
+      for (q, k, v, kv_cache), lens, pages in layers:
+        # One decode stage per layer, as the QSA layer calls it.
+        out, *_ = wrapper.ragged_paged_attention(
+            q,
+            k,
+            v,
+            kv_cache,
+            lens,
+            pages,
+            cu_q_lens,
+            dist,
+            skip_kv_update=True,
+            decode_only=True,
+        )
+        outs.append(out)
+      return outs
+
+    hlo = (
+        jax.jit(two_layers)
+        .lower(
+            layer_inputs(0),
+            layer_inputs(1),
+            jnp.full((num_seqs,), page_size, jnp.int32),
+            jnp.arange(total_pages, dtype=jnp.int32),
+            jnp.arange(num_seqs + 1, dtype=jnp.int32),
+            jnp.full((3,), num_seqs, jnp.int32),
+        )
+        .compile()
+        .as_text()
+    )
+    assert hlo is not None
+
+    def num_calls(name):
+      return len(re.findall(rf"%{name}[\w.]* = ", hlo))
+
+    self.assertEqual(num_calls("rpa_metadata_schedule"), num_schedules)
+    # Each attention kernel consumes its own prefetch.
+    self.assertEqual(num_calls("rpa_smem_prefetch_start"), 2)
 
   def test_uncached_run_uses_tuning_select_block_sizes(self):
     seq_lens = [256, 256, 256]
