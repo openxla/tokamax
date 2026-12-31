@@ -15,6 +15,7 @@
 
 import contextlib
 import contextvars
+from functools import partial  # pylint: disable=g-importing-member
 import math
 from unittest import mock
 
@@ -30,6 +31,9 @@ from tokamax._src import quantization
 from tokamax._src.ops.ragged_dot import base
 from tokamax._src.ops.ragged_dot import pallas_mosaic_gpu
 from tokamax._src.ops.ragged_dot import pallas_mosaic_gpu_common as common
+from tokamax._src.ops.ragged_dot import pallas_mosaic_gpu_kernel_sm100 as sm100
+from tokamax._src.ops.ragged_dot import pallas_mosaic_gpu_kernel_sm80 as sm80
+from tokamax._src.ops.ragged_dot import pallas_mosaic_gpu_kernel_sm90 as sm90
 from tokamax._src.ops.ragged_dot import test_base
 
 
@@ -138,11 +142,6 @@ class PallasMosaicGpuRaggedDotTest(test_base.RaggedDotTestBase):
   def setUp(self):
     if jax.default_backend() == "tpu":
       self.skipTest("Not supported on TPUs.")
-    device_kind = jax.devices()[0].device_kind.lower()
-    if "a100" in device_kind:
-      test_name = self._testMethodName
-      if "vjp" in test_name:
-        self.skipTest("No contracting dim kernel for A100 (drhs gradient).")
     super().setUp()
 
   def test_get_autotuning_configs(self):
@@ -461,6 +460,182 @@ class PallasMosaicGpuRaggedDotTest(test_base.RaggedDotTestBase):
           pgs_with_blocks,
       )
       self.assertEqual(out_shape.shape, (m, n))
+
+
+def _ref_kernel(lhs, rhs, group_sizes, out_dtype, config, activation=None, **_):
+  del config  # Unused.
+  common.check_bf16xbf16_or_f16xf16(lhs, rhs)
+  out = jax.lax.ragged_dot(
+      lhs, rhs, group_sizes, preferred_element_type=jnp.float32
+  )
+  if activation is not None:
+    out = activation(out)
+  # The kernels do not write the rows that are in no group.
+  assigned = jnp.arange(out.shape[0]) < group_sizes.sum()
+  return jnp.where(assigned[:, None], out, jnp.nan).astype(out_dtype)
+
+
+def _ref_contracting_kernel(
+    lhs, rhs, group_sizes, out_dtype, config, activation=None
+):
+  del config, activation  # Unused.
+  common.check_bf16xbf16_or_f16xf16(lhs, rhs)
+  return jax.lax.ragged_dot_general(
+      lhs,
+      rhs,
+      group_sizes,
+      base.RAGGED_CONTRACTING_DOT_DIM_NUMS,
+      preferred_element_type=jnp.float32,
+  ).astype(out_dtype)
+
+
+class PallasMosaicGpuRaggedDotVjpDispatchTest(parameterized.TestCase):
+  """Checks the VJP kernel choice per GPU generation, with kernels faked."""
+
+  def setUp(self):
+    if jax.default_backend() == "tpu":
+      self.skipTest("Not supported on TPUs.")
+    super().setUp()
+
+  def _patch(self, *args, **kwargs):
+    return self.enter_context(mock.patch.object(*args, **kwargs))
+
+  def _fake_device(self, device):
+    for d in ("sm80", "sm90", "sm100"):
+      self._patch(gpu_utils, f"is_{d}", return_value=d == device)
+    self._patch(sm80, "ragged_dot_kernel", side_effect=_ref_kernel)
+    self._patch(sm90, "ragged_dot_kernel", side_effect=_ref_kernel)
+    self._patch(
+        sm100,
+        "ragged_dot_gpu_non_quant_blackwell_kernel",
+        side_effect=_ref_kernel,
+    )
+
+  def _test_vjp_dispatch(
+      self, device, argnums, dtype, atol, rtol, activation=None, **kwargs
+  ):
+    num_groups, m, k, n = 4, 512, 256, 128
+    # Groups span blocks, one is empty and the last 6 rows are in no group.
+    group_sizes = jnp.array([200, 0, 256, 50], jnp.int32)
+    count = int(group_sizes.sum())
+    keys = jax.random.split(jax.random.key(0), 3)
+    lhs = jax.random.normal(keys[0], (m, k), dtype)
+    rhs = jax.random.normal(keys[1], (num_groups, k, n), dtype)
+    # Most of these values are not representable in bf16 or f16.
+    dout = jax.random.normal(keys[2], (count, n), jnp.float32)
+
+    self._fake_device(device)
+    sm90_drhs = self._patch(
+        sm90,
+        "ragged_contracting_dim_dot_kernel",
+        side_effect=_ref_contracting_kernel,
+    )
+    jax_drhs = self._patch(
+        common,
+        "ragged_contracting_dim_dot",
+        side_effect=common.ragged_contracting_dim_dot,
+    )
+    op = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(bypass_device_check=True)
+
+    def loss(dot_fn, dout, lhs, rhs, **kwargs):
+      out = dot_fn(
+          lhs, rhs, group_sizes=group_sizes, activation=activation, **kwargs
+      )
+      return jnp.sum(out[:count].astype(jnp.float32) * dout)
+
+    actual = jax.grad(partial(loss, op, dout, **kwargs), argnums=argnums)(
+        lhs, rhs
+    )
+    # All cases compute in bf16 or f16 and accumulate in f32.
+    dot_dtype = jnp.float16 if dtype == jnp.float16 else jnp.bfloat16
+    lhs, rhs, dout = (
+        x.astype(dot_dtype).astype(jnp.float32) for x in (lhs, rhs, dout)
+    )
+    out_dtype = kwargs.get("preferred_element_type") or dtype
+
+    def ref(lhs, rhs, group_sizes, activation=None):
+      # The op applies the activation to its rounded output.
+      out = test_base.ref(lhs, rhs, group_sizes).astype(out_dtype)
+      return out if activation is None else activation(out)
+
+    expected = jax.grad(partial(loss, ref, dout), argnums=argnums)(lhs, rhs)
+
+    # Only the rows that are in a group have a defined `dlhs`.
+    slices = (slice(count), slice(None))
+    actual = [x[slices[i]] for i, x in zip(argnums, actual, strict=True)]
+    expected = [x[slices[i]] for i, x in zip(argnums, expected, strict=True)]
+    # As `base.vjp` asks: `dlhs` in the type of lhs, `drhs` in the output type.
+    grad_dtypes = [(dtype, out_dtype)[i] for i in argnums]
+    self.assertEqual([x.dtype for x in actual], grad_dtypes)
+    chex.assert_trees_all_close(actual, expected, atol=atol, rtol=rtol)
+
+    # `base.vjp` traces both `dlhs` and `drhs`, whichever gradient is taken.
+    self.assertEqual(sm90_drhs.called, device == "sm90")
+    self.assertEqual(jax_drhs.called, device != "sm90")
+
+  @parameterized.product(
+      device=("sm80", "sm90", "sm100"), argnums=((0,), (1,), (0, 1))
+  )
+  def test_vjp_dispatch(self, device, argnums):
+    self._test_vjp_dispatch(
+        device, argnums, jnp.bfloat16, atol=0.02, rtol=0.005
+    )
+
+  # SM100 supports this precision for bf16 operands and output only. The bf16
+  # rows with f32 output are what `test_vjp` runs on A100.
+  @parameterized.parameters(
+      ("sm80", jnp.float32, jnp.float32, 1e-4, 1e-5),
+      ("sm90", jnp.float32, jnp.float32, 1e-4, 1e-5),
+      ("sm80", jnp.bfloat16, jnp.float32, 0.02, 0.005),
+      ("sm90", jnp.bfloat16, jnp.float32, 0.02, 0.005),
+      ("sm100", jnp.bfloat16, jnp.bfloat16, 0.02, 0.005),
+  )
+  def test_vjp_dispatch_bf16_bf16_f32(
+      self, device, dtype, out_dtype, atol, rtol
+  ):
+    self._test_vjp_dispatch(
+        device,
+        (0, 1),
+        dtype,
+        atol,
+        rtol,
+        precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32,
+        preferred_element_type=out_dtype,
+    )
+
+  # The rows in no group are NaN after the forward kernel, so `tanh` makes their
+  # cotangent NaN too. It must not reach the rhs gradient.
+  @parameterized.product(
+      device=("sm80", "sm90", "sm100"),
+      precision=(None, jax.lax.DotAlgorithmPreset.F16_F16_F32),
+      activation=(None, jnp.tanh),
+  )
+  def test_vjp_dispatch_f16(self, device, precision, activation):
+    self._test_vjp_dispatch(
+        device,
+        (0, 1),
+        jnp.float16,
+        atol=0.02,
+        rtol=0.005,
+        activation=activation,
+        precision=precision,
+    )
+
+  @parameterized.product(device=("sm80", "sm100"), k=(128, 256))
+  def test_vjp_trans_rhs_not_supported(self, device, k):
+    num_groups, m, n = 4, 512, 128
+    lhs = jnp.ones((m, k), jnp.bfloat16)
+    rhs = jnp.ones((num_groups, n, k), jnp.bfloat16)
+    self._fake_device(device)
+    op = partial(
+        pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(bypass_device_check=True),
+        group_sizes=jnp.array([128, 128, 128, 128], jnp.int32),
+        ragged_dot_dimension_numbers=base.TRANS_RHS_RAGGED_DOT_DIM_NUMS,
+    )
+    out, vjp_fn = jax.vjp(op, lhs, rhs)
+    self.assertEqual(out.shape, (m, n))
+    with self.assertRaisesRegex(NotImplementedError, "dimension_numbers"):
+      vjp_fn(out)
 
 
 if __name__ == "__main__":

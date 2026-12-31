@@ -337,6 +337,76 @@ def resolve_group_info(
   )
 
 
+def ragged_contracting_dim_dot(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    group_sizes: jax.Array,
+    *,
+    precision: base.CanonicalPrecision,
+    preferred_element_type: jnp.dtype | None,
+) -> jax.Array:
+  """Computes `out[g] = lhs[rows of g].T @ rhs[rows of g]` with a JAX loop.
+
+  For GPUs without a ragged contracting dim kernel. It loops over blocks of
+  rows, one group at a time, and accumulates each group in f32.
+  """
+  m, k = lhs.shape
+  n = rhs.shape[1]
+  num_groups = group_sizes.shape[0]
+  out_dtype = preferred_element_type or jnp.result_type(lhs, rhs)
+
+  # `zeros_like` keeps the `shard_map` axes of `rhs`, which `scan` needs.
+  acc = jnp.zeros_like(rhs, jnp.float32, (k, n))
+  out = jnp.zeros_like(rhs, out_dtype, (num_groups, k, n))
+  if m == 0 or num_groups == 0:
+    return out
+
+  # Mean group size: small blocks update `acc` more, large ones mask more rows.
+  # 128: for large `[k, n]`, a step of fewer rows is almost only `acc` updates.
+  # 4096: limits the memory for the masked copies of the rows.
+  # Neither limit was tuned on a GPU.
+  block_m = min(max(m // num_groups, 128), 4096, m)
+  # Blocks aligned to `block_m` cover each group, so this many tasks suffice.
+  tid_size = pl.cdiv(m, block_m) + num_groups - 1
+  info = GroupInfo.create_aligned(group_sizes, block_m, tid_size, block_m)
+
+  def body(carry, task):
+    acc, out = carry
+    group_id, new_group, block_start, actual_start, actual_end = task
+    # Clamp as `dynamic_slice` does, then mask rows by their actual index.
+    block_start = jnp.minimum(block_start, m - block_m)
+    rows = block_start + jnp.arange(block_m)
+    mask = ((rows >= actual_start) & (rows < actual_end))[:, None]
+    x = lax.dynamic_slice_in_dim(lhs, block_start, block_m)
+    y = lax.dynamic_slice_in_dim(rhs, block_start, block_m)
+    dot = lax.dot_general(
+        jnp.where(mask, x, 0),
+        jnp.where(mask, y, 0),
+        (((0,), (0,)), ((), ())),
+        precision=precision,
+        preferred_element_type=jnp.float32,
+    )
+    acc = jnp.where(new_group, 0, acc) + dot
+    # The last write of a group holds its full sum, so it is rounded once.
+    out = lax.dynamic_update_index_in_dim(
+        out, acc.astype(out_dtype), group_id, axis=0
+    )
+    return (acc, out), None
+
+  # Tasks are sorted by group. The unused ones at the end have no rows.
+  new_group = info.group_id != jnp.roll(info.group_id, 1)
+  tasks = (
+      info.group_id,
+      new_group,
+      info.block_start,
+      info.actual_start,
+      info.actual_end,
+  )
+  # Fixed length: `grad` rejects a dynamic trip count, which also slows `vmap`.
+  (_, out), _ = lax.scan(body, (acc, out), tasks)
+  return out
+
+
 _READ_ONLY_REF = (
     plgpu.RefType(write=False)
     if hasattr(plgpu.RefType, "write")
