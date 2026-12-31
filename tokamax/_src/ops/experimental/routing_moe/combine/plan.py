@@ -48,10 +48,64 @@ class OutputReducePlan:
   # bfloat16 or float32.
   acc_dtype: jax.typing.DTypeLike | None = None
   vmem_limit_bytes: int | None = None
+  # Keep raw weights (and optional topk_indices) in SMEM and build per-token
+  # records on the scalar core instead of running XLA prep and HBM streaming.
+  # Only supported for single-batch shapes (`num_tokens <= tokens_per_batch`).
+  smem_weights: bool | None = None
   # This field bounds the heuristic search and is omitted once resolved.
   # Fraction of the VMEM limit the scratch buffers may take. The rest is left
   # for what the compiler allocates on its own, such as vector register spills.
   vmem_usage_fraction: float | None = None
+
+
+def topk_weights_record_size(topk: int) -> int:
+  """Words per token record: `[k_lo, span, w[0..topk)]`."""
+  return 2 + topk
+
+
+def hbm_topk_weights_batch_words(
+    tokens_per_batch: int, topk: int, *, lanes: int
+) -> int:
+  """Words per HBM-streamed batch of `TokenWeights` records, lane-padded."""
+  words = tokens_per_batch * topk_weights_record_size(topk)
+  return pl.cdiv(words, lanes) * lanes
+
+
+def smem_bytes(
+    *,
+    num_tokens: int,
+    topk: int,
+    has_topk_indices: bool,
+    tokens_per_batch: int,
+    num_input_buffers: int,
+    smem_weights: bool,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> int:
+  """Bytes of SMEM the kernel allocates for weight inputs and scratch."""
+  lanes = tpu_info.num_lanes
+  sublanes = tpu_info.num_sublanes
+  if smem_weights:
+    # Mosaic tiles 2D `[T, K]` SMEM operands to `(tile_rows, lanes)` (using
+    # `sublanes` as a 4B upper bound on `tile_rows`) and rounds 1D SMEM buffers
+    # up to `lanes` (512 B per granule).
+    padded_2d = (
+        pl.cdiv(num_tokens, sublanes)
+        * sublanes
+        * pl.cdiv(topk, lanes)
+        * lanes
+    )
+    input_words = 2 * padded_2d + lanes if has_topk_indices else padded_2d
+    topk_weights_words = (
+        pl.cdiv(num_tokens * topk_weights_record_size(topk), lanes) * lanes
+    )
+  else:
+    input_words = 0
+    topk_weights_words = (num_input_buffers + 1) * hbm_topk_weights_batch_words(
+        tokens_per_batch, topk, lanes=lanes
+    )
+  num_rows_fetched_words = pl.cdiv(num_input_buffers, lanes) * lanes
+  # 4 bytes per 32-bit word.
+  return (input_words + topk_weights_words + num_rows_fetched_words) * 4
 
 
 def vmem_bytes_per_token(
@@ -198,6 +252,47 @@ def _resolve_batching(
   )
 
 
+def _resolve_smem_weights(
+    plan: OutputReducePlan,
+    *,
+    spec: spec_lib.OutputReduceSpec,
+    tokens_per_batch: int,
+    num_input_buffers: int,
+    tpu_info: extended_tpu_info.ExtendedTpuInfo,
+) -> bool:
+  """Resolves whether raw weights live in SMEM instead of HBM streaming."""
+  is_single_batch = spec.num_tokens <= tokens_per_batch
+  if plan.smem_weights is not None:
+    if plan.smem_weights and not is_single_batch:
+      raise ValueError(
+          "smem_weights=True requires a single batch"
+          f" (num_tokens={spec.num_tokens} <="
+          f" tokens_per_batch={tokens_per_batch})."
+      )
+    return plan.smem_weights
+  if not is_single_batch:
+    return False
+  # Building records on the scalar core skips XLA weight prep floor,
+  # but its cost grows with the number of picks.
+  # TODO: Empirical cap from TPUv7x sweeps. Revisit on other chips,
+  # or prepare weights in-kernel at every size and drop the cap.
+  max_smem_elements = 640
+  if spec.num_tokens * spec.topk > max_smem_elements:
+    return False
+  return (
+      smem_bytes(
+          num_tokens=spec.num_tokens,
+          topk=spec.topk,
+          has_topk_indices=spec.has_topk_indices,
+          tokens_per_batch=tokens_per_batch,
+          num_input_buffers=num_input_buffers,
+          smem_weights=True,
+          tpu_info=tpu_info,
+      )
+      <= tpu_info.smem_budget_bytes
+  )
+
+
 @dataclass_util.resolves_from(
     OutputReducePlan,
     dropped=("vmem_usage_fraction",),
@@ -210,6 +305,7 @@ class ResolvedOutputReducePlan:
   num_input_buffers: int
   acc_dtype: jnp.dtype
   vmem_limit_bytes: int
+  smem_weights: bool
 
   @classmethod
   def create(
@@ -249,9 +345,17 @@ class ResolvedOutputReducePlan:
         vmem_limit_bytes=int(vmem_usage_fraction * vmem_limit_bytes),
         tpu_info=tpu_info,
     )
+    smem_weights = _resolve_smem_weights(
+        plan,
+        spec=spec,
+        tokens_per_batch=tokens_per_batch,
+        num_input_buffers=num_input_buffers,
+        tpu_info=tpu_info,
+    )
     return cls(
         tokens_per_batch=tokens_per_batch,
         num_input_buffers=num_input_buffers,
         acc_dtype=acc_dtype,
         vmem_limit_bytes=vmem_limit_bytes,
+        smem_weights=smem_weights,
     )

@@ -45,12 +45,17 @@ class OutputReduceUnitTest(parameterized.TestCase):
       out_dtype: jax.typing.DTypeLike,
       *,
       in_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+      weight_dtype: jax.typing.DTypeLike | None = None,
       plan: plan_lib.OutputReducePlan | None = None,
   ) -> None:
     helper_util.check_reference_hbm(case_spec)
     case = combine_test_lib.ReduceCase.make_case(
         case_spec, in_dtype=in_dtype, seed=42
     )
+    if weight_dtype is not None:
+      case = dataclasses.replace(
+          case, topk_weights=case.topk_weights.astype(weight_dtype)
+      )
     if case_spec.sharding.ep == 1:
       actual = kernel.output_reduce_unpack(
           case.rows_compact,
@@ -169,17 +174,23 @@ class OutputReduceUnitTest(parameterized.TestCase):
     case_spec = helper_cases.Case("large", shape, num_tokens)
     self._assert_matches_reference(case_spec, jnp.bfloat16)
 
-  @parameterized.parameters(jnp.bfloat16, jnp.float8_e4m3fn)
-  def test_ragged_sum(self, in_dtype: jax.typing.DTypeLike):
+  @parameterized.product(
+      in_dtype=[jnp.bfloat16, jnp.float8_e4m3fn],
+      smem_weights=[False, True],
+  )
+  def test_ragged_sum(
+      self, in_dtype: jax.typing.DTypeLike, smem_weights: bool
+  ):
     """Each shard reduces only its picks, so the shard outputs sum to all."""
     in_dtype = jnp.dtype(in_dtype)
     ep_size = 8
+    num_tokens = 64 if smem_weights else 256
     shape = helper_shapes.MoEShape("ep", 512, 10, 128, 1024)
     case = combine_test_lib.ReduceCase.make_case(
         helper_cases.Case(
             "ep",
             shape,
-            num_tokens=256,
+            num_tokens=num_tokens,
             sharding=helper_cases.MoESharding(ep=ep_size),
         ),
         in_dtype=in_dtype,
@@ -188,7 +199,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
     local = case.num_local_experts
 
     clean = case.rows_clean_compact
-    shard_sum = jnp.zeros((256, shape.hidden_size), dtype=jnp.float32)
+    shard_sum = jnp.zeros((num_tokens, shape.hidden_size), dtype=jnp.float32)
     for shard in range(ep_size):
       w_shard = helper_reference.local_pick_weights(
           case.topk_weights, case.topk_indices, shard * local, local
@@ -203,6 +214,7 @@ class OutputReduceUnitTest(parameterized.TestCase):
           shard * local,
           local,
           out_dtype=jnp.float32,
+          plan=plan_lib.OutputReducePlan(smem_weights=smem_weights),
       )
       self.assertFalse(bool(jnp.isnan(out_shard).any()))
       shard_sum = shard_sum + out_shard
@@ -305,10 +317,78 @@ class OutputReduceUnitTest(parameterized.TestCase):
     )
     helper_assert.assert_bit_exact(actual, expected)
 
-  @parameterized.parameters(jnp.bfloat16, jnp.float8_e4m3fn)
-  def test_all_zero_weights(self, in_dtype: jax.typing.DTypeLike):
-    """Zero weights produce zeros without reading the (NaN) rows."""
-    num_tokens, top_k, hidden_size = 256, 10, 2048
+  @parameterized.product(
+      num_tokens=[1, 2, 16, 17, 64, 128],
+      top_k=[1, 10],
+      ep_size=[1, 8],
+      in_dtype=[jnp.bfloat16, jnp.float8_e4m3fn],
+      weight_dtype=[jnp.bfloat16, jnp.float32, jnp.float16],
+  )
+  def test_smem_weights_matches_reference(
+      self,
+      num_tokens: int,
+      top_k: int,
+      ep_size: int,
+      in_dtype: jax.typing.DTypeLike,
+      weight_dtype: jax.typing.DTypeLike,
+  ):
+    shape = dataclasses.replace(helper_shapes.BASIC, top_k=top_k)
+    case_spec = helper_cases.Case(
+        "smem_weights", shape, num_tokens, helper_cases.MoESharding(ep=ep_size)
+    )
+    self._assert_matches_reference(
+        case_spec,
+        jnp.bfloat16,
+        in_dtype=in_dtype,
+        weight_dtype=weight_dtype,
+        plan=plan_lib.OutputReducePlan(smem_weights=True),
+    )
+
+  @parameterized.product(
+      num_tokens=[16, 64],
+      top_k=[1, 10],
+      ep_size=[1, 8],
+      in_dtype=[jnp.bfloat16, jnp.float8_e4m3fn],
+      out_dtype=[jnp.bfloat16, jnp.float32],
+  )
+  def test_smem_weights_float32_acc_dtype_matches_reference(
+      self,
+      num_tokens: int,
+      top_k: int,
+      ep_size: int,
+      in_dtype: jax.typing.DTypeLike,
+      out_dtype: jax.typing.DTypeLike,
+  ):
+    shape = dataclasses.replace(helper_shapes.BASIC, top_k=top_k)
+    case_spec = helper_cases.Case(
+        "smem_weights_f32_acc",
+        shape,
+        num_tokens,
+        helper_cases.MoESharding(ep=ep_size),
+    )
+    self._assert_matches_reference(
+        case_spec,
+        out_dtype,
+        in_dtype=in_dtype,
+        plan=plan_lib.OutputReducePlan(
+            acc_dtype=jnp.float32, smem_weights=True
+        ),
+    )
+
+  @parameterized.product(
+      in_dtype=[jnp.bfloat16, jnp.float8_e4m3fn],
+      weight_dtype=[jnp.bfloat16, jnp.float32],
+      smem_weights=[True, False],
+  )
+  def test_all_zero_weights(
+      self,
+      in_dtype: jax.typing.DTypeLike,
+      weight_dtype: jax.typing.DTypeLike,
+      smem_weights: bool,
+  ):
+    """Zero weights (including -0.0) produce zeros without reading NaN rows."""
+    num_tokens = 128 if smem_weights else 256
+    top_k, hidden_size = 10, 2048
     in_dtype = jnp.dtype(in_dtype)
     in_format = None
     if in_dtype.itemsize == 1:
@@ -323,8 +403,13 @@ class OutputReduceUnitTest(parameterized.TestCase):
     rows_nan = combine_test_lib.poison_invalid_rows(
         rows_clean, jnp.zeros((num_tokens * top_k,), dtype=bool)
     )
-    w_zero = jnp.zeros((num_tokens, top_k), dtype=jnp.float32)
-    out = kernel.output_reduce_unpack(rows_nan, w_zero)
+    w_zero = jnp.zeros((num_tokens, top_k), dtype=weight_dtype)
+    w_zero = w_zero.at[0, 0].set(jnp.asarray(-0.0, dtype=weight_dtype))
+    out = kernel.output_reduce_unpack(
+        rows_nan,
+        w_zero,
+        plan=plan_lib.OutputReducePlan(smem_weights=smem_weights),
+    )
     helper_assert.assert_bit_exact(
         out, jnp.zeros((num_tokens, hidden_size), dtype=jnp.bfloat16)
     )

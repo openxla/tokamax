@@ -31,7 +31,11 @@ class OutputReduceSpec:
   # Shape `[num_tokens, topk]` of the top-k weights.
   num_tokens: int
   topk: int
+  weights_dtype: jnp.dtype
   out_dtype: jnp.dtype
+  # Number of local experts when `topk_indices` masks rows to a shard's range,
+  # or None when all picks are reduced densely.
+  num_local_experts: int | None
 
   def __post_init__(self) -> None:
     if self.rows.dtype not in (jnp.bfloat16, jnp.float8_e4m3fn):
@@ -52,6 +56,10 @@ class OutputReduceSpec:
           f"hidden_size ({self.rows.col_size}) must be a positive multiple of"
           " 128."
       )
+    if self.num_local_experts is not None and self.num_local_experts <= 0:
+      raise ValueError(
+          f"num_local_experts must be positive, got {self.num_local_experts}"
+      )
     quant = self.rows.quant
     if quant is not None and not isinstance(
         quant, tensor_spec.LaneStridedQuantSpec
@@ -59,6 +67,10 @@ class OutputReduceSpec:
       raise NotImplementedError(
           f"Only LaneStridedQuantSpec is supported. Got {quant}"
       )
+
+  @property
+  def has_topk_indices(self) -> bool:
+    return self.num_local_experts is not None
 
   @property
   def hidden_size(self) -> int:

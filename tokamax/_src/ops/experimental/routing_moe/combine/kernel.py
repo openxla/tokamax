@@ -31,6 +31,17 @@ from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
 
 
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class WeightsInputs[T]:
+  """Weight inputs to `_kernel`: packed HBM records or raw SMEM arrays."""
+
+  topk_weights_hbm: T | None = None
+  topk_weights_smem: T | None = None
+  topk_indices: T | None = None
+  group_offset: T | None = None
+
+
 @dataclasses.dataclass(frozen=True)
 class TokenWeights:
   """A token's `[k_lo, span, w[0], ..., w[topk - 1]]` record in SMEM.
@@ -119,8 +130,167 @@ def _reduce_token(
   return acc
 
 
-def _kernel(
+def _prepare_token_weights(
+    weights_in: WeightsInputs[hijax.TransformedRef],
+    topk_weights_smem: hijax.TransformedRef,
+    token: int,
+    group_start: jax.Array | None,
+    *,
+    cfg: config.Config,
+) -> None:
+  """Builds `token`'s `TokenWeights` record in SMEM on the scalar core."""
+  assert weights_in.topk_weights_smem is not None
+  pos = token * cfg.topk_weights_record_size
+  k_lo = jnp.int32(cfg.spec.topk)
+  k_hi = jnp.int32(-1)
+  abs_mask = jnp.uint32(0x7FFF if cfg.pack_acc_pairs else 0x7FFFFFFF)
+  for k in range(cfg.spec.topk):
+    w_acc = weights_in.topk_weights_smem[token, k].astype(cfg.plan.acc_dtype)
+    if cfg.pack_acc_pairs:
+      w_bits = lax.bitcast_convert_type(w_acc, jnp.uint16).astype(jnp.uint32)
+    else:
+      w_bits = lax.bitcast_convert_type(w_acc, jnp.uint32)
+    valid = (w_bits & abs_mask) != jnp.uint32(0)
+    if weights_in.topk_indices is not None:
+      assert group_start is not None
+      idx = weights_in.topk_indices[token, k]
+      local = (idx - group_start).astype(jnp.uint32) < jnp.uint32(
+          cfg.spec.num_local_experts
+      )
+      valid = jnp.logical_and(local, valid)
+    k_lo = jnp.minimum(
+        k_lo, jnp.where(valid, jnp.int32(k), jnp.int32(cfg.spec.topk))
+    )
+    k_hi = jnp.where(valid, jnp.int32(k), k_hi)
+    w_masked = jnp.where(valid, w_bits, jnp.uint32(0))
+    if cfg.pack_acc_pairs:
+      w_word = (w_masked << jnp.uint32(16)) | w_masked
+    else:
+      w_word = w_masked
+    topk_weights_smem[pos + 2 + k] = w_word.astype(jnp.int32)
+  span = jnp.maximum(k_hi - k_lo + 1, jnp.int32(0))
+  topk_weights_smem[pos] = jnp.where(span > 0, k_lo, jnp.int32(0))
+  topk_weights_smem[pos + 1] = span
+
+
+def _fetch_topk_weights(
     topk_weights_hbm: hijax.TransformedRef,
+    topk_weights_smem: hijax.TransformedRef,
+    topk_weights_sems: hijax.TransformedRef,
+    batch: jax.Array | int,
+    weights_slot: jax.Array | int,
+    *,
+    cfg: config.Config,
+) -> None:
+  """Copy batch's top-k weights from HBM into SMEM ring slot `weights_slot`."""
+  pltpu.make_async_copy(
+      topk_weights_hbm.at[
+          pl.ds(batch * cfg.topk_weights_size, cfg.topk_weights_size)
+      ],
+      topk_weights_smem.at[
+          pl.ds(weights_slot * cfg.topk_weights_size, cfg.topk_weights_size)
+      ],
+      topk_weights_sems.at[weights_slot],
+  ).start()
+
+
+def _wait_topk_weights(
+    topk_weights_smem: hijax.TransformedRef,
+    topk_weights_sems: hijax.TransformedRef,
+    weights_slot: jax.Array | int,
+    *,
+    cfg: config.Config,
+) -> None:
+  """Wait for the top-k weights DMA into SMEM ring slot `weights_slot`."""
+  copied = topk_weights_smem.at[
+      pl.ds(weights_slot * cfg.topk_weights_size, cfg.topk_weights_size)
+  ]
+  pltpu.make_async_copy(
+      copied, copied, topk_weights_sems.at[weights_slot]
+  ).wait()
+
+
+def _fetch_token_rows(
+    rows: hijax.TransformedRef,
+    input_buffer: hijax.TransformedRef,
+    topk_weights_smem: hijax.TransformedRef,
+    input_sems: hijax.TransformedRef,
+    batch: jax.Array | int,
+    weights_slot: jax.Array | int,
+    input_slot: jax.Array | int,
+    token: int,
+    *,
+    cfg: config.Config,
+) -> jax.Array:
+  """Copy a token's active picks [k_lo, k_lo + span) into an input buffer."""
+  pos = (
+      weights_slot * cfg.topk_weights_size
+      + token * cfg.topk_weights_record_size
+  )
+  token_weights = TokenWeights(topk_weights_smem, pos)
+  k_lo, span = token_weights.k_lo, token_weights.span
+  pltpu.make_async_copy(
+      rows.at[batch * cfg.plan.tokens_per_batch + token, pl.ds(k_lo, span)],
+      input_buffer.at[input_slot, token, pl.ds(k_lo, span)],
+      input_sems.at[input_slot],
+  ).start()
+  return span
+
+
+def _run_prologue(
+    weights_in: WeightsInputs[hijax.TransformedRef],
+    rows: hijax.TransformedRef,
+    input_buffer: hijax.TransformedRef,
+    topk_weights_smem: hijax.TransformedRef,
+    num_rows_fetched_smem: hijax.TransformedRef,
+    input_sems: hijax.TransformedRef,
+    topk_weights_sems: hijax.TransformedRef | None,
+    *,
+    cfg: config.Config,
+) -> None:
+  """Builds SMEM records for batch 0, or prefetches HBM weights and rows."""
+  if cfg.plan.smem_weights:
+    assert cfg.num_batches == 1
+    group_start = (
+        weights_in.group_offset[0]
+        if weights_in.group_offset is not None
+        else None
+    )
+    num_rows_fetched = jnp.int32(0)
+    for token in range(cfg.spec.num_tokens):
+      _prepare_token_weights(
+          weights_in, topk_weights_smem, token, group_start, cfg=cfg
+      )
+      num_rows_fetched += _fetch_token_rows(
+          rows, input_buffer, topk_weights_smem, input_sems, 0, 0, 0, token,
+          cfg=cfg,
+      )
+    num_rows_fetched_smem[0] = num_rows_fetched
+  else:
+    assert weights_in.topk_weights_hbm is not None
+    assert topk_weights_sems is not None
+    for b in range(cfg.plan.num_input_buffers):
+      _fetch_topk_weights(
+          weights_in.topk_weights_hbm,
+          topk_weights_smem,
+          topk_weights_sems,
+          b,
+          b,
+          cfg=cfg,
+      )
+    for b in range(cfg.plan.num_input_buffers - 1):
+      _wait_topk_weights(topk_weights_smem, topk_weights_sems, b, cfg=cfg)
+      num_rows_fetched = jnp.int32(0)
+      for token in range(cfg.plan.tokens_per_batch):
+        num_rows_fetched += _fetch_token_rows(
+            rows, input_buffer, topk_weights_smem, input_sems, b, b, b, token,
+            cfg=cfg,
+        )
+      num_rows_fetched_smem[b] = num_rows_fetched
+
+
+def _kernel(
+    weights_in: WeightsInputs[hijax.TransformedRef],
     rows_hbm: hijax.TransformedRef,
     out_hbm: hijax.TransformedRef,  # HBM in / out
     input_buffer: hijax.TransformedRef,
@@ -130,7 +300,7 @@ def _kernel(
     num_rows_fetched_smem: hijax.TransformedRef,
     input_sems: hijax.TransformedRef,  # scratch
     out_sems: hijax.TransformedRef,
-    topk_weights_sems: hijax.TransformedRef,
+    topk_weights_sems: hijax.TransformedRef | None = None,
     *,
     cfg: config.Config,
 ) -> None:
@@ -145,67 +315,28 @@ def _kernel(
   input_buffer_flat = input_buffer.reshape(
       cfg.plan.num_input_buffers, -1, cfg.spec.chunks, cfg.in_packing, cfg.lanes
   )
+  num_tokens_in_batch = (
+      cfg.spec.num_tokens
+      if cfg.plan.smem_weights
+      else cfg.plan.tokens_per_batch
+  )
 
-  def fetch_topk_weights(
-      batch: jax.Array | int, weights_slot: jax.Array | int
-  ) -> None:
-    """Copy batch's top-k weights from HBM into SMEM ring slot weights_slot."""
-    pltpu.make_async_copy(
-        topk_weights_hbm.at[
-            pl.ds(batch * cfg.topk_weights_size, cfg.topk_weights_size)
-        ],
-        topk_weights_smem.at[
-            pl.ds(weights_slot * cfg.topk_weights_size, cfg.topk_weights_size)
-        ],
-        topk_weights_sems.at[weights_slot],
-    ).start()
-
-  def wait_topk_weights(weights_slot: jax.Array | int) -> None:
-    """Wait for the top-k weights DMA into SMEM ring slot `weights_slot`."""
-    copied = topk_weights_smem.at[
-        pl.ds(weights_slot * cfg.topk_weights_size, cfg.topk_weights_size)
-    ]
-    pltpu.make_async_copy(
-        copied, copied, topk_weights_sems.at[weights_slot]
-    ).wait()
-
-  def token_weights_at(
-      weights_slot: jax.Array | int, token: int
-  ) -> TokenWeights:
-    """The record of `token` (index within its batch) in ring slot."""
-    pos = weights_slot * cfg.topk_weights_size
-    pos += token * cfg.topk_weights_record_size
-    return TokenWeights(topk_weights_smem, pos)
-
-  def fetch_token_rows(
-      batch: jax.Array | int,
-      weights_slot: jax.Array | int,
-      input_slot: jax.Array | int,
-      token: int,
-  ) -> jax.Array:
-    """Copy a token's active picks [k_lo, k_lo + span) into an input buffer."""
-    token_weights = token_weights_at(weights_slot, token)
-    k_lo, span = token_weights.k_lo, token_weights.span
-    pltpu.make_async_copy(
-        rows.at[batch * cfg.plan.tokens_per_batch + token, pl.ds(k_lo, span)],
-        input_buffer.at[input_slot, token, pl.ds(k_lo, span)],
-        input_sems.at[input_slot],
-    ).start()
-    return span
-
-  # Prologue: Prefetch top-k weights for the first `num_input_buffers`
-  # batches and rows for the first `num_input_buffers - 1` batches.
-  for b in range(cfg.plan.num_input_buffers):
-    fetch_topk_weights(b, b)
-  for b in range(cfg.plan.num_input_buffers - 1):
-    wait_topk_weights(b)
-    num_rows_fetched = 0
-    for token in range(cfg.plan.tokens_per_batch):
-      num_rows_fetched += fetch_token_rows(b, b, b, token)
-    num_rows_fetched_smem[b] = num_rows_fetched
+  # Prologue: Build single-batch SMEM records (or prefetch HBM weights) and
+  # start initial row DMAs.
+  _run_prologue(
+      weights_in,
+      rows,
+      input_buffer,
+      topk_weights_smem,
+      num_rows_fetched_smem,
+      input_sems,
+      topk_weights_sems,
+      cfg=cfg,
+  )
 
   @pl.loop(0, cfg.num_batches)
-  def _(batch: jax.Array) -> None:
+  @jax.named_scope("reduce_batch")
+  def reduce_batch(batch: jax.Array) -> None:
     # Step 1: Compute the VMEM buffer and SMEM ring slots of the current batch,
     # the batch whose rows are fetched this iteration, and the batch whose
     # top-k weights are prefetched this iteration.
@@ -225,30 +356,45 @@ def _kernel(
         prefetch_batch.astype(jnp.uint32), num_weights_buffers_u32
     )
 
-    # Step 2: Wait for the current batch's row DMAs, the fetch batch's top-k
-    # weights DMA, and the output DMA that last used this buffer; then start
-    # the top-k weights prefetch for batch + num_input_buffers.
-    wait_topk_weights(fetch_weights_slot)
+    # Step 2: Wait for the current batch's row DMAs (and in HBM mode, the fetch
+    # batch's top-k weights DMA and previous output DMA; then prefetch weights
+    # for batch + num_input_buffers).
+    if not cfg.plan.smem_weights:
+      assert weights_in.topk_weights_hbm is not None
+      assert topk_weights_sems is not None
+      topk_weights_hbm = weights_in.topk_weights_hbm
+      _wait_topk_weights(
+          topk_weights_smem, topk_weights_sems, fetch_weights_slot, cfg=cfg
+      )
 
-    @pl.when(batch + 1 < cfg.num_batches)
-    def _():
-      fetch_topk_weights(prefetch_batch, prefetch_weights_slot)
+      @pl.when(batch + 1 < cfg.num_batches)
+      @jax.named_scope("prefetch_topk_weights")
+      def _():
+        _fetch_topk_weights(
+            topk_weights_hbm,
+            topk_weights_smem,
+            topk_weights_sems,
+            prefetch_batch,
+            prefetch_weights_slot,
+            cfg=cfg,
+        )
+
+      out_wait_rows = jnp.where(
+          batch >= cfg.plan.num_input_buffers, cfg.plan.tokens_per_batch, 0
+      )
+      pltpu.make_async_copy(
+          out_buffer.at[input_slot, pl.ds(0, out_wait_rows)],
+          out_buffer.at[input_slot, pl.ds(0, out_wait_rows)],
+          out_sems.at[input_slot],
+      ).wait()
 
     fetched = input_buffer_flat.at[
         input_slot, pl.ds(0, num_rows_fetched_smem[input_slot])
     ]
     pltpu.make_async_copy(fetched, fetched, input_sems.at[input_slot]).wait()
-    out_wait_rows = jnp.where(
-        batch >= cfg.plan.num_input_buffers, cfg.plan.tokens_per_batch, 0
-    )
-    pltpu.make_async_copy(
-        out_buffer.at[input_slot, pl.ds(0, out_wait_rows)],
-        out_buffer.at[input_slot, pl.ds(0, out_wait_rows)],
-        out_sems.at[input_slot],
-    ).wait()
 
-    # Step 3: Reduce top-k picks for token pairs while issuing the fetch
-    # batch's row DMAs, and pack transposed token pairs into relayout_buffer.
+    # Step 3: Reduce top-k picks for each token (while issuing the fetch
+    # batch's row DMAs in HBM mode) and store into relayout_buffer.
     input_rows = input_buffer.at[input_slot].reshape(
         cfg.plan.tokens_per_batch,
         cfg.spec.topk,
@@ -257,20 +403,34 @@ def _kernel(
         cfg.lanes,
     )
     out_rows = out_buffer.at[input_slot]
-    num_rows_fetched = 0
+    num_rows_fetched = jnp.int32(0)
     relayout_buffer_u32 = relayout_buffer.bitcast(jnp.uint32).reshape(
         cfg.plan.tokens_per_batch, -1, cfg.lanes
     )
-    for token in range(cfg.plan.tokens_per_batch):
+    for token in range(num_tokens_in_batch):
+      pos = (
+          weights_slot * cfg.topk_weights_size
+          + token * cfg.topk_weights_record_size
+      )
       acc = _reduce_token(
-          input_rows, token_weights_at(weights_slot, token), token, cfg=cfg
+          input_rows, TokenWeights(topk_weights_smem, pos), token, cfg=cfg
       )
-      num_rows_fetched += fetch_token_rows(
-          fetch_batch, fetch_weights_slot, fetch_input_slot, token
-      )
+      if not cfg.plan.smem_weights:
+        num_rows_fetched += _fetch_token_rows(
+            rows,
+            input_buffer,
+            topk_weights_smem,
+            input_sems,
+            fetch_batch,
+            fetch_weights_slot,
+            fetch_input_slot,
+            token,
+            cfg=cfg,
+        )
       acc_u32 = pltpu.bitcast(acc, jnp.uint32)
       relayout_buffer_u32[token, : acc_u32.shape[0]] = acc_u32
-    num_rows_fetched_smem[fetch_input_slot] = num_rows_fetched
+    if not cfg.plan.smem_weights:
+      num_rows_fetched_smem[fetch_input_slot] = num_rows_fetched
 
     # Step 4: Unpack transposed chunks from relayout_buffer into the output
     # VMEM buffer, one 128-lane output column block at a time.
@@ -303,57 +463,50 @@ def _kernel(
     ).wait()
 
 
-@jax.jit(static_argnames=("num_local_experts", "out_dtype", "plan"))
-def output_reduce_unpack(
-    rows: arg.ActivationWrapper[jax.Array],
+def _prepare_smem_weights(
     weights: jax.Array,
-    topk_indices: jax.Array | None = None,
-    group_offset: jax.Array | int | None = None,
-    num_local_experts: int | None = None,
+    topk_indices: jax.Array | None,
+    group_offset: jax.Array | int | None,
     *,
-    out_dtype: jax.typing.DTypeLike = jnp.bfloat16,
-    plan: plan_lib.OutputReducePlan | None = None,
-) -> jax.Array:
-  """Reduces top-k rows and unpacks from compact 4D to large 2D layout."""
-  if weights.ndim != 2:
-    raise ValueError(f"weights must be 2D [T, K], got {weights.shape}")
-  num_tokens, topk = weights.shape
-  spec = spec_lib.OutputReduceSpec(
-      rows=rows.spec,
-      num_tokens=num_tokens,
-      topk=topk,
-      out_dtype=jnp.dtype(out_dtype),
+    cfg: config.Config,
+) -> WeightsInputs[jax.Array]:
+  """Constrains raw weights and optional EP routing metadata to SMEM."""
+  weights_val = weights.astype(cfg.smem_weights_dtype)
+  weights_smem = pltpu.with_memory_space_constraint(weights_val, pltpu.SMEM)
+  if topk_indices is None:
+    return WeightsInputs(topk_weights_smem=weights_smem)
+  assert group_offset is not None
+  return WeightsInputs(
+      topk_weights_smem=weights_smem,
+      topk_indices=pltpu.with_memory_space_constraint(topk_indices, pltpu.SMEM),
+      group_offset=pltpu.with_memory_space_constraint(
+          jnp.reshape(jnp.asarray(group_offset, dtype=jnp.int32), (1,)),
+          pltpu.SMEM,
+      ),
   )
-  tpu_info = extended_tpu_info.get_extended_tpu_info()
-  resolved_plan = plan_lib.ResolvedOutputReducePlan.create(
-      plan, spec=spec, tpu_info=tpu_info
-  )
-  cfg = config.Config.create(spec=spec, plan=resolved_plan, tpu_info=tpu_info)
 
+
+def _prepare_hbm_weights(
+    weights: jax.Array,
+    topk_indices: jax.Array | None,
+    group_offset: jax.Array | int | None,
+    *,
+    cfg: config.Config,
+) -> WeightsInputs[jax.Array]:
+  """Packs per-token weight records for HBM -> SMEM streaming."""
   if topk_indices is not None:
-    if topk_indices.dtype != jnp.int32:
-      raise ValueError(
-          f"topk_indices.dtype must be int32. Got {topk_indices.dtype}"
-      )
-    if topk_indices.shape != weights.shape:
-      raise ValueError(
-          f"topk_indices.shape {topk_indices.shape} must match weights.shape"
-          f" {weights.shape}"
-      )
-    if group_offset is None or num_local_experts is None:
-      raise ValueError(
-          "group_offset and num_local_experts are required when"
-          " topk_indices is provided"
-      )
+    assert group_offset is not None and cfg.spec.num_local_experts is not None
     local = jnp.logical_and(
         topk_indices >= group_offset,
-        topk_indices < group_offset + num_local_experts,
+        topk_indices < group_offset + cfg.spec.num_local_experts,
     )
     weights = jnp.where(local, weights, 0)
 
   # Pad tokens to whole batches, plus the `num_input_buffers - 1` batches the
   # kernel's prologue fetches past the last one; zero weights copy nothing.
-  prologue_tokens = (cfg.plan.num_input_buffers - 1) * cfg.plan.tokens_per_batch
+  prologue_tokens = (
+      cfg.plan.num_input_buffers - 1
+  ) * cfg.plan.tokens_per_batch
   pad_tokens = cfg.pad_tokens + prologue_tokens
   w_padded = jnp.pad(weights, ((0, pad_tokens), (0, 0)))
 
@@ -386,9 +539,65 @@ def output_reduce_unpack(
       [k_lo[:, None], span[:, None], w_i32], axis=1
   ).reshape(num_weights_batches, -1)
   topk_weights = jnp.pad(topk_weights, ((0, 0), (0, cfg.topk_weights_pad)))
-  topk_weights = pltpu.with_memory_space_constraint(
-      topk_weights.reshape(-1), pltpu.HBM
+  return WeightsInputs(
+      topk_weights_hbm=pltpu.with_memory_space_constraint(
+          topk_weights.reshape(-1), pltpu.HBM
+      )
   )
+
+
+@jax.jit(static_argnames=("num_local_experts", "out_dtype", "plan"))
+def output_reduce_unpack(
+    rows: arg.ActivationWrapper[jax.Array],
+    weights: jax.Array,
+    topk_indices: jax.Array | None = None,
+    group_offset: jax.Array | int | None = None,
+    num_local_experts: int | None = None,
+    *,
+    out_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    plan: plan_lib.OutputReducePlan | None = None,
+) -> jax.Array:
+  """Reduces top-k rows and unpacks from compact 4D to large 2D layout."""
+  if weights.ndim != 2:
+    raise ValueError(f"weights must be 2D [T, K], got {weights.shape}")
+  if topk_indices is not None:
+    if topk_indices.dtype != jnp.int32:
+      raise ValueError(
+          f"topk_indices.dtype must be int32. Got {topk_indices.dtype}"
+      )
+    if topk_indices.shape != weights.shape:
+      raise ValueError(
+          f"topk_indices.shape {topk_indices.shape} must match weights.shape"
+          f" {weights.shape}"
+      )
+    if group_offset is None or num_local_experts is None:
+      raise ValueError(
+          "group_offset and num_local_experts are required when"
+          " topk_indices is provided"
+      )
+  num_tokens, topk = weights.shape
+  spec = spec_lib.OutputReduceSpec(
+      rows=rows.spec,
+      num_tokens=num_tokens,
+      topk=topk,
+      weights_dtype=jnp.dtype(weights.dtype),
+      out_dtype=jnp.dtype(out_dtype),
+      num_local_experts=num_local_experts if topk_indices is not None else None,
+  )
+  tpu_info = extended_tpu_info.get_extended_tpu_info()
+  resolved_plan = plan_lib.ResolvedOutputReducePlan.create(
+      plan, spec=spec, tpu_info=tpu_info
+  )
+  cfg = config.Config.create(spec=spec, plan=resolved_plan, tpu_info=tpu_info)
+
+  if cfg.plan.smem_weights:
+    weights_in = _prepare_smem_weights(
+        weights, topk_indices, group_offset, cfg=cfg
+    )
+  else:
+    weights_in = _prepare_hbm_weights(
+        weights, topk_indices, group_offset, cfg=cfg
+    )
   out = pl.kernel(
       functools.partial(_kernel, cfg=cfg),
       out_type=jax.ShapeDtypeStruct(
@@ -403,5 +612,5 @@ def output_reduce_unpack(
       ),
       name=cfg.kernel_name,
       metadata=cfg.kernel_metadata,
-  )(topk_weights, rows.data)
+  )(weights_in, rows.data)
   return out[: cfg.spec.num_tokens]

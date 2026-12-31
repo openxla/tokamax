@@ -60,6 +60,13 @@ class Config:
     return self.acc_packing == 2
 
   @property
+  def smem_weights_dtype(self) -> jnp.dtype:
+    """Dtype kept in SMEM: native for bf16/f32, else `acc_dtype`."""
+    if self.spec.weights_dtype in (jnp.bfloat16.dtype, jnp.float32.dtype):
+      return self.spec.weights_dtype
+    return self.plan.acc_dtype
+
+  @property
   def num_quant_blocks(self) -> int:
     return self.spec.rows.num_scale_chunks
 
@@ -99,6 +106,11 @@ class Config:
     return cls(spec=spec, plan=plan, tpu_info=tpu_info)
 
   def __post_init__(self) -> None:
+    if self.plan.smem_weights and self.num_batches != 1:
+      raise ValueError(
+          "smem_weights=True requires a single batch"
+          f" (got num_batches={self.num_batches})."
+      )
     if self.smem_allocation > self.smem_threshold:
       raise ValueError(
           f"output_reduce SMEM allocation of {self.smem_allocation} bytes is"
@@ -136,14 +148,13 @@ class Config:
 
   @property
   def topk_weights_record_size(self) -> int:
-    # Words per token: [k_lo, span, w[topk]], see `kernel.TokenWeights`.
-    return 2 + self.spec.topk
+    return plan_lib.topk_weights_record_size(self.spec.topk)
 
   @property
   def topk_weights_size(self) -> int:
-    # Words per batch: `tokens_per_batch` records, padded to a lane multiple.
-    words = self.plan.tokens_per_batch * self.topk_weights_record_size
-    return pl.cdiv(words, self.lanes) * self.lanes
+    return plan_lib.hbm_topk_weights_batch_words(
+        self.plan.tokens_per_batch, self.spec.topk, lanes=self.lanes
+    )
 
   @property
   def topk_weights_pad(self) -> int:
@@ -153,14 +164,20 @@ class Config:
   @property
   def smem_threshold(self) -> int:
     # The ring buffer makes `smem_allocation` independent of `num_batches`, so
-    # this only trips for very large `topk`.
+    # this only trips for very large `topk` or explicit `smem_weights=True`.
     return self.tpu_info.smem_budget_bytes
 
   @property
   def smem_allocation(self) -> int:
-    topk_weights_words = self.num_topk_weights_buffers * self.topk_weights_size
-    num_rows_fetched_words = self.plan.num_input_buffers
-    return (topk_weights_words + num_rows_fetched_words) * 4
+    return plan_lib.smem_bytes(
+        num_tokens=self.spec.num_tokens,
+        topk=self.spec.topk,
+        has_topk_indices=self.spec.has_topk_indices,
+        tokens_per_batch=self.plan.tokens_per_batch,
+        num_input_buffers=self.plan.num_input_buffers,
+        smem_weights=self.plan.smem_weights,
+        tpu_info=self.tpu_info,
+    )
 
   @property
   def kernel_name(self) -> str:
@@ -184,7 +201,12 @@ class Config:
 
   def scratch_types(self) -> dict[str, pl.MemoryRef]:
     """Scratch buffers of `kernel._kernel`, keyed by its parameter names."""
-    return dict(
+    topk_weights_words = (
+        self.spec.num_tokens * self.topk_weights_record_size
+        if self.plan.smem_weights
+        else self.num_topk_weights_buffers * self.topk_weights_size
+    )
+    scratch: dict[str, pl.MemoryRef] = dict(
         input_buffer=pltpu.VMEM(
             (
                 self.plan.num_input_buffers,
@@ -213,16 +235,15 @@ class Config:
             ),
             self.plan.acc_dtype,
         ),
-        topk_weights_smem=pltpu.SMEM(
-            (self.num_topk_weights_buffers * self.topk_weights_size,),
-            jnp.int32,
-        ),
+        topk_weights_smem=pltpu.SMEM((topk_weights_words,), jnp.int32),
         num_rows_fetched_smem=pltpu.SMEM(
             (self.plan.num_input_buffers,), jnp.int32
         ),
         input_sems=pltpu.SemaphoreType.DMA((self.plan.num_input_buffers,)),
         out_sems=pltpu.SemaphoreType.DMA((self.plan.num_input_buffers,)),
-        topk_weights_sems=pltpu.SemaphoreType.DMA((
-            self.num_topk_weights_buffers,
-        )),
     )
+    if not self.plan.smem_weights:
+      scratch["topk_weights_sems"] = pltpu.SemaphoreType.DMA((
+          self.num_topk_weights_buffers,
+      ))
+    return scratch

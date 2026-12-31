@@ -84,6 +84,8 @@ def _resolve_config(
     num_tokens: int,
     topk: int,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
+    weights_dtype: jax.typing.DTypeLike = jnp.float32,
+    num_local_experts: int | None = None,
     plan: plan_lib.OutputReducePlan | None = None,
 ) -> config.Config:
   """Resolves the `Config` that `output_reduce_unpack` compiles for `plan`."""
@@ -91,7 +93,9 @@ def _resolve_config(
       rows=rows,
       num_tokens=num_tokens,
       topk=topk,
+      weights_dtype=jnp.dtype(weights_dtype),
       out_dtype=jnp.dtype(jnp.bfloat16),
+      num_local_experts=num_local_experts,
   )
   resolved_plan = plan_lib.ResolvedOutputReducePlan.create(
       plan, spec=reduce_spec, tpu_info=tpu_info
@@ -208,7 +212,7 @@ class OutputReduceAotTest(parameterized.TestCase):
     self.assertLessEqual(measured_bytes, cfg.plan.vmem_limit_bytes)
 
   @parameterized.product(
-      rows=[128],
+      rows=[16, 128],
       cols=[4096, 4224],
       topk=[10],
       act_format=[_BF16_FORMAT, _FP8_FORMAT],
@@ -262,11 +266,13 @@ class OutputReduceAotTest(parameterized.TestCase):
     self._compile_and_check_vmem(128, cols, 10, act_format, topology_name)
 
   @parameterized.product(
-      rows=[128],
+      rows=[2, 128],
       cols=[4096],
       topk=[10],
       num_local_experts=[64],
       act_format=[_BF16_FORMAT, _FP8_FORMAT],
+      weight_dtype=[jnp.bfloat16, jnp.float32],
+      smem_weights=[True, False],
       topology_name=["tpu7x=1x1x1", "tpu8t=1x1x1"],
   )
   def test_aot_ragged_cases(
@@ -276,11 +282,13 @@ class OutputReduceAotTest(parameterized.TestCase):
       topk: int,
       num_local_experts: int,
       act_format: out_format.ResolvedActivationFormat,
+      weight_dtype: jnp.dtype,
+      smem_weights: bool,
       topology_name: str,
   ):
     mesh = self._make_mesh(topology_name)
     data = _make_rows(rows, cols, topk, act_format)
-    weight = jax.ShapeDtypeStruct((rows, topk), jnp.float32)
+    weight = jax.ShapeDtypeStruct((rows, topk), weight_dtype)
     topk_indices = jax.ShapeDtypeStruct((rows, topk), jnp.int32)
     group_offset = jax.ShapeDtypeStruct((1,), jnp.int32)
 
@@ -289,8 +297,41 @@ class OutputReduceAotTest(parameterized.TestCase):
             called_with_shard_map,
             mesh=mesh,
             num_local_experts=num_local_experts,
+            plan=plan_lib.OutputReducePlan(smem_weights=smem_weights),
         )
     ).lower(data, weight, topk_indices, group_offset).compile()
+
+  @parameterized.product(
+      weight_dtype=[jnp.bfloat16, jnp.float32, jnp.float16],
+      topology_name=["tpu7x=1x1x1", "tpu8t=1x1x1"],
+  )
+  def test_aot_smem_weights_dtype_handling(
+      self,
+      weight_dtype: jnp.dtype,
+      topology_name: str,
+  ):
+    mesh = self._make_mesh(topology_name)
+    rows, cols, topk = 16, 4096, 10
+    data = _make_rows(rows, cols, topk, _BF16_FORMAT)
+    weight = jax.ShapeDtypeStruct((rows, topk), weight_dtype)
+
+    compiled = (
+        jax.jit(
+            functools.partial(
+                called_with_shard_map,
+                mesh=mesh,
+                plan=plan_lib.OutputReducePlan(smem_weights=True),
+            )
+        )
+        .lower(data, weight)
+        .compile()
+    )
+    helper_hlo.skip_unless_supported(self)
+    has_convert = any(
+        inst.opcode.name == "kConvert"
+        for inst, _ in helper_hlo.instructions(helper_hlo.hlo_modules(compiled))
+    )
+    self.assertEqual(has_convert, weight_dtype == jnp.float16)
 
   @parameterized.product(
       topology_name=["tpu7x=1x1x1", "tpu8t=1x1x1"],

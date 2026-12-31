@@ -41,7 +41,9 @@ def _spec(
     topk: int,
     *,
     weights_shape: tuple[int, int] | None = None,
+    weights_dtype: jax.typing.DTypeLike = jnp.float32,
     in_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    num_local_experts: int | None = None,
 ) -> spec_lib.OutputReduceSpec:
   """Returns the spec for unquantized compact rows, as made by routing_gmm."""
   rows = tensor_spec.ActivationSpec(
@@ -52,7 +54,9 @@ def _spec(
       rows=rows,
       num_tokens=weights_num_tokens,
       topk=weights_topk,
+      weights_dtype=jnp.dtype(weights_dtype),
       out_dtype=jnp.dtype(jnp.bfloat16),
+      num_local_experts=num_local_experts,
   )
 
 
@@ -61,9 +65,18 @@ def _create_config(
     hidden_size: int,
     topk: int,
     plan: plan_lib.OutputReducePlan | None = None,
+    *,
+    weights_dtype: jax.typing.DTypeLike = jnp.float32,
+    num_local_experts: int | None = None,
 ) -> config.Config:
   """Plans and builds the config of bf16 rows for a 64 MiB VMEM TPU."""
-  spec = _spec(num_tokens, hidden_size, topk)
+  spec = _spec(
+      num_tokens,
+      hidden_size,
+      topk,
+      weights_dtype=weights_dtype,
+      num_local_experts=num_local_experts,
+  )
   tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
       pltpu.ChipVersion.TPU_7X
   )
@@ -301,6 +314,126 @@ class ConfigBatchingTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "multiple of 128"):
       _create_config(num_tokens=16, hidden_size=192, topk=4)
 
+  def test_smem_weights_heuristic(self):
+    small = _create_config(2, 4096, 10, num_local_experts=64)
+    self.assertTrue(small.plan.smem_weights)
+    self.assertEqual(small.scratch_types()["topk_weights_smem"].shape, (24,))
+    self.assertNotIn("topk_weights_sems", small.scratch_types())
+
+    self.assertTrue(
+        _create_config(64, 4096, 10, num_local_experts=64).plan.smem_weights
+    )
+
+    large = _create_config(128, 4096, 10, num_local_experts=64)
+    self.assertFalse(large.plan.smem_weights)
+    self.assertIn("topk_weights_sems", large.scratch_types())
+
+    # Multi-batch shapes fall back to HBM even within the 640-pick cap.
+    self.assertFalse(_create_config(256, 4096, 1).plan.smem_weights)
+    self.assertFalse(_create_config(64, 32768, 10).plan.smem_weights)
+
+    # Single-batch within the 640-pick cap falls back to HBM when 2D 128-lane
+    # SMEM padding exceeds the SMEM budget.
+    self.assertFalse(
+        _create_config(
+            640,
+            4096,
+            1,
+            plan_lib.OutputReducePlan(tokens_per_batch=640),
+            num_local_experts=64,
+        ).plan.smem_weights
+    )
+
+  def test_explicit_smem_weights(self):
+    self.assertFalse(
+        _create_config(
+            2, 4096, 10, plan_lib.OutputReducePlan(smem_weights=False)
+        ).plan.smem_weights
+    )
+    self.assertTrue(
+        _create_config(
+            128,
+            4096,
+            10,
+            plan_lib.OutputReducePlan(smem_weights=True),
+            num_local_experts=64,
+        ).plan.smem_weights
+    )
+    for num_tokens, plan in (
+        (256, plan_lib.OutputReducePlan(smem_weights=True)),
+        (64, plan_lib.OutputReducePlan(tokens_per_batch=32, smem_weights=True)),
+    ):
+      with self.assertRaisesRegex(ValueError, "requires a single batch"):
+        _create_config(num_tokens, 4096, 10, plan)
+
+    # Fits in SMEM with HBM streaming, but overflows with 2D-tiled SMEM inputs.
+    self.assertFalse(
+        _create_config(
+            128,
+            128,
+            385,
+            plan_lib.OutputReducePlan(num_input_buffers=2, smem_weights=False),
+            num_local_experts=64,
+        ).plan.smem_weights
+    )
+    with self.assertRaisesRegex(ValueError, "SMEM allocation"):
+      _create_config(
+          128,
+          128,
+          385,
+          plan_lib.OutputReducePlan(num_input_buffers=2, smem_weights=True),
+          num_local_experts=64,
+      )
+
+  def test_smem_allocation_counts_padded_buffers(self):
+    hbm = _create_config(128, 4096, 10)
+    self.assertEqual(hbm.smem_allocation, (4 * 128 * 12 + 128) * 4)
+
+    smem_dense = _create_config(16, 4096, 10)
+    self.assertEqual(smem_dense.smem_allocation, (16 * 128 + 256 + 128) * 4)
+
+    smem_ragged = _create_config(
+        128,
+        4096,
+        10,
+        plan_lib.OutputReducePlan(smem_weights=True),
+        num_local_experts=64,
+    )
+    self.assertEqual(
+        smem_ragged.smem_allocation,
+        (2 * 128 * 128 + 128 + 128 * 12 + 128) * 4,
+    )
+
+  def test_smem_weights_dtype(self):
+    f32_plan = plan_lib.OutputReducePlan(acc_dtype=jnp.float32)
+    for weights_dtype, expected_bf16_acc, expected_f32_acc in (
+        (jnp.bfloat16, jnp.bfloat16, jnp.bfloat16),
+        (jnp.float32, jnp.float32, jnp.float32),
+        (jnp.float16, jnp.bfloat16, jnp.float32),
+    ):
+      self.assertEqual(
+          _create_config(
+              16, 4096, 10, weights_dtype=weights_dtype
+          ).smem_weights_dtype,
+          expected_bf16_acc,
+      )
+      self.assertEqual(
+          _create_config(
+              16, 4096, 10, f32_plan, weights_dtype=weights_dtype
+          ).smem_weights_dtype,
+          expected_f32_acc,
+      )
+
+  def test_hbm_topk_weights_batch_words_lane_boundary(self):
+    # Record size is 2 + topk, so topk=126 gives 128 words and topk=127 gives
+    # 129 words (one past the 128-lane boundary).
+    self.assertEqual(
+        plan_lib.hbm_topk_weights_batch_words(1, 126, lanes=128), 128
+    )
+    self.assertEqual(
+        plan_lib.hbm_topk_weights_batch_words(1, 127, lanes=128), 256
+    )
+
 
 class SpecTest(parameterized.TestCase):
 
@@ -308,6 +441,13 @@ class SpecTest(parameterized.TestCase):
     spec = _spec(16, 4096, 10)
     self.assertEqual(spec.hidden_size, 4096)
     self.assertFalse(spec.is_quantized)
+    self.assertFalse(spec.has_topk_indices)
+
+  def test_non_positive_num_local_experts_raises(self):
+    with self.assertRaisesRegex(
+        ValueError, "num_local_experts must be positive"
+    ):
+      _spec(16, 4096, 10, num_local_experts=0)
 
   @parameterized.named_parameters(
       dict(
