@@ -360,7 +360,13 @@ class RaggedDotImplementationTest(test_base.RaggedDotTestBase):
 
   def __init__(self, *args, implementation=None):
     self._implementation = implementation
-    dot_fn = functools.partial(api.ragged_dot, implementation=implementation)
+
+    def dot_fn(*args, **kwargs):
+      # Only `ragged_dot_general` takes the layout.
+      general = "ragged_dot_dimension_numbers" in kwargs
+      fn = api.ragged_dot_general if general else api.ragged_dot
+      return fn(*args, implementation=implementation, **kwargs)
+
     super().__init__(*args, dot_fn=dot_fn)
 
   # TODO: Remove this once the bug is fixed.
@@ -420,6 +426,12 @@ class RaggedDotMosaicTest(RaggedDotImplementationTest):
     if jax.default_backend() not in ("gpu", "tpu"):
       self.skipTest("Only run on GPU and TPU.")
     super().setUp()
+
+  @override
+  def _test_vjp_trans_rhs(self, k, out_type=jnp.float32):
+    if gpu_utils.is_sm80() or gpu_utils.is_sm100():
+      self.skipTest("No kernel for the rhs gradient on A100 and B200.")
+    super()._test_vjp_trans_rhs(k, out_type)
 
 
 class RaggedDotTritonTest(RaggedDotImplementationTest):
@@ -540,6 +552,10 @@ class RaggedDotMosaicTpuV2Test(RaggedDotImplementationTest):
     # f32 output combination. Since we mainly use bf16 for inputs and outputs,
     # this test is skipped. The bf16 path is tested in `RaggedDotTest`.
     self.skipTest("gmm_v2 dlhs kernel fails to compile in Mosaic.")
+
+  @override
+  def _test_vjp_trans_rhs(self, k, out_type=jnp.bfloat16):
+    super()._test_vjp_trans_rhs(k, out_type)  # See `_test_vjp`.
 
   @override
   def _test_bench(self, spec):

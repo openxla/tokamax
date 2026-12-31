@@ -435,4 +435,6 @@ def vjp(
       preferred_element_type=preferred_element_type,
       manual_axis_type=jax.typeof(rhs).manual_axis_type.to_ct_mat(),
   )
+  if ragged_dot_dimension_numbers == TRANS_RHS_RAGGED_DOT_DIM_NUMS:
+    drhs = drhs.mT  # [num_groups, k, n] to the layout of `rhs`.
   return dlhs, drhs
