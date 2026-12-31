@@ -2163,6 +2163,150 @@ class OpRoutingTest(unittest.TestCase):
     with contextlib.redirect_stdout(out):
       self.assertEqual(shards.main(['list']), 0)
     self.assertIn('compat-1', out.getvalue())
+    self.assertIn('nightly-1', out.getvalue())
+
+
+class NightlyBinTest(unittest.TestCase):
+  """Tests for packing shards into platform-routed nightly bins."""
+
+  def _make_table(self, **sizes: float | None) -> shards.ShardMap:
+    return {
+        name: (
+            dict(paths=(f'tokamax/{name}_test.py',))
+            | ({} if minutes is None else dict(minutes=minutes))
+        )
+        for name, minutes in sizes.items()
+    }
+
+  def test_small_shards_share_a_bin(self) -> None:
+    table = self._make_table(a=20, b=30, c=40)
+    eligible = {name: {'tpu'} for name in table}
+    with mock.patch.object(shards, 'NIGHTLY_BIN_MINUTES', 90):
+      self.assertEqual(
+          shards.nightly_bins(table, platforms={'tpu'}, eligible=eligible),
+          [['c', 'b', 'a']],
+      )
+
+  def test_no_bin_exceeds_the_budget_unless_one_shard_does(self) -> None:
+    sizes = dict(big=110, a=50, b=40, c=35, d=30, e=20)
+    table = self._make_table(**sizes)
+    eligible = {name: {'tpu'} for name in table}
+    with mock.patch.object(shards, 'NIGHTLY_BIN_MINUTES', 90):
+      bins = shards.nightly_bins(table, platforms={'tpu'}, eligible=eligible)
+    self.assertEqual(bins[0], ['big'])
+    for names in bins[1:]:
+      self.assertLessEqual(sum(sizes[n] for n in names), 90)
+
+  def test_an_unmeasured_shard_runs_alone(self) -> None:
+    table = self._make_table(unknown=None, a=1, b=1)
+    eligible = {name: {'tpu'} for name in table}
+    with mock.patch.object(shards, 'NIGHTLY_BIN_MINUTES', 90):
+      bins = shards.nightly_bins(table, platforms={'tpu'}, eligible=eligible)
+    self.assertIn(['unknown'], bins)
+
+  def test_uses_minutes_rather_than_compat_minutes(self) -> None:
+    table = {
+        'slow': dict(
+            paths=('tokamax/slow_test.py',), minutes=60, compat_minutes=2
+        ),
+        'mid': dict(
+            paths=('tokamax/mid_test.py',), minutes=50, compat_minutes=2
+        ),
+    }
+    eligible = {'slow': {'tpu'}, 'mid': {'tpu'}}
+    with mock.patch.object(shards, 'NIGHTLY_BIN_MINUTES', 90):
+      self.assertEqual(
+          shards.nightly_bins(table, platforms={'tpu'}, eligible=eligible),
+          [['slow'], ['mid']],
+      )
+
+  def test_nightly_matrix_routes_platforms_and_covers_eligible_shards(
+      self,
+  ) -> None:
+    resolved, *_ = shards.resolve_shards()
+    eligible = shards._eligible_shard_platforms(resolved, None)
+    jobs = shards.build_nightly_matrix(resolved, eligible=eligible)
+
+    self.assertLessEqual(len(jobs), 256)
+    seen_names = [(j['runner_short'], j['shard_name']) for j in jobs]
+    self.assertEqual(len(seen_names), len(set(seen_names)))
+
+    by_runner: dict[str, list[str]] = collections.defaultdict(list)
+    for job in jobs:
+      self.assertEqual(job['jax_pin'], shards.latest_jax())
+      self.assertEqual(job['device'], shards.RUNNERS[job['runner']][0])
+      shard_names = job['shards'].split()
+      by_runner[job['runner']].extend(shard_names)
+      expected_paths: list[str] = []
+      for name in shard_names:
+        expected_paths.extend(resolved[name]['paths'] or ())
+      self.assertEqual(shlex.split(job['test_paths']), expected_paths)
+
+    for runner, platform in shards.RUNNER_PLATFORMS.items():
+      expected_shards = [
+          name for name, plats in eligible.items() if platform in plats
+      ]
+      self.assertCountEqual(by_runner[runner], expected_shards)
+
+    gpu_shards: set[str] = set()
+    tpu_shards: set[str] = set()
+    for job in jobs:
+      target = gpu_shards if job['device'] == 'cuda' else tpu_shards
+      target.update(job['shards'].split())
+    self.assertNotIn('splash-kernel', gpu_shards)
+    self.assertNotIn('experimental-sorting-hbm', gpu_shards)
+    self.assertIn('experimental-sorting-hbm', tpu_shards)
+    self.assertIn('attention-triton', gpu_shards)
+    self.assertNotIn('attention-triton', tpu_shards)
+
+  def test_nightly_cli_keeps_long_tests_and_drops_excluded_tests(self) -> None:
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+      self.assertEqual(shards.main(['nightly']), 0)
+    outputs = dict(
+        line.split('=', 1)
+        for line in out.getvalue().splitlines()
+        if '=' in line
+    )
+    flags = shlex.split(outputs['pytest_flags'])
+    self.assertEqual(tuple(flags), shards.PYTEST_IGNORE_FLAGS)
+    self.assertNotIn('-m', flags)
+    self.assertNotIn('not long', flags)
+
+    jobs = shards.json.loads(outputs['include'])
+    self.assertTrue(jobs)
+    scheduled_files: set[str] = set()
+    for job in jobs:
+      for path in shlex.split(job['test_paths']):
+        scheduled_files.add(shards.split_node_id(path)[0])
+    for excluded in shards.EXCLUDED_TESTS:
+      self.assertNotIn(excluded, scheduled_files)
+
+  def test_emit_nightly_fails_loud_on_empty_matrix(self) -> None:
+    with self.assertRaisesRegex(SystemExit, 'nightly matrix is empty'):
+      shards._emit_nightly({}, ())
+
+  def test_catch_all_empty_omitted_and_nonempty_packed(self) -> None:
+    table: shards.ShardMap = {
+        'core-api': dict(paths=('tokamax/tokamax_test.py',), minutes=1),
+        'catch-all': dict(paths=(), minutes=1),
+    }
+    eligible = {'core-api': {'gpu', 'tpu'}}
+    jobs = shards.build_nightly_matrix(table, eligible=eligible)
+    for job in jobs:
+      self.assertNotIn('catch-all', job['shards'].split())
+      self.assertTrue(job['test_paths'])
+
+    table['catch-all'] = dict(
+        paths=('tokamax/_src/ops/new_op/pallas_mosaic_tpu_test.py',), minutes=1
+    )
+    eligible['catch-all'] = {'tpu'}
+    jobs = shards.build_nightly_matrix(table, eligible=eligible)
+    for job in jobs:
+      if job['device'] == 'tpu':
+        self.assertIn('catch-all', job['shards'].split())
+      else:
+        self.assertNotIn('catch-all', job['shards'].split())
 
 
 if __name__ == '__main__':
