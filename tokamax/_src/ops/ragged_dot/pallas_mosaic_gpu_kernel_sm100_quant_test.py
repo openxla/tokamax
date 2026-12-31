@@ -558,6 +558,99 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
         actual[:count], reference[:count], atol=0.01, rtol=0.005
     )
 
+  @parameterized.product(
+      block_m_and_coll=((32, False), (32, True), (48, True)),
+      store_warpgroups=(1, 2),
+  )
+  def test_store_warpgroups(self, block_m_and_coll, store_warpgroups):
+    block_m, collective = block_m_and_coll
+    block_k, block_n = 512, 128
+    # Size `n` and `k` so every CTA/cluster runs >= 2 tiles (`local_index > 0`,
+    # exercising `wait_smem_to_gmem(0, wait_read_only=True)`) and > 4 K-iters
+    # (`global_ki >= max(scale_stages, acc_stages)`, exercising multi-arrival
+    # `xws_consumed_barrier` and `acc_consumed_barrier` waits).
+    num_groups, m, k = 8, 1024, 5 * block_k
+    num_sms = jax.devices()[0].core_count
+    cluster_size = 2 if collective else 1
+    num_clusters = num_sms // cluster_size
+    cluster_block_n = block_n * cluster_size
+    n_tiles = max(4, (2 * num_clusters + num_groups - 1) // num_groups)
+    n = cluster_block_n * n_tiles
+    a, b, _ = self._create_inputs(
+        num_groups,
+        m,
+        k,
+        n,
+        jnp.bfloat16,
+        use_as_qarray=False,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, block_k),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, block_k, 1),
+    )
+    group_sizes = jnp.array((34, 26, 27, 72, 31, 32, 33, 41), jnp.int32)
+    count = int(group_sizes.sum())
+    base_cfg = dataclasses.replace(
+        _CONFIG,
+        block_m=block_m,
+        block_k=block_k,
+        collective=collective,
+        dequant_warpgroups=1,
+    )
+    kernel = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel
+    expected = kernel(
+        a,
+        b,
+        group_sizes,
+        jnp.bfloat16,
+        base_cfg,
+        silu,
+    )
+    actual = kernel(
+        a,
+        b,
+        group_sizes,
+        jnp.bfloat16,
+        dataclasses.replace(base_cfg, store_warpgroups=store_warpgroups),
+        silu,
+    )
+    chex.assert_trees_all_equal(actual[:count], expected[:count])
+    reference = test_base.ref(a, b, group_sizes, silu)
+    chex.assert_trees_all_close(
+        actual[:count], reference[:count], atol=0.01, rtol=0.005
+    )
+
+  @parameterized.parameters(jnp.int8, jnp.float8_e4m3fn)
+  def test_sm100_quant_autotuning_configs_tcgen05_alignment(self, lhs_qtype):
+    a, b, group_sizes = self._create_inputs(
+        num_groups=8,
+        m=1024,
+        k=1024,
+        n=512,
+        dtype=jnp.bfloat16,
+        use_as_qarray=False,
+        quant_a_dtype=lhs_qtype,
+        a_tile_shape=(1, 512),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, 512, 1),
+    )
+    op = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot()
+    ba = op.bind(a, b, group_sizes=group_sizes)
+    configs = op._get_sm100_autotuning_configs(ba)
+    self.assertNotEmpty(configs)
+    align_scale = 2 if lhs_qtype == jnp.int8 else 1
+    for c in configs:
+      self.assertEqual(
+          c.block_m % ((16 if c.collective else 8) * align_scale), 0
+      )
+    pairs = {(c.block_m, c.collective) for c in configs}
+    if lhs_qtype == jnp.int8:
+      self.assertNotIn((48, True), pairs)
+      self.assertNotIn((8, False), pairs)
+    else:
+      self.assertIn((48, True), pairs)
+      self.assertNotIn((8, True), pairs)
+
   def _precomputed_group_info(self):
     """Makes group info a constant, as if an earlier kernel had computed it."""
     group_info_cls = pallas_mosaic_gpu.common.GroupInfo
@@ -1661,6 +1754,21 @@ class SelectKernelConfigTest(parameterized.TestCase):
   def test_invalid_dequant_warpgroups(self):
     with self.assertRaises(pydantic.ValidationError):
       dataclasses.replace(_CONFIG, dequant_warpgroups=3)
+
+  def test_select_two_store_warpgroups(self):
+    self.assertIs(
+        sm100_quant_x8._select_kernel_config(8192, 64, 1, 2),  # pylint: disable=protected-access
+        sm100_quant_x8.TWO_STORE_CONFIG,
+    )
+    self.assertIs(
+        sm100_quant_x8._select_kernel_config(8192, 64, None, 2),  # pylint: disable=protected-access
+        sm100_quant_x8.TWO_STORE_CONFIG,
+    )
+    with self.assertRaises(NotImplementedError):
+      sm100_quant_x8._select_kernel_config(8192, 64, 2, 2)  # pylint: disable=protected-access
+    for invalid in (0, 3, -1):
+      with self.assertRaises(ValueError):
+        sm100_quant_x8._select_kernel_config(8192, 64, invalid, 2)  # pylint: disable=protected-access
 
 
 if __name__ == "__main__":
