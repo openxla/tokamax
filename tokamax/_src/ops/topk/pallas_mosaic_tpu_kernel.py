@@ -25,6 +25,9 @@ Single-stage multi-subcore selection with VMEM_SHARED global histogram:
    global threshold, compact candidate elements with a single ``key > lo_b``
    mask into VMEM once ``cnt <= k``, and emit only the final k winners directly
    to HBM in a single stage (plus fused ``sparsecore_topk_dcp_merge`` for DCP).
+4. On 256 KB SparseCore tiles when rows exceed the single-subcore resident
+   slice limit, a single-pass streaming path (P in {1, 2}) scans fixed tiles
+   through VMEM with running monotone-key filtering and periodic pruning.
 
 Output rows are the top-k column indices, ``-1`` suffix-padded, matching an
 exact top-k over the given scores as a set. ``-inf`` scores and positions at
@@ -89,6 +92,18 @@ MONO_MASK = 0x7FFFFFFF
 BITS_NEG_INF = int(np.array(-np.inf, np.float32).view(np.int32))
 KEY_NEG_INF = int(np.int32(BITS_NEG_INF) ^ np.int32(0x7FFFFFFF))
 
+_STREAM_TILE_LEN = 8192
+_STREAM_PRUNE_THRESH = 6144
+_STREAM_MAX_K = 2048
+_STREAM_MIN_GEN = 8
+_STREAM_MAX_VMEM_BYTES = 256 * 1024
+
+_STATE_ROW_LEN = 0
+_STATE_N_BUF = 1
+_STATE_TAU_KEY = 2
+_STATE_PEER_COUNT = 3
+_NUM_STATE_SLOTS = 4
+
 
 def _cdiv(a, b):
   return (a + b - 1) // b
@@ -100,6 +115,53 @@ def _align_to(x, a):
 
 def _cdiv_dyn(x):
   return jnp.right_shift(x + (LANES - 1), 4)
+
+
+def _vec_at(ref, idx):
+  return ref[pl.ds(idx, LANES)][0]
+
+
+def _monotone_key(bits):
+  m = jnp.bitwise_and(jnp.right_shift(bits, 31), jnp.int32(MONO_MASK))
+  return jnp.bitwise_xor(bits, m)
+
+
+def _key_window(prefix, shift):
+  """Scalar bounds of the key range ``key >> shift == prefix``."""
+  neg_inf_key = jnp.int32(KEY_NEG_INF)
+  lo = jnp.left_shift(prefix, shift)
+  hi = jnp.bitwise_or(lo, jnp.left_shift(jnp.int32(1), shift) - 1)
+  return jnp.maximum(lo, neg_inf_key + 1) - 1, jnp.maximum(hi, neg_inf_key)
+
+
+def _zero_hist(glob_vmem, bound):
+  def body(i):
+    glob_vmem[pl.ds(i * LANES, LANES)] = jnp.zeros((LANES,), jnp.int32)
+
+  plsc.parallel_loop(0, bound, unroll=8)(body)
+
+
+def _hist_add(glob_vmem, bucket, mask):
+  """Accumulates one chunk's bucket counts into the histogram."""
+  dup, last = plsc.scan_count(bucket, mask=mask)
+  plsc.addupdate_scatter(glob_vmem, (bucket,), dup, mask=last)
+
+
+def _scan_glob(glob_vmem, bound):
+  def body(i, carry):
+    c = plsc.cumsum(glob_vmem[pl.ds(i * LANES, LANES)]) + carry
+    glob_vmem[pl.ds(i * LANES, LANES)] = c
+    return c[LANES - 1]
+
+  return plsc.parallel_loop(0, bound, unroll=2, carry=jnp.int32(0))(body)
+
+
+def _find_bucket(glob_vmem, bound, thresh):
+  def body(i, cnt):
+    below = glob_vmem[pl.ds(i * LANES, LANES)] <= thresh
+    return cnt + plsc.all_reduce_population_count(below)[0]
+
+  return plsc.parallel_loop(0, bound, unroll=2, carry=jnp.int32(0))(body)
 
 
 def _topk_body(
@@ -154,29 +216,13 @@ def _topk_body(
   base_iota = lane_iota if p == 1 else col_base + lane_iota
   neg_inf_key = jnp.int32(KEY_NEG_INF)
 
-  def vec_at(ref, idx):
-    return ref[pl.ds(idx, LANES)][0]
-
-  def monotone_key(bits):
-    m = jnp.bitwise_and(jnp.right_shift(bits, 31), jnp.int32(MONO_MASK))
-    return jnp.bitwise_xor(bits, m)
-
-  def key_window(prefix, shift):
-    """Scalar bounds of the key range ``key >> shift == prefix``."""
-    lo = jnp.left_shift(prefix, shift)
-    hi = jnp.bitwise_or(lo, jnp.left_shift(jnp.int32(1), shift) - 1)
-    return jnp.maximum(lo, neg_inf_key + 1) - 1, jnp.maximum(hi, neg_inf_key)
-
-  def zero_hist(bound):
-    def body(i):
-      glob_vmem[pl.ds(i * LANES, LANES)] = jnp.zeros((LANES,), jnp.int32)
-
-    plsc.parallel_loop(0, bound, unroll=8)(body)
-
-  def hist_add(bucket, mask):
-    """Accumulates one chunk's bucket counts into the histogram."""
-    dup, last = plsc.scan_count(bucket, mask=mask)
-    plsc.addupdate_scatter(glob_vmem, (bucket,), dup, mask=last)
+  vec_at = _vec_at
+  monotone_key = _monotone_key
+  key_window = _key_window
+  zero_hist = functools.partial(_zero_hist, glob_vmem)
+  hist_add = functools.partial(_hist_add, glob_vmem)
+  scan_glob = functools.partial(_scan_glob, glob_vmem)
+  find_bucket = functools.partial(_find_bucket, glob_vmem)
 
   def sync_and_reduce_hist(slot: int, active_hist):
     """Synchronizes per-subcore histograms via VMEM_SHARED and reduces across P slices."""
@@ -210,25 +256,6 @@ def _topk_body(
         glob_vmem[pl.ds(i * LANES, LANES)] = acc
 
       plsc.parallel_loop(0, NUM_BUCKETS // LANES, unroll=8)(reduce_hist_chunk)
-
-  def scan_glob(bound):
-    def body(i, carry):
-      c = plsc.cumsum(glob_vmem[pl.ds(i * LANES, LANES)]) + carry
-      glob_vmem[pl.ds(i * LANES, LANES)] = c
-      return c[LANES - 1]
-
-    return plsc.parallel_loop(0, bound, unroll=2, carry=jnp.int32(0))(
-        body
-    )  # pytype: disable=bad-argument-type
-
-  def find_bucket(bound, thresh):
-    def body(i, cnt):
-      below = glob_vmem[pl.ds(i * LANES, LANES)] <= thresh
-      return cnt + plsc.all_reduce_population_count(below)[0]
-
-    return plsc.parallel_loop(0, bound, unroll=2, carry=jnp.int32(0))(
-        body
-    )  # pytype: disable=bad-argument-type
 
   def _run_step(
       step,
@@ -920,6 +947,559 @@ def _sc_topk_direct(
   return slots_2d
 
 
+def _select_bucket(glob_vmem, bound, target_rank):
+  """Scans histogram and returns ``(bucket, total, count_above, count)``."""
+  total = _scan_glob(glob_vmem, bound)
+  b_star = _find_bucket(glob_vmem, bound, total - target_rank)
+  cum_at = _vec_at(glob_vmem, b_star)
+  cum_lo = jnp.where(
+      b_star > 0, _vec_at(glob_vmem, jnp.maximum(b_star - 1, 0)), 0
+  )
+  return b_star, total, total - cum_at, cum_at - cum_lo
+
+
+def _stream_topk_body(
+    # Inputs.
+    scores_hbm,  # [b * p * slice_len] int32 (fp32 score bits)
+    lengths_hbm,  # [b * LANES] int32
+    # Outputs.
+    out_hbm,  # [b * k] int32
+    # Scratch.
+    glob_vmem,  # [NUM_BUCKETS + LANES] int32
+    tmp_key_vmem,  # [k + LANES] int32
+    tmp_idx_vmem,  # [k + LANES] int32
+    cand_key_vmem,  # [cand_cap + LANES] int32
+    cand_idx_vmem,  # [cand_cap + LANES] int32
+    state_vmem,  # [_NUM_STATE_SLOTS * LANES] int32
+    shared_key_vmem,  # [num_subcores * k] int32 (p == 2 only; else None)
+    shared_idx_vmem,  # [num_subcores * k] int32 (p == 2 only; else None)
+    shared_cnt_vmem,  # [num_subcores * LANES] int32 (p == 2 only; else None)
+    *,
+    b: int,
+    n: int,
+    k: int,
+    p: int,
+    tile_len: int,
+    num_tiles: int,
+    slice_len: int,
+    num_waves: int,
+    prune_thresh: int,
+    num_sc_cores: int,
+    num_subcores: int,
+):
+  """Single-pass continuous-pipeline streaming top-k body (p=1 or p=2)."""
+  core = lax.axis_index("core")
+  sub = lax.axis_index("subcore")
+  groups_per_core = num_subcores // p
+  groups_per_chip = num_sc_cores * groups_per_core
+  if p == 1:
+    group_id = sub
+    s = jnp.int32(0)
+  else:
+    group_id = jnp.right_shift(sub, 1)
+    s = jnp.bitwise_and(sub, jnp.int32(1))
+  group_flat = core * groups_per_core + group_id
+  my_waves = jnp.where(
+      group_flat < b,
+      (b - 1 - group_flat) // groups_per_chip + 1,
+      jnp.int32(0),
+  )
+  col_base = s * slice_len
+
+  lane_iota = jnp.arange(LANES, dtype=jnp.int32)
+  neg_inf_key = jnp.int32(KEY_NEG_INF)
+
+  def state_ref(slot: int):
+    return state_vmem.at[slot * LANES : (slot + 1) * LANES]
+
+  def set_state(slot: int, val):
+    state_vmem[slot * LANES : (slot + 1) * LANES] = jnp.broadcast_to(
+        val, (LANES,)
+    )
+
+  def get_state(slot: int):
+    return state_vmem[slot * LANES : (slot + 1) * LANES][0]
+
+  def copy_tmp_to_cand(count):
+    def body(i):
+      cand_key_vmem[pl.ds(i * LANES, LANES)] = tmp_key_vmem[
+          pl.ds(i * LANES, LANES)
+      ]
+      cand_idx_vmem[pl.ds(i * LANES, LANES)] = tmp_idx_vmem[
+          pl.ds(i * LANES, LANES)
+      ]
+
+    plsc.parallel_loop(0, _cdiv_dyn(count), unroll=4)(body)
+
+  def mask_cand_tail(count):
+    @pl.when(count > 0)
+    def _():
+      tail = (_cdiv_dyn(count) - 1) * LANES
+      cand_key_vmem[pl.ds(tail, LANES)] = jnp.where(
+          tail + lane_iota < count,
+          cand_key_vmem[pl.ds(tail, LANES)],
+          neg_inf_key,
+      )
+
+  def prune_candidates(
+      n_buf, *, write_keys: bool = True, fill_neg1: bool = False
+  ):
+    buf_chunks = _cdiv_dyn(n_buf)
+    mask_cand_tail(n_buf)
+
+    need_radix = n_buf > k
+    hist0_bound = jnp.where(need_radix, NUM_BUCKETS // LANES, 0)
+    _zero_hist(glob_vmem, hist0_bound)
+
+    def hist0_body(i):
+      key = cand_key_vmem[pl.ds(i * LANES, LANES)]
+      bucket = jnp.right_shift(key, L0_SHIFT) + jnp.int32(NUM_BUCKETS // 2)
+      _hist_add(glob_vmem, bucket, key > neg_inf_key)
+
+    plsc.parallel_loop(0, jnp.where(need_radix, buf_chunks, 0), unroll=4)(
+        hist0_body
+    )
+    b_star, total, c_hi, cnt = _select_bucket(glob_vmem, hist0_bound, k)
+    keep_all = (~need_radix) | (total <= k)
+    quota = k - c_hi
+    prefix = b_star - jnp.int32(NUM_BUCKETS // 2)
+    shift = jnp.int32(L0_SHIFT)
+    done = keep_all | (quota == cnt)
+
+    for lvl_shift, lvl_mask in REFINEMENT_LEVELS:
+      hist_bound = jnp.where(done, 0, NUM_BUCKETS // LANES)
+      _zero_hist(glob_vmem, hist_bound)
+      lo_excl, hi_incl = _key_window(prefix, shift)
+
+      def ref_body(
+          i,
+          *,
+          lvl_shift=lvl_shift,
+          lvl_mask=lvl_mask,
+          lo_excl=lo_excl,
+          hi_incl=hi_incl,
+      ):
+        key = cand_key_vmem[pl.ds(i * LANES, LANES)]
+        match = (key > lo_excl) & (key <= hi_incl)
+        bucket = jnp.bitwise_and(
+            jnp.right_shift(key, lvl_shift), jnp.int32(lvl_mask)
+        )
+        _hist_add(glob_vmem, bucket, match)
+
+      plsc.parallel_loop(0, jnp.where(done, 0, buf_chunks), unroll=4)(ref_body)
+      b2, _, c_above2, cnt2 = _select_bucket(glob_vmem, hist_bound, quota)
+      quota2 = quota - c_above2
+      width = shift - lvl_shift
+      prefix = jnp.where(done, prefix, jnp.left_shift(prefix, width) | b2)
+      shift = jnp.where(done, shift, jnp.int32(lvl_shift))
+      quota = jnp.where(done, quota, quota2)
+      cnt = jnp.where(done, cnt, cnt2)
+      done = done | (quota2 == cnt2) | (quota2 == 0)
+
+    lo_excl, hi_incl = _key_window(prefix, shift)
+    my_take = jnp.where(keep_all, 0, quota)
+    take_all = keep_all | (my_take >= cnt)
+    gate = jnp.where(
+        keep_all, neg_inf_key, jnp.where(take_all, lo_excl, hi_incl)
+    )
+    whole_bucket = take_all | (my_take <= 0)
+
+    if fill_neg1:
+
+      def fill_neg1_body(i):
+        tmp_idx_vmem[pl.ds(i * LANES, LANES)] = jnp.full(
+            (LANES,), -1, jnp.int32
+        )
+
+      plsc.parallel_loop(
+          0, jnp.where((~need_radix) | (total < k), k // LANES, 0), unroll=4
+      )(fill_neg1_body)
+
+    def emit(i, woff, key, sel):
+      plsc.store_compressed(
+          tmp_idx_vmem.at[pl.ds(woff, LANES)],
+          cand_idx_vmem[pl.ds(i * LANES, LANES)],
+          mask=sel,
+      )
+      if write_keys:
+        plsc.store_compressed(
+            tmp_key_vmem.at[pl.ds(woff, LANES)], key, mask=sel
+        )
+      return woff + plsc.all_reduce_population_count(sel)[0]
+
+    def emit_whole(i, woff):
+      key = cand_key_vmem[pl.ds(i * LANES, LANES)]
+      return emit(i, woff, key, key > gate)
+
+    def emit_ranked(i, carry):
+      woff, rank = carry
+      key = cand_key_vmem[pl.ds(i * LANES, LANES)]
+      in_set = key > lo_excl
+      strict = key > hi_incl
+      tie_rank = (
+          plsc.cumsum(in_set.astype(jnp.int32) - strict.astype(jnp.int32))
+          + rank
+      )
+      sel = strict | (in_set & (tie_rank <= my_take))
+      return emit(i, woff, key, sel), tie_rank[LANES - 1]
+
+    m_whole = plsc.parallel_loop(
+        0, jnp.where(whole_bucket, buf_chunks, 0), unroll=4, carry=jnp.int32(0)
+    )(emit_whole)
+    m_ranked, _ = plsc.parallel_loop(
+        0,
+        jnp.where(~whole_bucket, buf_chunks, 0),
+        unroll=4,
+        carry=(jnp.int32(0), jnp.int32(0)),
+    )(emit_ranked)
+    kept = jnp.where(whole_bucket, m_whole, m_ranked)
+    # Every kept key is >= (lo_excl + 1) when taking the whole boundary bucket
+    # and >= hi_incl otherwise, so future keys <= kth_lb cannot enter.
+    has_k_valid = need_radix & (total >= k)
+    kth_lb = jnp.where(
+        has_k_valid, jnp.where(take_all, lo_excl + 1, hi_incl), neg_inf_key
+    )
+    return kept, kth_lb
+
+  def tile_step(step, tile_vmem):
+    w, t = step.index
+    row = w * groups_per_chip + group_flat
+    is_last = t == (num_tiles - 1)
+    if p == 2:
+      # Only s == 1 writes shared_*_vmem, so wave parity double-buffers across
+      # the two halves of the num_subcores-sized shared allocation.
+      shared_slot = (
+          jnp.bitwise_and(w, jnp.int32(1)) * groups_per_core + group_id
+      )
+      cnt_off = pl.multiple_of(shared_slot * LANES, LANES)
+      shared_off = pl.multiple_of(shared_slot * k, LANES)
+
+    @pl.when(t == 0)
+    def _():
+      len_off = pl.multiple_of(row * LANES, LANES)
+      pltpu.sync_copy(
+          lengths_hbm.at[pl.ds(len_off, LANES)],
+          state_ref(_STATE_ROW_LEN),
+      )
+      set_state(
+          _STATE_ROW_LEN,
+          jnp.clip(get_state(_STATE_ROW_LEN), jnp.int32(0), jnp.int32(n)),
+      )
+      set_state(_STATE_N_BUF, jnp.int32(0))
+      set_state(_STATE_TAU_KEY, neg_inf_key)
+
+    row_eff_len = get_state(_STATE_ROW_LEN)
+    slice_hi = jnp.clip(row_eff_len - col_base, 0, slice_len)
+    t_base = t * tile_len
+    t_hi = jnp.clip(slice_hi - t_base, 0, tile_len)
+    t_chunks = _cdiv_dyn(t_hi)
+
+    @pl.when((t_hi < tile_len) & (t_hi > 0))
+    def _():
+      tail = (t_chunks - 1) * LANES
+      tile_vmem[pl.ds(tail, LANES)] = jnp.where(
+          tail + lane_iota < t_hi,
+          tile_vmem[pl.ds(tail, LANES)],
+          jnp.int32(BITS_NEG_INF),
+      )
+
+    n_buf = get_state(_STATE_N_BUF)
+    tau_key = get_state(_STATE_TAU_KEY)
+    tile_iota = col_base + t_base + lane_iota
+
+    def filter_tile(i, coff):
+      key = _monotone_key(tile_vmem[pl.ds(i * LANES, LANES)])
+      sel = key > tau_key
+      plsc.store_compressed(
+          cand_key_vmem.at[pl.ds(coff, LANES)], key, mask=sel
+      )
+      plsc.store_compressed(
+          cand_idx_vmem.at[pl.ds(coff, LANES)],
+          tile_iota + i * LANES,
+          mask=sel,
+      )
+      return coff + plsc.all_reduce_population_count(sel)[0]
+
+    new_n = plsc.parallel_loop(0, t_chunks, unroll=SCAN_UNROLL, carry=n_buf)(
+        filter_tile
+    )
+
+    @pl.when(~is_last)
+    def _():
+      set_state(_STATE_N_BUF, new_n)
+
+      @pl.when(new_n > prune_thresh)
+      def _():
+        kept, kth_lb = prune_candidates(new_n, write_keys=True)
+        copy_tmp_to_cand(kept)
+        set_state(_STATE_N_BUF, kept)
+        set_state(_STATE_TAU_KEY, kth_lb)
+
+    if p == 1:
+
+      @pl.when(is_last)
+      def _():
+        prune_candidates(new_n, write_keys=False, fill_neg1=True)
+        out_off = pl.multiple_of(row * k, LANES)
+        pltpu.sync_copy(tmp_idx_vmem.at[:k], out_hbm.at[pl.ds(out_off, k)])
+
+    else:
+
+      @pl.when(is_last)
+      def _():
+        kept, _ = prune_candidates(new_n, write_keys=True)
+        set_state(_STATE_N_BUF, kept)
+
+        @pl.when(s == 0)
+        def _():
+          copy_tmp_to_cand(kept)
+          mask_cand_tail(kept)
+
+        @pl.when(s == 1)
+        def _():
+          pltpu.sync_copy(
+              state_ref(_STATE_N_BUF),
+              shared_cnt_vmem.at[pl.ds(cnt_off, LANES)],
+          )
+          kept_chunks = _cdiv_dyn(kept)
+          aligned_kept = pl.multiple_of(kept_chunks * LANES, LANES)
+
+          @pl.when(kept_chunks > 0)
+          def _():
+            pltpu.sync_copy(
+                tmp_key_vmem.at[pl.ds(0, aligned_kept)],
+                shared_key_vmem.at[pl.ds(shared_off, aligned_kept)],
+            )
+            pltpu.sync_copy(
+                tmp_idx_vmem.at[pl.ds(0, aligned_kept)],
+                shared_idx_vmem.at[pl.ds(shared_off, aligned_kept)],
+            )
+
+        plsc.subcore_barrier()
+
+        @pl.when(s == 0)
+        def _():
+          k0 = get_state(_STATE_N_BUF)
+          aligned_k0 = pl.multiple_of(_cdiv_dyn(k0) * LANES, LANES)
+          pltpu.sync_copy(
+              shared_cnt_vmem.at[pl.ds(cnt_off, LANES)],
+              state_ref(_STATE_PEER_COUNT),
+          )
+          k1 = get_state(_STATE_PEER_COUNT)
+          k1_chunks = _cdiv_dyn(k1)
+          aligned_k1 = pl.multiple_of(k1_chunks * LANES, LANES)
+
+          @pl.when(k1_chunks > 0)
+          def _():
+            pltpu.sync_copy(
+                shared_key_vmem.at[pl.ds(shared_off, aligned_k1)],
+                cand_key_vmem.at[pl.ds(aligned_k0, aligned_k1)],
+            )
+            pltpu.sync_copy(
+                shared_idx_vmem.at[pl.ds(shared_off, aligned_k1)],
+                cand_idx_vmem.at[pl.ds(aligned_k0, aligned_k1)],
+            )
+
+          prune_candidates(aligned_k0 + k1, write_keys=False, fill_neg1=True)
+          out_off = pl.multiple_of(row * k, LANES)
+          pltpu.sync_copy(tmp_idx_vmem.at[:k], out_hbm.at[pl.ds(out_off, k)])
+
+  if slice_len % tile_len == 0:
+    def idx_map(w, t):
+      row = w * groups_per_chip + group_flat
+      return ((row * p + s) * num_tiles + t,)
+
+    in_spec = pl.BlockSpec((tile_len,), idx_map, pipeline_mode=pl.Buffered(2))
+  else:
+    def idx_map(w, t):
+      row = w * groups_per_chip + group_flat
+      start = pl.multiple_of((row * p + s) * slice_len + t * tile_len, LANES)
+      size = pl.multiple_of(
+          jnp.minimum(tile_len, slice_len - t * tile_len), LANES
+      )
+      return (pl.ds(start, size),)
+
+    in_spec = pl.BlockSpec(
+        (pl.BoundedSlice(tile_len),), idx_map, pipeline_mode=pl.Buffered(2)
+    )
+
+  pltpu.emit_pipeline(
+      tile_step,
+      grid=(my_waves, num_tiles),
+      in_specs=(in_spec,),
+      out_specs=(),
+      _explicit_indices=True,
+  )(scores_hbm)
+
+  if p == 2:
+    # Inactive tail groups run fewer pipeline waves than active groups; match
+    # the remaining subcore_barrier() count so all subcores stay synchronized.
+    @pl.when(my_waves < num_waves)
+    def _():
+      lax.fori_loop(
+          my_waves, num_waves, lambda _, __: plsc.subcore_barrier(), None
+      )
+
+
+def _stream_required_vmem_bytes(
+    k: int,
+    tile_len: int = _STREAM_TILE_LEN,
+    prune_thresh: int = _STREAM_PRUNE_THRESH,
+) -> int:
+  """Returns minimum per-subcore VMEM bytes required by streaming top-k."""
+  cand_cap = max(prune_thresh + tile_len, 2 * k)
+  # Double-buffered input tile + glob, tmp_{key,idx}, cand_{key,idx}, state,
+  # plus compiler/pipeline headroom.
+  words = (
+      2 * tile_len
+      + (NUM_BUCKETS + LANES)
+      + 2 * (k + LANES)
+      + 2 * (cand_cap + LANES)
+      + _NUM_STATE_SLOTS * LANES
+      + 4096
+  )
+  return words * 4
+
+
+def _sc_singlepass_stream_topk(
+    scores: jax.Array,
+    k: int,
+    row_lengths: jax.Array,
+    *,
+    p: int,
+    scheduling_group_id: int | None = None,
+    shape: tuple[int, int] | None = None,
+    tile_len: int = _STREAM_TILE_LEN,
+    prune_thresh: int = _STREAM_PRUNE_THRESH,
+) -> jax.Array:
+  """Single-pass continuous-pipeline streaming exact top-k (p=1 or p=2)."""
+  if p not in (1, 2):
+    raise ValueError(f"Expected p in (1, 2), got {p}")
+  if tile_len <= 0 or tile_len % LANES != 0:
+    raise ValueError(
+        f"tile_len must be a positive multiple of {LANES}, got {tile_len}"
+    )
+  if prune_thresh < k:
+    raise ValueError(f"prune_thresh ({prune_thresh}) must be >= {k=}")
+  b, n = scores.shape if shape is None else shape
+  sc = pltpu.get_tpu_info().sparse_core
+  if sc is None:
+    raise NotImplementedError("SparseCore is not available")
+  if sc.num_subcores % p != 0:
+    raise ValueError(f"num_subcores ({sc.num_subcores}) not divisible by {p=}")
+  groups_per_core = sc.num_subcores // p
+  groups_per_chip = sc.num_cores * groups_per_core
+  align = LANES * p
+  padded_n = _cdiv(n, align) * align
+  slice_len = padded_n // p
+  num_tiles = _cdiv(slice_len, tile_len)
+  num_waves = _cdiv(b, groups_per_chip)
+
+  words = (
+      scores
+      if scores.dtype == jnp.int32
+      else jax.lax.bitcast_convert_type(scores, jnp.int32)
+  )
+  if padded_n > n:
+    words = jnp.pad(words.reshape(b, n), ((0, 0), (0, padded_n - n)))
+  lengths_2d = jnp.pad(
+      row_lengths.astype(jnp.int32)[:, None], ((0, 0), (0, LANES - 1))
+  )
+
+  # Candidate count never exceeds prune_thresh before a tile and grows by at
+  # most tile_len; p=2 final merge holds at most 2 * k candidates.
+  cand_cap = max(prune_thresh + tile_len, 2 * k)
+
+  mesh = plsc.VectorSubcoreMesh(
+      num_cores=sc.num_cores,
+      num_subcores=sc.num_subcores,
+      core_axis_name="core",
+      subcore_axis_name="subcore",
+  )
+  out = pl.kernel(
+      functools.partial(
+          _stream_topk_body,
+          b=b,
+          n=n,
+          k=k,
+          p=p,
+          tile_len=tile_len,
+          num_tiles=num_tiles,
+          slice_len=slice_len,
+          num_waves=num_waves,
+          prune_thresh=prune_thresh,
+          num_sc_cores=sc.num_cores,
+          num_subcores=sc.num_subcores,
+      ),
+      out_type=jax.ShapeDtypeStruct((b * k,), jnp.int32),
+      scratch_types=(
+          pltpu.VMEM((NUM_BUCKETS + LANES,), jnp.int32),  # glob_vmem
+          pltpu.VMEM((k + LANES,), jnp.int32),  # tmp_key_vmem
+          pltpu.VMEM((k + LANES,), jnp.int32),  # tmp_idx_vmem
+          pltpu.VMEM((cand_cap + LANES,), jnp.int32),  # cand_key_vmem
+          pltpu.VMEM((cand_cap + LANES,), jnp.int32),  # cand_idx_vmem
+          pltpu.VMEM((_NUM_STATE_SLOTS * LANES,), jnp.int32),  # state_vmem
+          pltpu.VMEM_SHARED((sc.num_subcores * k,), jnp.int32)
+          if p == 2
+          else None,  # shared_key_vmem
+          pltpu.VMEM_SHARED((sc.num_subcores * k,), jnp.int32)
+          if p == 2
+          else None,  # shared_idx_vmem
+          pltpu.VMEM_SHARED((sc.num_subcores * LANES,), jnp.int32)
+          if p == 2
+          else None,  # shared_cnt_vmem
+      ),
+      compiler_params=pltpu.CompilerParams(
+          disable_bounds_checks=True,
+          needs_layout_passes=False,
+          opt_level=jax.experimental.mosaic.OptLevel.O3,
+      ),
+      mesh=mesh,
+      name=f"sc_topk_sp_b{b}_n{n}_k{k}_p{p}",
+  )(words.reshape(-1), lengths_2d.reshape(-1))
+  if scheduling_group_id is not None:
+    out = xla_metadata.set_xla_metadata(
+        out, _scheduling_group_id=scheduling_group_id
+    )
+  return cast(jax.Array, out).reshape(b, k)
+
+
+def _pick_singlepass_stream_p(
+    b: int,
+    n: int,
+    k: int,
+    *,
+    ordered: bool,
+    return_scores: bool,
+    write_empty_rows: bool,
+) -> int | None:
+  """Returns streaming partition factor (1 or 2), or None if ineligible."""
+  tpu_info = pltpu.get_tpu_info()
+  sc = tpu_info.sparse_core
+  if sc is None:
+    return None
+  max_slice_words, _ = _sc_slice_word_limits(k)
+  cores_per_chip = sc.num_cores * sc.num_subcores
+  half_chip = cores_per_chip // 2
+  required_vmem = _stream_required_vmem_bytes(k)
+  eligible = (
+      not ordered
+      and not return_scores
+      and write_empty_rows
+      and n > max_slice_words
+      and (b >= half_chip or n > sc.num_subcores * max_slice_words)
+      and k <= _STREAM_MAX_K
+      and tpu_info.generation >= _STREAM_MIN_GEN
+      and sc.num_lanes == LANES
+      and required_vmem <= sc.vmem_capacity_bytes <= _STREAM_MAX_VMEM_BYTES
+  )
+  if not eligible:
+    return None
+  if b > half_chip or sc.num_subcores < 2 or sc.num_subcores % 2 != 0:
+    return 1
+  return 2
+
+
 def _pick_partition(b: int, n: int, k: int) -> int:
   """Picks the power-of-two partition factor P (1..num_subcores) per row to
 
@@ -1041,6 +1621,23 @@ def sparsecore_topk(
   sc = pltpu.get_tpu_info().sparse_core
   if sc is None:
     raise NotImplementedError("SparseCore is not available")
+  sp_p = _pick_singlepass_stream_p(
+      b,
+      n,
+      k,
+      ordered=ordered,
+      return_scores=return_scores,
+      write_empty_rows=write_empty_rows,
+  )
+  if sp_p is not None:
+    return _sc_singlepass_stream_topk(
+        scores,
+        k,
+        row_lengths,
+        p=sp_p,
+        scheduling_group_id=scheduling_group_id,
+        shape=(b, n),
+    )
   p = _pick_partition(b, n, k)
   return _sc_topk_direct(
       scores,
