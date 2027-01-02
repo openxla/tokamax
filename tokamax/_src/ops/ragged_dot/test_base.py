@@ -298,6 +298,39 @@ class RaggedDotTestBase(parameterized.TestCase):
     expected = f_ref_vjp(dout.astype(expected.dtype))
     chex.assert_trees_all_close(f_vjp(dout), expected, atol=0.02, rtol=0.005)
 
+  @parameterized.parameters(128, 256)
+  def test_vjp_trans_rhs(self, k):
+    self._test_vjp_trans_rhs(k)
+
+  def _test_vjp_trans_rhs(self, k, out_type=jnp.float32):
+    num_groups, m, n = 4, 256, 128
+    a, b, _ = self._create_inputs(num_groups, m, k, n, jnp.bfloat16)
+    b = b.mT
+    # No group spans two blocks of 128 or more rows.
+    group_sizes = jnp.array([100, 0, 28, 128], jnp.int32)
+    f = functools.partial(
+        self._dot_fn,
+        group_sizes=group_sizes,
+        ragged_dot_dimension_numbers=base.TRANS_RHS_RAGGED_DOT_DIM_NUMS,
+        precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32,
+        preferred_element_type=out_type,
+    )
+    f_ref = lambda a, b: ref(a, b.mT, group_sizes)
+
+    actual, f_vjp = jax.vjp(f, a, b)
+    expected, f_ref_vjp = jax.vjp(
+        f_ref, a.astype(jnp.float32), b.astype(jnp.float32)
+    )
+    chex.assert_trees_all_close(actual, expected, atol=0.01, rtol=0.005)
+
+    # Downcast `dout` as in `_test_vjp`.
+    dout = jax.nn.standardize(expected).astype(jnp.bfloat16)
+    expected = f_ref_vjp(dout.astype(expected.dtype))
+    actual = f_vjp(dout.astype(actual.dtype))
+    chex.assert_trees_all_equal_shapes(actual, (a, b))
+    self.assertEqual(actual[0].dtype, a.dtype)
+    chex.assert_trees_all_close(actual, expected, atol=0.02, rtol=0.005)
+
   def test_group_sizes(self):
     num_groups, m, k, n = 8, 1024, 128, 256
     a, b, group_sizes = self._create_inputs(num_groups, m, k, n, jnp.bfloat16)

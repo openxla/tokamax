@@ -268,6 +268,10 @@ class _Sm100QuantTestBase(test_base.RaggedDotTestBase):
     self.skipTest("Not supported.")
 
   @override
+  def _test_vjp_trans_rhs(self, k, out_type=None):
+    self.skipTest("Not supported.")
+
+  @override
   def _test_bench(self, spec):
     self.skipTest("Not supported.")
 
