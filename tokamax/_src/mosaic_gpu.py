@@ -16,6 +16,7 @@
 
 from collections.abc import Callable
 import dataclasses
+import enum
 import functools
 import inspect
 import math
@@ -32,6 +33,7 @@ from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import llvm
 from jaxlib.mlir.dialects import nvvm
 import numpy as np
+from tokamax._src import gpu_utils
 
 
 # Fallback for JAX < 0.12.2.
@@ -133,6 +135,132 @@ def tiled_swizzled_block_spec(
   """Returns a block spec with tiling and swizzling transforms."""
   transforms = tile_swizzle_transforms(shape, dtype, what)
   return plgpu.BlockSpec(shape, index_map, transforms=transforms, **kwargs)
+
+
+class _L2CacheHint(enum.IntEnum):
+  """Fallback L2 eviction priority enum when JAX lacks `plgpu.L2CacheHint`.
+
+  Values match NVIDIA's `libcu++` `__l2_evict_t` numbering and
+  `plgpu.L2CacheHint`.
+  """
+
+  EVICT_UNCHANGED = 0
+  EVICT_FIRST = 1
+  EVICT_LAST = 2
+  EVICT_NORMAL = 3
+
+
+# Per-SM-architecture `(full_core_count, min_full_core_count, l2_bytes)` for
+# TMA-capable Hopper+ datacenter GPUs (from XLA GPU target specs).
+_L2_CACHE_SPECS: dict[str, tuple[int, int, int]] = {
+    "sm_107": (212, 212, 132_120_576),
+    "sm_103": (152, 148, 135_528_448),
+    "sm_100": (148, 148, 132_644_864),
+    "sm_90": (132, 114, 52_428_800),
+}
+
+
+def get_l2_cache_capacity(
+    device: jax.Device | jax.sharding.AbstractDevice | None = None,
+) -> int | None:
+  """Returns L2 cache capacity in bytes for TMA-capable GPUs, or None."""
+  if device is None:
+    device = backend.get_default_device()
+  if device.platform != "gpu":
+    return None
+  l2 = getattr(device, "l2_cache_size", None)
+  if isinstance(l2, int) and not isinstance(l2, bool) and l2 > 0:
+    return l2
+  try:
+    cc = gpu_utils._compute_capability(device)  # pylint: disable=protected-access
+    sm_version = f"sm_{round(cc * 10)}" if cc is not None else None
+  except (TypeError, ValueError, OverflowError):
+    sm_version = None
+  spec = _L2_CACHE_SPECS.get(sm_version) if sm_version is not None else None
+  if spec is None:
+    return None
+  full_cores, min_full_cores, l2_bytes = spec
+  core_count = getattr(device, "core_count", None)
+  if (
+      isinstance(core_count, int)
+      and not isinstance(core_count, bool)
+      and 0 < core_count < min_full_cores
+  ):
+    return (l2_bytes * core_count) // full_cores
+  return l2_bytes
+
+
+# Prefer `plgpu.L2CacheHint` once available in JAX; fall back to `_L2CacheHint`
+# on older JAX builds where `supports_l2_cache_hint()` returns False.
+L2CacheHint: type[_L2CacheHint] = getattr(
+    plgpu,
+    "L2CacheHint",
+    getattr(mgpu, "L2CacheHint", _L2CacheHint),
+)
+
+
+@functools.lru_cache(maxsize=8)
+def _has_l2_cache_hint_param(fn: Any) -> bool:
+  return "l2_cache_hint" in inspect.signature(fn).parameters
+
+
+def supports_l2_cache_hint(
+    *,
+    warpgroup_semantics: bool = True,
+    device: jax.Device | jax.sharding.AbstractDevice | None = None,
+) -> bool:
+  """Returns whether `plgpu.copy_gmem_to_smem` supports `l2_cache_hint`."""
+  if not _has_l2_cache_hint_param(plgpu.copy_gmem_to_smem):
+    return False
+  try:
+    cc = gpu_utils._compute_capability(device)  # pylint: disable=protected-access
+  except (TypeError, ValueError):
+    cc = None
+  if cc is not None and cc < 9.0:
+    return False
+  if not warpgroup_semantics:
+    return True
+  dialect = getattr(mgpu, "dialect", None)
+  return hasattr(getattr(dialect, "AsyncLoadOp", None), "l2_cache_hint")
+
+
+def _validate_l2_cache_hint(l2_cache_hint: enum.IntEnum | jax.Array) -> None:
+  """Validates a static enum or dynamic scalar integer L2 cache hint."""
+  if isinstance(l2_cache_hint, jax.Array):
+    if (
+        l2_cache_hint.ndim != 0
+        or not jnp.issubdtype(l2_cache_hint.dtype, jnp.integer)
+        or jnp.iinfo(l2_cache_hint.dtype).bits < 3
+    ):
+      raise ValueError(
+          "Dynamic l2_cache_hint must be a scalar integer jax.Array with"
+          f" width >= 3 bits, got shape={l2_cache_hint.shape},"
+          f" dtype={l2_cache_hint.dtype}"
+      )
+  elif not isinstance(l2_cache_hint, L2CacheHint):
+    raise TypeError(
+        "Expected an L2CacheHint or a scalar integer jax.Array,"
+        f" got {l2_cache_hint!r}"
+    )
+
+
+def copy_gmem_to_smem_with_l2_hint(
+    src: Any,
+    dst: Any,
+    barrier: Any = None,
+    *,
+    l2_cache_hint: enum.IntEnum | jax.Array | None = None,
+    warpgroup_semantics: bool = True,
+    **kwargs: Any,
+) -> None:
+  """Issues a TMA load, forwarding `l2_cache_hint` when supported by JAX."""
+  if l2_cache_hint is not None:
+    _validate_l2_cache_hint(l2_cache_hint)
+    if barrier is not None and supports_l2_cache_hint(
+        warpgroup_semantics=warpgroup_semantics
+    ):
+      kwargs["l2_cache_hint"] = l2_cache_hint
+  cast(Any, plgpu.copy_gmem_to_smem)(src, dst, barrier=barrier, **kwargs)
 
 
 def warp_map_when(

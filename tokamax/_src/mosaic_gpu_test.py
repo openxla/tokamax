@@ -14,9 +14,12 @@
 # ==============================================================================
 
 import contextlib
+import enum
 import functools
 import io
 import re
+import types
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -246,6 +249,49 @@ class PallasMosaicGpuUtilsTest(parameterized.TestCase):
         )
     self.assertEqual(int(lowered.compile()()[0]), 1)
 
+  @parameterized.product(
+      warpgroup_semantics=(True, False),
+      dynamic=(False, True),
+  )
+  def test_copy_gmem_to_smem_with_l2_hint_kernel(
+      self, warpgroup_semantics, dynamic
+  ):
+    shape = (128, 128)
+    semantics = (
+        plgpu.LoweringSemantics.Warpgroup
+        if warpgroup_semantics
+        else plgpu.LoweringSemantics.Lane
+    )
+
+    @functools.partial(
+        plgpu.kernel,
+        out_type=jax.ShapeDtypeStruct(shape, jnp.float32),
+        scratch_types=dict(
+            smem=plgpu.SMEM(shape, jnp.float32),
+            bar=plgpu.Barrier(),
+        ),
+        compiler_params=plgpu.CompilerParams(lowering_semantics=semantics),
+    )
+    def kernel(x_gmem, o_gmem, smem, bar):
+      hint = (
+          jnp.int32(common.L2CacheHint.EVICT_FIRST)
+          if dynamic
+          else common.L2CacheHint.EVICT_FIRST
+      )
+      common.copy_gmem_to_smem_with_l2_hint(
+          x_gmem,
+          smem,
+          barrier=bar,
+          l2_cache_hint=hint,
+          warpgroup_semantics=warpgroup_semantics,
+      )
+      plgpu.barrier_wait(bar)
+      plgpu.copy_smem_to_gmem(smem, o_gmem)
+      plgpu.wait_smem_to_gmem(0)
+
+    x = jnp.arange(shape[0] * shape[1], dtype=jnp.float32).reshape(shape)
+    np.testing.assert_array_equal(kernel(x), x)
+
 
 class UnsignedDivRemTest(parameterized.TestCase):
 
@@ -295,6 +341,190 @@ class EstimateSmemBytesTest(absltest.TestCase):
         plgpu.TMEM((128, 128), jnp.float16, packed=True),
     )
     self.assertEqual(common.estimate_smem_bytes(tmem_union), 4)
+
+
+class L2CacheHintHelpersTest(absltest.TestCase):
+
+  def test_l2_cache_hint_helpers(self):
+    calls = []
+
+    def copy_no_hint(src, dst, *, barrier, **kw):
+      calls.append((src, dst, barrier, kw))
+
+    def copy_hint(src, dst, *, barrier, l2_cache_hint=None, **kw):
+      calls.append((src, dst, barrier, {**kw, "l2_cache_hint": l2_cache_hint}))
+
+    def _call(**kwargs):
+      common.copy_gmem_to_smem_with_l2_hint("s", "d", "b", **kwargs)
+      return calls[-1]
+
+    ns = types.SimpleNamespace
+    mgpu_no_attr = ns(dialect=ns(AsyncLoadOp=ns()))
+    mgpu_attr = ns(dialect=ns(AsyncLoadOp=ns(l2_cache_hint=object())))
+    self.assertEqual(
+        {h.name: int(h) for h in common.L2CacheHint},
+        {
+            "EVICT_UNCHANGED": 0,
+            "EVICT_FIRST": 1,
+            "EVICT_LAST": 2,
+            "EVICT_NORMAL": 3,
+        },
+    )
+
+    with (
+        mock.patch.object(common.plgpu, "copy_gmem_to_smem", copy_no_hint),
+        mock.patch.object(common, "mgpu", mgpu_attr),
+    ):
+      self.assertFalse(common.supports_l2_cache_hint(warpgroup_semantics=True))
+      self.assertFalse(common.supports_l2_cache_hint(warpgroup_semantics=False))
+      self.assertEqual(
+          _call(l2_cache_hint=common.L2CacheHint.EVICT_FIRST),
+          ("s", "d", "b", {}),
+      )
+
+    with (
+        mock.patch.object(common.plgpu, "copy_gmem_to_smem", copy_hint),
+        mock.patch.object(common, "mgpu", mgpu_no_attr),
+    ):
+      self.assertFalse(common.supports_l2_cache_hint(warpgroup_semantics=True))
+      self.assertTrue(common.supports_l2_cache_hint(warpgroup_semantics=False))
+      self.assertEqual(
+          _call(
+              l2_cache_hint=common.L2CacheHint.EVICT_FIRST,
+              warpgroup_semantics=True,
+          ),
+          ("s", "d", "b", {"l2_cache_hint": None}),
+      )
+      self.assertEqual(
+          _call(
+              l2_cache_hint=common.L2CacheHint.EVICT_FIRST,
+              warpgroup_semantics=False,
+          ),
+          ("s", "d", "b", {"l2_cache_hint": common.L2CacheHint.EVICT_FIRST}),
+      )
+
+    class OtherEnum(enum.IntEnum):
+      ZEROS = 2
+
+    dyn_hint = jnp.int32(common.L2CacheHint.EVICT_FIRST)
+    with (
+        mock.patch.object(common.plgpu, "copy_gmem_to_smem", copy_hint),
+        mock.patch.object(common, "mgpu", mgpu_attr),
+    ):
+      self.assertTrue(common.supports_l2_cache_hint(warpgroup_semantics=True))
+      self.assertEqual(
+          _call(
+              collective_axes="x", l2_cache_hint=common.L2CacheHint.EVICT_LAST
+          ),
+          (
+              "s",
+              "d",
+              "b",
+              {
+                  "collective_axes": "x",
+                  "l2_cache_hint": common.L2CacheHint.EVICT_LAST,
+              },
+          ),
+      )
+      self.assertEqual(
+          _call(l2_cache_hint=None), ("s", "d", "b", {"l2_cache_hint": None})
+      )
+      self.assertEqual(
+          _call(l2_cache_hint=dyn_hint),
+          ("s", "d", "b", {"l2_cache_hint": dyn_hint}),
+      )
+      common.copy_gmem_to_smem_with_l2_hint(
+          "s", "d", barrier=None, l2_cache_hint=common.L2CacheHint.EVICT_FIRST
+      )
+      self.assertEqual(calls[-1], ("s", "d", None, {"l2_cache_hint": None}))
+      sm80_dev = mock.Mock(platform="gpu", compute_capability="8.0")
+      self.assertFalse(
+          common.supports_l2_cache_hint(
+              warpgroup_semantics=False, device=sm80_dev
+          )
+      )
+      for bad_static in ("evict_first", OtherEnum.ZEROS):
+        with self.assertRaisesRegex(TypeError, "Expected an L2CacheHint"):
+          _call(l2_cache_hint=bad_static)  # type: ignore[arg-type]
+      for bad_dyn in (
+          jnp.array([1], jnp.int32),
+          jnp.array(1.0, jnp.float32),
+          jnp.array(1, jnp.int2),
+      ):
+        with self.assertRaisesRegex(ValueError, "Dynamic l2_cache_hint"):
+          _call(l2_cache_hint=bad_dyn)
+
+
+class GetL2CacheCapacityTest(parameterized.TestCase):
+
+  @parameterized.parameters(
+      ("10.0", 148, 132_644_864),
+      ("10.0", 18, (132_644_864 * 18) // 148),
+      ("10.3", 152, 135_528_448),
+      ("10.7", 212, 132_120_576),
+      ("9.0", 132, 52_428_800),
+      ("9.0", 114, 52_428_800),
+      ("9.0", 16, (52_428_800 * 16) // 132),
+  )
+  def test_sm_version_and_mig_lookup(self, cc, core_count, expected):
+    dev = mock.Mock(
+        platform="gpu",
+        compute_capability=cc,
+        core_count=core_count,
+        l2_cache_size=None,
+    )
+    self.assertEqual(common.get_l2_cache_capacity(dev), expected)
+
+  def test_prefers_direct_l2_cache_size_attribute(self):
+    dev = mock.Mock(
+        platform="gpu",
+        compute_capability="11.0",
+        core_count=200,
+        l2_cache_size=268_435_456,
+    )
+    self.assertEqual(common.get_l2_cache_capacity(dev), 268_435_456)
+
+  def test_abstract_device_falls_back_to_default_gpu_cc(self):
+    default_dev = mock.Mock(
+        platform="gpu",
+        device_kind="NVIDIA B200",
+        compute_capability="10.0",
+        core_count=148,
+        l2_cache_size=None,
+    )
+    abstract_dev = mock.Mock(
+        platform="gpu",
+        device_kind="NVIDIA B200",
+        compute_capability=None,
+        core_count=148,
+        l2_cache_size=None,
+    )
+    with mock.patch.object(
+        common.gpu_utils.backend, "get_default_device", return_value=default_dev
+    ):
+      self.assertEqual(
+          common.get_l2_cache_capacity(abstract_dev), 132_644_864
+      )
+
+  @parameterized.parameters(
+      ("cpu", None),
+      ("gpu", "8.0"),
+      ("gpu", "8.9"),
+      ("gpu", "12.0"),
+      ("gpu", "7.0"),
+      ("gpu", None),
+      ("gpu", "inf"),
+      ("gpu", "<unk>"),
+  )
+  def test_returns_none_for_unsupported_devices(self, platform, cc):
+    dev = mock.Mock(
+        platform=platform,
+        device_kind="u",
+        compute_capability=cc,
+        core_count=148,
+        l2_cache_size=None,
+    )
+    self.assertIsNone(common.get_l2_cache_capacity(dev))
 
 
 if __name__ == "__main__":
