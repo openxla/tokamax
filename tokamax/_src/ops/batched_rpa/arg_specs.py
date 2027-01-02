@@ -52,6 +52,7 @@ def _make_rpa_spec(
     num_seqs: int = 1,
     num_decode_seqs: int = 0,
     decode_seq_len: int = 4096,
+    decode_query_size: int = 1,
     num_prefill_seqs: int = 0,
     prefill_seq_len: int = 2048,
     prefill_seq_lens: Sequence[int] | None = None,
@@ -68,8 +69,8 @@ def _make_rpa_spec(
   following the approach in batched RPA microbenchmarks.
   """
   if mode == "decode":
-    total_q_len = num_seqs
-    cu_q_lens_list = list(range(num_seqs + 1))
+    total_q_len = num_seqs * decode_query_size
+    cu_q_lens_list = [i * decode_query_size for i in range(num_seqs + 1)]
     kv_lens_list = [seq_len] * num_seqs
     distribution_list = [num_seqs, num_seqs, num_seqs]
     pages_per_seq = _cdiv(seq_len, page_size)
@@ -102,8 +103,8 @@ def _make_rpa_spec(
         raise ValueError(
             f"Invalid {prefill_kv_lens=} for prefill lengths {prefill_lens}."
         )
-    total_q_len = num_decode_seqs + sum(prefill_lens)
-    cu_q_lens_list = list(range(num_decode_seqs + 1))
+    total_q_len = num_decode_seqs * decode_query_size + sum(prefill_lens)
+    cu_q_lens_list = [i * decode_query_size for i in range(num_decode_seqs + 1)]
     for prefill_len in prefill_lens:
       cu_q_lens_list.append(cu_q_lens_list[-1] + prefill_len)
     kv_lens_list = [decode_seq_len] * num_decode_seqs + prefill_kvs
@@ -152,19 +153,23 @@ def _make_rpa_spec(
   cu_q_lens = HashableNPArray(np.array(cu_q_lens_list, dtype=np.int32))
   distribution = HashableNPArray(np.array(distribution_list, dtype=np.int32))
 
+  args: dict[str, Any] = dict(
+      queries=queries,
+      keys=keys,
+      values=values,
+      kv_cache=kv_cache,
+      kv_lens=kv_lens,
+      page_indices=page_indices,
+      cu_q_lens=cu_q_lens,
+      distribution=distribution,
+      kv_layout=kv_layout,
+      sm_scale=base.SM_SCALE,
+  )
+  if decode_query_size != 1:
+    args["decode_query_size"] = decode_query_size
+
   return arg_spec.ArgSpec(
-      args=dict(
-          queries=queries,
-          keys=keys,
-          values=values,
-          kv_cache=kv_cache,
-          kv_lens=kv_lens,
-          page_indices=page_indices,
-          cu_q_lens=cu_q_lens,
-          distribution=distribution,
-          kv_layout=kv_layout,
-          sm_scale=base.SM_SCALE,
-      ),
+      args=args,
       project=project,
       name=name,
       # Batched RPA is inference-only and ignores `return_residuals`, so skip
@@ -183,13 +188,15 @@ _QWEN3_8_MAX_HEAD_DIM = 256
 _QWEN3_8_MAX_PAGE_SIZE = 256
 
 
-def _qwen3_8_max_model_args(tp: int) -> dict[str, Any]:
+def _qwen3_8_max_model_args(
+    tp: int, *, page_size: int = _QWEN3_8_MAX_PAGE_SIZE
+) -> dict[str, Any]:
   """Returns the per-device Qwen3.8-Max `_make_rpa_spec` args for TP `tp`."""
   return dict(
       num_q_heads=_QWEN3_8_MAX_NUM_Q_HEADS // tp,
       num_kv_heads=max(_QWEN3_8_MAX_NUM_KV_HEADS // tp, 1),
       head_dim=_QWEN3_8_MAX_HEAD_DIM,
-      page_size=_QWEN3_8_MAX_PAGE_SIZE,
+      page_size=page_size,
       num_pages=0,  # Sized to fit the workload.
       project="qwen3_8_max",
   )
@@ -243,6 +250,52 @@ def _qwen3_8_max_mixed(
       prefill_seq_lens=prefill_seq_lens,
       tags=tags,
       **_qwen3_8_max_model_args(tp),
+  )
+
+
+def _qwen3_8_max_cp_decode(
+    name: str,
+    *,
+    num_seqs: int,
+    context_len: int,
+    decode_query_size: int = 4,
+    tp: int = 4,
+    page_size: int = 128,
+    tags: tuple[arg_spec.Tag, ...] = ("primary",),
+) -> arg_spec.ArgSpec:
+  return _make_rpa_spec(
+      name,
+      mode="decode",
+      num_seqs=num_seqs,
+      seq_len=context_len,
+      decode_query_size=decode_query_size,
+      tags=tags,
+      **_qwen3_8_max_model_args(tp, page_size=page_size),
+  )
+
+
+def _qwen3_8_max_cp_spec(
+    name: str,
+    *,
+    prefill_seq_lens: Sequence[int],
+    prefill_kv_lens: Sequence[int],
+    num_decode_seqs: int = 0,
+    decode_seq_len: int = 0,
+    decode_query_size: int = 1,
+    tp: int = 4,
+    page_size: int = 128,
+    tags: tuple[arg_spec.Tag, ...] = ("primary",),
+) -> arg_spec.ArgSpec:
+  return _make_rpa_spec(
+      name,
+      mode="mixed",
+      num_decode_seqs=num_decode_seqs,
+      decode_seq_len=decode_seq_len,
+      decode_query_size=decode_query_size,
+      prefill_seq_lens=prefill_seq_lens,
+      prefill_kv_lens=prefill_kv_lens,
+      tags=tags,
+      **_qwen3_8_max_model_args(tp, page_size=page_size),
   )
 
 
@@ -305,6 +358,80 @@ _QWEN3_8_MAX_ARG_SPECS = (
     ),
     # TP64: 1 query head, 1 KV head (replicated 16x).
     _qwen3_8_max_decode(tp=64, num_seqs=896),
+    # TP4 with context parallelism (CP2/CP4/CP8) and page_size=128 for 120k
+    # prefix serving with MTP-3 speculative verify windows (q=4).
+    # 8ch: TP4xCP2 (61440 KV tokens/rank).
+    _qwen3_8_max_cp_decode(
+        "tp4_cp2_p128_spec3_decode_b32_ctx60k",
+        num_seqs=32,
+        context_len=61440,
+    ),
+    _qwen3_8_max_cp_decode(
+        "tp4_cp2_p128_spec3_decode_b48_ctx60k",
+        num_seqs=48,
+        context_len=61440,
+    ),
+    _qwen3_8_max_cp_spec(
+        "tp4_cp2_p128_prefill_q8192_ctx64k",
+        prefill_seq_lens=[8192],
+        prefill_kv_lens=[65536],
+    ),
+    _qwen3_8_max_cp_spec(
+        "tp4_cp2_p128_mixed_b32_t2048_ctx60k",
+        num_decode_seqs=32,
+        decode_seq_len=61440,
+        decode_query_size=4,
+        prefill_seq_lens=[2048 - 128],
+        prefill_kv_lens=[61440 + (2048 - 128) // 2],
+    ),
+    _qwen3_8_max_cp_spec(
+        "tp4_cp2_p128_mixed_b32_t4864_ctx60k",
+        num_decode_seqs=32,
+        decode_seq_len=61440,
+        decode_query_size=4,
+        prefill_seq_lens=[4864 - 128],
+        prefill_kv_lens=[61440 + (4864 - 128) // 2],
+    ),
+    _qwen3_8_max_cp_spec(
+        "tp4_cp2_p128_mixed_b32_t7168_ctx60k",
+        num_decode_seqs=32,
+        decode_seq_len=61440,
+        decode_query_size=4,
+        prefill_seq_lens=[7168 - 128],
+        prefill_kv_lens=[61440 + (7168 - 128) // 2],
+    ),
+    # 16ch: TP4xCP4 (30720 KV tokens/rank).
+    _qwen3_8_max_cp_decode(
+        "tp4_cp4_p128_spec3_decode_b64_ctx30k",
+        num_seqs=64,
+        context_len=30720,
+    ),
+    _qwen3_8_max_cp_decode(
+        "tp4_cp4_p128_spec3_decode_b96_ctx30k",
+        num_seqs=96,
+        context_len=30720,
+    ),
+    _qwen3_8_max_cp_decode(
+        "tp4_cp4_p128_spec3_decode_b128_ctx30k",
+        num_seqs=128,
+        context_len=30720,
+    ),
+    _qwen3_8_max_cp_spec(
+        "tp4_cp4_p128_prefill_b2_q4096_ctx31k",
+        prefill_seq_lens=[4096, 4096],
+        prefill_kv_lens=[31744, 31744],
+    ),
+    # 32ch: TP4xCP8 (15360 KV tokens/rank).
+    _qwen3_8_max_cp_decode(
+        "tp4_cp8_p128_spec3_decode_b16_ctx15k",
+        num_seqs=16,
+        context_len=15360,
+    ),
+    _qwen3_8_max_cp_spec(
+        "tp4_cp8_p128_prefill_b2_q4096_ctx16k",
+        prefill_seq_lens=[4096, 4096],
+        prefill_kv_lens=[15872, 15872],
+    ),
 )
 
 

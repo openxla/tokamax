@@ -706,6 +706,43 @@ ARG_SPECS = (
             project='qwen3_8',
         ),
     )
+    # Qwen 3.8 NVFP4 (512 experts, top-10, block_size=256, f32 scales) across
+    # EP8 (64 local experts), EP16 (32 local experts), and EP32 (16 local
+    # experts).
+    + tuple(
+        _make_ullm_gmm_v2_spec(
+            f'qwen_3_8_fp4_ep{ep}_m{m}_{proj}',
+            num_groups=512 // ep,
+            m=m,
+            k=k,
+            n=n,
+            fuse_act=fuse_act,
+            weight_dtype=jnp.float4_e2m1fn,  # pyrefly: ignore[bad-argument-type]
+            block_size=256,
+            scale_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
+            project='qwen3_8',
+            tags=('primary', 'forward_only'),
+        )
+        for ep, m in (
+            (8, 640),
+            (8, 1280),
+            (8, 1920),
+            (8, 20480),
+            (8, 48640),
+            (8, 71680),
+            (8, 81920),
+            (16, 1280),
+            (16, 5120),
+            (16, 81920),
+            (32, 160),
+            (32, 640),
+            (32, 81920),
+        )
+        for proj, k, n, fuse_act in (
+            ('gate_up', 8192, 4096, 'silu'),
+            ('down', 2048, 8192, None),
+        )
+    )
     # FP8-weight prefill shapes, with equal and random group sizes. With the
     # default tiling, these reach 4 buckets on chips with large VMEM, where the
     # unrolled kernel can exceed instruction memory.
