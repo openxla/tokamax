@@ -316,6 +316,150 @@ class GroupInfoTest(parameterized.TestCase):
     )
 
 
+def _ragged_contracting_dim_dot(lhs, rhs, group_sizes, dtype):
+  return common.ragged_contracting_dim_dot(
+      lhs,
+      rhs,
+      group_sizes,
+      precision=(jax.lax.Precision.DEFAULT,) * 2,
+      preferred_element_type=dtype,
+  )
+
+
+def _ref_ragged_contracting_dim_dot(lhs, rhs, group_sizes):
+  return jax.lax.ragged_dot_general(
+      lhs,
+      rhs,
+      group_sizes,
+      base.RAGGED_CONTRACTING_DOT_DIM_NUMS,
+      preferred_element_type=jnp.float32,
+  )
+
+
+class RaggedContractingDimDotTest(parameterized.TestCase):
+
+  def setUp(self):
+    if jax.default_backend() == "tpu":
+      self.skipTest("Not used on TPUs.")
+    super().setUp()
+
+  @parameterized.product(
+      m_group_sizes=(
+          (512, (200, 0, 256, 56)),  # Groups span blocks, one is empty.
+          (1000, (0, 300, 1, 0, 129, 250, 0, 200)),  # 120 rows in no group.
+          (1000, (300, 0, 1, 0, 499, 0, 0, 200)),  # The last block is partial.
+          (20, (7, 0, 5)),  # Fewer rows than a block.
+          (1000, (700, 0, 300)),  # Blocks of 333 rows.
+          (5000, (5000,)),  # Blocks of 4096 rows, the largest size.
+          (512, (512, 0, 0, 0)),
+          (512, (0, 0, 0, 0)),
+      ),
+      dtype=(jnp.bfloat16, jnp.float16),
+  )
+  def test_ragged_contracting_dim_dot(self, m_group_sizes, dtype):
+    m, group_sizes = m_group_sizes
+    k, n = 64, 48
+    group_sizes = jnp.array(group_sizes, jnp.int32)
+    keys = jax.random.split(jax.random.key(0), 2)
+    lhs = jax.random.normal(keys[0], (m, k), dtype)
+    rhs = jax.random.normal(keys[1], (m, n), dtype)
+    # Rows in no group must not reach the result.
+    num_rows = int(group_sizes.sum())
+    lhs = lhs.at[num_rows:].set(jnp.nan)
+    rhs = rhs.at[num_rows:].set(jnp.inf)
+
+    actual = _ragged_contracting_dim_dot(lhs, rhs, group_sizes, jnp.float32)
+    expected = _ref_ragged_contracting_dim_dot(lhs, rhs, group_sizes)
+    chex.assert_trees_all_close(actual, expected, atol=1e-4, rtol=1e-5)
+
+    # Each group is summed in f32 and rounded once. The f32 sums of small
+    # integers are exact, so the result does not depend on their order.
+    lhs = jax.random.randint(keys[0], (m, k), 1, 6).astype(dtype)
+    rhs = jax.random.randint(keys[1], (m, n), 1, 6).astype(dtype)
+    rounded = _ragged_contracting_dim_dot(lhs, rhs, group_sizes, dtype)
+    expected = _ref_ragged_contracting_dim_dot(lhs, rhs, group_sizes)
+    chex.assert_trees_all_equal(rounded, expected.astype(dtype))
+
+  @parameterized.parameters((0, 3), (256, 0), (0, 0))
+  def test_ragged_contracting_dim_dot_empty(self, m, num_groups):
+    k, n = 64, 48
+    actual = _ragged_contracting_dim_dot(
+        jnp.ones((m, k), jnp.bfloat16),
+        jnp.ones((m, n), jnp.bfloat16),
+        jnp.zeros((num_groups,), jnp.int32),
+        jnp.bfloat16,
+    )
+    chex.assert_trees_all_equal(
+        actual, jnp.zeros((num_groups, k, n), jnp.bfloat16)
+    )
+
+  def test_ragged_contracting_dim_dot_vmap(self):
+    m, k, n = 512, 64, 48
+    group_sizes = jnp.array([[200, 0, 256, 56], [1, 130, 300, 81]], jnp.int32)
+    keys = jax.random.split(jax.random.key(0), 2)
+    lhs = jax.random.normal(keys[0], (2, m, k), jnp.bfloat16)
+    rhs = jax.random.normal(keys[1], (2, m, n), jnp.bfloat16)
+
+    fn = functools.partial(_ragged_contracting_dim_dot, dtype=jnp.float32)
+    actual = jax.vmap(fn)(lhs, rhs, group_sizes)
+    expected = jnp.stack([
+        _ref_ragged_contracting_dim_dot(*args)
+        for args in zip(lhs, rhs, group_sizes, strict=True)
+    ])
+    chex.assert_trees_all_close(actual, expected, atol=1e-4, rtol=1e-5)
+
+    # Shared group sizes.
+    actual = jax.vmap(fn, in_axes=(0, 0, None))(lhs, rhs, group_sizes[1])
+    expected = jnp.stack([
+        _ref_ragged_contracting_dim_dot(*args, group_sizes[1])
+        for args in zip(lhs, rhs, strict=True)
+    ])
+    chex.assert_trees_all_close(actual, expected, atol=1e-4, rtol=1e-5)
+
+  def test_ragged_contracting_dim_dot_grad(self):
+    m, k, n = 512, 64, 48
+    keys = jax.random.split(jax.random.key(0), 3)
+    # Sums of small integers are exact, also where GPUs round f32 inputs.
+    lhs = jax.random.randint(keys[0], (m, k), -5, 6).astype(jnp.float32)
+    rhs = jax.random.randint(keys[1], (m, n), -5, 6).astype(jnp.float32)
+    weights = jax.random.randint(keys[2], (4, k, n), -5, 6).astype(jnp.float32)
+
+    # `group_sizes` is traced, so the number of blocks with rows is not static.
+    def grads(fn, group_sizes):
+      loss = lambda lhs, rhs: (fn(lhs, rhs, group_sizes) * weights).sum()
+      return jax.grad(loss, argnums=(0, 1))(lhs, rhs)
+
+    fn = functools.partial(_ragged_contracting_dim_dot, dtype=jnp.float32)
+    # Groups span blocks, one is empty, and 12 rows are in no group.
+    group_sizes = jnp.array([200, 0, 250, 50], jnp.int32)
+    actual = jax.jit(functools.partial(grads, fn))(group_sizes)
+    group_ids = jnp.repeat(jnp.arange(4), group_sizes, total_repeat_length=m)
+    w = jnp.where((jnp.arange(m) < 500)[:, None, None], weights[group_ids], 0)
+    expected = (
+        jnp.einsum("mn,mkn->mk", rhs, w),
+        jnp.einsum("mk,mkn->mn", lhs, w),
+    )
+    chex.assert_trees_all_equal(actual, expected)
+
+  def test_ragged_contracting_dim_dot_shard_map(self):
+    m, k, n = 512, 64, 48
+    group_sizes = jnp.array([200, 0, 256, 56], jnp.int32)
+    keys = jax.random.split(jax.random.key(0), 2)
+    lhs = jax.random.normal(keys[0], (m, k), jnp.bfloat16)
+    rhs = jax.random.normal(keys[1], (m, n), jnp.bfloat16)
+
+    fn = functools.partial(_ragged_contracting_dim_dot, dtype=jnp.float32)
+    axis = jax.sharding.PartitionSpec("x")
+    actual = jax.shard_map(
+        lambda *args: fn(*args)[None],
+        mesh=jax.sharding.Mesh(jax.devices()[:1], ("x",)),
+        in_specs=(axis, axis, axis),
+        out_specs=axis,
+    )(lhs, rhs, group_sizes)
+    expected = _ref_ragged_contracting_dim_dot(lhs, rhs, group_sizes)
+    chex.assert_trees_all_close(actual[0], expected, atol=1e-4, rtol=1e-5)
+
+
 class LoadGroupInfoI32Test(parameterized.TestCase):
 
   def setUp(self):

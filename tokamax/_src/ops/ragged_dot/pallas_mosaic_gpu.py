@@ -123,7 +123,7 @@ class PallasMosaicGpuRaggedDot(base.RaggedDot[Config, None]):
     if self.vjp is None:
       # Avoid infinite recursion.
       fn = lambda *a, **kw: PallasMosaicGpuRaggedDot()(*a, **kw)  # pylint: disable=unnecessary-lambda
-      vjp = partial(base.vjp, dlhs_ragged_dot=fn, drhs_ragged_dot=fn)
+      vjp = partial(_vjp, dlhs_ragged_dot=fn, drhs_ragged_dot=_drhs_fn)
       object.__setattr__(self, "vjp", vjp)
 
   @override
@@ -756,3 +756,41 @@ class PallasMosaicGpuRaggedDot(base.RaggedDot[Config, None]):
         or gpu_utils.is_sm90(device)
         or gpu_utils.is_sm100(device)
     )
+
+
+def _vjp(*args, ragged_dot_dimension_numbers, **kwargs):
+  # TODO: Support TRANS_RHS once `base.vjp` returns `drhs` in the layout of
+  # `rhs`. It returns [G, K, N] for both layouts.
+  if (
+      ragged_dot_dimension_numbers != base.DEFAULT_RAGGED_DOT_DIM_NUMS
+      and not gpu_utils.is_sm90()
+  ):
+    raise NotImplementedError(
+        "Only default `ragged_dot_dimension_numbers` supported for the gradient"
+        " on SM80 and SM100."
+    )
+  return base.vjp(
+      *args, ragged_dot_dimension_numbers=ragged_dot_dimension_numbers, **kwargs
+  )
+
+
+def _drhs_fn(lhs, dout, *, group_sizes, **kwargs) -> jax.Array:
+  if not (gpu_utils.is_sm80() or gpu_utils.is_sm100()):
+    return PallasMosaicGpuRaggedDot()(
+        lhs, dout, group_sizes=group_sizes, **kwargs
+    )
+  # TODO: Add ragged contracting dim kernels for SM80 and SM100.
+  # Until then, loop over blocks of rows in JAX. The XLA implementation runs out
+  # of memory for large MoE shapes.
+  lhs = quantization.as_array(lhs)
+  precision = kwargs["precision"]
+  if precision == jax.lax.DotAlgorithmPreset.BF16_BF16_F32:
+    lhs = lhs.astype(jnp.bfloat16)
+    dout = dout.astype(jnp.bfloat16)
+  return common.ragged_contracting_dim_dot(
+      lhs,
+      dout,
+      jnp.asarray(group_sizes),
+      precision=precision,
+      preferred_element_type=kwargs["preferred_element_type"],
+  )
